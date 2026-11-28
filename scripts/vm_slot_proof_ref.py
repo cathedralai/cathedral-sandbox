@@ -236,7 +236,11 @@ def _build(base: dict, **change) -> bytes:
     sk = slot_key_statement(hotel, bh, slot, apk or base["assignment_public_key"])
     if purpose:
         sk["purpose"] = purpose
+    if "sk_hotel" in change:
+        sk["hotel"] = change["sk_hotel"]
     st = assignment_statement(hotel, bh, slot2, asha or base["assignment_sha256"], base["identity_sha256"])
+    if "st_hotel" in change:
+        st["hotel"] = change["st_hotel"]
     ssk = signed_statement(sk, gen.key_sign(signer, statement_message(sk)))
     sst = signed_statement(st, gen.key_sign(signer, statement_message(st)))
     rd = bytes.fromhex(bsha or bh) + (bytes(32) if zero_tail else b"\x01" * 32)
@@ -313,6 +317,8 @@ def vectors() -> dict:
         "nonzero tail": _build(base_a, zero_tail=False),
         "report data mismatch": _build(base_a, bsha="ef" * 32),
         "receipt equals slot key": _build(base_a, receipt=ida["assignment_key"], signer=ida["assignment_key"]),
+        "slot key statement hotel not a string": _build(base_a, hotel="", sk_hotel=0),
+        "assignment statement hotel not a string": _build(base_a, hotel="", st_hotel=0),
         "integer beyond int64": _build(base_a, binding_extra={"created_at": 1 << 63}),
         "nested too deep": _build(base_a, binding_extra={"software": {"a": {"b": {"c": {"d": "x"}}}}}),
         "non canonical": raw_a.replace(b'{"assignment_b64"', b'{ "assignment_b64"', 1),

@@ -74,13 +74,14 @@ func checkStatement(signed vmidentity.Object, fields []string, schema, purpose, 
 	if value, _ := vmidentity.String(signed, "schema"); value != schema {
 		return fail("statement schema mismatch")
 	}
-	if value, _ := vmidentity.String(signed, "purpose"); value != purpose {
+	if value, ok := vmidentity.String(signed, "purpose"); !ok || value != purpose {
 		return fail("statement purpose mismatch")
 	}
-	if value, _ := vmidentity.String(signed, "binding_sha256"); value != bindingHex {
+	if value, ok := vmidentity.String(signed, "binding_sha256"); !ok || value != bindingHex {
 		return fail("statement binding_sha256 mismatch")
 	}
-	if value, _ := vmidentity.String(signed, "hotel"); value != hotel {
+	// The conversion must succeed: a non-string hotel reads as "" and would equal an empty binding hotel.
+	if value, ok := vmidentity.String(signed, "hotel"); !ok || value != hotel {
 		return fail("statement hotel mismatch")
 	}
 	slotID, ok := vmidentity.String(signed, "slot_id")
