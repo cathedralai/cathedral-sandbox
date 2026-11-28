@@ -1,9 +1,10 @@
 // Alerts (AB#330).
 //
-// The miner operator hears about the first missed heartbeat of their hotel:
-// the first /room/health call that fails after the hotel has answered health
-// at least once. One alert per miss streak; the streak ends at the next good
-// health answer. Cathedral ops hear about a customer-affecting drop: a hotel
+// The miner operator hears about a missed heartbeat of their hotel: health
+// that has been missing for at least alertMissMin, counted from the last good
+// /room/health answer, on a hotel that has answered health at least once. A
+// shorter miss that the next sync answers sends nothing. One alert per miss
+// streak; the streak ends at the next good health answer. Cathedral ops hear about a customer-affecting drop: a hotel
 // that was up goes down while it holds rooms or creates. One alert per down
 // episode. Both audiences also have a per-hotel cooldown, so a hotel that
 // flaps does not send an alert every few seconds.
@@ -48,6 +49,11 @@ type alertsConfig struct {
 // alertCooldown is the least time between two alerts of one audience about
 // one hotel.
 const alertCooldown = 10 * time.Minute
+
+// alertMissMin is how long /room/health must have been missing, counted from
+// the last good answer, before the miner operator is alerted. A single short
+// miss that the next sync answers is noise.
+const alertMissMin = 60 * time.Second
 
 const alertQueueSize = 64
 
@@ -266,7 +272,7 @@ func (b *broker) alertHealth(h *hotel, herr error, hadHealth bool) {
 		st.missSent = false
 		st.missInflight = false
 		st.missGen++
-	} else if hadHealth && !st.missSent && !st.missInflight {
+	} else if hadHealth && !st.missSent && !st.missInflight && now.Sub(h.lastOK) >= alertMissMin {
 		if st.operatorLast.IsZero() || now.Sub(st.operatorLast) >= alertCooldown {
 			chat := h.alertChat()
 			if chat == "" {
