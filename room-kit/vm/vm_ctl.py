@@ -919,7 +919,67 @@ def close_open_generation(name: str, d: Path, a: dict, reason: str) -> None:
 
 # ---- status ---------------------------------------------------------------------
 
-def status_of(name: str) -> dict:
+SSH_PROBE_TIMEOUT = 0.3  # seconds for connect plus banner read, in total
+SSH_BANNER_MAX = 256  # RFC 4253 4.2 caps the identification line at 255 bytes
+SSH_FRESH_SECONDS = 10  # how long a caller may act on one observation
+INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def unit_launch(name: str) -> tuple[str, str | None]:
+    """(ActiveState, InvocationID) of the VM's unit in one read. systemd makes a new InvocationID
+    at every start and restart, so it names one launch even when the generation is the same
+    (reboot keeps the generation). None when systemd gives none (a fake or an old systemd)."""
+    p = systemctl("show", "-p", "ActiveState", "-p", "InvocationID", unit_name(name), check=False)
+    props = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+    inv = props.get("InvocationID", "")
+    return props.get("ActiveState", ""), inv if INVOCATION_ID_RE.fullmatch(inv) else None
+
+
+def ssh_banner_up(ip: str, port: int = 22, timeout: float = SSH_PROBE_TIMEOUT) -> bool:
+    """True when the guest answers on its SSH port with an SSH-2.0 identification line within
+    `timeout` in all. Operational readiness only: nothing is sent and nothing is verified (spec r2 5.1)."""
+    deadline = time.monotonic() + timeout
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as s:
+            data = b""
+            while b"\n" not in data and len(data) < SSH_BANNER_MAX:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                s.settimeout(left)
+                chunk = s.recv(SSH_BANNER_MAX - len(data))
+                if not chunk:
+                    break
+                data += chunk
+    except OSError:
+        return False
+    # A whole identification line: a prefix with no end inside the cap is not one.
+    return b"\n" in data and data.startswith(b"SSH-2.0-")
+
+
+def ssh_view(name: str, d: Path, env: dict) -> dict:
+    """Live SSH readiness of this launch (spec r2 5.1, Astra finding 6). Never a stored answer.
+
+    banner is True only when all hold: the unit is active (not stopping), no reboot is pending
+    (a guest being powered down still answers), and the unit's launch id is the same before and
+    after the probe (a restart in between made the banner someone else's). launch_id names the
+    launch the observation belongs to; a caller keeps nothing longer than max_age_s after
+    checked_at, and drops it when launch_id differs from the one in a newer status."""
+    now = int(time.time())
+    out = {"banner": False, "launch_id": None, "checked_at": now, "max_age_s": SSH_FRESH_SECONDS}
+    if reboot_marker(d).exists():
+        return out
+    active, before = unit_launch(name)
+    out["launch_id"] = before
+    if active not in ("active", "activating") or before is None:
+        return out
+    if ssh_banner_up(env["VM_GUEST_IP"]) and unit_launch(name) == (active, before):
+        out["banner"] = True
+    return out
+
+
+def status_of(name: str, probe: bool = False) -> dict:
+    """probe adds the live SSH check (status and start only; list stays a pure read)."""
     d = vm_dir(name)
     env, a = read_env(d / "vm.env"), auth_of(d)
     launch = read_json(d / "launch.json", {})
@@ -927,6 +987,7 @@ def status_of(name: str) -> dict:
         state = "running"
     else:
         state = "stopped" if (d / "started").exists() else "created"
+    ssh = ssh_view(name, d, env) if probe and state == "running" else None
     return {
         "name": name, "state": state, "generation": a["generation"], "paid_through": a["paid_through"],
         # True once this generation was stopped or cancelled: it can never run again.
@@ -937,6 +998,7 @@ def status_of(name: str) -> dict:
         # Sealed VM launch values (spec r2 6.3): the customer recomputes expected_measurement from
         # the published bundle and their identity document; the broker passes these through.
         **{k: launch[k] for k in LAUNCH_STATUS if k in launch},
+        **({"ssh": ssh} if ssh else {}),
         **({"identity_document": identity_text(d, launch),
             "disks": {"root": (d / "root.raw").is_file(), "mailbox": (d / "mailbox.raw").is_file()},
             # The caller passes it back as rebundle --expect-revision (spec r3 7.5 step 1).
@@ -1408,7 +1470,7 @@ def cmd_start(args: list[str]) -> dict:
         admission.close()
         systemctl("reset-failed", unit_name(name), check=False)
         systemctl("start", unit_name(name))
-    return status_of(name)
+    return status_of(name, probe=True)
 
 
 def wait_inactive(name: str, seconds: float) -> bool:
@@ -1887,7 +1949,7 @@ def cmd_history(args: list[str]) -> dict:
 
 
 def cmd_status(args: list[str]) -> dict:
-    return status_of(check_name(parse_opts(args, set(), 1)["_"][0]))
+    return status_of(check_name(parse_opts(args, set(), 1)["_"][0]), probe=True)
 
 
 def cmd_list(args: list[str]) -> dict:
