@@ -957,7 +957,7 @@ def ssh_banner_up(ip: str, port: int = 22, timeout: float = SSH_PROBE_TIMEOUT) -
     return b"\n" in data and data.startswith(b"SSH-2.0-")
 
 
-def ssh_view(name: str, d: Path, env: dict) -> dict:
+def ssh_view(name: str, d: Path, env: dict, generation: int) -> dict:
     """Live SSH readiness of this launch (spec r2 5.1, Astra finding 6). Never a stored answer.
 
     banner is True only when all hold: the unit is active (not stopping), no reboot is pending
@@ -967,11 +967,19 @@ def ssh_view(name: str, d: Path, env: dict) -> dict:
     checked_at, and drops it when launch_id differs from the one in a newer status."""
     now = int(time.time())
     out = {"banner": False, "launch_id": None, "checked_at": now, "max_age_s": SSH_FRESH_SECONDS}
-    if reboot_marker(d).exists():
+    # Only this generation's marker: one left by an older run (a relaunch that failed, then a stop)
+    # says nothing about this launch.
+    try:
+        pending = read_json(reboot_marker(d), {}).get("generation")
+    except (OSError, ValueError, AttributeError):
+        pending = generation  # unreadable: cannot say no reboot is pending, so not ready
+    if pending == generation:
         return out
     active, before = unit_launch(name)
     out["launch_id"] = before
-    if active not in ("active", "activating") or before is None:
+    # Not "activating": the tap may not exist yet, and a connect to the guest address could then
+    # leave by the host's default route and reach some other machine.
+    if active != "active" or before is None:
         return out
     if ssh_banner_up(env["VM_GUEST_IP"]) and unit_launch(name) == (active, before):
         out["banner"] = True
@@ -987,7 +995,7 @@ def status_of(name: str, probe: bool = False) -> dict:
         state = "running"
     else:
         state = "stopped" if (d / "started").exists() else "created"
-    ssh = ssh_view(name, d, env) if probe and state == "running" else None
+    ssh = ssh_view(name, d, env, a["generation"]) if probe and state == "running" else None
     return {
         "name": name, "state": state, "generation": a["generation"], "paid_through": a["paid_through"],
         # True once this generation was stopped or cancelled: it can never run again.
@@ -1469,6 +1477,9 @@ def cmd_start(args: list[str]) -> dict:
         # The enabled unit is this start's record in the ledger: the next start counts it.
         admission.close()
         systemctl("reset-failed", unit_name(name), check=False)
+        # Under the lock cmd_reboot holds, so no reboot is in flight: a marker here is left over
+        # from a relaunch that failed, and must not mark this run as rebooting.
+        reboot_marker(d).unlink(missing_ok=True)
         systemctl("start", unit_name(name))
     return status_of(name, probe=True)
 

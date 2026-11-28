@@ -154,7 +154,7 @@ def view(ctl, host):
         return state["banner"]
 
     ctl.unit_launch, ctl.ssh_banner_up = fake_launch, fake_banner
-    return lambda: ctl.ssh_view("vm1", d, env), state, d, ctl
+    return lambda gen=1: ctl.ssh_view("vm1", d, env, gen), state, d, ctl
 
 
 def test_ready_carries_its_launch_id_and_freshness(view):
@@ -186,7 +186,28 @@ def test_no_launch_id_means_not_ready(view):
 def test_a_pending_reboot_is_not_ready_and_not_probed(view):
     """The old guest still answers on 22 while it powers down: its banner is not the next boot's."""
     v, state, d, ctl = view
+    ctl.reboot_marker(d).write_text('{"generation": 1}\n')  # status_of is on generation 1 here
+    got = v()
+    assert got["banner"] is False and state["probes"] == 0
+
+
+def test_a_marker_of_an_older_generation_is_inert(view):
+    v, state, d, ctl = view
     ctl.reboot_marker(d).write_text('{"generation": 1}\n')
+    got = v(2)
+    assert got["banner"] is True and got["launch_id"] == LAUNCH_A
+
+
+def test_an_unreadable_marker_is_not_ready(view):
+    v, state, d, ctl = view
+    ctl.reboot_marker(d).write_text("{not json")
+    assert v()["banner"] is False and state["probes"] == 0
+
+
+def test_an_activating_unit_is_not_probed(view):
+    """The tap may not exist yet: a connect could follow the default route to another machine."""
+    v, state, _, _ = view
+    state["launch"] = ("activating", LAUNCH_A)
     got = v()
     assert got["banner"] is False and state["probes"] == 0
 
@@ -203,7 +224,7 @@ def test_same_generation_reboot_changes_launch_and_never_reads_ready_while_booti
     first = v()
     assert first["banner"] is True
     # Reboot: same generation, new launch, guest not up yet.
-    state["launch"], state["banner"] = ("activating", LAUNCH_B), False
+    state["launch"], state["banner"] = ("active", LAUNCH_B), False
     booting = v()
     assert booting["banner"] is False and booting["launch_id"] != first["launch_id"]
     state["banner"] = True
@@ -223,3 +244,24 @@ def test_status_has_ssh_for_a_running_vm_and_list_stays_a_pure_read(host):
     assert st["ssh"]["banner"] is False and st["ssh"]["launch_id"] is None
     assert "ssh" in host.ctl("status", "vm1")[1]
     assert "ssh" not in host.ctl("list")[1]["vms"][0]
+
+
+def test_a_failed_reboot_then_stop_and_a_new_run_does_not_stay_not_ready(host, monkeypatch):
+    """The review's sequence: the relaunch fails and leaves reboot-pending.json for generation 1;
+    stop; authorize 2; start. The new run must not read rebooting, and start clears the marker."""
+    assert host.create()[0] == 0
+    now = int(time.time())
+    assert host.ctl("authorize", "vm1", str(now + 600), "1")[0] == 0
+    assert host.ctl("start", "vm1")[0] == 0
+    marker = host.root / "vm1" / "reboot-pending.json"
+    marker.write_text('{"generation": 1, "at": 1}\n')  # what a cut or failed reboot leaves
+    assert host.ctl("stop", "vm1")[0] == 0
+    assert host.ctl("authorize", "vm1", str(now + 1200), "2")[0] == 0
+    marker.write_text('{"generation": 1, "at": 1}\n')  # still there: stop leaves it inert, not gone
+    mod = _load("vm_ctl_stale_marker_test", monkeypatch, host)
+    env = mod.read_env(host.root / "vm1" / "vm.env")
+    mod.unit_launch = lambda _n: ("active", LAUNCH_A)
+    mod.ssh_banner_up = lambda *a, **k: True
+    assert mod.ssh_view("vm1", host.root / "vm1", env, 2)["banner"] is True  # inert even before start clears it
+    assert host.ctl("start", "vm1")[0] == 0
+    assert not marker.exists()
