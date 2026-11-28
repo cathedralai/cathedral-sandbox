@@ -22,6 +22,9 @@ const (
 	AssignmentStatementPurpose = "cathedral vm assignment v1"
 	SlotProofSchema            = "cathedral.vm.slot-proof/v1"
 	SlotProofMax               = 32768
+	// SlotProofDepth is how deep objects may nest, the proof itself counting as 1. The front's
+	// binding carries nested objects, so 3 is not enough. The Python reference uses the same bound.
+	SlotProofDepth = 6
 )
 
 var slotIDRE = regexp.MustCompile(`^slot-[0-9a-f]{12}$`)
@@ -117,7 +120,7 @@ func VerifySlotProof(proofRaw, identityRaw []byte) (SlotProof, error) {
 	if len(proofRaw) > SlotProofMax {
 		return fail("slot proof too large")
 	}
-	obj, err := vmidentity.ParseCanonical(proofRaw, 3)
+	obj, err := vmidentity.ParseCanonical(proofRaw, SlotProofDepth)
 	if err != nil {
 		return fail("slot proof is not canonical JSON")
 	}

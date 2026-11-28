@@ -62,6 +62,7 @@ def test_constants():
     c = FIXTURE["constants"]
     assert c["schema"] == ref.SLOT_PROOF_SCHEMA
     assert c["max_bytes"] == ref.SLOT_PROOF_MAX
+    assert c["max_depth"] == ref.SLOT_PROOF_DEPTH
     assert c["slot_key_schema"] == ref.SLOT_KEY_SCHEMA
     assert c["slot_key_purpose"] == ref.SLOT_KEY_PURPOSE
     assert c["assignment_statement_schema"] == ref.ASSIGNMENT_STATEMENT_SCHEMA

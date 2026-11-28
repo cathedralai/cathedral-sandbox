@@ -357,10 +357,10 @@ func TestRefusedAssignments(t *testing.T) {
 		"signed by another slot's assignment key":            false,
 		"signed by the customer's SSH key":                   false,
 		"key list altered after signing: operator key added": false,
-		"a v1 identity":                                      false,
-		"names another identity's sha256":                    true,
-		"names another VM":                                   true,
-		"the assignment key as an authorized key":            true,
+		"a v1 identity":                           false,
+		"names another identity's sha256":         true,
+		"names another VM":                        true,
+		"the assignment key as an authorized key": true,
 	} {
 		if got, ok := seen[name]; !ok || got != wantValid {
 			t.Errorf("vector %q is missing or changed", name)

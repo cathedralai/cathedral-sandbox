@@ -38,6 +38,10 @@ SLOT_PROOF_FIELDS = frozenset({
 })
 ATTESTATION_FIELDS = frozenset({"binding", "binding_sha256", "report_b64"})
 SLOT_PROOF_MAX = 32768
+# Objects nest at most this deep, counting the proof itself as 1, and every integer fits a signed 64-bit value.
+# The Go reference parses with the same depth and reads integers as int64.
+SLOT_PROOF_DEPTH = 6
+_INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
 SLOT_ID = re.compile(r"slot-[0-9a-f]{12}")
 
 
@@ -120,6 +124,19 @@ def _check_statement(signed: object, fields: frozenset, schema: str, purpose: st
     return message_fields
 
 
+def _check_shape(value: object, depth: int) -> None:
+    """The grammar both references accept: objects of strings, 64-bit integers and objects, bounded in depth."""
+    if isinstance(value, dict):
+        if depth < 1:
+            raise ValueError("slot proof nests too deep")
+        for item in value.values():
+            _check_shape(item, depth - 1)
+    elif isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError("slot proof holds a value that is not a string, integer or object")
+    elif isinstance(value, int) and not _INT64_MIN <= value <= _INT64_MAX:
+        raise ValueError("slot proof integer out of range")
+
+
 def verify_slot_proof(proof_raw: bytes, identity_raw: bytes) -> dict:
     if len(proof_raw) > SLOT_PROOF_MAX:
         raise ValueError("slot proof too large")
@@ -127,6 +144,9 @@ def verify_slot_proof(proof_raw: bytes, identity_raw: bytes) -> dict:
         obj = json.loads(proof_raw)
     except json.JSONDecodeError as exc:
         raise ValueError("slot proof is not valid JSON") from exc
+    if not isinstance(obj, dict):
+        raise ValueError("slot proof is not an object")
+    _check_shape(obj, SLOT_PROOF_DEPTH)
     if vm.canonical(obj) != proof_raw:
         raise ValueError("slot proof is not canonical")
     if not isinstance(obj, dict) or set(obj) != set(SLOT_PROOF_FIELDS):
@@ -211,7 +231,7 @@ def _build(base: dict, **change) -> bytes:
     bsha = change.get("bsha")
     hotel = change.get("hotel", "test-hotel-1")
     slot = change.get("slot", "slot-000000000001")
-    binding = _binding(hotel, receipt)
+    binding = {**_binding(hotel, receipt), **change.get("binding_extra", {})}
     bh = binding_sha256(binding)
     sk = slot_key_statement(hotel, bh, slot, apk or base["assignment_public_key"])
     if purpose:
@@ -265,7 +285,8 @@ def vectors() -> dict:
             "assignment_utf8": asg2["assignment_utf8"],
             "signature_hex": asg2["signature_hex"],
         }
-        raw_b = _build(base_b, receipt="receipt-2", signer="receipt-2", hotel="test-hotel-2", slot="slot-000000000002", slot2="slot-000000000002")
+        raw_b = _build(base_b, receipt="receipt-2", signer="receipt-2", hotel="test-hotel-2", slot="slot-000000000002", slot2="slot-000000000002",
+                       binding_extra={"software": {"kit": {"name": "test-kit", "version": 1}}})
         proof_b = json.loads(raw_b)
         expect_b = verify_slot_proof(raw_b, id2["identity_utf8"].encode())
         proofs[second] = {
@@ -292,6 +313,8 @@ def vectors() -> dict:
         "nonzero tail": _build(base_a, zero_tail=False),
         "report data mismatch": _build(base_a, bsha="ef" * 32),
         "receipt equals slot key": _build(base_a, receipt=ida["assignment_key"], signer=ida["assignment_key"]),
+        "integer beyond int64": _build(base_a, binding_extra={"created_at": 1 << 63}),
+        "nested too deep": _build(base_a, binding_extra={"software": {"a": {"b": {"c": {"d": "x"}}}}}),
         "non canonical": raw_a.replace(b'{"assignment_b64"', b'{ "assignment_b64"', 1),
     }
     o = json.loads(raw_a)
@@ -311,7 +334,7 @@ def vectors() -> dict:
     return {
         "constants": {
             "schema": SLOT_PROOF_SCHEMA,
-            "max_bytes": SLOT_PROOF_MAX,
+            "max_bytes": SLOT_PROOF_MAX, "max_depth": SLOT_PROOF_DEPTH,
             "slot_key_schema": SLOT_KEY_SCHEMA,
             "slot_key_purpose": SLOT_KEY_PURPOSE,
             "assignment_statement_schema": ASSIGNMENT_STATEMENT_SCHEMA,

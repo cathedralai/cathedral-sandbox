@@ -11,6 +11,7 @@ type slotProofFixture struct {
 	Constants struct {
 		Schema                     string `json:"schema"`
 		MaxBytes                   int    `json:"max_bytes"`
+		MaxDepth                   int    `json:"max_depth"`
 		SlotKeySchema              string `json:"slot_key_schema"`
 		SlotKeyPurpose             string `json:"slot_key_purpose"`
 		AssignmentStatementSchema  string `json:"assignment_statement_schema"`
@@ -55,6 +56,9 @@ func TestVerifySlotProof(t *testing.T) {
 	}
 	if fixture.Constants.Schema != SlotProofSchema {
 		t.Errorf("schema: got %q want %q", fixture.Constants.Schema, SlotProofSchema)
+	}
+	if fixture.Constants.MaxDepth != SlotProofDepth {
+		t.Errorf("max_depth: got %d want %d", fixture.Constants.MaxDepth, SlotProofDepth)
 	}
 	if fixture.Constants.MaxBytes != SlotProofMax {
 		t.Errorf("max_bytes: got %d want %d", fixture.Constants.MaxBytes, SlotProofMax)
