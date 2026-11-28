@@ -1283,3 +1283,48 @@ func TestVMsViewAndListNameTheCreateRequestID(t *testing.T) {
 		t.Fatalf("list request ids: %v", seen)
 	}
 }
+
+// The start reply carries the host's own answer as host_status, the same document GET reads,
+// so the API need not poll again (spec r2 sbx-9). A lost start has no answer to return.
+func TestVMsStartReturnsTheHostStatusItGot(t *testing.T) {
+	tb := newVMTestBroker(t, true)
+	id := tb.create(t, nil)["id"].(string)
+	base := "/v1/broker/vms/" + id
+	tb.call(t, "operator-key", "POST", base+"/authorize", map[string]any{"paid_through": tb.now.Unix() + 300, "generation": 1})
+	tb.host.answer = func(args []string) ([]byte, int, error) {
+		if args[0] == "start" {
+			return []byte(`{"name":"` + args[1] + `","state":"running","generation":1,"guest_ip":"10.0.0.2","ssh":{"banner":false,"launch_id":null,"checked_at":1900000000,"max_age_s":10}}` + "\n"), 0, nil
+		}
+		return []byte(`{"ok":true}` + "\n"), 0, nil
+	}
+	st, doc := tb.call(t, "operator-key", "POST", base+"/start", map[string]any{"generation": 1})
+	if st != 200 || doc["desired_state"] != "running" {
+		t.Fatalf("start: %d %v", st, doc)
+	}
+	hs, ok := doc["host_status"].(map[string]any)
+	if !ok || hs["generation"] != float64(1) || hs["state"] != "running" || hs["guest_ip"] != "10.0.0.2" {
+		t.Fatalf("host_status in the start reply: %v", doc["host_status"])
+	}
+	if ssh, _ := hs["ssh"].(map[string]any); ssh == nil || ssh["max_age_s"] != float64(10) {
+		t.Fatalf("host fields are passed through whole: %v", hs)
+	}
+	calls := tb.host.count()
+	if _, one := tb.call(t, "operator-key", "GET", base, nil); one["host_status"] == nil {
+		t.Fatalf("GET still reads the host: %v", one)
+	}
+	if tb.host.count() != calls+1 {
+		t.Fatalf("GET made %d host calls", tb.host.count()-calls)
+	}
+}
+
+func TestVMsFailedStartHasNoHostStatus(t *testing.T) {
+	tb := newVMTestBroker(t, true)
+	id := tb.create(t, nil)["id"].(string)
+	base := "/v1/broker/vms/" + id
+	tb.call(t, "operator-key", "POST", base+"/authorize", map[string]any{"paid_through": tb.now.Unix() + 300, "generation": 1})
+	tb.host.answer = func([]string) ([]byte, int, error) { return nil, 0, errors.New("connection reset") }
+	st, doc := tb.call(t, "operator-key", "POST", base+"/start", nil)
+	if st != 502 || doc["host_status"] != nil {
+		t.Fatalf("lost start: %d %v", st, doc)
+	}
+}

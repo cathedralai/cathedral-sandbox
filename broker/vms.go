@@ -1129,7 +1129,7 @@ func (b *broker) startVM(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	s.mu.Unlock()
 
-	_, cerr := s.call(r.Context(), h, 2*time.Minute, nil, "start", id, "--generation", strconv.FormatUint(gen, 10))
+	doc, cerr := s.call(r.Context(), h, 2*time.Minute, nil, "start", id, "--generation", strconv.FormatUint(gen, 10))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1157,7 +1157,11 @@ func (b *broker) startVM(w http.ResponseWriter, r *http.Request, id string) {
 	if err := s.saveLocked(); err != nil {
 		log.Printf("vms: %s not saved after start of %s: %v", vmsFile, id, err)
 	}
-	writeJSON(w, 200, s.view(rec))
+	// The host's start answer is its status of the generation it started (vm-ctl start returns
+	// status), so the caller need not read the host again. Same shape as GET's host_status.
+	v := s.view(rec)
+	v["host_status"] = doc
+	writeJSON(w, 200, v)
 }
 
 // stopVM stops the run of the given generation. On a stopped VM, a Stop of
