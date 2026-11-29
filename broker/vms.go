@@ -340,6 +340,14 @@ func (b *broker) handleVMs(w http.ResponseWriter, r *http.Request, rest string) 
 		}
 		return
 	}
+	if rest == "/admission" {
+		if r.Method != "GET" {
+			writeErr(w, 405, "method_not_allowed", "GET")
+			return
+		}
+		b.vmAdmission(w, r)
+		return
+	}
 	id, action, _ := strings.Cut(strings.TrimPrefix(rest, "/"), "/")
 	if !vmIDRE.MatchString(id) {
 		writeErr(w, 404, "vm_not_found", "no such VM")
@@ -912,6 +920,33 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 	v := s.view(rec)
 	v["host_status"] = doc
 	writeJSON(w, 201, v)
+}
+
+// vmAdmission answers GET /v1/broker/vms/admission?vcpus=&mem_gib=&disk_gib=:
+// would a create of this size be placed right now. It runs the same placement
+// as create and changes nothing. The answer is advisory: it holds no place, so
+// a create a moment later can still be refused, and the host's own ledger has
+// the last word. A stopped VM counts, as it does for create.
+func (b *broker) vmAdmission(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	num := func(name string) (int, bool) {
+		v, err := strconv.Atoi(q.Get(name))
+		return v, err == nil
+	}
+	vcpus, okC := num("vcpus")
+	mem, okM := num("mem_gib")
+	disk, okD := num("disk_gib")
+	if !okC || !okM || !okD || vcpus < 1 || vcpus > vmMaxVCPUs || mem < 1 || mem > vmMaxMemGiB || disk < vmMinDiskGiB || disk > vmMaxDiskGiB {
+		writeErr(w, 400, "invalid_size", fmt.Sprintf("need vcpus 1-%d, mem_gib 1-%d, disk_gib %d-%d", vmMaxVCPUs, vmMaxMemGiB, vmMinDiskGiB, vmMaxDiskGiB))
+		return
+	}
+	s := b.vms
+	s.mu.Lock()
+	_, _, ok := s.placeLocked("", vcpus, mem, disk)
+	now := s.now().Unix()
+	s.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"vcpus": vcpus, "mem_gib": mem, "disk_gib": disk,
+		"admissible": ok, "basis": "broker_placement", "checked_at": now})
 }
 
 // placeLocked picks a host with room and its lowest free SSH port. Every
