@@ -1973,6 +1973,50 @@ def cmd_history(args: list[str]) -> dict:
             "stopped_at": close["stopped_at"], "tracked_from": n, "close_reason": close["reason"], "history": "v2"}
 
 
+# Runs per call. The broker's command line is at most 512 characters of BROKER_SAFE (no colon), so
+# the runs are given as alternating words and a batch must fit: 20 runs of a 41-character name do not,
+# 20 of the names the broker makes (vm- and 12 hex) do with room to spare.
+TERMINAL_EVIDENCE_MAX = 20
+
+
+def cmd_terminal_evidence(args: list[str]) -> dict:
+    """Read only, no lock: `terminal-evidence <name> <generation> [<name> <generation> ...]`.
+    For each run: is it over for good?
+
+    The broker's catch-up uses it to free the room of a run the host ended without a reply reaching
+    the broker (a lost stop answer, the credit cutoff). A run is terminal only when its unit is
+    known disabled and inactive, its control group holds no process, and its history has a close
+    for exactly that generation. Each fact is given beside the verdict, null when it is not known;
+    an unknown is never terminal. Works after delete: the history outlives the VM directory."""
+    if len(args) % 2 or not 2 <= len(args) <= 2 * TERMINAL_EVIDENCE_MAX or any(a.startswith("--") for a in args):
+        raise Refusal("usage", f"expected 1 to {TERMINAL_EVIDENCE_MAX} <name> <generation> pairs")
+    runs, seen = [], set()
+    for name, gen in zip(args[0::2], args[1::2]):
+        key = (check_name(name), check_int(gen, "generation", 1, 2**53))
+        if key in seen:
+            raise Refusal("usage", f"{name} generation {gen} is given twice")
+        seen.add(key)
+        runs.append(key)
+    cap, out = capacity(), []
+    for name, g in runs:
+        unit = unit_name(name)
+        state = cap.unit_state(unit)
+        active, enabled = (None, None) if state is None else state
+        processes = cap.unit_has_processes(unit)
+        h = read_history(name)
+        known = h["exists"] and not h["corrupt"] and h["tracked_from"] is not None and g >= h["tracked_from"]
+        close = event_of(h, "close", g) if known else None
+        out.append({
+            "vm": name, "generation": g, "unit_active": active, "unit_enabled": enabled, "processes": processes,
+            "history_known": known, "started": (event_of(h, "start", g) is not None) if known else None,
+            "closed": (close is not None) if known else None,
+            "stopped_at": close["stopped_at"] if close else None,
+            "close_reason": close["reason"] if close else None,
+            "terminal": active is False and enabled is False and processes is False and close is not None,
+        })
+    return {"evidence": out, "history": "v2"}
+
+
 def cmd_status(args: list[str]) -> dict:
     return status_of(check_name(parse_opts(args, set(), 1)["_"][0]), probe=True)
 
@@ -2137,6 +2181,7 @@ def main(argv: list[str]) -> int:
             "delete": cmd_delete, "status": cmd_status, "list": cmd_list, "enforce": cmd_enforce,
             "check-paid": cmd_check_paid, "powerdown": cmd_powerdown, "cancel": cmd_cancel,
             "history": cmd_history, "qmp-as-vm-user": cmd_qmp_as_vm_user, "rebundle": cmd_rebundle,
+            "terminal-evidence": cmd_terminal_evidence,
         }
         if cmd == "create":
             out(cmd_create(rest, key_text))
