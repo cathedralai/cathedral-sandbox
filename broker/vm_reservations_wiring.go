@@ -15,10 +15,9 @@
 // An unknown create outcome writes no release: only evidence ends a
 // reservation. Journal I/O never runs under vmStore.mu.
 //
-// NOT here (journal PR 3): abort_pending, terminal_pending, the 30 s retry,
-// live reconcile rows B2, E and F, startup recovery. Until they land, a failed
-// append on the delete path (or after a refused create) can leave a "reserved"
-// line with no "released" line. Keep the setting off in production until then.
+// Live recovery (journal PR 3a) is vm_reservations_recovery.go; startup
+// recovery (PR 3b) is vm_reservations_startup.go. Keep vm_reservation_journal
+// off in production until Spock enables it.
 package main
 
 import (
