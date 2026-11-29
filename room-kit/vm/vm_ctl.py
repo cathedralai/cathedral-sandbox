@@ -104,7 +104,7 @@ KEY_TYPES = (
 NET = ipaddress.IPv4Network("10.216.0.0/16")
 SLOTS = NET.num_addresses // 4
 COMMANDS = ("create", "authorize", "start", "stop", "reboot", "delete", "status", "list", "enforce",
-            "cancel", "history", "rebundle", "rewrap")
+            "cancel", "history", "rebundle", "rewrap", "terminal-evidence")
 STOP_WAIT = int(os.environ.get("VM_STOP_WAIT", "60"))
 MAILBOX_BYTES = vm_mailbox.MAILBOX_BYTES
 # rewrap reads a torn offer (spec r3 7.5 Read) again this many times, this far apart, under that
@@ -1973,6 +1973,67 @@ def cmd_history(args: list[str]) -> dict:
             "stopped_at": close["stopped_at"], "tracked_from": n, "close_reason": close["reason"], "history": "v2"}
 
 
+# Runs per call. The broker's command line is at most 512 characters of BROKER_SAFE (no colon), so
+# the runs are given as alternating words and a batch must fit: 20 runs of a 41-character name do not,
+# 20 of the names the broker makes (vm- and 12 hex) do with room to spare.
+TERMINAL_EVIDENCE_MAX = 20
+# One answer for the whole batch within this long. A run whose unit or history could not be read
+# in time is reported unknown (never terminal) and the rest still get their answer.
+TERMINAL_EVIDENCE_BUDGET = float(os.environ.get("VM_TERMINAL_EVIDENCE_BUDGET", "45"))
+
+
+def cmd_terminal_evidence(args: list[str]) -> dict:
+    """Read only, no lock: `terminal-evidence <name> <generation> [<name> <generation> ...]`.
+    For each run: is it over for good?
+
+    The broker's catch-up uses it to free the room of a run the host ended without a reply reaching
+    the broker (a lost stop answer, the credit cutoff). A run is terminal only when its unit is
+    known disabled and inactive, its control group holds no process, and its history has a close
+    for exactly that generation. Each fact is given beside the verdict, null when it is not known;
+    an unknown is never terminal. Works after delete: the history outlives the VM directory."""
+    if len(args) % 2 or not 2 <= len(args) <= 2 * TERMINAL_EVIDENCE_MAX or any(a.startswith("--") for a in args):
+        raise Refusal("usage", f"expected 1 to {TERMINAL_EVIDENCE_MAX} <name> <generation> pairs")
+    runs, seen = [], set()
+    for name, gen in zip(args[0::2], args[1::2]):
+        key = (check_name(name), check_int(gen, "generation", 1, 2**53))
+        if key in seen:
+            raise Refusal("usage", f"{name} generation {gen} is given twice")
+        seen.add(key)
+        runs.append(key)
+    cap, out = capacity(), []
+    # One deadline for the whole answer. Every systemd read and every history read gets only what
+    # is left of it, so the batch cannot outlast its budget by more than the last call's teardown.
+    deadline = time.monotonic() + TERMINAL_EVIDENCE_BUDGET
+    unknown_history = {"events": [], "exists": False, "corrupt": True, "tracked_from": None}
+    for name, g in runs:
+        unit = unit_name(name)
+        # One systemd read per run, shared by both judgements; none once the batch is out of time.
+        props = cap.unit_props(unit, timeout=min(30.0, deadline - time.monotonic()))
+        state = cap.unit_state(unit, props)
+        active, enabled = (None, None) if state is None else state
+        processes = cap.unit_has_processes(unit, props)
+        try:
+            with history_budget(max(0.0, deadline - time.monotonic())):
+                h = hio(name, read_history, name)
+        except OSError:  # HistoryStalled too: this run is unknown, the next one is still read
+            h = unknown_history
+        out.append(terminal_evidence_row(name, g, active, enabled, processes, h))
+    return {"evidence": out, "history": "v2"}
+
+
+def terminal_evidence_row(name: str, g: int, active, enabled, processes, h: dict) -> dict:
+    known = h["exists"] and not h["corrupt"] and h["tracked_from"] is not None and g >= h["tracked_from"]
+    close = event_of(h, "close", g) if known else None
+    return {
+        "vm": name, "generation": g, "unit_active": active, "unit_enabled": enabled, "processes": processes,
+        "history_known": known, "started": (event_of(h, "start", g) is not None) if known else None,
+        "closed": (close is not None) if known else None,
+        "stopped_at": close["stopped_at"] if close else None,
+        "close_reason": close["reason"] if close else None,
+        "terminal": active is False and enabled is False and processes is False and close is not None,
+    }
+
+
 def cmd_status(args: list[str]) -> dict:
     return status_of(check_name(parse_opts(args, set(), 1)["_"][0]), probe=True)
 
@@ -2137,6 +2198,7 @@ def main(argv: list[str]) -> int:
             "delete": cmd_delete, "status": cmd_status, "list": cmd_list, "enforce": cmd_enforce,
             "check-paid": cmd_check_paid, "powerdown": cmd_powerdown, "cancel": cmd_cancel,
             "history": cmd_history, "qmp-as-vm-user": cmd_qmp_as_vm_user, "rebundle": cmd_rebundle,
+            "terminal-evidence": cmd_terminal_evidence,
         }
         if cmd == "create":
             out(cmd_create(rest, key_text))
