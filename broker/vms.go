@@ -304,6 +304,9 @@ func (b *broker) loadVMs() error {
 		}
 		s.resv = j
 		s.rl = resvLive{pend: map[string]*resvPending{}, seen: map[string]bool{}, every: 30 * time.Second, kick: make(chan struct{}, 1)}
+		if err == nil {
+			s.resvRecover() // startup recovery: before replay and the listeners, no host call (vm_reservations_startup.go)
+		}
 	}
 	b.vms = s
 	log.Printf("vms: on, %d host(s), %d VM(s) from %s", len(s.hosts), len(s.recs), vmsFile)

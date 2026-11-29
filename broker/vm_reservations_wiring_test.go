@@ -38,6 +38,8 @@ func (w *wireBroker) reload(t *testing.T, journal bool) *wireBroker {
 	return nw
 }
 
+// journal is every line but control lines: with the setting on, the first load
+// writes migration_done (vm_reservations_startup.go), which has its own tests.
 func (w *wireBroker) journal(t *testing.T) []map[string]any {
 	t.Helper()
 	var out []map[string]any
@@ -46,7 +48,9 @@ func (w *wireBroker) journal(t *testing.T) []map[string]any {
 		if err := json.Unmarshal([]byte(l), &m); err != nil {
 			t.Fatal(err)
 		}
-		out = append(out, m)
+		if m["event"] != "control" {
+			out = append(out, m)
+		}
 	}
 	return out
 }
@@ -95,10 +99,16 @@ func TestVMResvWireOffCreatesNoFileAndBehavesAsOn(t *testing.T) {
 		tr = append(tr, fmt.Sprint(st, doc))
 		st, doc = w.del(t, "vm-000000000001")
 		tr = append(tr, fmt.Sprint(st, doc))
+		st, doc = w.call(t, "operator-key", "POST", "/v1/broker/vms", map[string]any{"account": "acct-1", "vcpus": 2, "mem_gib": 4, "disk_gib": 20, "ssh_public_key": testED25519Key(), "request_id": "r2"})
+		tr = append(tr, fmt.Sprint(st, doc))
 		for _, c := range w.host.calls {
 			tr = append(tr, strings.Join(c, " "))
 		}
 		tr = append(tr, w.read(t, vmsFile), w.read(t, vmRunsFile), w.read(t, vmHistoryFile))
+		// A restart: with the setting on, startup recovery runs and must change nothing.
+		nw := w.reload(t, w.cfg.VMReservationJournal)
+		st, doc = nw.call(t, "operator-key", "GET", "/v1/broker/vms", nil)
+		tr = append(tr, fmt.Sprint(st, doc), nw.read(t, vmsFile), nw.read(t, vmRunsFile), fmt.Sprint(nw.host.count()))
 		return tr
 	}
 	off, on := newWireBroker(t, false), newWireBroker(t, true)
@@ -148,11 +158,11 @@ func TestVMResvWireReservedIsDurableBeforeTheHostCall(t *testing.T) {
 		t.Fatalf("vms.json did not hold the record when the host was called: %q", atCreate.vms)
 	}
 	ls := resvLines([]byte(atCreate.journal))
-	if len(ls) != 1 || !strings.Contains(ls[0], `"event":"reserved"`) {
+	if len(ls) != 2 || !strings.Contains(ls[0], `"kind":"migration_done"`) || !strings.Contains(ls[1], `"event":"reserved"`) {
 		t.Fatalf("journal at the host call: %q", atCreate.journal)
 	}
 	var m map[string]any
-	json.Unmarshal([]byte(ls[0]), &m)
+	json.Unmarshal([]byte(ls[1]), &m)
 	if m["vm"] != id || m["account"] != "acct-1" || m["account_source"] != "reserved" || m["host"] != "vmh-a" || m["vcpus"] != float64(2) ||
 		m["mem_gib"] != float64(4) || m["disk_gib"] != float64(20) || m["source"] != "create" || m["created_at"] != m["effective_at"] || m["created_at"] != doc["created_at"] {
 		t.Fatalf("reserved line: %v (view %v)", m, doc)
@@ -383,15 +393,22 @@ func TestVMResvWireReplayedDeleteWritesNothingTwiceAndNoJournalIOUnderLock(t *te
 	}
 }
 
-func TestVMResvWireDeleteOfAVMWithNoBirth(t *testing.T) {
-	w := newWireBroker(t, false)
+// birthlessVM is a VM the journal has no birth for: created while the setting
+// was off after migration_done was written, so startup holds it (birth_missing).
+func birthlessVM(t *testing.T) (*wireBroker, string) {
+	t.Helper()
+	w := newWireBroker(t, true).reload(t, false)
 	id := w.create(t, nil)["id"].(string)
-	w = w.reload(t, true)
+	return w.reload(t, true), id
+}
+
+func TestVMResvWireDeleteOfAVMWithNoBirth(t *testing.T) {
+	w, id := birthlessVM(t)
 	if st, doc := w.del(t, id); st != 200 {
 		t.Fatalf("delete: %d %v", st, doc)
 	}
 	ev := w.journal(t)
-	if len(ev) != 2 || ev[0]["event"] != "delete_observed" || ev[0]["account_source"] != "record" || ev[1]["event"] != "released" || ev[1]["account_source"] != "record" {
+	if len(ev) != 3 || ev[0]["why"] != "birth_missing" || ev[1]["event"] != "delete_observed" || ev[1]["account_source"] != "record" || ev[2]["event"] != "released" || ev[2]["account_source"] != "record" {
 		t.Fatalf("journal: %v", ev)
 	}
 }

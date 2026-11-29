@@ -246,9 +246,7 @@ func TestVMResvLiveRowFRepairsAMissingRelease(t *testing.T) {
 }
 
 func TestVMResvLiveRowI2RemovesTheRecordWithoutABirth(t *testing.T) {
-	w := newWireBroker(t, false)
-	id := w.create(t, nil)["id"].(string) // created before the journal was on
-	w = w.reload(t, true)
+	w, id := birthlessVM(t)
 	w.failNthSave(1)
 	if st, _ := w.del(t, id); st == 200 {
 		t.Fatal("the delete should have stopped at the save")
@@ -258,7 +256,7 @@ func TestVMResvLiveRowI2RemovesTheRecordWithoutABirth(t *testing.T) {
 	if w.hasRecord(id) {
 		t.Fatal("row I2 did not remove the record")
 	}
-	sameKinds(t, w.kinds(t), "delete_observed", "released:deleted/live") // never a birth
+	sameKinds(t, w.kinds(t), "unresolved:birth_missing", "delete_observed", "released:deleted/live") // never a birth
 }
 
 func TestVMResvLiveNeverCleansUpAnIdentityConflictOrABusyVM(t *testing.T) {
