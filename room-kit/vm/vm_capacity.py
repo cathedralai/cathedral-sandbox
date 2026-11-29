@@ -26,20 +26,32 @@ What it counts:
 - Data-volume reset (assess-kit --data-reset, before data.raw moves): the volume set aside keeps
   its blocks and cannot grow once detached (data.raw.prev counts only what it holds); the fresh
   data.raw grows to the replacement's own size.
-- VMs: every $VM_ROOT/<name>/vm.env, in any state (the broker's rule).
+- VMs: every $VM_ROOT/<name>/vm.env. Its disk counts in any state. Its memory, vCPUs and ASID
+  count while it HOLDS compute: every VM holds unless it is proven stopped, that is its unit is
+  known disabled and inactive, its control group has no process left (no QEMU of any run
+  survives), and its last started run has a close record (launch_unresolved, set by vm_ctl.py).
+  Unknown unit state, an unreadable control group and unreadable history all hold: the ledger
+  never frees what it cannot prove. A start takes the room again under the capacity lock.
 - A kit unit, env file or record that cannot be read refuses every VM create and start
   (resource kit_unaccounted): the ledger never guesses a size.
 
 Rules (spec section 9 table), on create (commit) and start (live):
-- memory: create, kits + VMs + the new VM, each plus GUEST_OVERHEAD_MIB, plus the 32 GiB reserve
-  (install-sealed.sh) <= MemTotal. Start, MemAvailable >= mem + overhead + reserve.
+- memory: create and start, kits + the VMs that hold compute + this VM once, each plus
+  GUEST_OVERHEAD_MIB, plus the 32 GiB reserve (install-sealed.sh) <= MemTotal. Start also needs
+  MemAvailable >= mem + overhead + reserve. An enabled VM is committed before QEMU allocates, so
+  two starts in a row cannot both pass on memory the first has not taken yet.
 - disk, per file system (by device): avail minus the remaining growth of every sparse file on it
   (logical size minus allocated: VM disks, kit scratch.raw and data.raw) minus the new VM's full
   size >= the reserve. Start: the same without the new VM.
-- SNP ASIDs: create, one per kit (running or not, so a stopped kit can always restart) plus one
-  per VM plus one <= misc.capacity sev_es. Start, max(misc.current sev_es, running kits and VMs
-  that run or are enabled) + the stopped kits + 1 <= capacity.
-- vCPU: create only, kits + VMs + the new VM <= threads - 4 (ratio 1.0).
+- SNP ASIDs: create and start, one per kit (running or not, so a stopped kit can always restart)
+  plus one per VM that holds compute plus this VM <= misc.capacity sev_es. An ASID is held by a
+  QEMU process, so a VM whose process has not exited still holds its slot, and one whose launcher
+  runs but has not allocated is already counted. Start then reads misc.current last: more in use
+  than running kits plus VMs that hold compute means an ASID owned outside the ledger, or one a
+  stopped guest has not given back (resource asid_unaccounted).
+- vCPU: create and start, kits + the VMs that hold compute + this VM <= threads - 4 (ratio 1.0).
+- A kit install (assess-kit) is refused on vCPUs or ASIDs only when it raises that commit: a
+  like-for-like roll of a kit is never refused by a limit the host was already over.
 
 The capacity lock (/run/lock/cathedral-snp-capacity.lock) is held only for check-and-record: by
 VM create (until vm.env is written), VM start (until the unit is enabled) and install-sealed.sh's
@@ -84,7 +96,8 @@ VM_MIN_HOST_FREE_GIB = int(os.environ.get("VM_MIN_HOST_FREE_GIB", "64"))
 LOCK_WAIT = float(os.environ.get("VM_CAPACITY_LOCK_WAIT", "60"))
 
 # Resource names of a refusal. The broker passes only these on (broker/vms.go).
-RESOURCES = ("memory", "disk", "asid", "vcpu", "kit_unaccounted", "vm_unaccounted", "custom_guest_host")
+RESOURCES = ("memory", "disk", "asid", "asid_unaccounted", "vcpu", "kit_unaccounted", "vm_unaccounted",
+             "custom_guest_host")
 
 SWITCH = "etc/cathedral/snp-vm-host.json"
 LOCK = "run/lock/cathedral-snp-capacity.lock"
@@ -380,6 +393,9 @@ class VM:
     active: bool = False
     enabled: bool = False
     state_known: bool = False
+    # Holds memory, vCPUs and an ASID (the module docstring). True until snapshot(states=True)
+    # proves the VM stopped, so a ledger read without states counts every VM, the safe side.
+    holds: bool = True
 
     @property
     def disk(self) -> Path:
@@ -406,17 +422,110 @@ def vm_list() -> tuple[list[VM], list[dict]]:
 
 # ---- systemd -----------------------------------------------------------------------------
 
-def unit_state(unit: str) -> tuple[bool, bool] | None:
-    """(active, enabled), or None when systemd did not answer."""
+def unit_props(unit: str) -> dict[str, str] | None:
     try:
-        p = subprocess.run(["systemctl", "show", "-p", "ActiveState", "-p", "UnitFileState", unit],
-                           capture_output=True, text=True, timeout=30)
+        p = subprocess.run(["systemctl", "show", "-p", "ActiveState", "-p", "UnitFileState", "-p", "ControlGroup",
+                            unit], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
     props = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
-    if p.returncode != 0 or "ActiveState" not in props:
+    return None if p.returncode != 0 or "ActiveState" not in props else props
+
+
+INACTIVE_STATES = ("inactive", "failed")
+ENABLED_STATES = ("enabled", "enabled-runtime", "linked", "linked-runtime")
+# Every UnitFileState systemd prints for a unit that boot will not start by itself.
+NOT_ENABLED_STATES = ("disabled", "static", "masked", "masked-runtime", "indirect", "generated", "transient",
+                      "alias", "bad", "")
+
+
+def unit_state(unit: str) -> tuple[bool, bool] | None:
+    """(active, enabled), or None when systemd did not answer, did not say whether the unit is
+    enabled, or said something this file does not know: unknown is never "stopped"."""
+    props = unit_props(unit)
+    if props is None or "UnitFileState" not in props:
         return None
-    return props["ActiveState"] in ACTIVE_STATES, props.get("UnitFileState", "").startswith(("enabled", "linked"))
+    active, file_state = props["ActiveState"], props["UnitFileState"]
+    if active not in ACTIVE_STATES + INACTIVE_STATES or file_state not in ENABLED_STATES + NOT_ENABLED_STATES:
+        return None
+    return active in ACTIVE_STATES, file_state in ENABLED_STATES
+
+
+def unit_has_processes(unit: str) -> bool | None:
+    """Does the unit's control group, with its children, still hold a process? None: not known.
+
+    An inactive unit with a QEMU that has not exited yet still owns its memory and its ASID. Only
+    the unified hierarchy at /sys/fs/cgroup is read; any other layout, a link on the way or a group
+    without its cgroup.events file is unknown, never empty."""
+    props = unit_props(unit)
+    if props is None or "ControlGroup" not in props:
+        return None
+    group = props["ControlGroup"].strip()
+    base = hp("sys/fs/cgroup")
+    if not (base / "cgroup.controllers").is_file():
+        return None  # not cgroup v2 mounted where this file looks
+    if not group:
+        return False  # systemd keeps no control group for it: nothing runs
+    parts = group.strip("/").split("/")
+    if not group.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        return None
+    path = base
+    for part in parts:
+        path = path / part
+        if path.is_symlink():
+            return None
+        if not path.exists():
+            return False  # the group is gone, under a hierarchy that is there
+    try:
+        events = dict(l.split(None, 1) for l in (path / "cgroup.events").read_text().splitlines() if " " in l)
+    except OSError:
+        return None
+    populated = events.get("populated", "").strip()
+    return {"0": False, "1": True}.get(populated)
+
+
+# vm_ctl.py's history reader: True while the VM's last started run has no close record, or its
+# history cannot be read. vm_ctl.py sets it when it loads this file; this file's own command line
+# (install-sealed.sh's assess step) loads it from vm_ctl.py beside it (load_history_reader). With
+# no reader every VM counts as unresolved, which is the old every-VM-counts rule.
+launch_unresolved = None
+
+
+def load_history_reader() -> None:
+    """For this file's own command line: take launch_unresolved from vm_ctl.py in this directory.
+
+    A kit install must see the same holders a VM start sees, or stopped VMs that never ran would
+    refuse a roll of a kit at its size. Any failure leaves the reader unset, the safe side."""
+    global launch_unresolved
+    if launch_unresolved is not None:
+        return
+    try:
+        import importlib.util
+        here = Path(__file__).resolve().parent
+        spec = importlib.util.spec_from_file_location("vm_ctl_for_capacity", here / "vm_ctl.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(here))
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.path.remove(str(here))
+        launch_unresolved = mod.launch_unresolved
+    except Exception:  # noqa: BLE001
+        launch_unresolved = None
+
+
+def vm_holds(v: "VM") -> bool:
+    """The hold rule of the module docstring, for a VM whose unit state snapshot() has read."""
+    if not v.state_known or v.active or v.enabled:
+        return True
+    if unit_has_processes(f"cathedral-vm-{v.name}.service") is not False:
+        return True
+    if launch_unresolved is None:
+        return True
+    try:
+        return bool(launch_unresolved(v.name))
+    except Exception:  # noqa: BLE001 (any reader failure keeps the reservation)
+        return True
 
 
 # ---- host figures ---------------------------------------------------------------------------
@@ -570,10 +679,41 @@ class Ledger:
         avail, reserve = fs_avail(path), self.reserve_bytes(dev)
         return avail - grow - extra - reserve, avail, grow, reserve
 
-    def mem_commit_kib(self) -> int:
+    def holding(self, skip: str | None = None) -> list[VM]:
+        """The VMs that hold compute, without the VM named skip (a start counts itself once)."""
+        return [v for v in self.vms if v.holds and v.name != skip]
+
+    def mem_commit_kib(self, skip: str | None = None) -> int:
         kits = sum(k.mem_gib * KIB_PER_GIB + self.overhead_kib for k in self.kits)
-        vms = sum(v.mem_gib * KIB_PER_GIB + self.overhead_kib for v in self.vms)
+        vms = sum(v.mem_gib * KIB_PER_GIB + self.overhead_kib for v in self.holding(skip))
         return kits + vms + MEM_RESERVE_GIB * KIB_PER_GIB
+
+    def cpu_commit(self, skip: str | None = None) -> int:
+        return sum(k.vcpus for k in self.kits) + sum(v.vcpus for v in self.holding(skip))
+
+    def asid_commit(self, skip: str | None = None) -> int:
+        return len(self.kits) + len(self.holding(skip))
+
+    def refuse_compute(self, vcpus: int, mem_gib: int, skip: str | None = None) -> None:
+        """The commit rules for one VM of this size on top of what is held: memory, ASIDs, vCPUs."""
+        h = self.host
+        need = self.mem_commit_kib(skip) + mem_gib * KIB_PER_GIB + self.overhead_kib
+        if h.mem_total_kib is None:
+            raise CapacityRefusal("memory", "MemTotal unreadable")
+        if need > h.mem_total_kib:
+            raise CapacityRefusal("memory", f"kits, VMs, overhead and reserve with this VM need {gib(need, KIB_PER_GIB)}"
+                                            f" of MemTotal {gib(h.mem_total_kib, KIB_PER_GIB)}")
+        held = len(self.holding(skip))
+        asids = self.asid_commit(skip) + 1
+        if asids > h.asid_capacity:
+            raise CapacityRefusal("asid", f"{len(self.kits)} kit(s) and {held + 1} VM(s) need {asids}"
+                                          f" SNP ASIDs, misc.capacity sev_es is {h.asid_capacity}")
+        if h.threads is None:
+            raise CapacityRefusal("vcpu", "/proc/cpuinfo unreadable")
+        cpus = self.cpu_commit(skip) + vcpus
+        if cpus > h.threads - HOST_THREADS:
+            raise CapacityRefusal("vcpu", f"kits and VMs with this VM need {cpus} vCPUs, the limit is"
+                                          f" {h.threads} threads less {HOST_THREADS}")
 
     def refuse_unaccounted(self, skip_kit: str | None = None) -> None:
         bad = [b for b in self.unaccounted if b.get("name") != skip_kit]
@@ -607,6 +747,7 @@ def snapshot(states: bool = False) -> Ledger:
             st = unit_state(f"cathedral-vm-{v.name}.service")
             v.state_known = st is not None
             v.active, v.enabled = (True, True) if st is None else st
+            v.holds = vm_holds(v)
     return led
 
 
@@ -615,34 +756,22 @@ def gib(kib_or_bytes: int, unit: int) -> str:
 
 
 def check_create(vcpus: int, mem_gib: int, disk_gib: int, vm_dir: Path) -> None:
-    """Commit rules for one new VM. Raises CapacityRefusal. Caller holds the capacity lock."""
-    led = snapshot()
+    """Commit rules for one new VM. Raises CapacityRefusal. Caller holds the capacity lock.
+
+    Compute is checked against the VMs that hold it, although a new VM starts stopped: a host that
+    could not start it now refuses it here, where the broker can still place it elsewhere."""
+    led = snapshot(states=True)
     led.refuse_unaccounted()
-    h = led.host
-    need = led.mem_commit_kib() + mem_gib * KIB_PER_GIB + led.overhead_kib
-    if h.mem_total_kib is None:
-        raise CapacityRefusal("memory", "MemTotal unreadable")
-    if need > h.mem_total_kib:
-        raise CapacityRefusal("memory", f"kits, VMs, overhead and reserve with this VM need {gib(need, KIB_PER_GIB)}"
-                                        f" of MemTotal {gib(h.mem_total_kib, KIB_PER_GIB)}")
     left, avail, grow, reserve = led.fs_left(vm_dir, disk_gib * GIB)
     if left < 0:
         raise CapacityRefusal("disk", f"avail {gib(avail, GIB)} less sparse growth {gib(grow, GIB)} less"
                                       f" {disk_gib} GiB is under the {gib(reserve, GIB)} reserve")
-    asids = len(led.kits) + len(led.vms) + 1
-    if asids > h.asid_capacity:
-        raise CapacityRefusal("asid", f"{len(led.kits)} kit(s) and {len(led.vms) + 1} VM(s) need {asids}"
-                                      f" SNP ASIDs, misc.capacity sev_es is {h.asid_capacity}")
-    if h.threads is None:
-        raise CapacityRefusal("vcpu", "/proc/cpuinfo unreadable")
-    cpus = sum(k.vcpus for k in led.kits) + sum(v.vcpus for v in led.vms) + vcpus
-    if cpus > h.threads - HOST_THREADS:
-        raise CapacityRefusal("vcpu", f"kits and VMs with this VM need {cpus} vCPUs, the limit is"
-                                      f" {h.threads} threads less {HOST_THREADS}")
+    led.refuse_compute(vcpus, mem_gib)
 
 
 def check_start(name: str) -> None:
-    """Live rules for starting VM `name`. Raises CapacityRefusal. Caller holds the capacity lock."""
+    """Commit and live rules for starting VM `name`. Raises CapacityRefusal. Caller holds the
+    capacity lock until the unit is enabled, which is what makes this VM hold its room."""
     led = snapshot(states=True)
     me = next((v for v in led.vms if v.name == name), None)
     if me is None:
@@ -651,6 +780,7 @@ def check_start(name: str) -> None:
         return  # a repeated start of a running VM: it already holds what it needs
     led.refuse_unaccounted()
     h = led.host
+    led.refuse_compute(me.vcpus, me.mem_gib, skip=name)
     need = me.mem_gib * KIB_PER_GIB + led.overhead_kib + MEM_RESERVE_GIB * KIB_PER_GIB
     if h.mem_available_kib is None:
         raise CapacityRefusal("memory", "MemAvailable unreadable")
@@ -661,14 +791,41 @@ def check_start(name: str) -> None:
     if left < 0:
         raise CapacityRefusal("disk", f"avail {gib(avail, GIB)} less sparse growth {gib(grow, GIB)} is under"
                                       f" the {gib(reserve, GIB)} reserve")
-    if h.asid_current is None:
-        raise CapacityRefusal("asid", "misc.current sev_es unreadable")
-    running = sum(k.active for k in led.kits) + sum(v.active or v.enabled for v in led.vms if v is not me)
-    stopped_kits = sum(not k.active for k in led.kits)
-    used = max(h.asid_current, running) + stopped_kits + 1
-    if used > h.asid_capacity:
-        raise CapacityRefusal("asid", f"{max(h.asid_current, running)} in use, {stopped_kits} kept for stopped kits,"
-                                      f" plus this VM is {used} of {h.asid_capacity} SNP ASIDs")
+    refuse_unaccounted_asids(led, name)
+
+
+ASID_LOOKS = 3  # fresh looks at the kits and the counter before an ASID counts as unaccounted
+ASID_LOOK_WAIT = float(os.environ.get("VM_ASID_LOOK_WAIT", "0.5"))
+
+
+def asid_owners(led: Ledger, skip: str) -> int:
+    """How many guests can own an ASID right now: a kit that runs, a kit with an open install and
+    no unit yet (install-sealed.sh writes and starts it outside the capacity lock), and a VM that
+    holds compute. A stopped kit keeps a slot in the commit and owns none."""
+    return sum(k.active or k.unit is None for k in led.kits) + len(led.holding(skip=skip))
+
+
+def refuse_unaccounted_asids(led: Ledger, name: str) -> None:
+    """Refuse a start while misc.current shows more ASIDs in use than the ledger's guests can own:
+    an allocation outside the ledger, or one a stopped guest has not given back.
+
+    Kits start and stop without the capacity lock (an escape slot's supervisor, a kit install), so
+    one look can pair a counter with unit states from a moment earlier. Each look reads the units
+    first and the counter after them; a mismatch is looked at again, afresh, up to ASID_LOOKS times.
+    Only a mismatch that stays is refused."""
+    current = owners = 0
+    for look in range(ASID_LOOKS):
+        if look:
+            time.sleep(ASID_LOOK_WAIT)
+            led = snapshot(states=True)
+        current = misc_value(read_text("sys/fs/cgroup/misc.current"), "sev_es")
+        if current is None:
+            raise CapacityRefusal("asid", "misc.current sev_es unreadable")
+        owners = asid_owners(led, name)
+        if current <= owners:
+            return
+    raise CapacityRefusal("asid_unaccounted", f"{current} SNP ASIDs are in use and the ledger counts"
+                                              f" {owners} running kit(s) and VM(s) that can own one")
 
 
 # ---- custom-guest hosts (dedicated spec r9 5.1, 5.2) ---------------------------------------------
@@ -768,8 +925,9 @@ def assess_kit(env_path: str, data_reset: bool = False, install_id: str | None =
     if install_id is not None and not INSTALL_ID_RE.fullmatch(install_id):
         raise ValueError(f"install id {install_id!r} is not 16 hex characters")
     with capacity_lock():
-        led = snapshot()
+        led = snapshot(states=True)
         led.refuse_unaccounted(skip_kit=new.name)
+        cpus_before, asids_before = led.cpu_commit(), led.asid_commit()
         mine = Kit(**{**new.__dict__, "dirs": list(new.dirs)})
         for k in kit_units()[0]:
             if k.name == new.name:
@@ -804,6 +962,15 @@ def assess_kit(env_path: str, data_reset: bool = False, install_id: str | None =
             if left < 0:
                 raise CapacityRefusal("disk", f"{d}: avail {gib(avail, GIB)} less the growth of every kit and VM"
                                               f" disk {gib(grow, GIB)} is under the {gib(reserve, GIB)} reserve")
+        # vCPUs and ASIDs: only an install that raises the commit is refused, so a roll of a kit
+        # at its size always goes through, whatever the host already carries.
+        cpus, asids = led.cpu_commit(), led.asid_commit()
+        if asids > asids_before and asids > h.asid_capacity:
+            raise CapacityRefusal("asid", f"kits and the VMs that hold compute need {asids} SNP ASIDs,"
+                                          f" misc.capacity sev_es is {h.asid_capacity}")
+        if cpus > cpus_before and (h.threads is None or cpus > h.threads - HOST_THREADS):
+            raise CapacityRefusal("vcpu", f"kits and the VMs that hold compute need {cpus} vCPUs, the limit is"
+                                          f" {h.threads} threads less {HOST_THREADS}")
         write_atomic(record_path(new.name, install_id),
                      json.dumps(kit_record(mine, install_id), sort_keys=True) + "\n")
     return {"kit": new.name, "install_id": install_id, "recorded": True, "vms": len(led.vms), "kits": len(led.kits)}
@@ -896,10 +1063,10 @@ def report(broker: dict[str, int] | None = None) -> dict:
                   "open_installs": [f.stem.rpartition(".")[2] for f in open_records(k.name)]} for k in led.kits],
         "unaccounted": led.unaccounted + led.vm_unaccounted,
         "vms": [{"name": v.name, "vcpus": v.vcpus, "mem_gib": v.mem_gib, "disk_gib": v.disk_gib,
-                 "active": v.active, "enabled": v.enabled} for v in led.vms],
+                 "active": v.active, "enabled": v.enabled, "holds_compute": v.holds} for v in led.vms],
         "commit": {"mem_mib": led.mem_commit_kib() // KIB_PER_MIB,
-                   "vcpus": kits_cpu + sum(v.vcpus for v in led.vms),
-                   "asids": len(led.kits) + len(led.vms)},
+                   "vcpus": led.cpu_commit(),
+                   "asids": led.asid_commit()},
         "filesystems": filesystems,
         "vm_share": share,
         "custom_guest_host": custom_guest_reasons(),
@@ -926,6 +1093,7 @@ USAGE = ("usage: vm_capacity.py assess-kit [--install-id ID] [--data-reset] <sea
 
 
 def main(argv: list[str]) -> int:
+    load_history_reader()
     cmd, args = (argv[0], list(argv[1:])) if argv else ("", [])
     install_id, reset = None, False
     while args[:1] in (["--install-id"], ["--data-reset"]):
