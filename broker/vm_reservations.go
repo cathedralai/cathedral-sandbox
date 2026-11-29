@@ -67,6 +67,7 @@ const (
 	vmResvFile       = "vm-reservation-events.jsonl"
 	vmResvMaxLine    = 1024 // encoded bytes including the trailing newline
 	vmResvMaxField   = 64
+	vmResvMaxAccount = 128 // the longest account the broker accepts (vmAccountRE)
 	vmResvMaxIssueID = 96
 	vmResvMaxPage    = 500
 )
@@ -280,8 +281,8 @@ func resvBad(format string, a ...any) error {
 // validateResv is the strict check applied to what this build writes.
 func validateResv(p resvPayload) error {
 	e := p.envelopeOf()
-	if len(e.Account) > vmResvMaxField {
-		return resvBad("account over %d bytes", vmResvMaxField)
+	if len(e.Account) > vmResvMaxAccount {
+		return resvBad("account over %d bytes", vmResvMaxAccount)
 	}
 	switch e.AccountSource {
 	case "", "reserved", "record", "tombstone":
@@ -385,8 +386,8 @@ func parseResvLine(b []byte) (resvParsed, error) {
 		return resvParsed{}, errors.New("seq below 1")
 	case env.Event == "":
 		return resvParsed{}, errors.New("empty event")
-	case len(env.VM) > vmResvMaxField, len(env.Account) > vmResvMaxField:
-		return resvParsed{}, errors.New("vm or account over 64 bytes")
+	case len(env.VM) > vmResvMaxField, len(env.Account) > vmResvMaxAccount:
+		return resvParsed{}, errors.New("vm over 64 or account over 128 bytes")
 	}
 	pp := resvParsed{env: env}
 	var err error
@@ -491,6 +492,9 @@ type resvVMView struct {
 	DeleteObservedAt      int64
 	DeleteObservedCertain bool
 
+	// AnomalySeqs are the lines of kind reserved, released or delete_observed
+	// that carry clock_anomaly (an unresolved line never gets an issue for itself).
+	AnomalySeqs  []int64
 	OpenIssueIDs []string
 }
 
@@ -535,6 +539,12 @@ func newResvIndex() *resvIndex {
 	return &resvIndex{kindCount: map[string]int64{}, controls: map[string]int64{}, issues: map[string]*resvIssue{}, vms: map[string]*resvVM{}}
 }
 
+func (v *resvVM) noteAnomaly(env resvEnvelope) {
+	if env.ClockAnomaly {
+		v.AnomalySeqs = append(v.AnomalySeqs, env.Seq)
+	}
+}
+
 func (x *resvIndex) vmFor(env resvEnvelope) *resvVM {
 	v := x.vms[env.VM]
 	if v == nil {
@@ -565,6 +575,7 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 		x.unknownKinds++
 	case resvReserved:
 		v := x.vmFor(env)
+		v.noteAnomaly(env)
 		v.ReservedCount++
 		if _, ok := resvFind(v.reservedBodies, p.norm()); !ok {
 			v.reservedBodies = append(v.reservedBodies, resvSeqBody[resvReserved]{env.Seq, p.norm()})
@@ -576,6 +587,7 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 		v.ReservedConflict = len(v.reservedBodies) > 1
 	case resvReleased:
 		v := x.vmFor(env)
+		v.noteAnomaly(env)
 		v.ReleasedCount++
 		if _, ok := resvFind(v.releasedBodies, p.norm()); !ok {
 			v.releasedBodies = append(v.releasedBodies, resvSeqBody[resvReleased]{env.Seq, p.norm()})
@@ -587,6 +599,7 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 		v.ReleasedConflict = len(v.releasedBodies) > 1
 	case resvDeleteObserved:
 		v := x.vmFor(env)
+		v.noteAnomaly(env)
 		if _, ok := resvFind(v.observedBodies, p.norm()); !ok {
 			v.observedBodies = append(v.observedBodies, resvSeqBody[resvDeleteObserved]{env.Seq, p.norm()})
 		}
@@ -1045,6 +1058,7 @@ func (j *vmResvJournal) VM(id string) (resvVMView, bool, error) {
 		cp := *v.Released
 		out.Released = &cp
 	}
+	out.AnomalySeqs = append([]int64(nil), v.AnomalySeqs...)
 	out.OpenIssueIDs = nil
 	for _, id := range v.issueIDs {
 		if j.idx.issues[id].ClosedSeq == 0 {

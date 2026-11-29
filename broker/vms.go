@@ -249,6 +249,7 @@ type vmStore struct {
 
 	newID      func() string                        // newVMID; a test makes it repeat an id
 	resv       *vmResvJournal                       // nil unless vm_reservation_journal is on (vm_reservations_wiring.go)
+	rl         resvLive                             // live recovery state of the journal (vm_reservations_recovery.go)
 	appendHook func(file string, line []byte) error // tests: fail an append before it writes
 	saveHook   func() error                         // tests: fail a vms.json save before it writes
 }
@@ -302,6 +303,7 @@ func (b *broker) loadVMs() error {
 			log.Printf("vms: reservation journal is not readable: %v", err)
 		}
 		s.resv = j
+		s.rl = resvLive{pend: map[string]*resvPending{}, every: 30 * time.Second, kick: make(chan struct{}, 1)}
 	}
 	b.vms = s
 	log.Printf("vms: on, %d host(s), %d VM(s) from %s", len(s.hosts), len(s.recs), vmsFile)
@@ -653,6 +655,9 @@ func (s *vmStore) view(r *vmRecord) map[string]any {
 	if r.RequestID != "" {
 		v["request_id"] = r.RequestID
 	}
+	if st := s.resvCreateState(r); st != "" { // only with the journal on
+		v["state"] = st
+	}
 	return v
 }
 
@@ -876,6 +881,14 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 409, "vm_busy", "the create for this request id is still in flight")
 				return true
 			}
+			switch s.resvCreateState(old) { // journal on: a creating record nobody is working on is held
+			case "refused_pending":
+				writeErr(w, 409, "vm_create_refused_pending", "the host refused this create and the broker is still recording it; delete the VM or retry shortly")
+				return true
+			case "unresolved":
+				writeErr(w, 409, "vm_create_unresolved", "the outcome of this create is not known; delete the VM to clear it")
+				return true
+			}
 			writeJSON(w, 200, s.view(old)) // a replay: the same VM, no second host call, no second hold
 			return true
 		}
@@ -891,7 +904,7 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 		// state. A new create needs the journal; ask it without s.mu, then look
 		// again for the request id, which another create may have taken meanwhile.
 		s.mu.Unlock()
-		status, code, msg := s.resvCreateGate(req.Account)
+		status, code, msg := s.resvCreateGate()
 		s.mu.Lock()
 		if status != 0 {
 			s.mu.Unlock()
@@ -930,6 +943,8 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 	// The birth is durable before the host is asked (record saved, then the
 	// reserved line, then the host call). Outside s.mu: the journal does file I/O.
 	if err := s.resvAppendReserved(id, req.Account, h.ID, req.VCPUs, req.MemGiB, req.DiskGiB, createdAt, reqID); err != nil {
+		defer s.resvKick()
+		observed := s.now().Unix()
 		s.mu.Lock()
 		delete(s.busy, id)
 		delete(s.recs, id)
@@ -937,11 +952,13 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 			// vms.json still holds the record; memory must say the same, or a
 			// restart would bring back a VM the host never saw.
 			s.recs[id] = rec
+			s.rl.pend[id] = &resvPending{kind: "abort", account: req.Account, at: observed, createdAt: createdAt, keepRecord: true}
 			s.mu.Unlock()
 			log.Printf("vms: %s not saved after the journal refused the create of %s: %v", vmsFile, id, serr)
 			writeErr(w, 500, "state_not_saved", "the VM was not sent to the host and the broker could not clear its record; delete it to clear the record, and repeat the delete if it fails")
 			return
 		}
+		s.rl.pend[id] = &resvPending{kind: "abort", account: req.Account, at: observed, createdAt: createdAt}
 		s.mu.Unlock()
 		log.Printf("vms: reserved line for %s not written: %v", id, err)
 		writeErr(w, 503, "reservation_journal_unavailable", "the VM was not created")
@@ -951,20 +968,37 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 	doc, cerr := s.call(r.Context(), h, 3*time.Minute, []byte(key+"\n"), "create", id,
 		"--vcpus", strconv.Itoa(req.VCPUs), "--mem-gib", strconv.Itoa(req.MemGiB),
 		"--disk-gib", strconv.Itoa(req.DiskGiB), "--ssh-port", strconv.Itoa(port))
-	if cerr != nil && !cerr.unknown {
-		s.resvAppendCreateRefused(id, req.Account, s.now().Unix()) // a failure is only logged here; journal PR 3 retries it
+	// With the journal on, the host's refusal is released and an unknown outcome
+	// is raised as an issue; a line that cannot be written is queued (queue).
+	var queue *resvPending
+	if s.resv != nil && cerr != nil {
+		observed := s.now().Unix()
+		if !cerr.unknown {
+			if s.resvAppendCreateRefused(id, req.Account, observed) != nil {
+				queue = &resvPending{kind: "refused", account: req.Account, at: observed}
+			}
+		} else if s.resvRaiseUnknownCreate(id, req.Account, createdAt, reqID) != nil {
+			queue = &resvPending{kind: "unknown", account: req.Account, at: observed, createdAt: createdAt, requestID: reqID}
+		}
 	}
 
+	defer s.resvKick()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.busy, id)
+	if queue != nil {
+		s.rl.pend[id] = queue
+	}
 	switch {
-	case cerr != nil && !cerr.unknown:
+	case cerr != nil && !cerr.unknown && (queue == nil):
 		delete(s.recs, id) // the host refused: nothing there
 		if err := s.saveLocked(); err != nil {
 			log.Printf("vms: %s not saved after a refused create of %s: %v", vmsFile, id, err)
 		}
 		cerr.write(w)
+		return
+	case cerr != nil && !cerr.unknown:
+		cerr.write(w) // the record stays until the refusal is on the journal; replays answer 409
 		return
 	case cerr != nil:
 		// Kept as creating, so the port stays held; DELETE clears it.
@@ -1028,6 +1062,9 @@ func (s *vmStore) placeLocked(want string, vcpus, mem, disk int) (vmHostConfig, 
 		usedC, usedM, usedD := 0, 0, 0
 		ports := map[int]bool{}
 		for _, r := range s.recs {
+			if s.resv != nil && s.tombstonedLocked(r) {
+				continue // deleted on the host; only the record is left to clear
+			}
 			if r.Host == id {
 				usedC, usedM, usedD = usedC+r.VCPUs, usedM+r.MemGiB, usedD+r.DiskGiB
 				ports[r.SSHPort] = true

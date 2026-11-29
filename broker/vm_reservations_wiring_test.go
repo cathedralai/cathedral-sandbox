@@ -219,14 +219,6 @@ func TestVMResvWireAppendFailureAfterGateRemovesRecord(t *testing.T) {
 	}
 }
 
-func TestVMResvWireOverlongAccountRefusedWhenOn(t *testing.T) {
-	w := newWireBroker(t, true)
-	req := map[string]any{"account": strings.Repeat("a", 65), "vcpus": 2, "mem_gib": 4, "disk_gib": 20, "ssh_public_key": testED25519Key()}
-	if st, doc := w.call(t, "operator-key", "POST", "/v1/broker/vms", req); st != 400 || vmErrCode(doc) != "invalid_account" || w.host.count() != 0 {
-		t.Fatalf("%d %v", st, doc)
-	}
-}
-
 func TestVMResvWireRefusedCreateIsReleasedUnknownIsNot(t *testing.T) {
 	w := newWireBroker(t, true)
 	w.answer(func(args []string) ([]byte, int, error) {
@@ -254,8 +246,8 @@ func TestVMResvWireRefusedCreateIsReleasedUnknownIsNot(t *testing.T) {
 		t.Fatalf("unknown create: %d", st)
 	}
 	ev = w.journal(t)
-	if len(ev) != 3 || ev[2]["event"] != "reserved" {
-		t.Fatalf("an unknown outcome wrote a release: %v", ev)
+	if len(ev) != 4 || ev[2]["event"] != "reserved" || ev[3]["event"] != "unresolved" || ev[3]["why"] != "create_outcome_unknown" || ev[3]["vm"] != ev[2]["vm"] {
+		t.Fatalf("an unknown outcome must raise an issue and write no release: %v", ev)
 	}
 }
 
@@ -313,7 +305,7 @@ func TestVMResvWireAlreadyAbsentIsUncertain(t *testing.T) {
 		t.Fatalf("delete: %d", st)
 	}
 	ev := w.journal(t)
-	if len(ev) != 3 || ev[1]["certain"] != false || ev[2]["endpoint_uncertain"] != true {
+	if len(ev) != 4 || ev[1]["certain"] != false || ev[2]["endpoint_uncertain"] != true || ev[3]["event"] != "unresolved" || ev[3]["why"] != "endpoint_uncertain" {
 		t.Fatalf("journal: %v", ev)
 	}
 }
@@ -445,17 +437,6 @@ func TestVMResvWireReplayIsAnsweredWhileTheJournalIsUnavailable(t *testing.T) {
 	}
 }
 
-func TestVMResvWireCustomerWordingNamesNoSetting(t *testing.T) {
-	w := newWireBroker(t, true)
-	req := wireCreateBody("")
-	req["account"] = strings.Repeat("a", 65)
-	st, doc := w.call(t, "operator-key", "POST", "/v1/broker/vms", req)
-	msg := vmErrMsg(doc)
-	if st != 400 || msg != "account must be at most 64 bytes" {
-		t.Fatalf("%d %s", st, msg)
-	}
-}
-
 func TestVMResvWireFailedClearAfterRefusedBirthKeepsMemoryEqualToDisk(t *testing.T) {
 	w := newWireBroker(t, true)
 	s := w.b.vms
@@ -548,5 +529,15 @@ func TestVMResvWireSameRequestIdDuringTheGateIsPlacedOnce(t *testing.T) {
 	}
 	if created != 1 || hostCreates != 1 || len(w.journal(t)) != 1 {
 		t.Fatalf("answers %v, host creates %d, journal lines %d", codes, hostCreates, len(w.journal(t)))
+	}
+}
+
+func TestVMResvWireLongestAccountIsRecorded(t *testing.T) {
+	w := newWireBroker(t, true)
+	acct := strings.Repeat("a", 128)
+	doc := w.create(t, map[string]any{"account": acct})
+	ev := w.journal(t)
+	if len(ev) != 1 || ev[0]["account"] != acct || ev[0]["vm"] != doc["id"] {
+		t.Fatalf("journal: %v", ev)
 	}
 }
