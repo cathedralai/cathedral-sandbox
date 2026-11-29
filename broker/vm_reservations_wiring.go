@@ -30,12 +30,9 @@ import (
 
 // resvCreateGate refuses a create before anything is placed when the journal
 // cannot take a line. Status 0 means go on.
-func (s *vmStore) resvCreateGate(account string) (status int, code, msg string) {
+func (s *vmStore) resvCreateGate() (status int, code, msg string) {
 	if s.resv == nil {
 		return 0, "", ""
-	}
-	if len(account) > vmResvMaxField {
-		return http.StatusBadRequest, "invalid_account", "account must be at most 64 bytes"
 	}
 	if _, err := s.resv.HighWater(); err != nil || s.resv.Dirty() {
 		return http.StatusServiceUnavailable, "reservation_journal_unavailable", "the VM was not created"

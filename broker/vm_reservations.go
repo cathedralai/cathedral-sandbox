@@ -67,6 +67,7 @@ const (
 	vmResvFile       = "vm-reservation-events.jsonl"
 	vmResvMaxLine    = 1024 // encoded bytes including the trailing newline
 	vmResvMaxField   = 64
+	vmResvMaxAccount = 128 // the longest account the broker accepts (vmAccountRE)
 	vmResvMaxIssueID = 96
 	vmResvMaxPage    = 500
 )
@@ -280,8 +281,8 @@ func resvBad(format string, a ...any) error {
 // validateResv is the strict check applied to what this build writes.
 func validateResv(p resvPayload) error {
 	e := p.envelopeOf()
-	if len(e.Account) > vmResvMaxField {
-		return resvBad("account over %d bytes", vmResvMaxField)
+	if len(e.Account) > vmResvMaxAccount {
+		return resvBad("account over %d bytes", vmResvMaxAccount)
 	}
 	switch e.AccountSource {
 	case "", "reserved", "record", "tombstone":
@@ -385,8 +386,8 @@ func parseResvLine(b []byte) (resvParsed, error) {
 		return resvParsed{}, errors.New("seq below 1")
 	case env.Event == "":
 		return resvParsed{}, errors.New("empty event")
-	case len(env.VM) > vmResvMaxField, len(env.Account) > vmResvMaxField:
-		return resvParsed{}, errors.New("vm or account over 64 bytes")
+	case len(env.VM) > vmResvMaxField, len(env.Account) > vmResvMaxAccount:
+		return resvParsed{}, errors.New("vm over 64 or account over 128 bytes")
 	}
 	pp := resvParsed{env: env}
 	var err error

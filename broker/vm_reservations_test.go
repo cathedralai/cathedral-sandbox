@@ -727,7 +727,7 @@ func TestVMResvAppendValidation(t *testing.T) {
 	r.EffectiveAt = 0
 	add("zero effective_at", r)
 	r = tReserved(1)
-	r.Account = strings.Repeat("a", 65)
+	r.Account = strings.Repeat("a", 129)
 	add("long account", r)
 	rel := tReleased(1, 1)
 	rel.Reason = "gone"
@@ -1120,5 +1120,40 @@ func TestVMResvCreatedStateDirParentIsSynced(t *testing.T) {
 	mustAppend(t, j, tReserved(2))
 	if synced[root] != before {
 		t.Fatal("parent synced again")
+	}
+}
+
+// Every kind at its longest still fits in one line: all strings at their
+// bounds, the largest numbers, the anomaly flag, and the account at 128 bytes.
+func TestVMResvLongestLinesFit(t *testing.T) {
+	max := int64(9223372036854775807)
+	env := resvEnvelope{VM: resvVMID(0xabcdef012345), Account: strings.Repeat("a", vmResvMaxAccount), AccountSource: "tombstone", EffectiveAt: max}
+	id := strings.Repeat("i", vmResvMaxIssueID)
+	s64 := strings.Repeat("s", vmResvMaxField)
+	payloads := []resvPayload{
+		resvReserved{resvEnvelope: env, Host: s64, VCPUs: 1 << 30, MemGiB: 1 << 30, DiskGiB: 1 << 30, CreatedAt: max, RequestIDSHA256: resvHex(1), Source: "migration"},
+		resvReleased{resvEnvelope: env, Reason: "create_refused", Source: "repair", EndpointUncertain: true},
+		resvDeleteObserved{resvEnvelope: env, Certain: true},
+		resvUnresolved{resvEnvelope: env, IssueID: id, Why: s64, Detail: json.RawMessage("null")},
+		resvResolved{resvEnvelope: env, IssueID: id, Outcome: s64, EffectiveFrom: max, EffectiveTo: max},
+		resvControl{resvEnvelope: resvEnvelope{EffectiveAt: max}, Kind: s64},
+	}
+	for _, p := range payloads {
+		raw, err := json.Marshal(p.stamped(max, max, true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s: %d bytes", p.kind(), len(raw)+1)
+		if n := len(raw) + 1; n > vmResvMaxLine {
+			t.Fatalf("%s: %d bytes with the newline", p.kind(), n)
+		}
+		if p.kind() == "unresolved" {
+			if room := vmResvMaxLine - len(raw) - 1; room < 200 {
+				t.Fatalf("unresolved leaves only %d bytes for detail", room)
+			}
+		}
+		if _, err := parseResvLine(raw); err != nil {
+			t.Fatalf("%s: %v", p.kind(), err)
+		}
 	}
 }

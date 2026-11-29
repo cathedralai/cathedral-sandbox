@@ -891,7 +891,7 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 		// state. A new create needs the journal; ask it without s.mu, then look
 		// again for the request id, which another create may have taken meanwhile.
 		s.mu.Unlock()
-		status, code, msg := s.resvCreateGate(req.Account)
+		status, code, msg := s.resvCreateGate()
 		s.mu.Lock()
 		if status != 0 {
 			s.mu.Unlock()
