@@ -43,6 +43,9 @@ with open(path + ".log", "a") as log:
 verb = args[0]
 unit = args[-1]
 u = state.setdefault(unit, {"active": False, "enabled": False})
+if verb == "show" and u.get("show_sleep"):
+    import time
+    time.sleep(u["show_sleep"])
 if verb == "start": u["active"] = True
 elif verb == "stop": u["active"] = False
 elif verb == "enable":
@@ -1590,3 +1593,24 @@ def test_terminal_evidence_out_of_time_reports_unknown_for_every_run_and_still_a
     for e in out["evidence"]:
         assert (e["unit_active"], e["unit_enabled"], e["processes"], e["history_known"], e["terminal"]) == (
             None, None, None, False, False), e
+
+
+def test_terminal_evidence_keeps_one_deadline_across_a_slow_systemd_read(host):
+    """A unit read that outlasts the budget is cut off at the budget, and the runs after it are
+    answered as unknown at once: the whole answer does not run on past its time."""
+    host.switch_on()
+    for i in (1, 2, 3):
+        assert host.create(f"vm{i}", port=str(22000 + i))[0] == 0
+        h = host.vms / ".history" / f"vm{i}.jsonl"
+        h.write_text(h.read_text() + _event("start", 1) + _event("close", 1, stopped_at=7, reason="stopped"))
+    state = json.loads(host.state.read_text())
+    state.setdefault("cathedral-vm-vm1.service", {"active": False, "enabled": False})["show_sleep"] = 30
+    host.state.write_text(json.dumps(state))
+    began = time.monotonic()
+    code, out = host.ctl("terminal-evidence", "vm1", "1", "vm2", "1", "vm3", "1", extra={"VM_TERMINAL_EVIDENCE_BUDGET": "3"})
+    took = time.monotonic() - began
+    assert code == 0, out
+    assert took < 12, f"the batch ran {took:.1f} s on a 3 s budget"
+    assert [e["terminal"] for e in out["evidence"]] == [False, False, False]
+    assert out["evidence"][0]["unit_active"] is None  # the slow one: cut off, not known
+    assert out["evidence"][2]["history_known"] is False  # out of time by then: its history was not read

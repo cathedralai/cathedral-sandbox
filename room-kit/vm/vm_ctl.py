@@ -2001,21 +2001,23 @@ def cmd_terminal_evidence(args: list[str]) -> dict:
         seen.add(key)
         runs.append(key)
     cap, out = capacity(), []
+    # One deadline for the whole answer. Every systemd read and every history read gets only what
+    # is left of it, so the batch cannot outlast its budget by more than the last call's teardown.
     deadline = time.monotonic() + TERMINAL_EVIDENCE_BUDGET
     unknown_history = {"events": [], "exists": False, "corrupt": True, "tracked_from": None}
-    with history_budget(TERMINAL_EVIDENCE_BUDGET):
-        for name, g in runs:
-            unit = unit_name(name)
-            # One systemd read per run, shared by both judgements; none once the batch is out of time.
-            props = cap.unit_props(unit) if time.monotonic() < deadline else None
-            state = cap.unit_state(unit, props)
-            active, enabled = (None, None) if state is None else state
-            processes = cap.unit_has_processes(unit, props)
-            try:
+    for name, g in runs:
+        unit = unit_name(name)
+        # One systemd read per run, shared by both judgements; none once the batch is out of time.
+        props = cap.unit_props(unit, timeout=min(30.0, deadline - time.monotonic()))
+        state = cap.unit_state(unit, props)
+        active, enabled = (None, None) if state is None else state
+        processes = cap.unit_has_processes(unit, props)
+        try:
+            with history_budget(max(0.0, deadline - time.monotonic())):
                 h = hio(name, read_history, name)
-            except OSError:  # HistoryStalled too: this run is unknown, the next one is still read
-                h = unknown_history
-            out.append(terminal_evidence_row(name, g, active, enabled, processes, h))
+        except OSError:  # HistoryStalled too: this run is unknown, the next one is still read
+            h = unknown_history
+        out.append(terminal_evidence_row(name, g, active, enabled, processes, h))
     return {"evidence": out, "history": "v2"}
 
 
