@@ -104,7 +104,7 @@ KEY_TYPES = (
 NET = ipaddress.IPv4Network("10.216.0.0/16")
 SLOTS = NET.num_addresses // 4
 COMMANDS = ("create", "authorize", "start", "stop", "reboot", "delete", "status", "list", "enforce",
-            "cancel", "history", "rebundle", "rewrap")
+            "cancel", "history", "rebundle", "rewrap", "terminal-evidence")
 STOP_WAIT = int(os.environ.get("VM_STOP_WAIT", "60"))
 MAILBOX_BYTES = vm_mailbox.MAILBOX_BYTES
 # rewrap reads a torn offer (spec r3 7.5 Read) again this many times, this far apart, under that
@@ -1977,6 +1977,9 @@ def cmd_history(args: list[str]) -> dict:
 # the runs are given as alternating words and a batch must fit: 20 runs of a 41-character name do not,
 # 20 of the names the broker makes (vm- and 12 hex) do with room to spare.
 TERMINAL_EVIDENCE_MAX = 20
+# One answer for the whole batch within this long. A run whose unit or history could not be read
+# in time is reported unknown (never terminal) and the rest still get their answer.
+TERMINAL_EVIDENCE_BUDGET = float(os.environ.get("VM_TERMINAL_EVIDENCE_BUDGET", "45"))
 
 
 def cmd_terminal_evidence(args: list[str]) -> dict:
@@ -1998,23 +2001,35 @@ def cmd_terminal_evidence(args: list[str]) -> dict:
         seen.add(key)
         runs.append(key)
     cap, out = capacity(), []
-    for name, g in runs:
-        unit = unit_name(name)
-        state = cap.unit_state(unit)
-        active, enabled = (None, None) if state is None else state
-        processes = cap.unit_has_processes(unit)
-        h = read_history(name)
-        known = h["exists"] and not h["corrupt"] and h["tracked_from"] is not None and g >= h["tracked_from"]
-        close = event_of(h, "close", g) if known else None
-        out.append({
-            "vm": name, "generation": g, "unit_active": active, "unit_enabled": enabled, "processes": processes,
-            "history_known": known, "started": (event_of(h, "start", g) is not None) if known else None,
-            "closed": (close is not None) if known else None,
-            "stopped_at": close["stopped_at"] if close else None,
-            "close_reason": close["reason"] if close else None,
-            "terminal": active is False and enabled is False and processes is False and close is not None,
-        })
+    deadline = time.monotonic() + TERMINAL_EVIDENCE_BUDGET
+    unknown_history = {"events": [], "exists": False, "corrupt": True, "tracked_from": None}
+    with history_budget(TERMINAL_EVIDENCE_BUDGET):
+        for name, g in runs:
+            unit = unit_name(name)
+            # One systemd read per run, shared by both judgements; none once the batch is out of time.
+            props = cap.unit_props(unit) if time.monotonic() < deadline else None
+            state = cap.unit_state(unit, props)
+            active, enabled = (None, None) if state is None else state
+            processes = cap.unit_has_processes(unit, props)
+            try:
+                h = hio(name, read_history, name)
+            except OSError:  # HistoryStalled too: this run is unknown, the next one is still read
+                h = unknown_history
+            out.append(terminal_evidence_row(name, g, active, enabled, processes, h))
     return {"evidence": out, "history": "v2"}
+
+
+def terminal_evidence_row(name: str, g: int, active, enabled, processes, h: dict) -> dict:
+    known = h["exists"] and not h["corrupt"] and h["tracked_from"] is not None and g >= h["tracked_from"]
+    close = event_of(h, "close", g) if known else None
+    return {
+        "vm": name, "generation": g, "unit_active": active, "unit_enabled": enabled, "processes": processes,
+        "history_known": known, "started": (event_of(h, "start", g) is not None) if known else None,
+        "closed": (close is not None) if known else None,
+        "stopped_at": close["stopped_at"] if close else None,
+        "close_reason": close["reason"] if close else None,
+        "terminal": active is False and enabled is False and processes is False and close is not None,
+    }
 
 
 def cmd_status(args: list[str]) -> dict:
