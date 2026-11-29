@@ -323,9 +323,9 @@ type config struct {
 	// VMReservationJournal makes VM create and delete write reservation
 	// events to state_dir/vm-reservation-events.jsonl (vm_reservations.go).
 	// Off (the default): the journal is never opened and nothing changes.
-	// Needs vms_enabled. Keep it off in production until the recovery work
-	// (journal PR 3) lands: a failed append can leave a "reserved" line with
-	// no "released" line.
+	// Needs vms_enabled. Off by default: enable only after Spock ops (PR 3a/3b
+	// recovery is in broker/vm_reservations_recovery.go and
+	// vm_reservations_startup.go).
 	VMReservationJournal bool `json:"vm_reservation_journal,omitempty"`
 }
 

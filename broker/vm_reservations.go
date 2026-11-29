@@ -1,8 +1,9 @@
 // VM reservation journal (PR 1 of the reservation record work): the
 // append-only file of reservation events that lets a VM be charged from
-// create to delete. This file is the journal module only. Nothing calls it
-// yet: no create, delete, start or stop path writes to it, the broker does not
-// load it at startup, and no route reads it. Later PRs wire it in.
+// create to delete. The broker loads it when vm_reservation_journal is on
+// (vm_reservations_wiring.go, vm_reservations_recovery.go,
+// vm_reservations_startup.go). This file is the journal module only: append,
+// index, settle and read APIs.
 //
 // File: state_dir/vm-reservation-events.jsonl, mode 0600, created on the first
 // append. One JSON object per line, newline terminated, at most 1024 encoded
