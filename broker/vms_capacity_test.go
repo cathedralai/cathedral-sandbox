@@ -61,7 +61,7 @@ func TestVMsHostCapacityRefusedStartIs409AndStaysStopped(t *testing.T) {
 	if st, doc := tb.call(t, "operator-key", "POST", base+"/authorize", map[string]any{"paid_through": now + 300, "generation": 1}); st != 200 {
 		t.Fatalf("authorize: %d %v", st, doc)
 	}
-	for _, res := range []string{"asid", "disk", "kit_unaccounted"} {
+	for _, res := range []string{"asid", "asid_unaccounted", "disk", "kit_unaccounted"} {
 		tb.host.answer = hostCapacityAnswer("start", res)
 		st, doc := tb.call(t, "operator-key", "POST", base+"/start", nil)
 		if st != 409 || vmErrCode(doc) != "no_vm_capacity" || !strings.Contains(vmErrMessage(doc), "("+res+")") {
@@ -107,6 +107,7 @@ func TestVMCapacityRefusalReadsOnlyTheLedgerCode(t *testing.T) {
 		ok       bool
 	}{
 		{`{"error":"host_capacity","resource":"memory"}`, "memory", true},
+		{`{"error":"host_capacity","resource":"asid_unaccounted"}`, "asid_unaccounted", true},
 		{`{"error":"host_capacity","resource":"custom_guest_host","detail":"x"}` + "\n", "custom_guest_host", true},
 		{"noise on an earlier line\n" + `{"error":"host_capacity","resource":"vcpu"}`, "vcpu", true},
 		// A host_capacity refusal with a name the broker does not know is still a 409, without the name.
