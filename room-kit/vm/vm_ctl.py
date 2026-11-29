@@ -72,7 +72,21 @@ def capacity():
         mod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = mod  # dataclasses look the module up while the class is made
         spec.loader.exec_module(mod)
+        mod.launch_unresolved = launch_unresolved
     return mod
+
+
+def launch_unresolved(name: str) -> bool:
+    """For the ledger (vm_capacity.vm_holds): is this VM's last started run still open?
+
+    A run acquires compute when it starts, never when it is authorized, so only start events
+    count: the highest generation with a start event needs a close. No start event at all is a VM
+    that never ran. A missing or corrupt history proves nothing and stays unresolved."""
+    h = read_history(name, durable=False)
+    if not h["exists"] or h["corrupt"]:
+        return True
+    started = [e["generation"] for e in h["events"] if e["event"] == "start"]
+    return bool(started) and event_of(h, "close", max(started)) is None
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 # Entries of $VM_ROOT that are not VMs: no VM may take their name.
 RESERVED_NAMES = (".history", "bundles")
