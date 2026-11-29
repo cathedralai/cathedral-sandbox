@@ -585,8 +585,11 @@ func TestVMResvIdUsedConsultsTheJournal(t *testing.T) {
 func TestVMResvTombstonedRecordFreesItsPlaceOnlyWithTheJournalOn(t *testing.T) {
 	for _, on := range []bool{true, false} {
 		w := newWireBroker(t, on)
-		body := map[string]any{"vcpus": 4, "host": "vmh-a"} // vmh-a holds 4 vCPUs and 2 ports
+		// vmh-a: 4 vCPU, 2 ports. Never-started VMs free vCPU/memory (stop-frees) but
+		// still hold their port and disk, so two creates fill the host by ports.
+		body := map[string]any{"vcpus": 4, "host": "vmh-a"}
 		id := w.create(t, body)["id"].(string)
+		_ = w.create(t, body)["id"].(string)
 		w.failNthSave(1) // the removal from vms.json fails: record and tombstone both stay
 		if st, _ := w.del(t, id); st == 200 {
 			t.Fatal("delete should stop at the save")
