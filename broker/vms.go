@@ -914,9 +914,53 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, v)
 }
 
-// placeLocked picks a host with room and its lowest free SSH port. Every
-// VM counts against its host, stopped or not: its disk is there and it
-// may start again. Caller holds s.mu.
+// holdsComputeLocked: does this VM hold a vCPU and memory reservation on its
+// host? Everything holds unless it is proven stopped: desired state stopped
+// and either never started (generation 0) or a receipt in vm-runs.jsonl for
+// exactly its current generation. A Stop that was sent but has no receipt, a
+// record with an empty or unknown state and every record while the journal
+// cannot be trusted all hold: the broker never frees what it cannot prove.
+// It reads saved state only, never s.busy (a Start sets busy before it is
+// admitted). journalOK is settleLocked(vmRunsFile) == nil, read once by the
+// caller. Caller holds s.mu.
+func (s *vmStore) holdsComputeLocked(r *vmRecord, journalOK bool) bool {
+	if r.DesiredState != vmStateStopped {
+		return true
+	}
+	if r.Generation == 0 {
+		return false
+	}
+	if !journalOK {
+		return true
+	}
+	_, ok := s.receipts[vmRunKey{r.ID, r.Generation}]
+	return !ok
+}
+
+// hostUseLocked sums what the VMs of one host hold, leaving out the VM
+// except (empty: none). vCPU and memory count for VMs that hold compute;
+// disk and the SSH port count for every VM, stopped or not: its disk is
+// there. Caller holds s.mu.
+func (s *vmStore) hostUseLocked(host, except string) (vcpus, mem, disk int, ports map[int]bool) {
+	journalOK := s.settleLocked(vmRunsFile) == nil
+	ports = map[int]bool{}
+	for _, r := range s.recs {
+		if r.Host != host || r.ID == except {
+			continue
+		}
+		disk += r.DiskGiB
+		ports[r.SSHPort] = true
+		if s.holdsComputeLocked(r, journalOK) {
+			vcpus, mem = vcpus+r.VCPUs, mem+r.MemGiB
+		}
+	}
+	return vcpus, mem, disk, ports
+}
+
+// placeLocked picks a host with room and its lowest free SSH port. A VM
+// that is proven stopped holds only its disk and its port
+// (holdsComputeLocked); a start takes its vCPU and memory again under the
+// same lock (startVM). Caller holds s.mu.
 func (s *vmStore) placeLocked(want string, vcpus, mem, disk int) (vmHostConfig, int, bool) {
 	for _, id := range s.order {
 		if want != "" && id != want {
@@ -926,14 +970,7 @@ func (s *vmStore) placeLocked(want string, vcpus, mem, disk int) (vmHostConfig, 
 		if !h.takesVMs() {
 			continue
 		}
-		usedC, usedM, usedD := 0, 0, 0
-		ports := map[int]bool{}
-		for _, r := range s.recs {
-			if r.Host == id {
-				usedC, usedM, usedD = usedC+r.VCPUs, usedM+r.MemGiB, usedD+r.DiskGiB
-				ports[r.SSHPort] = true
-			}
-		}
+		usedC, usedM, usedD, ports := s.hostUseLocked(id, "")
 		if usedC+vcpus > h.MaxVCPUs || usedM+mem > h.MaxMemGiB || usedD+disk > h.MaxDiskGiB {
 			continue
 		}
@@ -1111,10 +1148,21 @@ func (b *broker) startVM(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, 409, code, refuse)
 		return
 	}
+	// A stopped VM gave its vCPU and memory back (holdsComputeLocked), so a
+	// start takes them again here, in the same lock as the save of the
+	// starting state below: of two starts for the last room one is refused.
+	// The sum leaves this VM out and adds it once, so a retry, which already
+	// holds its room as starting, is not counted twice.
+	if usedC, usedM, _, _ := s.hostUseLocked(rec.Host, id); usedC+rec.VCPUs > h.MaxVCPUs || usedM+rec.MemGiB > h.MaxMemGiB {
+		delete(s.busy, id)
+		s.mu.Unlock()
+		writeErr(w, 409, "no_vm_capacity", "the VM host has no room to start this VM (broker_compute)")
+		return
+	}
+	retry := rec.DesiredState == vmStateStarting
 	// Intent first: a start whose answer is lost stays starting in the new
 	// generation, and a repeated start finishes it.
 	prev := *rec
-	retry := rec.DesiredState == vmStateStarting
 	if !retry {
 		prev.LastError = ""
 		rec.Generation, rec.DesiredState, rec.StoppedAt, rec.Ran = gen, vmStateStarting, 0, false
