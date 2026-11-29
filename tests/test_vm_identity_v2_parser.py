@@ -152,9 +152,25 @@ def test_nesting_just_under_the_python_limit_is_refused_too() -> None:
 
 def test_the_nesting_limit_counts_the_document_as_one() -> None:
     assert vm.NESTING_MAX == 6
-    vm.parse_document(_nested(6)[:0] + b'{"a":{"a":{"a":{"a":{"a":{"a":1}}}}}}', "x")  # 6 objects: allowed
+    vm.parse_document(b'{"a":{"a":{"a":{"a":{"a":{"a":1}}}}}}', "x")  # 6 objects: allowed
     with pytest.raises(vm.Refusal):
         vm.parse_document(b'{"a":{"a":{"a":{"a":{"a":{"a":{"a":1}}}}}}}', "x")        # 7 objects
+
+
+@pytest.mark.parametrize("depth", [7, 950, 1000, 100000])
+def test_parse_manifest_refuses_deep_nesting_with_a_refusal(depth: int) -> None:
+    with pytest.raises(vm.Refusal):
+        vm.parse_manifest(_nested(depth))
+
+
+@pytest.mark.parametrize("family", sorted(V1["bundles"]))
+def test_a_real_manifest_still_parses_and_nests_two_deep(family: str) -> None:
+    data = raw(V1["bundles"][family]["manifest_utf8"])
+    assert vm._nesting_ok(data)
+    doc = vm.parse_manifest(data)
+    # sha256 and bytes are the only nested objects: depth 2, well inside NESTING_MAX.
+    assert all(type(v) is not dict or all(type(x) is not dict for x in v.values()) for v in doc.values())
+    assert any(type(v) is dict for v in doc.values())
 
 
 def test_braces_inside_strings_do_not_count_as_nesting() -> None:
