@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import shlex
+import re
 import shutil
 import subprocess
 import sys
@@ -55,7 +56,9 @@ elif verb == "show":
     if "--value" in sys.argv: print(act)
     else:
         print(f"ActiveState={act}")
-        if not u.get("no_unit_file_state"): print(f"UnitFileState={u.get('file_state') or ('enabled' if u['enabled'] else 'disabled')}")
+        if not u.get("no_unit_file_state"):
+            # An explicitly empty file_state is printed empty: systemd does that for a unit with no file.
+            print(f"UnitFileState={u['file_state'] if 'file_state' in u else ('enabled' if u['enabled'] else 'disabled')}")
         if not u.get("no_cgroup"): print(f"ControlGroup={u.get('cgroup', '')}")
 json.dump(state, open(path, "w"))
 '''
@@ -1457,3 +1460,101 @@ def test_the_kit_assess_command_line_reads_vm_history_so_stopped_vms_do_not_bloc
     host.set_unit("cathedral-vm-vm1.service", active=False, enabled=True)
     p = run()
     assert p.returncode != 0 and "memory" in p.stdout + p.stderr, p.stdout + p.stderr
+
+
+# ---------------------------------------------------------------- terminal evidence for the broker's catch-up
+
+
+def _event(kind, generation, **extra):
+    return json.dumps({"event": kind, "generation": generation, "wall_us": 1, "mono_ns": 1, "synced": True,
+                       "boot_id": None, "maxerror_us": None, "boot_ns": None, **extra}) + "\n"
+
+
+def _evidence(host, *words, code=0):
+    got, out = host.ctl("terminal-evidence", *words)
+    assert got == code, out
+    return out
+
+
+def test_terminal_evidence_says_a_run_is_over_only_with_every_proof(host):
+    host.switch_on()
+    assert host.create("vm1")[0] == 0
+    hist = host.vms / ".history" / "vm1.jsonl"
+    created, unit = hist.read_text(), "cathedral-vm-vm1.service"
+    [e] = _evidence(host, "vm1", "1")["evidence"]
+    assert e == {"vm": "vm1", "generation": 1, "unit_active": False, "unit_enabled": False, "processes": False,
+                 "history_known": True, "started": False, "closed": False, "stopped_at": None,
+                 "close_reason": None, "terminal": False}
+    # Started, not closed: not over.
+    hist.write_text(created + _event("start", 1))
+    [e] = _evidence(host, "vm1", "1")["evidence"]
+    assert (e["started"], e["closed"], e["terminal"]) == (True, False, False)
+    # Closed, unit disabled and inactive, no process: over.
+    closed = created + _event("start", 1) + _event("close", 1, stopped_at=1900000000, reason="stopped")
+    hist.write_text(closed)
+    [e] = _evidence(host, "vm1", "1")["evidence"]
+    assert (e["closed"], e["stopped_at"], e["close_reason"], e["terminal"]) == (True, 1900000000, "stopped", True)
+    # The close is of generation 1 only.
+    [e2] = _evidence(host, "vm1", "2")["evidence"]
+    assert (e2["closed"], e2["terminal"]) == (False, False)
+
+    def patch(**fields):
+        state = json.loads(host.state.read_text())
+        state.setdefault(unit, {"active": False, "enabled": False}).update(fields)
+        host.state.write_text(json.dumps(state))
+
+    # Each missing proof, one at a time, takes the verdict away and is shown as it is.
+    for fields, key, shown in [({"enabled": True}, "unit_enabled", True), ({"active": True}, "unit_active", True),
+                               ({"no_unit_file_state": True}, "unit_enabled", None),
+                               ({"no_cgroup": True}, "processes", None),
+                               ({"active_state": "maintenance"}, "unit_active", None)]:
+        before = host.state.read_text()
+        patch(**fields)
+        [e] = _evidence(host, "vm1", "1")["evidence"]
+        assert (e[key], e["closed"], e["terminal"]) == (shown, True, False), fields
+        host.state.write_text(before)
+    group = host.root / "sys" / "fs" / "cgroup" / "system.slice" / unit
+    group.mkdir(parents=True)
+    (group / "cgroup.events").write_text("populated 1\n")
+    patch(cgroup="/system.slice/" + unit)
+    [e] = _evidence(host, "vm1", "1")["evidence"]
+    assert (e["processes"], e["terminal"]) == (True, False)
+    (group / "cgroup.events").write_text("populated 0\n")
+    assert _evidence(host, "vm1", "1")["evidence"][0]["terminal"] is True
+    # A run from before this history began is not vouched for, even with a close line for it.
+    older = json.dumps({"event": "tracked_from", "generation": 5}) + "\n" + _event("close", 3, stopped_at=9, reason="stopped")
+    hist.write_text(older)
+    [e] = _evidence(host, "vm1", "3")["evidence"]
+    assert (e["history_known"], e["closed"], e["terminal"]) == (False, None, False)
+    # A history that cannot be trusted proves nothing.
+    hist.write_text(closed + "not json\n")
+    [e] = _evidence(host, "vm1", "1")["evidence"]
+    assert (e["history_known"], e["closed"], e["started"], e["terminal"]) == (False, None, None, False)
+
+
+def test_terminal_evidence_answers_for_a_deleted_vm_and_for_many_runs_at_once(host):
+    host.switch_on()
+    for i in (1, 2):
+        assert host.create(f"vm{i}", port=str(22000 + i))[0] == 0
+    h1 = host.vms / ".history" / "vm1.jsonl"
+    h1.write_text(h1.read_text() + _event("start", 1) + _event("close", 1, stopped_at=7, reason="enforced"))
+    shutil.rmtree(host.vms / "vm1")  # deleted: the history stays
+    out = _evidence(host, "vm1", "1", "vm2", "1", "gone", "4")
+    assert [(e["vm"], e["generation"], e["terminal"], e["history_known"]) for e in out["evidence"]] == [
+        ("vm1", 1, True, True), ("vm2", 1, False, True), ("gone", 4, False, False)]
+    assert out["evidence"][0]["close_reason"] == "enforced" and out["history"] == "v2"
+
+
+def test_terminal_evidence_refuses_a_malformed_or_oversized_request(host):
+    host.switch_on()
+    for words in [(), ("vm1",), ("vm1", "1", "vm2"), ("vm1", "0"), ("vm1", "x"), ("Bad_Name", "1"),
+                  ("vm1", "1", "vm1", "1"), ("--generation", "1"), ("vm1:1", "1"),
+                  tuple(w for i in range(21) for w in (f"vm{i}", "1"))]:
+        code, out = host.ctl("terminal-evidence", *words)
+        assert code == 2 and "evidence" not in out, (words, out)
+    # The largest request the broker sends fits its 512-character command line.
+    words = [w for i in range(20) for w in (f"vm-{i:012x}", "123456")]
+    assert len("terminal-evidence " + " ".join(words)) <= 512
+    assert re.fullmatch(r"[A-Za-z0-9 ._-]{1,512}", "terminal-evidence " + " ".join(words))
+    code, out = host.ctl("terminal-evidence", *words)
+    assert code == 0 and len(out["evidence"]) == 20
