@@ -130,6 +130,9 @@ var vmKeyTypes = map[string]bool{
 }
 
 func validateVMConfig(c config) error {
+	if c.VMReservationJournal && !c.VMsEnabled {
+		return errors.New("config: vm_reservation_journal needs vms_enabled")
+	}
 	if c.VMsEnabled {
 		if c.StateDir == "" {
 			return errors.New("config: vms_enabled needs state_dir (vms.json)")
@@ -245,6 +248,7 @@ type vmStore struct {
 	dirty         map[string]bool // journals with an append that may have half happened
 
 	newID      func() string                        // newVMID; a test makes it repeat an id
+	resv       *vmResvJournal                       // nil unless vm_reservation_journal is on (vm_reservations_wiring.go)
 	appendHook func(file string, line []byte) error // tests: fail an append before it writes
 	saveHook   func() error                         // tests: fail a vms.json save before it writes
 }
@@ -289,6 +293,15 @@ func (b *broker) loadVMs() error {
 	}
 	if err := s.loadRuns(); err != nil {
 		return err // never start with run history forgotten
+	}
+	if b.cfg.VMReservationJournal {
+		// An unreadable journal does not stop the broker: creates answer 503
+		// until it is readable again, deletes keep working (vm_reservations_wiring.go).
+		j, err := openVMResvJournal(s.dir, resvOptions{})
+		if err != nil {
+			log.Printf("vms: reservation journal is not readable: %v", err)
+		}
+		s.resv = j
 	}
 	b.vms = s
 	log.Printf("vms: on, %d host(s), %d VM(s) from %s", len(s.hosts), len(s.recs), vmsFile)
@@ -841,6 +854,10 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 			strconv.Itoa(req.DiskGiB), key, req.Host}, "\x00")))
 		reqHash = hex.EncodeToString(sum[:])
 	}
+	if status, code, msg := s.resvCreateGate(req.Account); status != 0 {
+		writeErr(w, status, code, msg)
+		return
+	}
 
 	s.mu.Lock()
 	if reqID != "" {
@@ -885,11 +902,30 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.busy[id] = true
+	createdAt := rec.CreatedAt
 	s.mu.Unlock()
+
+	// The birth is durable before the host is asked (record saved, then the
+	// reserved line, then the host call). Outside s.mu: the journal does file I/O.
+	if err := s.resvAppendReserved(id, req.Account, h.ID, req.VCPUs, req.MemGiB, req.DiskGiB, createdAt, reqID); err != nil {
+		s.mu.Lock()
+		delete(s.busy, id)
+		delete(s.recs, id)
+		if serr := s.saveLocked(); serr != nil {
+			log.Printf("vms: %s not saved after the journal refused the create of %s: %v", vmsFile, id, serr)
+		}
+		s.mu.Unlock()
+		log.Printf("vms: reserved line for %s not written: %v", id, err)
+		writeErr(w, 503, "reservation_journal_unavailable", "the reservation journal could not record the VM; nothing was sent to the host")
+		return
+	}
 
 	doc, cerr := s.call(r.Context(), h, 3*time.Minute, []byte(key+"\n"), "create", id,
 		"--vcpus", strconv.Itoa(req.VCPUs), "--mem-gib", strconv.Itoa(req.MemGiB),
 		"--disk-gib", strconv.Itoa(req.DiskGiB), "--ssh-port", strconv.Itoa(port))
+	if cerr != nil && !cerr.unknown {
+		s.resvAppendCreateRefused(id, req.Account, s.now().Unix()) // a failure is only logged here; journal PR 3 retries it
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -320,6 +320,13 @@ type config struct {
 	// change to it or to vm_hosts needs a restart.
 	VMsEnabled bool           `json:"vms_enabled,omitempty"`
 	VMHosts    []vmHostConfig `json:"vm_hosts,omitempty"`
+	// VMReservationJournal makes VM create and delete write reservation
+	// events to state_dir/vm-reservation-events.jsonl (vm_reservations.go).
+	// Off (the default): the journal is never opened and nothing changes.
+	// Needs vms_enabled. Keep it off in production until the recovery work
+	// (journal PR 3) lands: a failed append can leave a "reserved" line with
+	// no "released" line.
+	VMReservationJournal bool `json:"vm_reservation_journal,omitempty"`
 }
 
 func (b *broker) maxExec() int {
