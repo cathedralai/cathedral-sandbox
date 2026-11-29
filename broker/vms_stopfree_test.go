@@ -94,7 +94,7 @@ func TestVMsUnprovenStopStillHoldsCompute(t *testing.T) {
 	state, holds := rec.DesiredState, tb.b.vms.holdsComputeLocked(rec, true)
 	tb.b.vms.mu.Unlock()
 	if state != vmStateStopped {
-		t.Skipf("this broker keeps state %q after a lost stop; the rule under test needs stopped", state)
+		t.Fatalf("state %q after a lost stop: the stop intent must be saved as stopped before the host call", state)
 	}
 	if !holds {
 		t.Fatal("a stop without a receipt freed the VM's compute")
@@ -122,6 +122,13 @@ func TestVMsStoppedVMStillHoldsDiskAndUnknownStateHoldsCompute(t *testing.T) {
 	s.recs[b].DesiredState = vmStateStopped
 	c3, _, _, _ := s.hostUseLocked("vmh-b", "")
 	s.mu.Unlock()
+	// While the journal cannot be trusted nothing is proven, not even a VM that never started.
+	s.mu.Lock()
+	never, proven := s.holdsComputeLocked(s.recs[b], false), s.holdsComputeLocked(s.recs[b], true)
+	s.mu.Unlock()
+	if !never || proven {
+		t.Fatalf("never-started VM holds compute: untrusted journal %v, trusted %v; want true, false", never, proven)
+	}
 	if c != 8 || m != 8 || c2 != 8 || c3 != 0 {
 		t.Fatalf("compute held: empty state %d vCPU %d GiB, unknown state %d, stopped %d; want 8, 8, 8, 0", c, m, c2, c3)
 	}

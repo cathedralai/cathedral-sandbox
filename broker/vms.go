@@ -1061,11 +1061,11 @@ func (s *vmStore) holdsComputeLocked(r *vmRecord, journalOK bool) bool {
 	if r.DesiredState != vmStateStopped {
 		return true
 	}
-	if r.Generation == 0 {
-		return false
-	}
 	if !journalOK {
 		return true
+	}
+	if r.Generation == 0 {
+		return false
 	}
 	_, ok := s.receipts[vmRunKey{r.ID, r.Generation}]
 	return !ok
