@@ -296,7 +296,11 @@ func TestVMResvStartupMigration(t *testing.T) {
 		_ = s.saveLocked()
 		s.mu.Unlock()
 		w = w.recoverTwice(t)
-		sameKinds(t, w.kinds(t), "reserved")
+		// The refused vm is held for an operator: its birth_missing says why.
+		sameKinds(t, w.kinds(t), "unresolved:birth_missing", "reserved")
+		if m := w.issue(t, "birth_missing"); m["vm"] != vm1 || !strings.Contains(stringOf(m["detail"].(map[string]any)["migration_refused"]), "effective_at must be positive") {
+			t.Fatalf("issue: %v", m)
+		}
 		if w.markers(t) != 0 {
 			t.Fatal("marker written although a record has no birth")
 		}
@@ -484,8 +488,12 @@ func TestVMResvStartupInTheLoopSkipsBusyAndRetries(t *testing.T) {
 	s.mu.Lock()
 	s.busy[id] = true
 	s.mu.Unlock()
+	buf := captureLog(t)
 	w.reconcile()
 	closed("a busy VM was skipped")
+	if !strings.Contains(buf.String(), "1 busy vm(s) skipped ["+id+"], complete false") {
+		t.Fatalf("the log does not name what holds the gate:\n%s", buf.String())
+	}
 	if w.markers(t) != 0 || len(w.journal(t)) != 0 {
 		t.Fatalf("a pass that skipped a VM wrote %v and %d markers", w.kinds(t), w.markers(t))
 	}

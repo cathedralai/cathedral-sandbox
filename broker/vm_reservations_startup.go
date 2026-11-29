@@ -19,6 +19,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"sort"
 	"strconv"
@@ -49,8 +51,9 @@ func (s *vmStore) resvRecover() {
 		return
 	}
 	snaps := s.resvSnapshot() // leaves out busy VMs
+	var skipped []string
 	s.mu.Lock()
-	recsBefore, skipped := len(s.recs), 0
+	recsBefore := len(s.recs)
 	known := map[string]bool{}
 	for id := range s.recs {
 		known[id] = true
@@ -72,7 +75,7 @@ func (s *vmStore) resvRecover() {
 	for _, id := range order {
 		sn, ok := snaps[id]
 		if !ok && s.resvHasRecOrTomb(id) {
-			skipped++
+			skipped = append(skipped, id)
 			continue
 		}
 		v, seen, err := s.resv.VM(id)
@@ -90,7 +93,7 @@ func (s *vmStore) resvRecover() {
 		}
 		applied, ok := s.resvApply(id, sn, row)
 		if !applied {
-			skipped++
+			skipped = append(skipped, id)
 			continue
 		}
 		if row == "D" && !ok {
@@ -103,7 +106,7 @@ func (s *vmStore) resvRecover() {
 	marker := "already present"
 	if !before.MigrationDone {
 		marker = "not written"
-		if migrated && skipped == 0 && readable {
+		if migrated && len(skipped) == 0 && readable {
 			if _, _, err := s.resv.Append(resvControl{resvEnvelope: resvEnvelope{EffectiveAt: s.now().Unix()}, Kind: "migration_done"}); err == nil {
 				marker = "written"
 			} else {
@@ -111,16 +114,23 @@ func (s *vmStore) resvRecover() {
 			}
 		}
 	}
-	complete := readable && skipped == 0 && !s.resv.Dirty()
+	complete := readable && len(skipped) == 0 && !s.resv.Dirty()
 
-	after, _ := s.resv.Stats()
 	s.mu.Lock()
 	removed := recsBefore - len(s.recs)
 	s.rl.recovered = complete
 	s.mu.Unlock()
-	d := func(kind string) int64 { return after.Kinds[kind] - before.Kinds[kind] }
-	log.Printf("vms: reservation startup recovery: %d vm(s), %d migration birth(s), %d release(s) repaired, %d issue(s) raised, %d issue(s) closed, %d record(s) removed, migration_done %s, %d busy vm(s) skipped, complete %v",
-		len(order), d("reserved"), d("released"), d("unresolved"), d("resolved"), removed, marker, skipped, complete)
+	held := strings.Join(skipped[:min(len(skipped), 10)], ",") // what holds the create gate
+	counts := "line counts unknown"
+	if after, err := s.resv.Stats(); err != nil {
+		log.Printf("vms: reservation journal stats after startup recovery: %v", err)
+	} else {
+		d := func(kind string) int64 { return after.Kinds[kind] - before.Kinds[kind] }
+		counts = fmt.Sprintf("%d migration birth(s), %d release(s) repaired, %d issue(s) raised, %d issue(s) closed",
+			d("reserved"), d("released"), d("unresolved"), d("resolved"))
+	}
+	log.Printf("vms: reservation startup recovery: %d vm(s), %s, %d record(s) removed, migration_done %s, %d busy vm(s) skipped [%s], complete %v",
+		len(order), counts, removed, marker, len(skipped), held, complete)
 }
 
 func (s *vmStore) resvHasRecOrTomb(id string) bool {
@@ -163,6 +173,15 @@ func (s *vmStore) resvApplyStartup(id string, sn resvSnap, row, account string) 
 		})
 		if err != nil {
 			log.Printf("vms: migration birth for %s not written: %v", id, err)
+		}
+		if errors.Is(err, errResvBadEvent) || errors.Is(err, errResvLineTooLong) {
+			// Refused as invalid, so it never will be written: hold the vm for an
+			// operator. Still not migrated, so migration_done stays unwritten.
+			why := err.Error()
+			if len(why) > 200 {
+				why = why[:200]
+			}
+			held("birth_missing", "record", map[string]any{"created_at": r.CreatedAt, "migration_refused": why}, strconv.FormatInt(r.CreatedAt, 10))
 		}
 		return false, err == nil
 	case "D2": // creating without a birth, or any birthless record after the marker
