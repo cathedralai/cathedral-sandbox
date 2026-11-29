@@ -252,6 +252,8 @@ type vmStore struct {
 	rl         resvLive                             // live recovery state of the journal (vm_reservations_recovery.go)
 	appendHook func(file string, line []byte) error // tests: fail an append before it writes
 	saveHook   func() error                         // tests: fail a vms.json save before it writes
+
+	resolveHook func() // tests: run just before a resolution is appended (vm_reservations_routes.go)
 }
 
 func (b *broker) loadVMs() error {
@@ -674,6 +676,7 @@ func (b *broker) listVMs(w http.ResponseWriter, r *http.Request) {
 		used[rec.Host] = true
 	}
 	s.mu.Unlock()
+	s.resvAddReservedAt(out...) // journal on only
 	sort.Slice(out, func(i, j int) bool { return out[i]["id"].(string) < out[j]["id"].(string) })
 
 	// One list per host with VMs, in parallel.
@@ -754,6 +757,7 @@ func (b *broker) getVM(w http.ResponseWriter, r *http.Request, id string) {
 			v = v2
 		}
 	}
+	s.resvAddReservedAt(v) // journal on only
 	writeJSON(w, 200, v)
 }
 

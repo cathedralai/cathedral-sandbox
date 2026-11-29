@@ -86,7 +86,24 @@ func okAnswer(args []string) ([]byte, int, error) { return []byte(`{"ok":true}` 
 
 // ---------------------------------------------------------------- setting off
 
+// stripReservedAt removes reserved_at (journal on only, piece 4) from a list
+// answer and says how many views had it.
+func stripReservedAt(doc map[string]any) int {
+	n := 0
+	vms, _ := doc["vms"].([]any)
+	for _, v := range vms {
+		if m, ok := v.(map[string]any); ok {
+			if _, has := m["reserved_at"]; has {
+				delete(m, "reserved_at")
+				n++
+			}
+		}
+	}
+	return n
+}
+
 func TestVMResvWireOffCreatesNoFileAndBehavesAsOn(t *testing.T) {
+	stripped := map[*wireBroker][]int{}
 	scenario := func(w *wireBroker) []string {
 		var tr []string
 		st, doc := w.call(t, "operator-key", "POST", "/v1/broker/vms", map[string]any{"account": "acct-1", "vcpus": 2, "mem_gib": 4, "disk_gib": 20, "ssh_public_key": testED25519Key(), "request_id": "r1"})
@@ -94,6 +111,7 @@ func TestVMResvWireOffCreatesNoFileAndBehavesAsOn(t *testing.T) {
 		st, doc = w.call(t, "operator-key", "POST", "/v1/broker/vms", map[string]any{"account": "acct-1", "vcpus": 2, "mem_gib": 4, "disk_gib": 20, "ssh_public_key": testED25519Key(), "request_id": "r1"})
 		tr = append(tr, fmt.Sprint(st, doc))
 		st, doc = w.call(t, "operator-key", "GET", "/v1/broker/vms", nil)
+		stripped[w] = append(stripped[w], stripReservedAt(doc))
 		tr = append(tr, fmt.Sprint(st, doc))
 		st, doc = w.del(t, "vm-000000000001")
 		tr = append(tr, fmt.Sprint(st, doc))
@@ -108,6 +126,7 @@ func TestVMResvWireOffCreatesNoFileAndBehavesAsOn(t *testing.T) {
 		// A restart: with the setting on, startup recovery runs and must change nothing.
 		nw := w.reload(t, w.cfg.VMReservationJournal)
 		st, doc = nw.call(t, "operator-key", "GET", "/v1/broker/vms", nil)
+		stripped[w] = append(stripped[w], stripReservedAt(doc))
 		tr = append(tr, fmt.Sprint(st, doc), nw.read(t, vmsFile), nw.read(t, vmRunsFile), fmt.Sprint(nw.host.count()))
 		return tr
 	}
@@ -120,6 +139,9 @@ func TestVMResvWireOffCreatesNoFileAndBehavesAsOn(t *testing.T) {
 		if a[i] != b[i] {
 			t.Fatalf("step %d differs with the journal on:\n off %s\n  on %s", i, a[i], b[i])
 		}
+	}
+	if fmt.Sprint(stripped[off]) != "[0 0]" || fmt.Sprint(stripped[on]) != "[1 1]" {
+		t.Fatalf("reserved_at in the list views: off %v, on %v (want only on, once per VM)", stripped[off], stripped[on])
 	}
 	if off.b.vms.resv != nil {
 		t.Fatal("journal opened with the setting off")
