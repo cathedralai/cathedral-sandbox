@@ -5,8 +5,8 @@
 - each digest and REPORT_DATA is recomputed here with hashlib alone, from the layout in words;
 - every refused vector is refused, and where its signature checks a rule other than the
   signature refuses it;
-- nothing at runtime uses v2 yet: vm_measure.py and vm_mailbox.py still accept only what they
-  accepted before, and the v1 vectors still parse.
+- nothing at runtime uses v2 yet: the v1 functions of vm_measure.py and vm_mailbox.py still accept
+  only what they accepted before, and the v1 vectors still parse.
 
 The Go side (room-kit/custom-guest/internal/vmassign) reads the same fixture.
 """
@@ -98,8 +98,10 @@ def test_refused_identity(case: dict) -> None:
         gen.host_data_v2(raw(case["identity_utf8"]))
 
 
-def test_no_runtime_effect_v1_parsers_refuse_v2_and_keep_v1() -> None:
-    """The tripwire of this change. The PRs that teach vm_measure.py v2 replace the first half."""
+def test_v1_parsers_still_refuse_v2_and_v1_is_unchanged() -> None:
+    """vm_measure.py now has v2 functions of its own (tests/test_vm_identity_v2_parser.py), but the v1
+    ones, which launch, verify_vm and the host's create call, still take v1 only. Callers are taught
+    v2 one PR at a time, and until then they refuse it."""
     assert vm.IDENTITY_SCHEMA == "cathedral.vm.identity/v1" and vm.HOST_DATA_DOMAIN == b"cathedral-vm-v1\0"
     assert "assignment_public_key" not in vm.IDENTITY_FIELDS
     for want in IDS.values():
