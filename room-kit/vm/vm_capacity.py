@@ -791,26 +791,41 @@ def check_start(name: str) -> None:
     if left < 0:
         raise CapacityRefusal("disk", f"avail {gib(avail, GIB)} less sparse growth {gib(grow, GIB)} is under"
                                       f" the {gib(reserve, GIB)} reserve")
-    # Read after the unit states above, so it can only be the stricter figure: a guest that
-    # launched in between is already a holder, and one that exited in between lowers the count.
-    current = misc_value(read_text("sys/fs/cgroup/misc.current"), "sev_es")
-    if current is None:
-        raise CapacityRefusal("asid", "misc.current sev_es unreadable")
-    # Who can own one right now: a running kit and a VM that holds compute. A stopped kit keeps a
-    # slot in the commit above, and owns none.
-    vms = len(led.holding(skip=name))
-    owners = sum(k.active for k in led.kits) + vms
-    if current > owners:
-        # A kit can start between the unit states read above and the counter (an escape slot's
-        # supervisor, a kit install's restart), and neither takes this lock. Look at the kits once
-        # more: one that runs at either look can own an ASID. Only what is still unexplained is
-        # an allocation outside the ledger.
-        now_active = {k.name: bool(st and st[0]) for k in led.kits
-                      for st in [unit_state(k.unit) if k.unit else None]}
-        owners = sum(k.active or now_active.get(k.name, False) for k in led.kits) + vms
-    if current > owners:
-        raise CapacityRefusal("asid_unaccounted", f"{current} SNP ASIDs are in use and the ledger counts"
-                                                  f" {owners} running kit(s) and VM(s) that can own one")
+    refuse_unaccounted_asids(led, name)
+
+
+ASID_LOOKS = 3  # fresh looks at the kits and the counter before an ASID counts as unaccounted
+ASID_LOOK_WAIT = float(os.environ.get("VM_ASID_LOOK_WAIT", "0.5"))
+
+
+def asid_owners(led: Ledger, skip: str) -> int:
+    """How many guests can own an ASID right now: a kit that runs, a kit with an open install and
+    no unit yet (install-sealed.sh writes and starts it outside the capacity lock), and a VM that
+    holds compute. A stopped kit keeps a slot in the commit and owns none."""
+    return sum(k.active or k.unit is None for k in led.kits) + len(led.holding(skip=skip))
+
+
+def refuse_unaccounted_asids(led: Ledger, name: str) -> None:
+    """Refuse a start while misc.current shows more ASIDs in use than the ledger's guests can own:
+    an allocation outside the ledger, or one a stopped guest has not given back.
+
+    Kits start and stop without the capacity lock (an escape slot's supervisor, a kit install), so
+    one look can pair a counter with unit states from a moment earlier. Each look reads the units
+    first and the counter after them; a mismatch is looked at again, afresh, up to ASID_LOOKS times.
+    Only a mismatch that stays is refused."""
+    current = owners = 0
+    for look in range(ASID_LOOKS):
+        if look:
+            time.sleep(ASID_LOOK_WAIT)
+            led = snapshot(states=True)
+        current = misc_value(read_text("sys/fs/cgroup/misc.current"), "sev_es")
+        if current is None:
+            raise CapacityRefusal("asid", "misc.current sev_es unreadable")
+        owners = asid_owners(led, name)
+        if current <= owners:
+            return
+    raise CapacityRefusal("asid_unaccounted", f"{current} SNP ASIDs are in use and the ledger counts"
+                                              f" {owners} running kit(s) and VM(s) that can own one")
 
 
 # ---- custom-guest hosts (dedicated spec r9 5.1, 5.2) ---------------------------------------------

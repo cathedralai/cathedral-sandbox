@@ -240,6 +240,7 @@ def cap(host, monkeypatch):
     mod = load_capacity()
     monkeypatch.setattr(mod, "GUEST_OVERHEAD_MIB", 1024)
     monkeypatch.setattr(mod, "VM_MIN_HOST_FREE_GIB", 0)
+    monkeypatch.setattr(mod, "ASID_LOOK_WAIT", 0)
     # vm_ctl.py's history reader, as the ledger sees it: Host.vm marks a VM whose last run has no close.
     monkeypatch.setattr(mod, "launch_unresolved", lambda name: (host.vms / name / ".run-open").exists())
     mod.avail = {}  # device -> bytes; the default device gets 10 TiB
@@ -1363,27 +1364,77 @@ def test_the_history_reader_counts_a_started_run_without_its_close(host):
     assert holds() is True
 
 
+def _count_current_reads(cap, monkeypatch, on_read):
+    """Call on_read(n) just before the n-th read of misc.current made by the ASID check (n from 1).
+    The ledger's own read in host_facts, once per snapshot, is not counted."""
+    real, reads = cap.read_text, []
+    real_facts = cap.host_facts
+
+    def host_facts():
+        reads.append("facts")
+        try:
+            return real_facts()
+        finally:
+            reads.pop()
+
+    def read_text(rel):
+        if rel.endswith("misc.current") and "facts" not in reads:
+            reads.append("check")
+            on_read(reads.count("check"))
+        return real(rel)
+
+    monkeypatch.setattr(cap, "host_facts", host_facts)
+    monkeypatch.setattr(cap, "read_text", read_text)
+    return lambda: reads.count("check")
+
+
 def test_a_kit_that_starts_between_the_unit_read_and_the_counter_is_not_an_unaccounted_asid(host, cap, monkeypatch):
     host.facts(asids=4, current=1)
     host.kit("alpha", active=False)  # an escape slot its supervisor is about to start
     host.vm("vm1", proven_stopped=True)
     assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"  # really stopped: nothing can own it
-    real, kit_unit, reads = cap.read_text, "room-sealed-alpha.service", []
+    kit_unit = "room-sealed-alpha.service"
 
-    def read_text(rel):
-        if rel.endswith("misc.current"):
-            reads.append(rel)
-            if len(reads) == 2:
-                # The ledger's own look (host_facts) was the first read. This is check_start's read,
-                # after the unit states: the kit started and its QEMU took the ASID in between.
-                host.set_unit(kit_unit, active=True)
-        return real(rel)
+    def on_read(n):
+        if n == 1:  # after the unit states were read: the kit started and its QEMU took the ASID
+            host.set_unit(kit_unit, active=True)
 
-    monkeypatch.setattr(cap, "read_text", read_text)
+    looks = _count_current_reads(cap, monkeypatch, on_read)
     cap.check_start("vm1")
-    assert len(reads) == 2
-    # Two in use with one kit that can own one is still unexplained.
-    monkeypatch.setattr(cap, "read_text", real)
+    assert looks() == 2  # the first look did not add up; the second, afresh, did
+
+
+def test_a_kit_that_ran_for_a_moment_is_looked_at_again_not_refused(host, cap, monkeypatch):
+    # It started after the units were read, owned the ASID the counter showed, and stopped again.
+    host.facts(asids=4, current=1)
+    host.kit("alpha", active=False)
+    host.vm("vm1", proven_stopped=True)
+
+    def on_read(n):
+        if n == 2:
+            host.facts(asids=4, current=0)  # by the second look the counter has caught up
+
+    looks = _count_current_reads(cap, monkeypatch, on_read)
+    cap.check_start("vm1")
+    assert looks() == 2
+
+
+def test_an_asid_mismatch_that_stays_is_refused_after_three_looks(host, cap, monkeypatch):
+    host.facts(asids=4, current=2)
+    host.kit("alpha", active=True)
+    host.vm("vm1", proven_stopped=True)
+    looks = _count_current_reads(cap, monkeypatch, lambda n: None)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+    assert looks() == 3
+
+
+def test_a_kit_install_in_flight_can_own_an_asid_before_its_unit_is_read(host, cap):
+    # assess-kit recorded the kit; install-sealed.sh then writes and starts its unit outside the lock.
+    host.facts(asids=4, current=1)
+    host.record("beta")
+    host.vm("vm1", proven_stopped=True)
+    assert [(k.name, k.unit) for k in cap.snapshot(states=True).kits] == [("beta", None)]
+    cap.check_start("vm1")
     host.facts(asids=4, current=2)
     assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
 
