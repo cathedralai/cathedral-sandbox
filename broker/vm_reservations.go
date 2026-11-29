@@ -20,8 +20,10 @@
 // bound, counts it, and keeps the line on disk byte for byte. The journal never
 // rewrites the file (appends, and cuts a torn fragment off the end), so an
 // unknown line is never altered. That is what lets a binary one step older than
-// the writer still start. Known kinds are read leniently too: keys this build
-// does not know are ignored, keys it requires must be present.
+// the writer still start. An unknown line still advances seq, the offset table
+// and the counters; only the per-VM and per-issue maps leave it out, because
+// this build cannot know what it means. Known kinds are read leniently too:
+// keys this build does not know are ignored, keys it requires must be present.
 //
 // # Durability
 //
@@ -32,7 +34,15 @@
 // unfinished last line (and only that), fsyncs file and directory, and only then
 // replaces the in-memory index, so a line is published (HighWater, Page, VM)
 // only once it is known durable. A complete line that does not parse makes the
-// journal unavailable and nothing in the file is touched.
+// journal unavailable and nothing in the file is touched. The same holds for a
+// final fragment without a newline that is longer than any line this journal
+// can write (1023 bytes): Append refuses lines over 1024 bytes, so such bytes
+// were not written by an interrupted append, and cutting them could destroy
+// something that is not ours. It is refused, never cut.
+//
+// Readers (HighWater, Page, VM, Issue, Stats) return an error when the first
+// load failed: an empty answer from an unreadable journal would read as "no VM
+// to charge".
 //
 // The journal has its own mutex, not the vmStore lock.
 package main
@@ -68,6 +78,7 @@ var (
 	errResvDirty       = errors.New("reservation journal: dirty, settle first")
 	errResvCorrupt     = errors.New("reservation journal: unreadable complete line")
 	errResvConflict    = errors.New("reservation journal: same key, different body")
+	errResvNotLoaded   = errors.New("reservation journal: never loaded")
 )
 
 var resvSHA256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -195,6 +206,35 @@ func (p resvResolved) norm() resvResolved {
 	p.stamp("resolved", 0, 0, false)
 	return p
 }
+func (p resvDeleteObserved) norm() resvDeleteObserved {
+	p.stamp("delete_observed", 0, 0, false)
+	return p
+}
+
+// resvUnresolvedBody is the comparable body of an unresolved line (detail is
+// raw JSON, so it is compared in compact form).
+type resvUnresolvedBody struct {
+	Env     resvEnvelope
+	IssueID string
+	Why     string
+	Detail  string
+}
+
+func (p resvUnresolved) body() resvUnresolvedBody {
+	env := p.resvEnvelope
+	env.stamp("unresolved", 0, 0, false)
+	detail := "null"
+	if len(p.Detail) > 0 {
+		var buf bytes.Buffer
+		if json.Compact(&buf, p.Detail) == nil {
+			detail = buf.String()
+		} else {
+			detail = string(p.Detail)
+		}
+	}
+	return resvUnresolvedBody{Env: env, IssueID: p.IssueID, Why: p.Why, Detail: detail}
+}
+
 func (p resvControl) norm() resvControl {
 	p.stamp("control", 0, 0, false)
 	return p
@@ -458,6 +498,7 @@ type resvVM struct {
 	resvVMView
 	reservedBodies []resvSeqBody[resvReserved]
 	releasedBodies []resvSeqBody[resvReleased]
+	observedBodies []resvSeqBody[resvDeleteObserved]
 	issueIDs       []string
 }
 
@@ -473,7 +514,8 @@ type resvIssueState struct {
 
 type resvIssue struct {
 	resvIssueState
-	body resvResolved
+	openBody resvUnresolvedBody // the stored unresolved line, when OpenSeq != 0
+	body     resvResolved
 }
 
 type resvIndex struct {
@@ -483,7 +525,8 @@ type resvIndex struct {
 	lastAppendedAt int64
 	kindCount      map[string]int64
 	unknownKinds   int64
-	controls       map[string]int64 // control kind -> seq
+	controls       map[string]int64 // control kind -> seq of the first such line
+	controlBodies  []resvSeqBody[resvControl]
 	issues         map[string]*resvIssue
 	vms            map[string]*resvVM
 }
@@ -509,7 +552,8 @@ func (x *resvIndex) vmFor(env resvEnvelope) *resvVM {
 	return v
 }
 
-// apply adds one validated line whose bytes (with newline) take lineLen.
+// apply adds one validated line whose bytes (with newline) take lineLen. A line
+// of a kind this build does not know advances seq, offsets and counters only.
 func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 	env := pp.env
 	x.offsets = append(x.offsets, x.size)
@@ -543,13 +587,23 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 		v.ReleasedConflict = len(v.releasedBodies) > 1
 	case resvDeleteObserved:
 		v := x.vmFor(env)
-		if v.DeleteObservedSeq == 0 {
+		if _, ok := resvFind(v.observedBodies, p.norm()); !ok {
+			v.observedBodies = append(v.observedBodies, resvSeqBody[resvDeleteObserved]{env.Seq, p.norm()})
+		}
+		// The strongest observation stands: the first one, unless that was
+		// uncertain and a later one is certain. A certain one is never replaced.
+		if v.DeleteObservedSeq == 0 || (!v.DeleteObservedCertain && p.Certain) {
 			v.DeleteObservedSeq, v.DeleteObservedAt, v.DeleteObservedCertain = env.Seq, env.EffectiveAt, p.Certain
 		}
 	case resvUnresolved:
 		v := x.vmFor(env)
 		if x.issues[p.IssueID] == nil {
-			x.issues[p.IssueID] = &resvIssue{resvIssueState: resvIssueState{VM: env.VM, Why: p.Why, OpenSeq: env.Seq}}
+			x.issues[p.IssueID] = &resvIssue{resvIssueState: resvIssueState{VM: env.VM, Why: p.Why, OpenSeq: env.Seq}, openBody: p.body()}
+			v.issueIDs = append(v.issueIDs, p.IssueID)
+		} else if iss := x.issues[p.IssueID]; iss.OpenSeq == 0 {
+			// Resolved before it was seen open (a file written by another
+			// writer): keep the unresolved line as the stored opening.
+			iss.VM, iss.Why, iss.OpenSeq, iss.openBody = env.VM, p.Why, env.Seq, p.body()
 			v.issueIDs = append(v.issueIDs, p.IssueID)
 		}
 	case resvResolved:
@@ -566,6 +620,9 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 	case resvControl:
 		if x.controls[p.Kind] == 0 {
 			x.controls[p.Kind] = env.Seq
+		}
+		if _, ok := resvFind(x.controlBodies, p.norm()); !ok {
+			x.controlBodies = append(x.controlBodies, resvSeqBody[resvControl]{env.Seq, p.norm()})
 		}
 	}
 }
@@ -587,8 +644,11 @@ type vmResvJournal struct {
 	read        func(f *os.File, p []byte, off int64) (int, error)
 	closeFile   func(f *os.File) error
 	idx         *resvIndex
-	dirty       bool  // an append may have half happened
-	unavailable error // a complete line did not parse
+	dirty       bool     // an append may have half happened
+	unavailable error    // a complete line did not parse
+	loaded      bool     // an index was built from disk at least once
+	loadErr     error    // why the first load failed
+	syncParents []string // directories created by Append whose parent is not yet fsynced
 }
 
 // openVMResvJournal loads the journal in dir. It creates nothing. When the file
@@ -623,10 +683,22 @@ func (j *vmResvJournal) Dirty() bool {
 }
 
 // HighWater is the seq of the last published line.
-func (j *vmResvJournal) HighWater() int64 {
+func (j *vmResvJournal) HighWater() (int64, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.idx.lastSeq
+	if err := j.readableLocked(); err != nil {
+		return 0, err
+	}
+	return j.idx.lastSeq, nil
+}
+
+// readableLocked is the error every reader returns until an index has been
+// built from disk once.
+func (j *vmResvJournal) readableLocked() error {
+	if j.loaded {
+		return nil
+	}
+	return fmt.Errorf("%w: %v", errResvNotLoaded, j.loadErr)
 }
 
 // Append durably adds one event. It validates, drops exact repeats (existed is
@@ -654,7 +726,14 @@ func (j *vmResvJournal) Append(p resvPayload) (line resvLine, existed bool, err 
 		if err != nil {
 			return resvLine{}, false, err
 		}
-		return resvLine{Seq: seq, Event: p.kind(), Raw: raw[0]}, true, nil
+		var head struct {
+			Event string `json:"event"`
+		}
+		if err := json.Unmarshal(raw[0], &head); err != nil || head.Event != p.kind() {
+			// A repeat must resolve to a line of its own kind; anything else is a bug here.
+			return resvLine{}, false, fmt.Errorf("reservation journal: stored line %d is %q, not %q", seq, head.Event, p.kind())
+		}
+		return resvLine{Seq: seq, Event: head.Event, Raw: raw[0]}, true, nil
 	}
 
 	seq := j.idx.lastSeq + 1
@@ -672,8 +751,24 @@ func (j *vmResvJournal) Append(p resvPayload) (line resvLine, existed bool, err 
 		return resvLine{}, false, fmt.Errorf("%w: %v", errResvBadEvent, err)
 	}
 
+	// A state directory created here is not durable until its parent is
+	// fsynced. The pending list survives a failed fsync, so the next Append
+	// tries again before it writes.
+	for d := j.dir; ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil || !os.IsNotExist(err) || filepath.Dir(d) == d {
+			break
+		}
+		j.syncParents = append(j.syncParents, filepath.Dir(d))
+	}
 	if err := os.MkdirAll(j.dir, 0o700); err != nil {
+		j.syncParents = nil // nothing was recorded as created if MkdirAll gave up early
 		return resvLine{}, false, err
+	}
+	for len(j.syncParents) > 0 {
+		if err := syncDir(j.syncParents[0]); err != nil {
+			return resvLine{}, false, err
+		}
+		j.syncParents = j.syncParents[1:]
 	}
 	_, statErr := os.Stat(j.path())
 	if statErr != nil && !os.IsNotExist(statErr) {
@@ -726,15 +821,19 @@ func (j *vmResvJournal) repeatLocked(p resvPayload) (int64, bool, error) {
 			return seq, ok, nil
 		}
 	case resvDeleteObserved:
-		if vm := x.vms[v.VM]; vm != nil && vm.DeleteObservedSeq != 0 {
-			return vm.DeleteObservedSeq, true, nil
+		if vm := x.vms[v.VM]; vm != nil {
+			seq, ok := resvFind(vm.observedBodies, v.norm())
+			return seq, ok, nil
 		}
 	case resvUnresolved:
+		// Ids come from content, so a known id with another body is a caller
+		// bug. The same body returns the stored unresolved line (never the
+		// resolved one); a re-open needs a new id.
 		if iss := x.issues[v.IssueID]; iss != nil {
-			if iss.OpenSeq != 0 {
+			if iss.OpenSeq != 0 && iss.openBody == v.body() {
 				return iss.OpenSeq, true, nil
 			}
-			return iss.ClosedSeq, true, nil
+			return 0, false, fmt.Errorf("%w: issue %s is already known with another body", errResvConflict, v.IssueID)
 		}
 	case resvResolved:
 		if iss := x.issues[v.IssueID]; iss != nil && iss.ClosedSeq != 0 {
@@ -744,9 +843,8 @@ func (j *vmResvJournal) repeatLocked(p resvPayload) (int64, bool, error) {
 			return 0, false, fmt.Errorf("%w: issue %s is already resolved", errResvConflict, v.IssueID)
 		}
 	case resvControl:
-		if seq := x.controls[v.Kind]; seq != 0 {
-			return seq, true, nil
-		}
+		seq, ok := resvFind(x.controlBodies, v.norm())
+		return seq, ok, nil
 	}
 	return 0, false, nil
 }
@@ -778,9 +876,17 @@ func (j *vmResvJournal) Settle() error {
 }
 
 func (j *vmResvJournal) settleLocked() error {
+	err := j.settleSteps()
+	if err != nil && !j.loaded {
+		j.loadErr = err
+	}
+	return err
+}
+
+func (j *vmResvJournal) settleSteps() error {
 	f, err := os.OpenFile(j.path(), os.O_RDWR, 0)
 	if os.IsNotExist(err) {
-		j.idx, j.dirty, j.unavailable = newResvIndex(), false, nil
+		j.idx, j.dirty, j.unavailable, j.loaded = newResvIndex(), false, nil, true
 		return nil
 	}
 	if err != nil {
@@ -806,7 +912,7 @@ func (j *vmResvJournal) settleLocked() error {
 	if err := syncDir(j.dir); err != nil {
 		return err
 	}
-	j.idx, j.dirty, j.unavailable = idx, false, nil
+	j.idx, j.dirty, j.unavailable, j.loaded = idx, false, nil, true
 	return nil
 }
 
@@ -892,6 +998,10 @@ func (j *vmResvJournal) Page(after int64, limit int) ([]resvLine, int64, error) 
 	limit = min(max(limit, 1), vmResvMaxPage)
 	after = max(after, 0)
 	j.mu.Lock()
+	if err := j.readableLocked(); err != nil {
+		j.mu.Unlock()
+		return nil, after, err
+	}
 	hi := j.idx.lastSeq
 	if after >= hi {
 		j.mu.Unlock()
@@ -916,12 +1026,15 @@ func (j *vmResvJournal) Page(after int64, limit int) ([]resvLine, int64, error) 
 }
 
 // VM returns a copy of what the index holds for one VM.
-func (j *vmResvJournal) VM(id string) (resvVMView, bool) {
+func (j *vmResvJournal) VM(id string) (resvVMView, bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if err := j.readableLocked(); err != nil {
+		return resvVMView{}, false, err
+	}
 	v := j.idx.vms[id]
 	if v == nil {
-		return resvVMView{}, false
+		return resvVMView{}, false, nil
 	}
 	out := v.resvVMView
 	if v.Reserved != nil {
@@ -938,18 +1051,21 @@ func (j *vmResvJournal) VM(id string) (resvVMView, bool) {
 			out.OpenIssueIDs = append(out.OpenIssueIDs, id)
 		}
 	}
-	return out, true
+	return out, true, nil
 }
 
 // Issue returns the state of one issue id (open, closed, or only seen resolved).
-func (j *vmResvJournal) Issue(id string) (resvIssueState, bool) {
+func (j *vmResvJournal) Issue(id string) (resvIssueState, bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if err := j.readableLocked(); err != nil {
+		return resvIssueState{}, false, err
+	}
 	iss := j.idx.issues[id]
 	if iss == nil {
-		return resvIssueState{}, false
+		return resvIssueState{}, false, nil
 	}
-	return iss.resvIssueState, true
+	return iss.resvIssueState, true, nil
 }
 
 type resvStats struct {
@@ -960,12 +1076,15 @@ type resvStats struct {
 	MigrationDone bool
 }
 
-func (j *vmResvJournal) Stats() resvStats {
+func (j *vmResvJournal) Stats() (resvStats, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if err := j.readableLocked(); err != nil {
+		return resvStats{}, err
+	}
 	s := resvStats{Lines: j.idx.lastSeq, Bytes: j.idx.size, Unknown: j.idx.unknownKinds, Kinds: map[string]int64{}, MigrationDone: j.idx.controls["migration_done"] != 0}
 	for k, v := range j.idx.kindCount {
 		s.Kinds[k] = v
 	}
-	return s
+	return s, nil
 }

@@ -60,6 +60,17 @@ func failSync(t *testing.T, dir bool) *atomic.Bool {
 	return on
 }
 
+func hw(j *vmResvJournal) int64 { n, _ := j.HighWater(); return n }
+
+func vmOf(j *vmResvJournal, id string) (resvVMView, bool) { v, ok, _ := j.VM(id); return v, ok }
+
+func statsOf(j *vmResvJournal) resvStats { s, _ := j.Stats(); return s }
+
+func issueOf(j *vmResvJournal, id string) (resvIssueState, bool) {
+	s, ok, _ := j.Issue(id)
+	return s, ok
+}
+
 func resvVMID(n int) string { return fmt.Sprintf("vm-%012x", n) }
 
 func resvHex(n int) string { return fmt.Sprintf("%064x", n) }
@@ -200,8 +211,8 @@ func TestVMResvSeqGaplessAcrossReload(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if j2.HighWater() != 50 || !reflect.DeepEqual(j.idx, j2.idx) {
-			t.Fatalf("reload %d: high water %d, index differs from the live one", r, j2.HighWater())
+		if hw(j2) != 50 || !reflect.DeepEqual(j.idx, j2.idx) {
+			t.Fatalf("reload %d: high water %d, index differs from the live one", r, hw(j2))
 		}
 	}
 }
@@ -281,8 +292,8 @@ func TestVMResvWriteFaultMatrix(t *testing.T) {
 			if _, _, err := j.Append(tReserved(1)); err == nil {
 				t.Fatal("append succeeded")
 			}
-			if !j.Dirty() || j.HighWater() != 0 {
-				t.Fatalf("dirty %v high water %d", j.Dirty(), j.HighWater())
+			if !j.Dirty() || hw(j) != 0 {
+				t.Fatalf("dirty %v high water %d", j.Dirty(), hw(j))
 			}
 			if _, _, err := j.Append(tReserved(2)); !errors.Is(err, errResvDirty) {
 				t.Fatalf("append on a dirty journal: %v", err)
@@ -298,8 +309,8 @@ func TestVMResvWriteFaultMatrix(t *testing.T) {
 			if c.lands {
 				want = 1
 			}
-			if j.HighWater() != want || int64(len(resvLines(resvRead(t, dir)))) != want {
-				t.Fatalf("high water %d, file %q", j.HighWater(), resvRead(t, dir))
+			if hw(j) != want || int64(len(resvLines(resvRead(t, dir)))) != want {
+				t.Fatalf("high water %d, file %q", hw(j), resvRead(t, dir))
 			}
 			if b := resvRead(t, dir); len(b) > 0 && b[len(b)-1] != '\n' {
 				t.Fatalf("fragment left: %q", b)
@@ -338,15 +349,15 @@ func TestVMResvReadableButUnsyncedLineNotPublished(t *testing.T) {
 	if len(resvLines(resvRead(t, dir))) != 1 {
 		t.Fatal("the line should be readable on disk")
 	}
-	if pg, _, _ := j.Page(0, 10); j.HighWater() != 0 || len(pg) != 0 {
-		t.Fatalf("an unsynced line is visible: high water %d, page %d", j.HighWater(), len(pg))
+	if pg, _, _ := j.Page(0, 10); hw(j) != 0 || len(pg) != 0 {
+		t.Fatalf("an unsynced line is visible: high water %d, page %d", hw(j), len(pg))
 	}
-	if err := j.Settle(); err == nil || !j.Dirty() || j.HighWater() != 0 {
-		t.Fatalf("settle with failing sync: %v dirty %v hw %d", err, j.Dirty(), j.HighWater())
+	if err := j.Settle(); err == nil || !j.Dirty() || hw(j) != 0 {
+		t.Fatalf("settle with failing sync: %v dirty %v hw %d", err, j.Dirty(), hw(j))
 	}
 	gate.Store(false)
-	if err := j.Settle(); err != nil || j.HighWater() != 1 || j.Dirty() {
-		t.Fatalf("settle: %v hw %d dirty %v", err, j.HighWater(), j.Dirty())
+	if err := j.Settle(); err != nil || hw(j) != 1 || j.Dirty() {
+		t.Fatalf("settle: %v hw %d dirty %v", err, hw(j), j.Dirty())
 	}
 }
 
@@ -365,8 +376,8 @@ func TestVMResvCrashBetweenWriteAndFsyncByTruncation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("cut %d: %v", cut, err)
 		}
-		if j2.HighWater() != 2 || !bytes.Equal(resvRead(t, dir), good) {
-			t.Fatalf("cut %d: high water %d, file %d bytes", cut, j2.HighWater(), len(resvRead(t, dir)))
+		if hw(j2) != 2 || !bytes.Equal(resvRead(t, dir), good) {
+			t.Fatalf("cut %d: high water %d, file %d bytes", cut, hw(j2), len(resvRead(t, dir)))
 		}
 		if l := mustAppend(t, j2, tReserved(3)); l.Seq != 3 {
 			t.Fatalf("cut %d: next seq %d", cut, l.Seq)
@@ -489,7 +500,7 @@ func TestVMResvDuplicateAppend(t *testing.T) {
 		same  bool // true: repeat is a no-op
 	}{
 		{"reserved exact repeat", nil, tReserved(1), true},
-		{"delete_observed repeat with another certain", tObserved(1, false), tObserved(1, true), true},
+		{"delete_observed exact repeat", tObserved(1, false), tObserved(1, false), true},
 		{"released exact repeat", tReleased(1, 1764499200), tReleased(1, 1764499200), true},
 		{"unresolved same id", tUnresolved(1, "i-1"), tUnresolved(1, "i-1"), true},
 		{"control same kind", tControl("migration_done"), tControl("migration_done"), true},
@@ -560,7 +571,7 @@ func TestVMResvConflictingReservedAndReleasedWritten(t *testing.T) {
 	rel2.Source = "repair"
 	mustAppend(t, j, rel2)
 	check := func(j *vmResvJournal) {
-		v, ok := j.VM(resvVMID(1))
+		v, ok := vmOf(j, resvVMID(1))
 		if !ok || !v.ReservedConflict || !v.ReleasedConflict || v.ReservedCount != 2 || v.ReleasedCount != 2 {
 			t.Fatalf("view: %+v", v)
 		}
@@ -584,7 +595,7 @@ func TestVMResvOwnerFixedAtFirstSight(t *testing.T) {
 	r.Account = "acct-2"
 	mustAppend(t, j, r)
 	for _, jj := range []*vmResvJournal{j, func() *vmResvJournal { x, _ := reopen(t, dir); return x }()} {
-		v, _ := jj.VM(resvVMID(1))
+		v, _ := vmOf(jj, resvVMID(1))
 		if v.Account != "acct-1" || v.AccountSource != "reserved" || !v.OwnerConflict {
 			t.Fatalf("owner: %+v", v)
 		}
@@ -610,11 +621,11 @@ func TestVMResvUnknownKindKeptOnDisk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	st := j.Stats()
+	st := statsOf(j)
 	if st.Lines != 7 || st.Unknown != 6 || st.Kinds["reserved"] != 1 || st.Kinds["feed_hold"] != 1 {
 		t.Fatalf("stats: %+v", st)
 	}
-	if v, ok := j.VM(vm); !ok || v.Reserved == nil || v.ReservedSeq != 1 {
+	if v, ok := vmOf(j, vm); !ok || v.Reserved == nil || v.ReservedSeq != 1 {
 		t.Fatalf("the known line beside unknown ones did not load: %+v", v)
 	}
 	if string(resvRead(t, dir)) != body {
@@ -634,8 +645,8 @@ func TestVMResvUnknownKindKeptOnDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if j2.HighWater() != 8 {
-		t.Fatalf("high water %d", j2.HighWater())
+	if hw(j2) != 8 {
+		t.Fatalf("high water %d", hw(j2))
 	}
 	now := resvRead(t, dir)
 	if !bytes.HasPrefix(now, []byte(body)) {
@@ -744,7 +755,7 @@ func TestVMResvAppendValidation(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
-	if len(resvRead(t, dir)) != 0 || j.Dirty() || j.HighWater() != 0 {
+	if len(resvRead(t, dir)) != 0 || j.Dirty() || hw(j) != 0 {
 		t.Fatal("a refused event touched the journal")
 	}
 	// Opaque ids that are not hex are fine.
@@ -765,8 +776,8 @@ func TestVMResvConcurrentAppends(t *testing.T) {
 					t.Errorf("append %d: %v", n, err)
 					return
 				}
-				j.HighWater()
-				j.VM(resvVMID(n))
+				hw(j)
+				vmOf(j, resvVMID(n))
 				j.Page(0, 5)
 			}
 		}(g)
@@ -775,8 +786,8 @@ func TestVMResvConcurrentAppends(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	if j.HighWater() != 640 || len(resvLines(resvRead(t, dir))) != 640 {
-		t.Fatalf("high water %d", j.HighWater())
+	if hw(j) != 640 || len(resvLines(resvRead(t, dir))) != 640 {
+		t.Fatalf("high water %d", hw(j))
 	}
 	j2, err := reopen(t, dir)
 	if err != nil || !reflect.DeepEqual(j.idx, j2.idx) {
@@ -813,8 +824,8 @@ func TestVMResvConcurrentAppendAndSettleOnDirty(t *testing.T) {
 		t.Fatal(err)
 	}
 	j2, err := reopen(t, dir)
-	if err != nil || j2.HighWater() != j.HighWater() || int64(len(resvLines(resvRead(t, dir)))) != j.HighWater() {
-		t.Fatalf("reload %v: hw %d vs %d", err, j2.HighWater(), j.HighWater())
+	if err != nil || hw(j2) != hw(j) || int64(len(resvLines(resvRead(t, dir)))) != hw(j) {
+		t.Fatalf("reload %v: hw %d vs %d", err, hw(j2), hw(j))
 	}
 }
 
@@ -876,31 +887,238 @@ func TestVMResvPageReadsOnlyThePage(t *testing.T) {
 func TestVMResvMigrationDoneAndIssueIndex(t *testing.T) {
 	noSync(t)
 	j, dir, _ := newResvT(t)
-	if j.Stats().MigrationDone {
+	if statsOf(j).MigrationDone {
 		t.Fatal("migration_done before any control line")
 	}
 	mustAppend(t, j, tControl("migration_done"))
 	mustAppend(t, j, tReserved(1))
 	mustAppend(t, j, tUnresolved(1, "i-1"))
-	if v, _ := j.VM(resvVMID(1)); !reflect.DeepEqual(v.OpenIssueIDs, []string{"i-1"}) {
+	if v, _ := vmOf(j, resvVMID(1)); !reflect.DeepEqual(v.OpenIssueIDs, []string{"i-1"}) {
 		t.Fatalf("open issues: %v", v.OpenIssueIDs)
 	}
 	mustAppend(t, j, tResolved(1, "i-1", "deleted"))
 	mustAppend(t, j, tResolved(1, "q:void:vm-000000000001:3", "birth_corrected")) // never seen open
 	j2, err := reopen(t, dir)
-	if err != nil || !j2.Stats().MigrationDone {
+	if err != nil || !statsOf(j2).MigrationDone {
 		t.Fatalf("reload: %v", err)
 	}
-	if v, _ := j2.VM(resvVMID(1)); len(v.OpenIssueIDs) != 0 {
+	if v, _ := vmOf(j2, resvVMID(1)); len(v.OpenIssueIDs) != 0 {
 		t.Fatalf("open issues after resolve: %v", v.OpenIssueIDs)
 	}
-	if s, ok := j2.Issue("i-1"); !ok || s.ClosedSeq != 4 || s.OpenSeq != 3 {
+	if s, ok := issueOf(j2, "i-1"); !ok || s.ClosedSeq != 4 || s.OpenSeq != 3 {
 		t.Fatalf("issue: %+v", s)
 	}
-	if s, ok := j2.Issue("q:void:vm-000000000001:3"); !ok || s.OpenSeq != 0 || s.ClosedSeq == 0 {
+	if s, ok := issueOf(j2, "q:void:vm-000000000001:3"); !ok || s.OpenSeq != 0 || s.ClosedSeq == 0 {
 		t.Fatalf("unseen issue: %+v", s)
 	}
 	if _, existed, _ := j2.Append(tUnresolved(1, "i-1")); !existed {
 		t.Fatal("a closed condition was reissued after reload")
+	}
+}
+
+func TestVMResvDeleteObservedBodies(t *testing.T) {
+	noSync(t)
+	j, dir, _ := newResvT(t)
+	mustAppend(t, j, tReserved(1))
+	mustAppend(t, j, tObserved(1, false))
+	late := tObserved(1, true)
+	late.EffectiveAt = 1764499500
+	l := mustAppend(t, j, late) // new evidence: written, not deduplicated
+	if l.Seq != 3 || len(resvLines(resvRead(t, dir))) != 3 {
+		t.Fatalf("certain observation after an uncertain one: seq %d, file %q", l.Seq, resvRead(t, dir))
+	}
+	check := func(j *vmResvJournal, wantSeq int64) {
+		v, _ := vmOf(j, resvVMID(1))
+		if !v.DeleteObservedCertain || v.DeleteObservedSeq != wantSeq {
+			t.Fatalf("index: %+v", v)
+		}
+	}
+	check(j, 3)
+	// An uncertain one after a certain one is written and never downgrades it.
+	again := tObserved(1, false)
+	again.EffectiveAt = 1764499900
+	mustAppend(t, j, again)
+	check(j, 3)
+	// Exact repeats of either are not written.
+	for _, p := range []resvDeleteObserved{tObserved(1, false), late, again} {
+		if _, existed, err := j.Append(p); err != nil || !existed {
+			t.Fatalf("exact repeat: existed %v err %v", existed, err)
+		}
+	}
+	if len(resvLines(resvRead(t, dir))) != 4 {
+		t.Fatalf("file: %q", resvRead(t, dir))
+	}
+	j2, err := reopen(t, dir)
+	if err != nil || !reflect.DeepEqual(j.idx, j2.idx) {
+		t.Fatalf("reload: %v", err)
+	}
+	check(j2, 3)
+}
+
+func TestVMResvControlBodies(t *testing.T) {
+	noSync(t)
+	j, dir, _ := newResvT(t)
+	mustAppend(t, j, tControl("migration_done"))
+	later := tControl("migration_done")
+	later.EffectiveAt = 1764600000
+	if l := mustAppend(t, j, later); l.Seq != 2 {
+		t.Fatalf("different body must be written: seq %d", l.Seq)
+	}
+	for _, p := range []resvControl{tControl("migration_done"), later} {
+		if _, existed, err := j.Append(p); err != nil || !existed {
+			t.Fatalf("exact repeat: existed %v err %v", existed, err)
+		}
+	}
+	if len(resvLines(resvRead(t, dir))) != 2 || !statsOf(j).MigrationDone {
+		t.Fatalf("file %q", resvRead(t, dir))
+	}
+}
+
+func TestVMResvUnresolvedKnownIdDifferentBodyRefused(t *testing.T) {
+	noSync(t)
+	j, dir, _ := newResvT(t)
+	mustAppend(t, j, tReserved(1))
+	mustAppend(t, j, tUnresolved(1, "i-1"))
+	before := resvRead(t, dir)
+	other := map[string]resvUnresolved{}
+	u := tUnresolved(1, "i-1")
+	u.Why = "birth_missing"
+	other["why"] = u
+	u = tUnresolved(1, "i-1")
+	u.Detail = json.RawMessage(`{"release_seq":5}`)
+	other["detail"] = u
+	u = tUnresolved(1, "i-1")
+	u.EffectiveAt++
+	other["effective_at"] = u
+	u = tUnresolved(1, "i-1")
+	u.Account = "acct-2"
+	other["account"] = u
+	for name, p := range other {
+		if _, _, err := j.Append(p); !errors.Is(err, errResvConflict) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	if !bytes.Equal(resvRead(t, dir), before) {
+		t.Fatal("a refused unresolved was written")
+	}
+	// The same body written with other whitespace is still the same body.
+	same := tUnresolved(1, "i-1")
+	same.Detail = json.RawMessage(`{ "release_seq" : 4 }`)
+	if _, existed, err := j.Append(same); err != nil || !existed {
+		t.Fatalf("same body, other spacing: existed %v err %v", existed, err)
+	}
+}
+
+func TestVMResvUnresolvedAfterResolvedReturnsItsOwnLine(t *testing.T) {
+	noSync(t)
+	j, dir, _ := newResvT(t)
+	mustAppend(t, j, tReserved(1))
+	open := mustAppend(t, j, tUnresolved(1, "i-1"))  // seq 2
+	mustAppend(t, j, tResolved(1, "i-1", "deleted")) // seq 3
+	l, existed, err := j.Append(tUnresolved(1, "i-1"))
+	if err != nil || !existed || l.Seq != open.Seq || l.Event != "unresolved" || !bytes.Equal(l.Raw, open.Raw) {
+		t.Fatalf("got seq %d event %q existed %v err %v raw %s", l.Seq, l.Event, existed, err, l.Raw)
+	}
+	if !strings.Contains(string(l.Raw), `"event":"unresolved"`) {
+		t.Fatalf("event and bytes disagree: %s", l.Raw)
+	}
+	// A re-open of a closed id with another body is refused; so is one for an
+	// id that was only ever seen resolved.
+	why := tUnresolved(1, "i-1")
+	why.Why = "other"
+	if _, _, err := j.Append(why); !errors.Is(err, errResvConflict) {
+		t.Fatalf("different body after resolve: %v", err)
+	}
+	mustAppend(t, j, tResolved(1, "q:void:vm-000000000001:9", "birth_corrected"))
+	if _, _, err := j.Append(tUnresolved(1, "q:void:vm-000000000001:9")); !errors.Is(err, errResvConflict) {
+		t.Fatalf("unresolved after a resolve-only id: %v", err)
+	}
+	if got := len(resvLines(resvRead(t, dir))); got != 4 {
+		t.Fatalf("%d lines", got)
+	}
+}
+
+func TestVMResvReadersErrorWhenNeverLoaded(t *testing.T) {
+	dir := t.TempDir()
+	resvWrite(t, dir, []byte("{not json}\n"))
+	j, err := reopen(t, dir)
+	if !errors.Is(err, errResvCorrupt) {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := j.HighWater(); !errors.Is(err, errResvNotLoaded) {
+		t.Fatalf("HighWater: %v", err)
+	}
+	if _, _, err := j.Page(0, 10); !errors.Is(err, errResvNotLoaded) {
+		t.Fatalf("Page: %v", err)
+	}
+	if _, _, err := j.VM(resvVMID(1)); !errors.Is(err, errResvNotLoaded) {
+		t.Fatalf("VM: %v", err)
+	}
+	if _, _, err := j.Issue("i"); !errors.Is(err, errResvNotLoaded) {
+		t.Fatalf("Issue: %v", err)
+	}
+	if _, err := j.Stats(); !errors.Is(err, errResvNotLoaded) {
+		t.Fatalf("Stats: %v", err)
+	}
+	// Once the file is whole and a settle succeeds, readers answer.
+	resvWrite(t, dir, []byte(rawLine(1, "control", "", `"kind":"k"`)))
+	if err := j.Settle(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := j.HighWater(); err != nil || n != 1 {
+		t.Fatalf("after settle: %d %v", n, err)
+	}
+	// A missing file is a loaded, empty journal.
+	j2, err := reopen(t, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := j2.VM(resvVMID(1)); ok || err != nil {
+		t.Fatalf("empty journal: %v %v", ok, err)
+	}
+}
+
+func TestVMResvCreatedStateDirParentIsSynced(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "b", "state")
+	var mu sync.Mutex
+	synced := map[string]int{}
+	failName := ""
+	orig := durableSync
+	defer func() { durableSync = orig }()
+	durableSync = func(f *os.File) error {
+		if st, _ := f.Stat(); st != nil && st.IsDir() {
+			mu.Lock()
+			defer mu.Unlock()
+			if f.Name() == failName {
+				return errors.New("injected parent sync failure")
+			}
+			synced[f.Name()]++
+		}
+		return orig(f)
+	}
+	j, err := openVMResvJournal(dir, resvOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failName = root
+	if _, _, err := j.Append(tReserved(1)); err == nil {
+		t.Fatal("append succeeded although a parent sync failed")
+	}
+	if j.Dirty() || len(resvRead(t, dir)) != 0 {
+		t.Fatalf("a failed parent sync wrote or dirtied: dirty %v", j.Dirty())
+	}
+	failName = ""
+	mustAppend(t, j, tReserved(1))
+	for _, d := range []string{root, filepath.Join(root, "a"), filepath.Join(root, "a", "b"), dir} {
+		if synced[d] == 0 {
+			t.Fatalf("directory %s was never fsynced: %v", d, synced)
+		}
+	}
+	// An existing state directory needs no parent sync.
+	before := synced[root]
+	mustAppend(t, j, tReserved(2))
+	if synced[root] != before {
+		t.Fatal("parent synced again")
 	}
 }
