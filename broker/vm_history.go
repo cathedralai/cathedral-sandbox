@@ -540,12 +540,9 @@ func (s *vmStore) idUsedLocked(id string) bool {
 			return true
 		}
 	}
-	if s.resv != nil { // an id the journal has seen is never reused
-		if _, seen, err := s.resv.VM(id); err == nil && seen {
-			return true
-		}
-	}
-	return false
+	// An id the journal may name is never reused. rl.seen is the store's copy, so
+	// no journal lock is taken under s.mu (resvSeed).
+	return s.resv != nil && s.rl.seen[id]
 }
 
 // tombstonedLocked: the record's VM is deleted and the tombstone matches it, so
@@ -1124,12 +1121,12 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 	// 6. Only now out of vms.json.
 	old := s.recs[id]
 	delete(s.recs, id)
-	delete(s.rl.pend, id)
 	if err := s.saveLocked(); err != nil {
 		s.recs[id] = old
 		log.Printf("vms: %s not saved after delete of %s: %v", vmsFile, id, err)
 		return &vmCallErr{500, "state_not_saved", "the host deleted the VM but the broker could not record it; repeat the delete", false}
 	}
+	delete(s.rl.pend, id) // only once the record is gone from disk; until then it is retried
 	return nil
 }
 

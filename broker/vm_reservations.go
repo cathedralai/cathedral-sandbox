@@ -1068,6 +1068,20 @@ func (j *vmResvJournal) VM(id string) (resvVMView, bool, error) {
 	return out, true, nil
 }
 
+// VMIDs lists every vm id the index holds, the ids VM answers seen for.
+func (j *vmResvJournal) VMIDs() ([]string, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.readableLocked(); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(j.idx.vms))
+	for id := range j.idx.vms {
+		out = append(out, id)
+	}
+	return out, nil
+}
+
 // Issue returns the state of one issue id (open, closed, or only seen resolved).
 func (j *vmResvJournal) Issue(id string) (resvIssueState, bool, error) {
 	j.mu.Lock()
