@@ -1558,3 +1558,35 @@ def test_terminal_evidence_refuses_a_malformed_or_oversized_request(host):
     assert re.fullmatch(r"[A-Za-z0-9 ._-]{1,512}", "terminal-evidence " + " ".join(words))
     code, out = host.ctl("terminal-evidence", *words)
     assert code == 0 and len(out["evidence"]) == 20
+
+
+def test_terminal_evidence_is_callable_by_the_broker_and_an_old_run_is_not_terminal_while_a_newer_one_runs(host):
+    host.switch_on()
+    assert host.create("vm1")[0] == 0
+    hist = host.vms / ".history" / "vm1.jsonl"
+    hist.write_text(hist.read_text() + _event("start", 1) + _event("close", 1, stopped_at=7, reason="stopped"))
+    # The broker's path: the forced command, checked against the command allowlist.
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "terminal-evidence vm1 1"})
+    assert code == 0 and out["evidence"][0]["terminal"] is True, out
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "terminal-evidence vm1:1"})
+    assert code != 0 and "evidence" not in out
+    # Generation 2 starts: generation 1 has its close, and the VM is not "over".
+    hist.write_text(hist.read_text() + _event("start", 2))
+    host.set_unit("cathedral-vm-vm1.service", active=True, enabled=True)
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "terminal-evidence vm1 1 vm1 2"})
+    assert code == 0
+    assert [(e["generation"], e["closed"], e["terminal"]) for e in out["evidence"]] == [(1, True, False), (2, False, False)]
+
+
+def test_terminal_evidence_out_of_time_reports_unknown_for_every_run_and_still_answers(host):
+    host.switch_on()
+    for i in (1, 2):
+        assert host.create(f"vm{i}", port=str(22000 + i))[0] == 0
+        h = host.vms / ".history" / f"vm{i}.jsonl"
+        h.write_text(h.read_text() + _event("start", 1) + _event("close", 1, stopped_at=7, reason="stopped"))
+    assert [e["terminal"] for e in _evidence(host, "vm1", "1", "vm2", "1")["evidence"]] == [True, True]
+    code, out = host.ctl("terminal-evidence", "vm1", "1", "vm2", "1", extra={"VM_TERMINAL_EVIDENCE_BUDGET": "0"})
+    assert code == 0, out
+    for e in out["evidence"]:
+        assert (e["unit_active"], e["unit_enabled"], e["processes"], e["history_known"], e["terminal"]) == (
+            None, None, None, False, False), e

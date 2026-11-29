@@ -439,10 +439,14 @@ NOT_ENABLED_STATES = ("disabled", "static", "masked", "masked-runtime", "indirec
                       "alias", "bad", "")
 
 
-def unit_state(unit: str) -> tuple[bool, bool] | None:
+_READ = object()  # "no properties given: read them"
+
+
+def unit_state(unit: str, props=_READ) -> tuple[bool, bool] | None:
     """(active, enabled), or None when systemd did not answer, did not say whether the unit is
-    enabled, or said something this file does not know: unknown is never "stopped"."""
-    props = unit_props(unit)
+    enabled, or said something this file does not know: unknown is never "stopped". props: one
+    unit_props() answer to judge, for a caller that needs the state and the processes of one look."""
+    props = unit_props(unit) if props is _READ else props
     if props is None or "UnitFileState" not in props:
         return None
     active, file_state = props["ActiveState"], props["UnitFileState"]
@@ -451,13 +455,13 @@ def unit_state(unit: str) -> tuple[bool, bool] | None:
     return active in ACTIVE_STATES, file_state in ENABLED_STATES
 
 
-def unit_has_processes(unit: str) -> bool | None:
+def unit_has_processes(unit: str, props=_READ) -> bool | None:
     """Does the unit's control group, with its children, still hold a process? None: not known.
 
     An inactive unit with a QEMU that has not exited yet still owns its memory and its ASID. Only
     the unified hierarchy at /sys/fs/cgroup is read; any other layout, a link on the way or a group
     without its cgroup.events file is unknown, never empty."""
-    props = unit_props(unit)
+    props = unit_props(unit) if props is _READ else props
     if props is None or "ControlGroup" not in props:
         return None
     group = props["ControlGroup"].strip()
