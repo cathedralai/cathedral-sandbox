@@ -303,7 +303,7 @@ func (b *broker) loadVMs() error {
 			log.Printf("vms: reservation journal is not readable: %v", err)
 		}
 		s.resv = j
-		s.rl = resvLive{pend: map[string]*resvPending{}, every: 30 * time.Second, kick: make(chan struct{}, 1)}
+		s.rl = resvLive{pend: map[string]*resvPending{}, seen: map[string]bool{}, every: 30 * time.Second, kick: make(chan struct{}, 1)}
 	}
 	b.vms = s
 	log.Printf("vms: on, %d host(s), %d VM(s) from %s", len(s.hosts), len(s.recs), vmsFile)
@@ -926,6 +926,9 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 	for s.recs[id] != nil || s.idUsedLocked(id) { // never an id a receipt or tombstone names (B4)
 		id = s.newID()
 	}
+	if s.resv != nil {
+		s.rl.seen[id] = true // from here on the journal may name it (idUsedLocked)
+	}
 	rec := &vmRecord{ID: id, Account: req.Account, Host: h.ID, SSHPort: port, VCPUs: req.VCPUs, MemGiB: req.MemGiB, DiskGiB: req.DiskGiB,
 		DesiredState: vmStateCreating, CreatedAt: s.now().Unix(), RequestID: reqID, RequestHash: reqHash}
 	s.recs[id] = rec // holds the port and the capacity while the host works
@@ -1009,6 +1012,9 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 	}
 	rec.DesiredState, rec.LastError = vmStateStopped, ""
 	if err := s.saveLocked(); err != nil {
+		if s.resv != nil {
+			s.rl.unsaved = true // memory says stopped, so replays answer 200; the reconcile pass saves again
+		}
 		log.Printf("vms: %s not saved after create of %s: %v", vmsFile, id, err)
 		writeErr(w, 500, "state_not_saved", "the host created the VM but the broker could not record it")
 		return

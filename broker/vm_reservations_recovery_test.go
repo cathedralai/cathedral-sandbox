@@ -131,7 +131,8 @@ func TestVMResvRecoveryClassifyEveryRow(t *testing.T) {
 		{"F with the record still there", resvFacts{HasRec: true, Rec: rec, HasTomb: true, TombAccount: "a", TombHost: "h", Seen: true, View: view(nil)}, "F"},
 		{"G birthless tombstone", resvFacts{HasTomb: true, TombAccount: "a", TombHost: "h", Seen: true, View: noBirth}, "G"},
 		{"I birthless deleted", resvFacts{HasTomb: true, TombAccount: "a", TombHost: "h", Seen: true, View: resvVMView{Released: released}}, "I"},
-		{"I2 birthless deleted, record present", resvFacts{HasRec: true, Rec: rec, HasTomb: true, TombAccount: "a", TombHost: "h", Seen: true, View: resvVMView{Released: released}}, "I2"},
+		{"I2 birthless deleted, record present", resvFacts{HasRec: true, Rec: rec, HasTomb: true, TombAccount: "a", TombHost: "h", Seen: true, View: resvVMView{Released: &resvReleased{resvEnvelope: resvEnvelope{Account: "a"}}}}, "I2"},
+		{"A birthless release names another account", resvFacts{HasRec: true, Rec: rec, HasTomb: true, TombAccount: "a", TombHost: "h", Seen: true, View: resvVMView{Released: &resvReleased{resvEnvelope: resvEnvelope{Account: "b"}}}}, "A"},
 		{"H birth only", resvFacts{Seen: true, View: view(nil)}, "H"},
 		{"terminal: birth and release, nothing else", resvFacts{Seen: true, View: view(func(v *resvVMView) { v.Released = released })}, ""},
 		{"nothing at all", resvFacts{}, ""},
@@ -523,6 +524,10 @@ func TestVMResvConfirmedCreateWithFailedFinalSaveReplaysAndIsNotHeld(t *testing.
 	}
 	w.reconcile()
 	sameKinds(t, w.kinds(t), "reserved")
+	// The pass saves vms.json again, so a restart does not find it creating.
+	if !strings.Contains(w.read(t, vmsFile), `"desired_state": "stopped"`) || w.b.vms.rl.unsaved {
+		t.Fatalf("the confirmed create was not saved again:\n%s", w.read(t, vmsFile))
+	}
 }
 
 // ---------------------------------------------------------------- issues, ids, placement
@@ -653,4 +658,270 @@ func TestVMResvApplyRechecksTheSnapshotUnderTheLock(t *testing.T) {
 	if w.hasRecord(id) {
 		t.Fatal("a fresh snapshot should apply")
 	}
+}
+
+// ---------------------------------------------------------------- PR 850 review fixes
+
+func refuseCreates(w *wireBroker, then func(args []string) ([]byte, int, error)) {
+	w.answer(func(args []string) ([]byte, int, error) {
+		if args[0] == "create" {
+			return []byte(`{}`), 1, nil
+		}
+		if then != nil {
+			return then(args)
+		}
+		return okAnswer(args)
+	})
+}
+
+// settle publishes what a failed append left, without retrying the queue.
+func (w *wireBroker) settle(t *testing.T) {
+	t.Helper()
+	if err := w.b.vms.resv.Settle(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (w *wireBroker) pending(id string) *resvPending {
+	w.b.vms.mu.Lock()
+	defer w.b.vms.mu.Unlock()
+	return w.b.vms.rl.pend[id]
+}
+
+// Finding 1: the tick must not write for, or remove the record of, a VM a
+// delete holds. Run with -race.
+func TestVMResvRetrySkipsABusyVM(t *testing.T) {
+	w := newWireBroker(t, true)
+	in, release := make(chan struct{}), make(chan struct{})
+	refuseCreates(w, func(args []string) ([]byte, int, error) {
+		if args[0] == "delete" {
+			close(in)
+			<-release
+		}
+		return okAnswer(args)
+	})
+	w.failLines(lineHas(`"event":"released"`), 1)
+	if st, _ := w.postCreate(t, "r1"); st != 502 {
+		t.Fatalf("refused create: %d", st)
+	}
+	id := "vm-000000000001"
+	w.heal()
+	w.settle(t)
+	done := make(chan int)
+	go func() { st, _ := w.del(t, id); done <- st }()
+	<-in // the delete holds the busy mark and waits on the host
+	w.reconcile()
+	sameKinds(t, w.kinds(t), "reserved")
+	if !w.hasRecord(id) || w.pending(id) == nil {
+		t.Fatal("the tick acted on a VM a delete holds")
+	}
+	close(release)
+	if st := <-done; st != 200 {
+		t.Fatalf("delete: %d", st)
+	}
+	w.reconcile()
+	w.reconcile()
+	sameKinds(t, w.kinds(t), "reserved", "delete_observed", "released:deleted/live") // one release, never two
+	if w.hasRecord(id) || w.pending(id) != nil {
+		t.Fatal("record or pending decision left")
+	}
+}
+
+// Finding 2: idUsedLocked runs under s.mu and must never wait on the journal.
+func TestVMResvIdUsedTakesNoJournalLock(t *testing.T) {
+	w := newWireBroker(t, true)
+	id := w.create(t, nil)["id"].(string)
+	s := w.b.vms
+	s.resv.mu.Lock() // an append is mid-fsync
+	done := make(chan bool)
+	go func() {
+		s.mu.Lock()
+		used := s.idUsedLocked(id)
+		s.mu.Unlock()
+		done <- used
+	}()
+	select {
+	case used := <-done:
+		s.resv.mu.Unlock()
+		if !used {
+			t.Fatal("an id the journal names reads as free")
+		}
+	case <-time.After(2 * time.Second):
+		s.resv.mu.Unlock()
+		<-done
+		t.Fatal("idUsedLocked waited on the journal lock under s.mu")
+	}
+}
+
+// Finding 2: the store's copy of the journal ids still covers an id the journal
+// alone names, from this process and from an earlier one.
+func TestVMResvRefusedIdIsNeverReused(t *testing.T) {
+	w := newWireBroker(t, true)
+	refuseCreates(w, nil)
+	if st, _ := w.postCreate(t, "r1"); st != 502 {
+		t.Fatalf("refused create: %d", st)
+	}
+	if w.hasRecord("vm-000000000001") {
+		t.Fatal("refused record kept")
+	}
+	repeat := func(w *wireBroker) {
+		ids := []string{"vm-000000000001", "vm-000000000002"}
+		w.b.vms.newID = func() string { id := ids[0]; ids = append(ids[1:], "vm-000000000003"); return id }
+	}
+	w.answer(okAnswer)
+	repeat(w)
+	if doc := w.create(t, nil); doc["id"] != "vm-000000000002" {
+		t.Fatalf("this process reused a journal id: %v", doc["id"])
+	}
+	w = w.reload(t, true)
+	repeat(w)
+	if doc := w.create(t, nil); doc["id"] != "vm-000000000003" {
+		t.Fatalf("after a restart a journal id was reused: %v", doc["id"])
+	}
+}
+
+// Finding 4 (rebutted, pinned): a conflict on an unresolved line means the issue
+// id is already in the index, so resvRaise treating it as done drops nothing.
+func TestVMResvIssueConflictMeansTheIssueIsOnRecord(t *testing.T) {
+	j, _, _ := newResvT(t)
+	mustAppend(t, j, tUnresolved(1, "i-1"))
+	other := tUnresolved(1, "i-1")
+	other.EffectiveAt++
+	if _, _, err := j.Append(other); !errors.Is(err, errResvConflict) {
+		t.Fatalf("want a conflict, got %v", err)
+	}
+	if st, ok := issueOf(j, "i-1"); !ok || st.OpenSeq == 0 {
+		t.Fatalf("issue not on record: %+v %v", st, ok)
+	}
+}
+
+// Finding 6: every source, reason and why the live paths write passes
+// validation and loads again from disk.
+func TestVMResvRepairAbortAndIssueLinesLoadAgain(t *testing.T) {
+	j, dir, _ := newResvT(t)
+	mustAppend(t, j, tReserved(1))
+	mustAppend(t, j, tReserved(2))
+	repair := tReleased(1, 1764499000)
+	repair.Source = "repair"
+	mustAppend(t, j, repair)
+	abort := tReleased(2, 1764499000)
+	abort.Reason = "create_aborted"
+	mustAppend(t, j, abort)
+	whys := []string{"birth_missing", "create_outcome_unknown", "delete_incomplete", "endpoint_uncertain", "clock_anomaly"}
+	for i, why := range whys {
+		u := tUnresolved(1, resvIssueID(resvVMID(1), why, strings.Repeat("1", i+1)))
+		u.Why = why
+		mustAppend(t, j, u)
+	}
+	j2, err := openVMResvJournal(dir, resvOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := vmOf(j2, resvVMID(1)); !ok || v.Released == nil || v.Released.Source != "repair" || v.Released.Reason != "deleted" {
+		t.Fatalf("repair release after reload: %+v", v.Released)
+	}
+	if v, ok := vmOf(j2, resvVMID(2)); !ok || v.Released == nil || v.Released.Reason != "create_aborted" || v.Released.Source != "live" {
+		t.Fatalf("aborted release after reload: %+v", v.Released)
+	}
+	for i, why := range whys {
+		if st, ok := issueOf(j2, resvIssueID(resvVMID(1), why, strings.Repeat("1", i+1))); !ok || st.Why != why || st.ClosedSeq != 0 {
+			t.Fatalf("%s after reload: %+v %v", why, st, ok)
+		}
+	}
+}
+
+// Finding 8: a B2 VM whose issue is already on record is not work, so the pass
+// does not take its busy mark every 30 s.
+func TestVMResvB2WithItsIssueOnRecordIsNoWork(t *testing.T) {
+	w := newWireBroker(t, true)
+	id := w.create(t, nil)["id"].(string)
+	w.b.vms.appendHook = func(name string, line []byte) error {
+		if name == vmRunsFile && strings.Contains(string(line), "deleted_at") {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	if st, _ := w.del(t, id); st == 200 {
+		t.Fatal("the delete should have stopped at the tombstone")
+	}
+	s := w.b.vms
+	v, _, _ := s.resv.VM(id)
+	if !s.resvSweepWork(id, "B2", v) {
+		t.Fatal("the first pass must raise delete_incomplete")
+	}
+	w.reconcile()
+	v, _, _ = s.resv.VM(id)
+	if s.resvSweepWork(id, "B2", v) {
+		t.Fatal("a B2 VM with its issue on record is still work")
+	}
+}
+
+// Finding 8: only a release by delete closes an issue as "deleted".
+func TestVMResvRefusedEndDoesNotCloseAsDeleted(t *testing.T) {
+	w := newWireBroker(t, true)
+	s := w.b.vms
+	id := "vm-0000000000aa"
+	env := resvEnvelope{VM: id, Account: "acct-1", AccountSource: "reserved", EffectiveAt: 1_800_000_000}
+	mustAppend(t, s.resv, resvReserved{resvEnvelope: env, Host: "vmh-a", VCPUs: 2, MemGiB: 4, DiskGiB: 20, CreatedAt: 1_800_000_000, RequestIDSHA256: resvSHA("r1"), Source: "create"})
+	if err := s.resvRaiseUnknownCreate(id, "acct-1", 1_800_000_000, "r1"); err != nil {
+		t.Fatal(err)
+	}
+	mustAppend(t, s.resv, resvReleased{resvEnvelope: env, Reason: "create_refused", Source: "live"})
+	v, _, _ := s.resv.VM(id)
+	if s.resvIssueWork(id, v) {
+		t.Fatal("a refused end counted as issue work")
+	}
+	s.resvEnsureIssues(id, "acct-1")
+	sameKinds(t, w.kinds(t), "reserved", "unresolved:create_outcome_unknown", "released:create_refused/live")
+}
+
+// Finding 8: a delete whose final save fails keeps the queued decision.
+func TestVMResvFailedDeleteSaveKeepsThePendingDecision(t *testing.T) {
+	id := "vm-000000000001"
+	t.Run("unknown outcome: its issue is still raised, then closed", func(t *testing.T) {
+		w := newWireBroker(t, true)
+		w.answer(func(args []string) ([]byte, int, error) {
+			if args[0] == "create" {
+				return nil, 0, errors.New("ssh timeout")
+			}
+			return okAnswer(args)
+		})
+		w.failLines(lineHas(`"event":"unresolved"`), 1)
+		w.postCreate(t, "r1")
+		w.heal()
+		w.settle(t)
+		w.failNthSave(1) // the record cannot leave vms.json
+		if st, _ := w.del(t, id); st == 200 {
+			t.Fatal("the delete should have stopped at the save")
+		}
+		w.b.vms.saveHook = nil
+		if w.pending(id) == nil {
+			t.Fatal("the pending decision was dropped before the record left vms.json")
+		}
+		w.reconcile()
+		w.reconcile()
+		sameKinds(t, w.kinds(t), "reserved", "delete_observed", "released:deleted/live", "unresolved:create_outcome_unknown", "resolved:deleted")
+		if w.hasRecord(id) {
+			t.Fatal("record left")
+		}
+	})
+	t.Run("refused: never a second release", func(t *testing.T) {
+		w := newWireBroker(t, true)
+		refuseCreates(w, nil)
+		w.failLines(lineHas(`"event":"released"`), 1)
+		w.postCreate(t, "r1")
+		w.heal()
+		w.settle(t)
+		w.failNthSave(1)
+		if st, _ := w.del(t, id); st == 200 {
+			t.Fatal("the delete should have stopped at the save")
+		}
+		w.b.vms.saveHook = nil
+		w.reconcile()
+		w.reconcile()
+		sameKinds(t, w.kinds(t), "reserved", "delete_observed", "released:deleted/live")
+		if w.hasRecord(id) || w.pending(id) != nil {
+			t.Fatal("record or pending decision left")
+		}
+	})
 }

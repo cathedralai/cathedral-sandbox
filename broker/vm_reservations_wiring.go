@@ -29,12 +29,13 @@ import (
 )
 
 // resvCreateGate refuses a create before anything is placed when the journal
-// cannot take a line. Status 0 means go on.
+// cannot take a line, or its ids are not known yet (resvSeed). Status 0 means
+// go on. Caller does not hold s.mu.
 func (s *vmStore) resvCreateGate() (status int, code, msg string) {
 	if s.resv == nil {
 		return 0, "", ""
 	}
-	if _, err := s.resv.HighWater(); err != nil || s.resv.Dirty() {
+	if _, err := s.resv.HighWater(); err != nil || s.resv.Dirty() || !s.resvSeed() {
 		return http.StatusServiceUnavailable, "reservation_journal_unavailable", "the VM was not created"
 	}
 	return 0, "", ""

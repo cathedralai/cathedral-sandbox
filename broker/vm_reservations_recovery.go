@@ -51,10 +51,40 @@ type resvPending struct {
 }
 
 type resvLive struct {
-	pend  map[string]*resvPending
-	run   sync.Mutex // one reconcile at a time
-	every time.Duration
-	kick  chan struct{}
+	pend map[string]*resvPending
+	// seen: every id the journal may name, so idUsedLocked never asks the journal
+	// under s.mu. Seeded from the journal once (resvSeed, before the first create),
+	// then each new create's id is added when it is placed. Guarded by s.mu.
+	seen   map[string]bool
+	seeded bool
+	// unsaved: the host confirmed a create but vms.json could not be saved. Memory
+	// already says stopped (replays answer 200); each pass saves again. Guarded by s.mu.
+	unsaved bool
+	run     sync.Mutex // one reconcile at a time
+	every   time.Duration
+	kick    chan struct{}
+}
+
+// resvSeed fills rl.seen from the journal once. Journal I/O outside s.mu. False
+// while the journal cannot be read; creates are refused until then (resvCreateGate).
+func (s *vmStore) resvSeed() bool {
+	s.mu.Lock()
+	done := s.rl.seeded
+	s.mu.Unlock()
+	if done {
+		return true
+	}
+	ids, err := s.resv.VMIDs()
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range ids {
+		s.rl.seen[id] = true
+	}
+	s.rl.seeded = true
+	return true
 }
 
 func (s *vmStore) resvKick() {
@@ -158,6 +188,8 @@ func classifyResv(f resvFacts) string {
 		return "G" // G2 (the missing release) is written in the same step
 	case !f.HasRec && !birth && released && f.HasTomb:
 		return "I"
+	case f.HasRec && !birth && released && f.HasTomb && v.Released.Account != f.Rec.Account:
+		return "A" // I2 needs vm, account and host to agree; the host is the tombstone's (tombOK)
 	case f.HasRec && !birth && released && f.HasTomb:
 		return "I2"
 	case !f.HasRec && birth && !released && !f.HasTomb:
@@ -192,10 +224,17 @@ func (s *vmStore) resvRaiseUnknownCreate(id, account string, createdAt int64, re
 	return s.resvRaise(id, account, "reserved", "create_outcome_unknown", map[string]any{"op": "create"}, strconv.FormatInt(createdAt, 10), resvSHA(requestID))
 }
 
+// resvDeletedEnd: a birth and a release by delete are on record, the only
+// evidence that closes an issue as "deleted". A refused or aborted create is
+// not a delete, so its issues stay open for an operator.
+func resvDeletedEnd(v resvVMView) bool {
+	return v.Reserved != nil && v.Released != nil && v.Released.Reason == "deleted"
+}
+
 // resvEnsureIssues writes the issues a VM's journal state calls for (an
 // uncertain endpoint, flagged clock lines) and the issue pass: a
 // create_outcome_unknown or delete_incomplete issue closes as "deleted" once
-// both a birth and a release are on record. Nothing else is closed here.
+// a birth and a release by delete are on record. Nothing else is closed here.
 func (s *vmStore) resvEnsureIssues(id, account string) {
 	v, seen, err := s.resv.VM(id)
 	if err != nil || !seen {
@@ -209,7 +248,7 @@ func (s *vmStore) resvEnsureIssues(id, account string) {
 	for _, q := range v.AnomalySeqs {
 		_ = s.resvRaise(id, acct, src, "clock_anomaly", map[string]any{"seq": q}, strconv.FormatInt(q, 10))
 	}
-	if v.Reserved == nil || v.Released == nil {
+	if !resvDeletedEnd(v) {
 		return
 	}
 	for _, iid := range v.OpenIssueIDs {
@@ -226,21 +265,23 @@ func (s *vmStore) resvEnsureIssues(id, account string) {
 	}
 }
 
+// resvIssueMissing: the issue of this vm, why and seq is not on record yet.
+func (s *vmStore) resvIssueMissing(id, why string, seq int64) bool {
+	_, ok, err := s.resv.Issue(resvIssueID(id, why, strconv.FormatInt(seq, 10)))
+	return err == nil && !ok
+}
+
 // resvIssueWork says whether resvEnsureIssues would write anything.
 func (s *vmStore) resvIssueWork(id string, v resvVMView) bool {
-	missing := func(why string, seq int64) bool {
-		_, ok, err := s.resv.Issue(resvIssueID(id, why, strconv.FormatInt(seq, 10)))
-		return err == nil && !ok
-	}
-	if v.Released != nil && v.Released.EndpointUncertain && missing("endpoint_uncertain", v.ReleasedSeq) {
+	if v.Released != nil && v.Released.EndpointUncertain && s.resvIssueMissing(id, "endpoint_uncertain", v.ReleasedSeq) {
 		return true
 	}
 	for _, q := range v.AnomalySeqs {
-		if missing("clock_anomaly", q) {
+		if s.resvIssueMissing(id, "clock_anomaly", q) {
 			return true
 		}
 	}
-	if v.Reserved != nil && v.Released != nil {
+	if resvDeletedEnd(v) {
 		for _, iid := range v.OpenIssueIDs {
 			if st, ok, err := s.resv.Issue(iid); err == nil && ok && (st.Why == "create_outcome_unknown" || st.Why == "delete_incomplete") {
 				return true
@@ -267,12 +308,29 @@ func (s *vmStore) resvReconcile() {
 	}
 	s.rl.run.Lock()
 	defer s.rl.run.Unlock()
+	s.resvSaveConfirmed()
 	if err := s.resv.Settle(); err != nil {
 		log.Printf("vms: reservation journal not settled: %v", err)
 		return
 	}
 	s.resvRetryPending()
 	s.resvSweep()
+}
+
+// resvSaveConfirmed saves vms.json again after a confirmed create whose final
+// save failed, so a restart does not find it creating (row C). Every other
+// mutation's save writes it too; this covers a broker with no other mutation.
+func (s *vmStore) resvSaveConfirmed() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.rl.unsaved {
+		return
+	}
+	if err := s.saveLocked(); err != nil {
+		log.Printf("vms: %s still not saved after a confirmed create: %v", vmsFile, err)
+		return
+	}
+	s.rl.unsaved = false
 }
 
 func (s *vmStore) resvSnapshot() map[string]resvSnap {
@@ -306,11 +364,25 @@ func (s *vmStore) resvSweep() {
 		}
 		sn.facts.Seen, sn.facts.View = seen, v
 		row := classifyResv(sn.facts)
-		if row != "B2" && row != "E" && row != "F" && row != "I2" && !s.resvIssueWork(id, v) {
+		if !s.resvSweepWork(id, row, v) {
 			continue
 		}
 		s.resvApply(id, sn, row)
 	}
+}
+
+// resvSweepWork says whether resvApply would write or remove anything, so a VM
+// with nothing to do is never marked busy. B2 writes only its issue, once.
+func (s *vmStore) resvSweepWork(id, row string, v resvVMView) bool {
+	switch row {
+	case "E", "F", "I2":
+		return true
+	case "B2":
+		if s.resvIssueMissing(id, "delete_incomplete", v.DeleteObservedSeq) {
+			return true
+		}
+	}
+	return s.resvIssueWork(id, v)
 }
 
 // resvApply takes the VM's busy mark (so no operation runs meanwhile), checks
@@ -352,7 +424,8 @@ func (s *vmStore) resvApply(id string, sn resvSnap, row string) {
 }
 
 // resvRemoveRecord drops a record whose reservation has ended (row E, F, I2, or a
-// retried refusal). A failed save puts it back, so memory equals disk.
+// retried refusal). A failed save puts it back, so memory equals disk. Caller
+// holds the VM's busy mark.
 func (s *vmStore) resvRemoveRecord(id string, rec *vmRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -368,6 +441,8 @@ func (s *vmStore) resvRemoveRecord(id string, rec *vmRecord) {
 }
 
 // resvRetryPending retries every queued decision; a published one is dropped.
+// Like resvApply it skips a busy VM (a delete may be writing its own release)
+// and holds the busy mark while it acts.
 func (s *vmStore) resvRetryPending() {
 	type item struct {
 		id string
@@ -380,26 +455,46 @@ func (s *vmStore) resvRetryPending() {
 	}
 	s.mu.Unlock()
 	for _, it := range items {
-		p, id, done := it.p, it.id, false
-		switch p.kind {
-		case "refused":
-			if s.resvAppendCreateRefused(id, p.account, p.at) == nil {
-				s.resvRemoveRecord(id, nil)
-				done = true
-			}
-		case "unknown":
-			done = s.resvRaiseUnknownCreate(id, p.account, p.createdAt, p.requestID) == nil
-		case "abort":
-			done = s.resvSettleAbort(id, p)
-		}
-		if done {
-			s.mu.Lock()
-			if s.rl.pend[id] == p {
-				delete(s.rl.pend, id)
-			}
+		p, id := it.p, it.id
+		s.mu.Lock()
+		if s.busy[id] || s.rl.pend[id] != p {
 			s.mu.Unlock()
+			continue // the next pass retries
 		}
+		s.busy[id] = true
+		s.mu.Unlock()
+		done := s.resvRetryOne(id, p)
+		s.mu.Lock()
+		delete(s.busy, id)
+		if done && s.rl.pend[id] == p {
+			delete(s.rl.pend, id)
+		}
+		s.mu.Unlock()
 	}
+}
+
+// resvRetryOne publishes one queued decision. Caller holds the VM's busy mark.
+func (s *vmStore) resvRetryOne(id string, p *resvPending) bool {
+	switch p.kind {
+	case "refused":
+		v, seen, err := s.resv.VM(id)
+		if err != nil {
+			return false
+		}
+		if seen && v.Released != nil {
+			return true // already ended (a delete got there first): never a second release; row E clears the record
+		}
+		if s.resvAppendCreateRefused(id, p.account, p.at) != nil {
+			return false
+		}
+		s.resvRemoveRecord(id, nil)
+		return true
+	case "unknown":
+		return s.resvRaiseUnknownCreate(id, p.account, p.createdAt, p.requestID) == nil
+	case "abort":
+		return s.resvSettleAbort(id, p)
+	}
+	return false
 }
 
 // resvSettleAbort decides an aborted create from what reached the disk: a birth
