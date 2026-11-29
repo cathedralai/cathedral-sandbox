@@ -1069,7 +1069,8 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 	}
 
 	// 4. Host delete. A VM already gone answers existed:false.
-	if _, cerr := s.call(ctx, h, 2*time.Minute, nil, "delete", id, "--confirm", id); cerr != nil {
+	delDoc, cerr := s.call(ctx, h, 2*time.Minute, nil, "delete", id, "--confirm", id)
+	if cerr != nil {
 		if cerr.unknown {
 			s.mu.Lock()
 			if rec := s.recs[id]; rec != nil {
@@ -1080,6 +1081,8 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 		}
 		return cerr
 	}
+	// The host answered: the end of the reservation is observed now, before the tombstone.
+	s.resvObserveDelete(id, account, delDoc["existed"] != false, s.now().Unix())
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1094,6 +1097,16 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 			return &vmCallErr{500, "state_not_saved", "the host deleted the VM but the broker could not record it; repeat the delete", false}
 		}
 		s.tombs[id] = l
+	}
+	if s.resv != nil {
+		// The release follows the tombstone. Journal I/O never runs under s.mu;
+		// the caller's busy mark keeps every other operation on this VM out.
+		deletedAt := s.tombs[id].DeletedAt
+		func() {
+			s.mu.Unlock()
+			defer s.mu.Lock() // also on a panic, so the deferred Unlock below stays balanced
+			s.resvAppendReleased(id, account, deletedAt)
+		}()
 	}
 	// 6. Only now out of vms.json.
 	old := s.recs[id]
