@@ -854,30 +854,52 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 			strconv.Itoa(req.DiskGiB), key, req.Host}, "\x00")))
 		reqHash = hex.EncodeToString(sum[:])
 	}
-	if status, code, msg := s.resvCreateGate(req.Account); status != 0 {
-		writeErr(w, status, code, msg)
-		return
-	}
 
-	s.mu.Lock()
-	if reqID != "" {
+	// replay answers a create whose request id was used before and reports
+	// whether it did. Caller holds s.mu.
+	replay := func() bool {
+		if reqID == "" {
+			return false
+		}
 		for _, old := range s.recs {
 			if old.RequestID != reqID {
 				continue
 			}
-			defer s.mu.Unlock()
 			if old.RequestHash != reqHash {
 				writeErr(w, 409, "idempotency_key_reused", "this request id was used for a different create")
-				return
+				return true
 			}
 			// busy is shared with start, stop, authorize, reboot and delete, so
 			// only a VM still in creating means this create is in flight; any
 			// other busy VM was already created and the replay returns it.
 			if old.DesiredState == vmStateCreating && s.busy[old.ID] {
 				writeErr(w, 409, "vm_busy", "the create for this request id is still in flight")
-				return
+				return true
 			}
 			writeJSON(w, 200, s.view(old)) // a replay: the same VM, no second host call, no second hold
+			return true
+		}
+		return false
+	}
+	s.mu.Lock()
+	if replay() {
+		s.mu.Unlock()
+		return
+	}
+	if s.resv != nil {
+		// A replay appends nothing, so it is answered above whatever the journal
+		// state. A new create needs the journal; ask it without s.mu, then look
+		// again for the request id, which another create may have taken meanwhile.
+		s.mu.Unlock()
+		status, code, msg := s.resvCreateGate(req.Account)
+		s.mu.Lock()
+		if status != 0 {
+			s.mu.Unlock()
+			writeErr(w, status, code, msg)
+			return
+		}
+		if replay() {
+			s.mu.Unlock()
 			return
 		}
 	}
@@ -912,11 +934,17 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 		delete(s.busy, id)
 		delete(s.recs, id)
 		if serr := s.saveLocked(); serr != nil {
+			// vms.json still holds the record; memory must say the same, or a
+			// restart would bring back a VM the host never saw.
+			s.recs[id] = rec
+			s.mu.Unlock()
 			log.Printf("vms: %s not saved after the journal refused the create of %s: %v", vmsFile, id, serr)
+			writeErr(w, 500, "state_not_saved", "the VM was not sent to the host and the broker could not clear its record; delete it to clear the record, and repeat the delete if it fails")
+			return
 		}
 		s.mu.Unlock()
 		log.Printf("vms: reserved line for %s not written: %v", id, err)
-		writeErr(w, 503, "reservation_journal_unavailable", "the reservation journal could not record the VM; nothing was sent to the host")
+		writeErr(w, 503, "reservation_journal_unavailable", "the VM was not created")
 		return
 	}
 

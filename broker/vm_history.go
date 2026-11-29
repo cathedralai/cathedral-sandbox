@@ -1102,9 +1102,11 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 		// The release follows the tombstone. Journal I/O never runs under s.mu;
 		// the caller's busy mark keeps every other operation on this VM out.
 		deletedAt := s.tombs[id].DeletedAt
-		s.mu.Unlock()
-		s.resvAppendReleased(id, account, deletedAt)
-		s.mu.Lock()
+		func() {
+			s.mu.Unlock()
+			defer s.mu.Lock() // also on a panic, so the deferred Unlock below stays balanced
+			s.resvAppendReleased(id, account, deletedAt)
+		}()
 	}
 	// 6. Only now out of vms.json.
 	old := s.recs[id]

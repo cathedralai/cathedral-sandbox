@@ -35,10 +35,10 @@ func (s *vmStore) resvCreateGate(account string) (status int, code, msg string) 
 		return 0, "", ""
 	}
 	if len(account) > vmResvMaxField {
-		return http.StatusBadRequest, "invalid_account", "with the reservation journal on, account must be at most 64 bytes"
+		return http.StatusBadRequest, "invalid_account", "account must be at most 64 bytes"
 	}
 	if _, err := s.resv.HighWater(); err != nil || s.resv.Dirty() {
-		return http.StatusServiceUnavailable, "reservation_journal_unavailable", "the reservation journal is not available; nothing was placed"
+		return http.StatusServiceUnavailable, "reservation_journal_unavailable", "the VM was not created"
 	}
 	return 0, "", ""
 }

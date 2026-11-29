@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -400,5 +401,152 @@ func TestVMResvWireDeleteOfAVMWithNoBirth(t *testing.T) {
 	ev := w.journal(t)
 	if len(ev) != 2 || ev[0]["event"] != "delete_observed" || ev[0]["account_source"] != "record" || ev[1]["event"] != "released" || ev[1]["account_source"] != "record" {
 		t.Fatalf("journal: %v", ev)
+	}
+}
+
+func vmErrMsg(doc map[string]any) string {
+	e, _ := doc["error"].(map[string]any)
+	m, _ := e["message"].(string)
+	return m
+}
+
+func wireCreateBody(requestID string) map[string]any {
+	b := map[string]any{"account": "acct-1", "vcpus": 2, "mem_gib": 4, "disk_gib": 20, "ssh_public_key": testED25519Key()}
+	if requestID != "" {
+		b["request_id"] = requestID
+	}
+	return b
+}
+
+func TestVMResvWireReplayIsAnsweredWhileTheJournalIsUnavailable(t *testing.T) {
+	w := newWireBroker(t, true)
+	first := w.create(t, map[string]any{"request_id": "r1"})
+	// Make the journal unavailable: a failed append leaves it dirty.
+	w.b.vms.resv.write = func(*os.File, []byte) (int, error) { return 0, errors.New("injected") }
+	w.b.vms.resv.Append(resvControl{resvEnvelope: resvEnvelope{EffectiveAt: 1}, Kind: "probe"})
+	calls := w.host.count()
+	st, doc := w.call(t, "operator-key", "POST", "/v1/broker/vms", wireCreateBody("r1"))
+	if st != 200 || doc["id"] != first["id"] {
+		t.Fatalf("replay: %d %v", st, doc)
+	}
+	// The same id with another body is still the idempotency error, not a 503.
+	other := wireCreateBody("r1")
+	other["vcpus"] = 3
+	if st, doc := w.call(t, "operator-key", "POST", "/v1/broker/vms", other); st != 409 || vmErrCode(doc) != "idempotency_key_reused" {
+		t.Fatalf("reused id: %d %v", st, doc)
+	}
+	// A new create is refused, in words a customer can read.
+	st, doc = w.call(t, "operator-key", "POST", "/v1/broker/vms", wireCreateBody("r2"))
+	if st != 503 || vmErrCode(doc) != "reservation_journal_unavailable" || vmErrMsg(doc) != "the VM was not created" {
+		t.Fatalf("new create: %d %v", st, doc)
+	}
+	if w.host.count() != calls {
+		t.Fatal("the host was called")
+	}
+}
+
+func TestVMResvWireCustomerWordingNamesNoSetting(t *testing.T) {
+	w := newWireBroker(t, true)
+	req := wireCreateBody("")
+	req["account"] = strings.Repeat("a", 65)
+	st, doc := w.call(t, "operator-key", "POST", "/v1/broker/vms", req)
+	msg := vmErrMsg(doc)
+	if st != 400 || msg != "account must be at most 64 bytes" {
+		t.Fatalf("%d %s", st, msg)
+	}
+}
+
+func TestVMResvWireFailedClearAfterRefusedBirthKeepsMemoryEqualToDisk(t *testing.T) {
+	w := newWireBroker(t, true)
+	s := w.b.vms
+	s.resv.write = func(*os.File, []byte) (int, error) { return 0, errors.New("injected") }
+	saves := 0
+	s.saveHook = func() error { // the first save places the record; the one that clears it fails
+		saves++
+		if saves == 2 {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	st, doc := w.call(t, "operator-key", "POST", "/v1/broker/vms", wireCreateBody("r1"))
+	msg := fmt.Sprint(doc["error"])
+	if st != 500 || vmErrCode(doc) != "state_not_saved" || !strings.Contains(msg, "not sent to the host") || !strings.Contains(msg, "delete") {
+		t.Fatalf("create: %d %v", st, doc)
+	}
+	if w.host.count() != 0 {
+		t.Fatal("the host was called")
+	}
+	if !strings.Contains(w.read(t, vmsFile), "vm-000000000001") {
+		t.Fatalf("test setup: vms.json should still hold the record: %s", w.read(t, vmsFile))
+	}
+	s.mu.Lock()
+	rec, held, busy := s.recs["vm-000000000001"], len(s.recs), s.busy["vm-000000000001"]
+	s.mu.Unlock()
+	if rec == nil || held != 1 || busy {
+		t.Fatalf("memory differs from disk: record %v, %d records, busy %v", rec, held, busy)
+	}
+	// The way out is the delete, as the answer says.
+	s.saveHook = nil
+	if st, doc := w.del(t, "vm-000000000001"); st != 200 {
+		t.Fatalf("delete: %d %v", st, doc)
+	}
+	if strings.Contains(w.read(t, vmsFile), "vm-000000000001") {
+		t.Fatal("record still on disk after the delete")
+	}
+}
+
+func TestVMResvWireReleaseWindowIsPanicSafe(t *testing.T) {
+	w := newWireBroker(t, true)
+	id := w.create(t, nil)["id"].(string)
+	s := w.b.vms
+	s.resv.write = func(f *os.File, b []byte) (int, error) {
+		if strings.Contains(string(b), `"event":"released"`) {
+			panic("injected panic in the journal")
+		}
+		return f.Write(b)
+	}
+	func() {
+		defer func() { recover() }()
+		w.del(t, id)
+	}()
+	// An unbalanced Unlock would have killed the process; the lock must also be free.
+	if !s.mu.TryLock() {
+		t.Fatal("vmStore.mu is held after a panic in the release window")
+	}
+	s.mu.Unlock()
+}
+
+func TestVMResvWireSameRequestIdDuringTheGateIsPlacedOnce(t *testing.T) {
+	w := newWireBroker(t, true)
+	j := w.b.vms.resv
+	j.mu.Lock() // holds both creates inside the gate, after their first replay check
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	for i := range codes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			codes[i], _ = w.call(t, "operator-key", "POST", "/v1/broker/vms", wireCreateBody("same"))
+		}(i)
+	}
+	time.Sleep(300 * time.Millisecond)
+	j.mu.Unlock()
+	wg.Wait()
+	created := 0
+	for _, c := range codes {
+		if c == 201 {
+			created++
+		} else if c != 200 && c != 409 {
+			t.Fatalf("answers %v", codes)
+		}
+	}
+	hostCreates := 0
+	for _, c := range w.host.calls {
+		if c[1] == "create" {
+			hostCreates++
+		}
+	}
+	if created != 1 || hostCreates != 1 || len(w.journal(t)) != 1 {
+		t.Fatalf("answers %v, host creates %d, journal lines %d", codes, hostCreates, len(w.journal(t)))
 	}
 }
