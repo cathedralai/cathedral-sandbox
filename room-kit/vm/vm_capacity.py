@@ -422,10 +422,13 @@ def vm_list() -> tuple[list[VM], list[dict]]:
 
 # ---- systemd -----------------------------------------------------------------------------
 
-def unit_props(unit: str) -> dict[str, str] | None:
+def unit_props(unit: str, timeout: float = 30) -> dict[str, str] | None:
+    """One systemd read of the unit, or None when it did not answer within timeout seconds."""
+    if timeout <= 0:
+        return None
     try:
         p = subprocess.run(["systemctl", "show", "-p", "ActiveState", "-p", "UnitFileState", "-p", "ControlGroup",
-                            unit], capture_output=True, text=True, timeout=30)
+                            unit], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     props = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
