@@ -10,7 +10,7 @@ func askVMAdmission(t *testing.T, tb *vmTestBroker, query string) (int, map[stri
 	return tb.call(t, "operator-key", "GET", "/v1/broker/vms/admission?"+query, nil)
 }
 
-func TestVMAdmissionFollowsPlacementAndCountsStoppedVMs(t *testing.T) {
+func TestVMAdmissionFollowsPlacementAndStoppedVMsFreeCompute(t *testing.T) {
 	tb := newVMTestBroker(t, true)
 	// Two hosts: vmh-a 4 vCPUs, vmh-b 16 vCPUs. 20 fit in total, never 17 on one host.
 	if st, doc := askVMAdmission(t, tb, "vcpus=16&mem_gib=4&disk_gib=20"); st != 200 || doc["admissible"] != true {
@@ -21,13 +21,16 @@ func TestVMAdmissionFollowsPlacementAndCountsStoppedVMs(t *testing.T) {
 	}
 	before := len(tb.b.vms.recs)
 	// Fill vmh-b: one 16 vCPU VM, created and left stopped (create leaves a VM stopped).
+	// A never-started stopped VM frees vCPU/memory, so another 16 still admits.
 	req := map[string]any{"account": "acct-1", "vcpus": 16, "mem_gib": 4, "disk_gib": 20,
 		"ssh_public_key": testED25519Key(), "request_id": "req-fill"}
-	if st, doc := tb.call(t, "operator-key", "POST", "/v1/broker/vms", req); st != 201 {
+	st, doc := tb.call(t, "operator-key", "POST", "/v1/broker/vms", req)
+	if st != 201 {
 		t.Fatalf("create: %d %v", st, doc)
 	}
-	if st, doc := askVMAdmission(t, tb, "vcpus=16&mem_gib=4&disk_gib=20"); st != 200 || doc["admissible"] != false {
-		t.Fatalf("a stopped VM must still count: %d %v", st, doc)
+	fillID := doc["id"].(string)
+	if st, doc := askVMAdmission(t, tb, "vcpus=16&mem_gib=4&disk_gib=20"); st != 200 || doc["admissible"] != true {
+		t.Fatalf("a never-started stopped VM frees compute: %d %v", st, doc)
 	}
 	if st, doc := askVMAdmission(t, tb, "vcpus=4&mem_gib=4&disk_gib=20"); st != 200 || doc["admissible"] != true {
 		t.Fatalf("the other host still has room: %d %v", st, doc)
@@ -39,7 +42,18 @@ func TestVMAdmissionFollowsPlacementAndCountsStoppedVMs(t *testing.T) {
 	if got := len(tb.b.vms.recs); got != before+1 {
 		t.Fatalf("records: %d, want %d", got, before+1)
 	}
-	// And the answer agrees with what create then does.
+	// Start the fill VM: it takes compute again, so a second 16 no longer admits or creates.
+	if st, doc := tb.call(t, "operator-key", "POST", "/v1/broker/vms/"+fillID+"/authorize", map[string]any{
+		"paid_through": tb.now.Unix() + 300, "generation": 1,
+	}); st != 200 {
+		t.Fatalf("authorize: %d %v", st, doc)
+	}
+	if st, doc := tb.call(t, "operator-key", "POST", "/v1/broker/vms/"+fillID+"/start", map[string]any{"generation": 1}); st != 200 {
+		t.Fatalf("start: %d %v", st, doc)
+	}
+	if st, doc := askVMAdmission(t, tb, "vcpus=16&mem_gib=4&disk_gib=20"); st != 200 || doc["admissible"] != false {
+		t.Fatalf("a running VM must count: %d %v", st, doc)
+	}
 	req["request_id"], req["vcpus"] = "req-second", 16
 	if st, doc := tb.call(t, "operator-key", "POST", "/v1/broker/vms", req); st != 409 || vmErrCode(doc) != "no_vm_capacity" {
 		t.Fatalf("create after a false admission: %d %v", st, doc)
