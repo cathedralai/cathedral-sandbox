@@ -432,40 +432,86 @@ def unit_props(unit: str) -> dict[str, str] | None:
     return None if p.returncode != 0 or "ActiveState" not in props else props
 
 
+INACTIVE_STATES = ("inactive", "failed")
+ENABLED_STATES = ("enabled", "enabled-runtime", "linked", "linked-runtime")
+# Every UnitFileState systemd prints for a unit that boot will not start by itself.
+NOT_ENABLED_STATES = ("disabled", "static", "masked", "masked-runtime", "indirect", "generated", "transient",
+                      "alias", "bad", "")
+
+
 def unit_state(unit: str) -> tuple[bool, bool] | None:
-    """(active, enabled), or None when systemd did not answer or did not say whether the unit is
-    enabled: a missing UnitFileState is unknown, never "not enabled"."""
+    """(active, enabled), or None when systemd did not answer, did not say whether the unit is
+    enabled, or said something this file does not know: unknown is never "stopped"."""
     props = unit_props(unit)
     if props is None or "UnitFileState" not in props:
         return None
-    return props["ActiveState"] in ACTIVE_STATES, props["UnitFileState"].startswith(("enabled", "linked"))
+    active, file_state = props["ActiveState"], props["UnitFileState"]
+    if active not in ACTIVE_STATES + INACTIVE_STATES or file_state not in ENABLED_STATES + NOT_ENABLED_STATES:
+        return None
+    return active in ACTIVE_STATES, file_state in ENABLED_STATES
 
 
 def unit_has_processes(unit: str) -> bool | None:
-    """Does the unit's control group still hold a process? None when that cannot be read.
+    """Does the unit's control group, with its children, still hold a process? None: not known.
 
-    An inactive unit with a QEMU that has not exited yet still owns its memory and its ASID."""
+    An inactive unit with a QEMU that has not exited yet still owns its memory and its ASID. Only
+    the unified hierarchy at /sys/fs/cgroup is read; any other layout, a link on the way or a group
+    without its cgroup.events file is unknown, never empty."""
     props = unit_props(unit)
     if props is None or "ControlGroup" not in props:
         return None
     group = props["ControlGroup"].strip()
+    base = hp("sys/fs/cgroup")
+    if not (base / "cgroup.controllers").is_file():
+        return None  # not cgroup v2 mounted where this file looks
     if not group:
         return False  # systemd keeps no control group for it: nothing runs
-    if not group.startswith("/") or ".." in group.split("/"):
+    parts = group.strip("/").split("/")
+    if not group.startswith("/") or any(p in ("", ".", "..") for p in parts):
         return None
-    procs = hp("sys/fs/cgroup") / group.lstrip("/") / "cgroup.procs"
+    path = base
+    for part in parts:
+        path = path / part
+        if path.is_symlink():
+            return None
+        if not path.exists():
+            return False  # the group is gone, under a hierarchy that is there
     try:
-        return bool(procs.read_text().strip())
-    except FileNotFoundError:
-        return False  # the group is gone
+        events = dict(l.split(None, 1) for l in (path / "cgroup.events").read_text().splitlines() if " " in l)
     except OSError:
         return None
+    populated = events.get("populated", "").strip()
+    return {"0": False, "1": True}.get(populated)
 
 
-# vm_ctl.py sets this to its history reader: True while the VM's last started run has no close
-# record, or its history cannot be read. Without it (this file run on its own, as install-sealed.sh
-# does for a kit) every VM counts as unresolved, which is the old every-VM-counts rule.
+# vm_ctl.py's history reader: True while the VM's last started run has no close record, or its
+# history cannot be read. vm_ctl.py sets it when it loads this file; this file's own command line
+# (install-sealed.sh's assess step) loads it from vm_ctl.py beside it (load_history_reader). With
+# no reader every VM counts as unresolved, which is the old every-VM-counts rule.
 launch_unresolved = None
+
+
+def load_history_reader() -> None:
+    """For this file's own command line: take launch_unresolved from vm_ctl.py in this directory.
+
+    A kit install must see the same holders a VM start sees, or stopped VMs that never ran would
+    refuse a roll of a kit at its size. Any failure leaves the reader unset, the safe side."""
+    global launch_unresolved
+    if launch_unresolved is not None:
+        return
+    try:
+        import importlib.util
+        here = Path(__file__).resolve().parent
+        spec = importlib.util.spec_from_file_location("vm_ctl_for_capacity", here / "vm_ctl.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(here))
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.path.remove(str(here))
+        launch_unresolved = mod.launch_unresolved
+    except Exception:  # noqa: BLE001
+        launch_unresolved = None
 
 
 def vm_holds(v: "VM") -> bool:
@@ -752,7 +798,16 @@ def check_start(name: str) -> None:
         raise CapacityRefusal("asid", "misc.current sev_es unreadable")
     # Who can own one right now: a running kit and a VM that holds compute. A stopped kit keeps a
     # slot in the commit above, and owns none.
-    owners = sum(k.active for k in led.kits) + len(led.holding(skip=name))
+    vms = len(led.holding(skip=name))
+    owners = sum(k.active for k in led.kits) + vms
+    if current > owners:
+        # A kit can start between the unit states read above and the counter (an escape slot's
+        # supervisor, a kit install's restart), and neither takes this lock. Look at the kits once
+        # more: one that runs at either look can own an ASID. Only what is still unexplained is
+        # an allocation outside the ledger.
+        now_active = {k.name: bool(st and st[0]) for k in led.kits
+                      for st in [unit_state(k.unit) if k.unit else None]}
+        owners = sum(k.active or now_active.get(k.name, False) for k in led.kits) + vms
     if current > owners:
         raise CapacityRefusal("asid_unaccounted", f"{current} SNP ASIDs are in use and the ledger counts"
                                                   f" {owners} running kit(s) and VM(s) that can own one")
@@ -1023,6 +1078,7 @@ USAGE = ("usage: vm_capacity.py assess-kit [--install-id ID] [--data-reset] <sea
 
 
 def main(argv: list[str]) -> int:
+    load_history_reader()
     cmd, args = (argv[0], list(argv[1:])) if argv else ("", [])
     install_id, reset = None, False
     while args[:1] in (["--install-id"], ["--data-reset"]):

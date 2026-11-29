@@ -51,11 +51,11 @@ elif verb == "disable":
     u["enabled"] = False
     if "--now" in sys.argv: u["active"] = False
 elif verb == "show":
-    act = "active" if u["active"] else "inactive"
+    act = u.get("active_state") or ("active" if u["active"] else "inactive")
     if "--value" in sys.argv: print(act)
     else:
         print(f"ActiveState={act}")
-        if not u.get("no_unit_file_state"): print(f"UnitFileState={'enabled' if u['enabled'] else 'disabled'}")
+        if not u.get("no_unit_file_state"): print(f"UnitFileState={u.get('file_state') or ('enabled' if u['enabled'] else 'disabled')}")
         if not u.get("no_cgroup"): print(f"ControlGroup={u.get('cgroup', '')}")
 json.dump(state, open(path, "w"))
 '''
@@ -123,6 +123,7 @@ class Host:
         (p / "cpuinfo").write_text("".join(f"processor\t: {i}\nmodel name\t: x\n\n" for i in range(threads)))
         cg = self.root / "sys" / "fs" / "cgroup"
         cg.mkdir(parents=True, exist_ok=True)
+        (cg / "cgroup.controllers").write_text("cpu memory misc\n")  # the unified hierarchy
         (cg / "misc.capacity").write_text(f"sev 0\nsev_es {asids}\n")
         if current is None:
             (cg / "misc.current").unlink(missing_ok=True)
@@ -1209,7 +1210,9 @@ def test_a_proven_stopped_vm_holds_its_disk_not_its_compute(host, cap):
 
 @pytest.mark.parametrize("why", ["enabled", "active", "process_left", "no_unit_file_state", "no_control_group",
                                  "systemd_silent", "run_open", "no_history_reader", "history_reader_fails",
-                                 "control_group_unreadable"])
+                                 "control_group_unreadable", "not_cgroup_v2", "group_without_events",
+                                 "group_is_a_link", "populated_unreadable", "unknown_active_state",
+                                 "unknown_file_state", "deactivating"])
 def test_everything_short_of_proof_holds(host, cap, monkeypatch, why):
     host.vm("vm1", proven_stopped=True)
     assert _holds(cap, "vm1") is False
@@ -1224,11 +1227,29 @@ def test_everything_short_of_proof_holds(host, cap, monkeypatch, why):
         host.set_unit(unit, active=False, enabled=True)
     elif why == "active":
         host.set_unit(unit, active=True, enabled=False)
-    elif why == "process_left":  # the unit is inactive and a QEMU has not exited yet
-        group = host.root / "sys" / "fs" / "cgroup" / "system.slice" / unit
-        group.mkdir(parents=True)
-        (group / "cgroup.procs").write_text("4242\n")
+    elif why in ("process_left", "group_without_events", "group_is_a_link", "populated_unreadable"):
+        base = host.root / "sys" / "fs" / "cgroup"
+        group = base / "system.slice" / unit
+        if why == "group_is_a_link":
+            (base / "elsewhere").mkdir()
+            (base / "elsewhere" / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+            (base / "system.slice").mkdir()
+            group.symlink_to(base / "elsewhere")
+        else:
+            group.mkdir(parents=True)
+        if why == "process_left":  # inactive, and a QEMU (or a child of it) has not exited yet
+            (group / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        elif why == "populated_unreadable":
+            (group / "cgroup.events").write_text("frozen 0\n")
         patch(cgroup="/system.slice/" + unit)
+    elif why == "not_cgroup_v2":  # another layout: this file cannot tell, so it does not guess
+        (host.root / "sys" / "fs" / "cgroup" / "cgroup.controllers").unlink()
+    elif why == "unknown_active_state":
+        patch(active_state="maintenance")
+    elif why == "unknown_file_state":
+        patch(file_state="something-new")
+    elif why == "deactivating":
+        patch(active_state="deactivating")
     elif why == "no_unit_file_state":
         patch(no_unit_file_state=True)
     elif why == "no_control_group":
@@ -1251,15 +1272,21 @@ def test_an_emptied_control_group_frees_the_vm(host, cap):
     unit = "cathedral-vm-vm1.service"
     group = host.root / "sys" / "fs" / "cgroup" / "system.slice" / unit
     group.mkdir(parents=True)
-    (group / "cgroup.procs").write_text("4242\n")
+    (group / "cgroup.events").write_text("populated 1\nfrozen 0\n")
     state = json.loads(host.state.read_text())
     state[unit]["cgroup"] = "/system.slice/" + unit
     host.state.write_text(json.dumps(state))
     assert _holds(cap, "vm1") is True
-    (group / "cgroup.procs").write_text("")
+    (group / "cgroup.events").write_text("populated 0\nfrozen 0\n")
     assert _holds(cap, "vm1") is False
-    (group / "cgroup.procs").unlink()  # systemd removed the group
+    (group / "cgroup.events").unlink()  # the group is there without its interface: not known
+    assert _holds(cap, "vm1") is True
+    group.rmdir()  # systemd removed the group, under a hierarchy that is there
     assert _holds(cap, "vm1") is False
+    for file_state in ("static", "masked", ""):  # states boot does not start: still proven stopped
+        state[unit]["file_state"] = file_state
+        host.state.write_text(json.dumps(state))
+        assert _holds(cap, "vm1") is False, file_state
 
 
 def test_two_starts_in_a_row_cannot_both_pass_on_memory_the_first_has_not_taken(host, cap):
@@ -1334,3 +1361,48 @@ def test_the_history_reader_counts_a_started_run_without_its_close(host):
     assert holds() is True
     hist.unlink()
     assert holds() is True
+
+
+def test_a_kit_that_starts_between_the_unit_read_and_the_counter_is_not_an_unaccounted_asid(host, cap, monkeypatch):
+    host.facts(asids=4, current=1)
+    host.kit("alpha", active=False)  # an escape slot its supervisor is about to start
+    host.vm("vm1", proven_stopped=True)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"  # really stopped: nothing can own it
+    real, kit_unit, reads = cap.read_text, "room-sealed-alpha.service", []
+
+    def read_text(rel):
+        if rel.endswith("misc.current"):
+            reads.append(rel)
+            if len(reads) == 2:
+                # The ledger's own look (host_facts) was the first read. This is check_start's read,
+                # after the unit states: the kit started and its QEMU took the ASID in between.
+                host.set_unit(kit_unit, active=True)
+        return real(rel)
+
+    monkeypatch.setattr(cap, "read_text", read_text)
+    cap.check_start("vm1")
+    assert len(reads) == 2
+    # Two in use with one kit that can own one is still unexplained.
+    monkeypatch.setattr(cap, "read_text", real)
+    host.facts(asids=4, current=2)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+
+
+def test_the_kit_assess_command_line_reads_vm_history_so_stopped_vms_do_not_block_a_roll(host):
+    """install-sealed.sh runs vm_capacity.py on its own. Without the history reader every VM held, and
+    never-started VMs, which a create now admits freely, refused a roll of a kit at its size."""
+    host.switch_on()
+    host.facts(mem_total_gib=32 + (16 + 1) + (4 + 1))  # the reserve, the kit, and room for one VM
+    env = host.kit("alpha", mem=16, scratch=1)
+    for i in range(2):  # two VMs that never started: they hold disk only
+        assert host.create(f"vm{i}", port=str(22001 + i), mem="4")[0] == 0
+    run = lambda: subprocess.run([sys.executable, "-I", str(KIT / "vm_capacity.py"), "assess-kit", str(env)],  # noqa: E731
+                                 capture_output=True, text=True, env=host.env, timeout=60)
+    p = run()
+    assert p.returncode == 0, p.stdout + p.stderr
+    # One of them starts (its unit is enabled): it holds, and with a second one the kit no longer fits.
+    host.set_unit("cathedral-vm-vm0.service", active=False, enabled=True)
+    assert run().returncode == 0
+    host.set_unit("cathedral-vm-vm1.service", active=False, enabled=True)
+    p = run()
+    assert p.returncode != 0 and "memory" in p.stdout + p.stderr, p.stdout + p.stderr
