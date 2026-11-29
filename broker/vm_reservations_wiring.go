@@ -53,17 +53,20 @@ func (s *vmStore) resvAppendReserved(id, account, host string, vcpus, memGiB, di
 	return err
 }
 
-// resvAppendCreateRefused ends a reservation the host refused. Failures are logged only.
-func (s *vmStore) resvAppendCreateRefused(id, account string, at int64) {
+// resvAppendCreateRefused ends a reservation the host refused. On an error the
+// caller keeps the record and queues the decision (vm_reservations_recovery.go).
+func (s *vmStore) resvAppendCreateRefused(id, account string, at int64) error {
 	if s.resv == nil {
-		return
+		return nil
 	}
-	if _, _, err := s.resv.Append(resvReleased{
+	_, _, err := s.resv.Append(resvReleased{
 		resvEnvelope: resvEnvelope{VM: id, Account: account, AccountSource: "reserved", EffectiveAt: at},
 		Reason:       "create_refused", Source: "live",
-	}); err != nil {
+	})
+	if err != nil {
 		log.Printf("vms: released/create_refused for %s not written: %v", id, err)
 	}
+	return err
 }
 
 // resvOwner is the account a line is filed under: the one fixed when the VM was
@@ -102,17 +105,17 @@ func (s *vmStore) resvObserveDelete(id, account string, certain bool, at int64) 
 // resvAppendReleased ends the reservation of a deleted VM, once the tombstone
 // is durable. The end is the first published observation; without one it is the
 // tombstone time and the endpoint is marked uncertain. Failures are logged only.
-func (s *vmStore) resvAppendReleased(id, account string, deletedAt int64) {
+func (s *vmStore) resvAppendReleased(id, account string, deletedAt int64, source string) error {
 	if s.resv == nil {
-		return
+		return nil
 	}
 	v, seen, err := s.resv.VM(id)
 	if err != nil {
 		log.Printf("vms: released for %s not written: %v", id, err)
-		return
+		return err
 	}
 	if seen && v.Released != nil {
-		return // a replayed delete
+		return nil // a replayed delete
 	}
 	end, uncertain := deletedAt, true
 	if seen && v.DeleteObservedSeq != 0 {
@@ -121,8 +124,11 @@ func (s *vmStore) resvAppendReleased(id, account string, deletedAt int64) {
 	acct, src := resvOwner(v, seen, account, "tombstone")
 	if _, _, err := s.resv.Append(resvReleased{
 		resvEnvelope: resvEnvelope{VM: id, Account: acct, AccountSource: src, EffectiveAt: end},
-		Reason:       "deleted", Source: "live", EndpointUncertain: uncertain,
+		Reason:       "deleted", Source: source, EndpointUncertain: uncertain,
 	}); err != nil {
 		log.Printf("vms: released for %s not written: %v", id, err)
+		return err
 	}
+	s.resvEnsureIssues(id, account) // an uncertain endpoint always comes with its issue
+	return nil
 }

@@ -246,8 +246,8 @@ func TestVMResvWireRefusedCreateIsReleasedUnknownIsNot(t *testing.T) {
 		t.Fatalf("unknown create: %d", st)
 	}
 	ev = w.journal(t)
-	if len(ev) != 3 || ev[2]["event"] != "reserved" {
-		t.Fatalf("an unknown outcome wrote a release: %v", ev)
+	if len(ev) != 4 || ev[2]["event"] != "reserved" || ev[3]["event"] != "unresolved" || ev[3]["why"] != "create_outcome_unknown" || ev[3]["vm"] != ev[2]["vm"] {
+		t.Fatalf("an unknown outcome must raise an issue and write no release: %v", ev)
 	}
 }
 
@@ -305,7 +305,7 @@ func TestVMResvWireAlreadyAbsentIsUncertain(t *testing.T) {
 		t.Fatalf("delete: %d", st)
 	}
 	ev := w.journal(t)
-	if len(ev) != 3 || ev[1]["certain"] != false || ev[2]["endpoint_uncertain"] != true {
+	if len(ev) != 4 || ev[1]["certain"] != false || ev[2]["endpoint_uncertain"] != true || ev[3]["event"] != "unresolved" || ev[3]["why"] != "endpoint_uncertain" {
 		t.Fatalf("journal: %v", ev)
 	}
 }

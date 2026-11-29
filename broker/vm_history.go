@@ -540,7 +540,19 @@ func (s *vmStore) idUsedLocked(id string) bool {
 			return true
 		}
 	}
+	if s.resv != nil { // an id the journal has seen is never reused
+		if _, seen, err := s.resv.VM(id); err == nil && seen {
+			return true
+		}
+	}
 	return false
+}
+
+// tombstonedLocked: the record's VM is deleted and the tombstone matches it, so
+// it no longer holds capacity or a port (journal on only). Caller holds s.mu.
+func (s *vmStore) tombstonedLocked(r *vmRecord) bool {
+	t, ok := s.tombs[r.ID]
+	return ok && t.Account == r.Account && t.Host == r.Host
 }
 
 // ---------------------------------------------------------------- receipts (B0, B1)
@@ -954,6 +966,7 @@ func (s *vmStore) replay(ctx context.Context) {
 // nil once the VM is gone from vms.json. Every step is idempotent, so a delete
 // interrupted anywhere replays from the top. Caller holds the VM's busy mark.
 func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *vmCallErr {
+	defer s.resvKick()
 	s.mu.Lock()
 	rec := s.recs[id]
 	if rec == nil {
@@ -1105,12 +1118,13 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 		func() {
 			s.mu.Unlock()
 			defer s.mu.Lock() // also on a panic, so the deferred Unlock below stays balanced
-			s.resvAppendReleased(id, account, deletedAt)
+			s.resvAppendReleased(id, account, deletedAt, "live")
 		}()
 	}
 	// 6. Only now out of vms.json.
 	old := s.recs[id]
 	delete(s.recs, id)
+	delete(s.rl.pend, id)
 	if err := s.saveLocked(); err != nil {
 		s.recs[id] = old
 		log.Printf("vms: %s not saved after delete of %s: %v", vmsFile, id, err)

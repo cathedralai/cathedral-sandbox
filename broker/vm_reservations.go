@@ -492,6 +492,9 @@ type resvVMView struct {
 	DeleteObservedAt      int64
 	DeleteObservedCertain bool
 
+	// AnomalySeqs are the lines of kind reserved, released or delete_observed
+	// that carry clock_anomaly (an unresolved line never gets an issue for itself).
+	AnomalySeqs  []int64
 	OpenIssueIDs []string
 }
 
@@ -536,6 +539,12 @@ func newResvIndex() *resvIndex {
 	return &resvIndex{kindCount: map[string]int64{}, controls: map[string]int64{}, issues: map[string]*resvIssue{}, vms: map[string]*resvVM{}}
 }
 
+func (v *resvVM) noteAnomaly(env resvEnvelope) {
+	if env.ClockAnomaly {
+		v.AnomalySeqs = append(v.AnomalySeqs, env.Seq)
+	}
+}
+
 func (x *resvIndex) vmFor(env resvEnvelope) *resvVM {
 	v := x.vms[env.VM]
 	if v == nil {
@@ -566,6 +575,7 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 		x.unknownKinds++
 	case resvReserved:
 		v := x.vmFor(env)
+		v.noteAnomaly(env)
 		v.ReservedCount++
 		if _, ok := resvFind(v.reservedBodies, p.norm()); !ok {
 			v.reservedBodies = append(v.reservedBodies, resvSeqBody[resvReserved]{env.Seq, p.norm()})
@@ -577,6 +587,7 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 		v.ReservedConflict = len(v.reservedBodies) > 1
 	case resvReleased:
 		v := x.vmFor(env)
+		v.noteAnomaly(env)
 		v.ReleasedCount++
 		if _, ok := resvFind(v.releasedBodies, p.norm()); !ok {
 			v.releasedBodies = append(v.releasedBodies, resvSeqBody[resvReleased]{env.Seq, p.norm()})
@@ -588,6 +599,7 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 		v.ReleasedConflict = len(v.releasedBodies) > 1
 	case resvDeleteObserved:
 		v := x.vmFor(env)
+		v.noteAnomaly(env)
 		if _, ok := resvFind(v.observedBodies, p.norm()); !ok {
 			v.observedBodies = append(v.observedBodies, resvSeqBody[resvDeleteObserved]{env.Seq, p.norm()})
 		}
@@ -1046,6 +1058,7 @@ func (j *vmResvJournal) VM(id string) (resvVMView, bool, error) {
 		cp := *v.Released
 		out.Released = &cp
 	}
+	out.AnomalySeqs = append([]int64(nil), v.AnomalySeqs...)
 	out.OpenIssueIDs = nil
 	for _, id := range v.issueIDs {
 		if j.idx.issues[id].ClosedSeq == 0 {

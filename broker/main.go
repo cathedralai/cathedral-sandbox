@@ -3710,6 +3710,9 @@ func main() {
 	b.loopsCtx.Store(&ctx) // hotels added by a live reload stop with the rest at SIGTERM
 	if b.vms != nil {
 		go b.vms.replay(ctx) // closed runs without a receipt, pending history (vm_history.go)
+		if b.vms.resv != nil {
+			go b.vms.resvLoop(ctx) // reservation journal: settle, retry, reconcile (vm_reservations_recovery.go)
+		}
 	}
 	if err := b.loadCompat(); err != nil {
 		log.Printf("client state not loaded: %v", err)
