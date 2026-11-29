@@ -483,7 +483,7 @@ func vmHostDoc(h vmHostConfig, verb string, out []byte) (map[string]any, *vmCall
 // vmCapacityResources are the host ledger's resource names (room-kit/vm/vm_capacity.py
 // RESOURCES). Only these reach the client, in the 409 message.
 var vmCapacityResources = map[string]bool{
-	"memory": true, "disk": true, "asid": true, "vcpu": true,
+	"memory": true, "disk": true, "asid": true, "asid_unaccounted": true, "vcpu": true,
 	"kit_unaccounted": true, "vm_unaccounted": true, "custom_guest_host": true,
 }
 
