@@ -144,7 +144,7 @@ func TestVMResvFeedUnavailableJournalAnswers503(t *testing.T) {
 
 	w := newWireBroker(t, true)
 	w.b.vms.resv.write = func(*os.File, []byte) (int, error) { return 0, errors.New("injected") }
-	_, _ = w.b.vms.resv.Append(tControl("probe"))
+	_, _, _ = w.b.vms.resv.Append(tControl("probe"))
 	if st, doc := w.call(t, "operator-key", "GET", "/v1/broker/vm-reservation-events", nil); st != 503 || vmErrCode(doc) != "reservation_journal_unavailable" {
 		t.Fatalf("dirty: %d %v", st, doc)
 	}
