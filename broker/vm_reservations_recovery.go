@@ -12,8 +12,8 @@
 //     settle the journal, retry the pending decisions, then for every idle VM
 //     apply rows B2, E, F and I2 and run the issue pass.
 //
-// Startup recovery (rows A, C, D, D2, G, H and migration) is PR 3b; classifyResv
-// already names every row so both PRs share one table.
+// Startup recovery (rows A, C, D, D2, G, G2, H and migration) is in
+// vm_reservations_startup.go; classifyResv names every row so both share one table.
 //
 // Issue ids are the first 32 hex of sha256 over vm, why and a fixed tuple:
 //
@@ -23,7 +23,7 @@
 //	endpoint_uncertain      seq of the released line
 //	clock_anomaly           seq of the flagged line
 //	no_terminal_evidence    seq of the reserved line
-//	identity_conflict       created_at of the record, then the sorted names of the differing fields
+//	identity_conflict       created_at of the record (else of the birth), then the sorted names of the differing fields
 package main
 
 import (
@@ -60,9 +60,13 @@ type resvLive struct {
 	// unsaved: the host confirmed a create but vms.json could not be saved. Memory
 	// already says stopped (replays answer 200); each pass saves again. Guarded by s.mu.
 	unsaved bool
-	run     sync.Mutex // one reconcile at a time
-	every   time.Duration
-	kick    chan struct{}
+	// recovered: startup recovery has run to the end (resvRecover); creates wait
+	// for it. Guarded by s.mu.
+	recovered bool
+	heldA     map[string]bool // row A VMs already logged by the sweep; only under run
+	run       sync.Mutex      // one reconcile at a time
+	every     time.Duration
+	kick      chan struct{}
 }
 
 // resvSeed fills rl.seen from the journal once. Journal I/O outside s.mu. False
@@ -313,6 +317,9 @@ func (s *vmStore) resvReconcile() {
 		log.Printf("vms: reservation journal not settled: %v", err)
 		return
 	}
+	if !s.resvRecovered() {
+		s.resvRecover() // the journal was unreadable at load, or the startup pass did not finish
+	}
 	s.resvRetryPending()
 	s.resvSweep()
 }
@@ -364,6 +371,14 @@ func (s *vmStore) resvSweep() {
 		}
 		sn.facts.Seen, sn.facts.View = seen, v
 		row := classifyResv(sn.facts)
+		switch row {
+		case "B2", "E", "F", "I2":
+		case "A":
+			s.resvLogHeld(id, sn.facts)
+			row = ""
+		default:
+			row = "" // C, D, D2, G and H only at startup, when nothing can be in flight
+		}
 		if !s.resvSweepWork(id, row, v) {
 			continue
 		}
@@ -385,14 +400,28 @@ func (s *vmStore) resvSweepWork(id, row string, v resvVMView) bool {
 	return s.resvIssueWork(id, v)
 }
 
+// resvLogHeld says once per process that the sweep holds a VM as row A; the
+// startup pass raises its identity_conflict issue. Caller holds s.rl.run.
+func (s *vmStore) resvLogHeld(id string, f resvFacts) {
+	if s.rl.heldA == nil {
+		s.rl.heldA = map[string]bool{}
+	}
+	if !s.rl.heldA[id] {
+		s.rl.heldA[id] = true
+		log.Printf("vms: %s held for review: identity conflict (%s); nothing is cleaned up", id, strings.Join(resvConflictFields(f), ","))
+	}
+}
+
 // resvApply takes the VM's busy mark (so no operation runs meanwhile), checks
-// that nothing changed since the snapshot, then writes. Journal I/O is outside s.mu.
-func (s *vmStore) resvApply(id string, sn resvSnap, row string) {
+// that nothing changed since the snapshot, then writes. Journal I/O is outside
+// s.mu. applied is false when it skipped the VM; ok is false when the row's own
+// write failed.
+func (s *vmStore) resvApply(id string, sn resvSnap, row string) (applied, ok bool) {
 	s.mu.Lock()
 	t, hasTomb := s.tombs[id]
 	if s.busy[id] || s.rl.pend[id] != nil || s.recs[id] != sn.rec || hasTomb != sn.facts.HasTomb || (hasTomb && t.DeletedAt != sn.tombAt) {
 		s.mu.Unlock()
-		return
+		return false, false
 	}
 	s.busy[id] = true
 	s.mu.Unlock()
@@ -406,21 +435,23 @@ func (s *vmStore) resvApply(id string, sn resvSnap, row string) {
 	if account == "" {
 		account = f.TombAccount
 	}
-	remove := false
+	remove, ok := false, true
 	switch row {
 	case "B2":
-		_ = s.resvRaise(id, account, "reserved", "delete_incomplete", map[string]any{"observed_seq": f.View.DeleteObservedSeq}, strconv.FormatInt(f.View.DeleteObservedSeq, 10))
+		ok = s.resvRaise(id, account, "reserved", "delete_incomplete", map[string]any{"observed_seq": f.View.DeleteObservedSeq}, strconv.FormatInt(f.View.DeleteObservedSeq, 10)) == nil
 	case "F":
-		if err := s.resvAppendReleased(id, account, sn.tombAt, "repair"); err == nil {
-			remove = f.HasRec
-		}
+		err := s.resvAppendReleased(id, account, sn.tombAt, "repair")
+		ok, remove = err == nil, err == nil && f.HasRec
 	case "E", "I2":
 		remove = true
+	default:
+		remove, ok = s.resvApplyStartup(id, sn, row, account) // rows only startup applies
 	}
 	if remove {
 		s.resvRemoveRecord(id, sn.rec)
 	}
 	s.resvEnsureIssues(id, account)
+	return true, ok
 }
 
 // resvRemoveRecord drops a record whose reservation has ended (row E, F, I2, or a

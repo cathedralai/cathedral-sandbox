@@ -1102,6 +1102,8 @@ type resvStats struct {
 	Kinds         map[string]int64
 	Unknown       int64
 	MigrationDone bool
+	// MigrationDoneAt is the effective_at of the first migration_done line.
+	MigrationDoneAt int64
 }
 
 func (j *vmResvJournal) Stats() (resvStats, error) {
@@ -1113,6 +1115,11 @@ func (j *vmResvJournal) Stats() (resvStats, error) {
 	s := resvStats{Lines: j.idx.lastSeq, Bytes: j.idx.size, Unknown: j.idx.unknownKinds, Kinds: map[string]int64{}, MigrationDone: j.idx.controls["migration_done"] != 0}
 	for k, v := range j.idx.kindCount {
 		s.Kinds[k] = v
+	}
+	for _, c := range j.idx.controlBodies {
+		if s.MigrationDone && c.Seq == j.idx.controls["migration_done"] {
+			s.MigrationDoneAt = c.Body.EffectiveAt
+		}
 	}
 	return s, nil
 }
