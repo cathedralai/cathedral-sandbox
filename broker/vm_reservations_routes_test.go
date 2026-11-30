@@ -641,9 +641,13 @@ func TestVMResvFeedAnswers503UntilReady(t *testing.T) {
 
 func TestVMResvFeedRefusesBadQueries(t *testing.T) {
 	w, _ := feedLife(t)
-	for _, q := range []string{"?after=-1", "?after=x", "?after=1.5", "?limit=0", "?limit=501", "?limit=x", "?account=bad%20account", "?account=" + strings.Repeat("a", 129)} {
-		if st, doc := w.feed(t, q); st != 400 || vmErrCode(doc) != "invalid_query" {
-			t.Fatalf("%s: %d %v", q, st, doc)
+	for q, code := range map[string]string{
+		"?after=-1": "invalid_after", "?after=x": "invalid_after", "?after=1.5": "invalid_after",
+		"?limit=0": "invalid_limit", "?limit=501": "invalid_limit", "?limit=x": "invalid_limit",
+		"?account=bad%20account": "invalid_account", "?account=" + strings.Repeat("a", 129): "invalid_account",
+	} {
+		if st, doc := w.feed(t, q); st != 400 || vmErrCode(doc) != code {
+			t.Fatalf("%s: %d %v, want 400 %s", q, st, doc, code)
 		}
 	}
 	hw := w.lineCount(t)

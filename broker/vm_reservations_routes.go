@@ -100,7 +100,7 @@ func (s *vmStore) resvFeed(w http.ResponseWriter, r *http.Request) {
 	if v := q.Get("after"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
-			writeErr(w, 400, "invalid_query", "after must be a non-negative integer")
+			writeErr(w, 400, "invalid_after", "after must be a non-negative integer")
 			return
 		}
 		after = n
@@ -108,14 +108,14 @@ func (s *vmStore) resvFeed(w http.ResponseWriter, r *http.Request) {
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > vmResvMaxPage {
-			writeErr(w, 400, "invalid_query", "limit must be an integer from 1 to 500")
+			writeErr(w, 400, "invalid_limit", "limit must be an integer from 1 to 500")
 			return
 		}
 		limit = n
 	}
 	account := q.Get("account") // empty: the unfiltered feed
-	if account != "" && !vmAccountRE.MatchString(account) {
-		writeErr(w, 400, "invalid_query", "account is not a valid account id")
+	if account != "" && (len(account) > vmResvMaxAccount || !vmAccountRE.MatchString(account)) {
+		writeErr(w, 400, "invalid_account", "account is not a valid account id")
 		return
 	}
 	if !s.resvReady(true) {
