@@ -25,8 +25,10 @@ check of GET .../receipts/verify?claim=1 marks the run pooled or cold. Every cre
 when its run fails; a failed run is reported with the last step it reached and left out of the
 statistics. Run 1 is reported apart; with --after-restart it is "first after broker restart" (restart
 the broker first: this tool cannot). The key and URL come from the environment; the key goes into the
-Authorization header and nowhere else. A host not named staging or local counts as production and needs
---production, which needs words from Toby or Fred. Exit: 0 every run usable, 1 a run failed, 2 usage.
+Authorization header and nowhere else, and is scrubbed from any error text. A host not in NOT_PRODUCTION
+counts as production and needs --production, which needs words from Toby or Fred.
+A VM run has no lifetime cap: a tool killed with SIGKILL leaves a VM that must be deleted by hand, so
+each create's id is printed as soon as it is known. Exit: 0 every run usable, 1 a run failed, 2 usage.
 """
 from __future__ import annotations
 
@@ -52,6 +54,7 @@ STEPS = {"vm": ["create answered", "created", "start answered", "running", "ssh 
          "sandbox": ["create answered", "running", "first exec"]}
 POLL_S, STEP_TIMEOUT_S = 0.2, 600
 VM_BAD, SANDBOX_BAD = {"failed", "sold_out", "out_of_credit", "deleted"}, {"failed", "deleted"}
+NOT_PRODUCTION = {"localhost", "127.0.0.1", "api-staging.cathedral.computer"}  # exact hosts only
 MODE_NAMES = {"vm": "VM, on-demand path",
               "sandbox": "sealed sandbox, plain create (a pre-made room when one is ready)"}
 
@@ -109,6 +112,7 @@ def send_create(api: Api, run: Run, path: str, body: dict) -> dict:
     doc = api.call("POST", path, body, idem=run.create[2])
     run.id = (doc.get("vm") or doc)["id"]
     run.mark("create answered")
+    print(f"run {run.n}: created {run.id}", flush=True)  # the operator's handle if this tool dies
     return doc
 
 
@@ -206,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
     if not base or not key or a.runs < 1:
         print("set CATHEDRAL_API_URL and CATHEDRAL_API_KEY; --runs is 1 or more", file=sys.stderr)
         return 2
-    if not (a.production or host in ("localhost", "127.0.0.1") or "staging" in host.split(".")[0]):
+    if not (a.production or host in NOT_PRODUCTION):
         print(f"{host} counts as production: pass --production, and only with words from Toby or Fred", file=sys.stderr)
         return 2
     api = Api(base, key)
@@ -229,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             (vm_run if a.mode == "vm" else sandbox_run)(api, run, size)
         except Exception as exc:  # any failure is a failed run; its create is still deleted
-            run.error = str(exc)[:200] or type(exc).__name__
+            run.error = (str(exc).replace(key, "[key]")[:200]) or type(exc).__name__
         finally:
             run.deleted = delete(api, a.mode, run)
         runs.append(run)

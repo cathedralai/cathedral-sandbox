@@ -26,6 +26,7 @@ class Fake:
         self.drop_first_create = drop_first_create
         self.creates, self.deletes, self.auth, self.by_key = [], [], set(), {}
         self.gets: dict[str, int] = {}
+        self.exec_status: dict[str, int] = {}
 
     def answer(self, method, path, idem):
         if method == "GET" and path == "/v1/vms/quote":
@@ -65,6 +66,8 @@ class Fake:
             script = self.sandbox_script.get(vid, ["pending", "running"])
             return 200, {"id": vid, "state": script[min(n, len(script) - 1)]}
         if kind == "sandboxes" and method == "POST" and tail == "exec":
+            if vid in self.exec_status:
+                return self.exec_status[vid], {"error": "exec_failed"}
             return 200, {"exit_code": 0, "stdout": "", "stderr": ""}
         return 404, {"error": "not_found"}
 
@@ -117,7 +120,9 @@ def run(tmp_path, *args):
 def test_vm_runs_report_every_step_and_run_1_apart(api, tmp_path, capsys):
     code, report = run(tmp_path, "vm", "--runs", "3")
     assert code == 0 and report["size"] == "vm-small"  # the smallest available size
-    assert capsys.readouterr().out.startswith("plan: 3 creates of vm size vm-small on 127.0.0.1")
+    out = capsys.readouterr().out
+    assert out.startswith("plan: 3 creates of vm size vm-small on 127.0.0.1")
+    assert out.index("run 1: created vm1") < out.index('"run": 1')  # the id is out before the run ends
     assert all(list(r["ms"]) == ctu.STEPS["vm"] for r in report["runs"])
     assert [r["ms"]["ssh login"] >= r["ms"]["running"] for r in report["runs"]] == [True] * 3
     on_demand = report["summary_runs_2_to_n"]["on demand"]
@@ -152,12 +157,23 @@ def test_a_lost_create_answer_is_replayed_and_deleted(api, tmp_path):
     assert api.creates == ["/v1/sandboxes"] and api.deletes == ["sb1"] and report["runs"][0]["deleted"] is True
 
 
-def test_the_key_never_appears_in_output(api, tmp_path, capsys):
-    api.sandbox_script = {"sb4": ["failed"]}  # ids count every create: vm1, vm2, then sb3, sb4
-    outputs = []
-    for args in (["vm", "--runs", "2"], ["sandbox", "--runs", "2"]):
-        run(tmp_path, *args)
+def test_the_key_never_appears_in_output(api, tmp_path, capsys, monkeypatch):
+    # Failing runs too: vm2 meets an exception that names the key, sb4 a refused state, sb5 an HTTP error.
+    api.sandbox_script = {"sb4": ["failed"]}  # ids count every create: vm1, vm2, then sb3, sb4, sb5
+    api.exec_status = {"sb5": 500}
+    real_port_open = ctu.port_open
+
+    def port_open(host, port):
+        if api.creates[-1:] == ["/v1/vms"] and len(api.creates) == 2:
+            raise OSError(f"connect failed with Bearer {SENTINEL}")
+        return real_port_open(host, port)
+
+    monkeypatch.setattr(ctu, "port_open", port_open)
+    outputs, codes = [], []
+    for args in (["vm", "--runs", "2"], ["sandbox", "--runs", "3"]):
+        codes.append(run(tmp_path, *args)[0])
         outputs.append((tmp_path / "report.json").read_text())
+    assert codes == [1, 1] and outputs[0].count('"usable": false') == 1 and outputs[1].count('"usable": false') == 2
     captured = capsys.readouterr()
     assert f"Bearer {SENTINEL}" in api.auth  # positive control: the key did reach the API
     for text in (captured.out, captured.err, *outputs):
@@ -166,6 +182,7 @@ def test_the_key_never_appears_in_output(api, tmp_path, capsys):
 
 @pytest.mark.parametrize("url", ["https://cathedral.computer", "https://api.cathedral.computer",
                                  "https://api.polaris.computer", "https://example.com",
+                                 "https://staging-api.example.com", "https://api-staging.cathedral.computer.example.com",
                                  "https://api.cathedral.computer.staging.example"])
 def test_production_hosts_are_refused_without_production(monkeypatch, capsys, url):
     monkeypatch.setenv("CATHEDRAL_API_URL", url)
