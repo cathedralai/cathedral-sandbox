@@ -149,6 +149,11 @@ pinned_root() {
     # lock's sha256 is the signed index's, and this build must end on exactly that lock.
     # sync-in extracts as the cache's owner, so the directory the image keeps is made root's again.
     mkdir -p "$cache"
+    # Best effort: .debs this lock names that the cache lacks come from public mirrors and
+    # Launchpad (each file only if its sha256 is the lock's), so the snapshot is asked for the
+    # small indexes and not for the .deb bodies. What stays missing, apt takes from the snapshot.
+    python3 "$VM/prefill_apt_cache.py" "$want" "$cache" --snapshot-url "$MIRROR" --suite "$SUITE" \
+      --arch "$(dpkg --print-architecture)" || log "$name: prefill failed, apt takes the .debs from the snapshot"
     python3 "$LOCK_TOOL" prune-cache "$want" "$cache"
     from_cache=$(find "$cache" -maxdepth 1 -name '*.deb' | wc -l)
     hooks+=(--skip=essential/unlink
@@ -159,11 +164,20 @@ pinned_root() {
   fi
   # The emit hook runs on the build host before mmdebstrap removes the apt lists, which hold
   # the sha256 of every .deb (packages_lock.py emit).
-  ( export SOURCE_DATE_EPOCH=$SNAPSHOT_EPOCH
+  # The snapshot's indexes are all a build still needs from it; when it answers 5xx for a while,
+  # ask again after a pause instead of failing the job (each try starts from nothing).
+  local attempt=1
+  until ( export SOURCE_DATE_EPOCH=$SNAPSHOT_EPOCH
     mmdebstrap --variant=minbase --aptopt='APT::Install-Recommends "false"' \
       "${hooks[@]}" "${after[@]}" \
       --customize-hook="python3 $(printf '%q' "$LOCK_TOOL") emit \"\$1\" > $(printf '%q' "$root.packages.lock.tmp")" \
-      --include="$pkgs" "$SUITE" "$root" "${sources[@]}" )
+      --include="$pkgs" "$SUITE" "$root" "${sources[@]}" ); do
+    [ "$attempt" -lt 4 ] || die "$name: mmdebstrap failed $attempt times"
+    log "$name: mmdebstrap failed (try $attempt of 4); again in $((attempt * 60)) s"
+    sleep $((attempt * 60))
+    attempt=$((attempt + 1))
+    rm -rf "${root:?}" "$root.packages.lock.tmp"
+  done
   if [ -n "$cache" ] && [ "$LOCK_UPDATE" != 1 ]; then
     log "$name: $from_cache .debs taken from the cache, $(( $(find "$cache" -maxdepth 1 -name '*.deb' | wc -l) - from_cache )) downloaded"
   fi

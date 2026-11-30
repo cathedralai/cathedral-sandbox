@@ -674,3 +674,79 @@ def test_workflow_caches_the_debs_per_stage_by_snapshot_suite_and_lock():
     # The save runs only after the stage's build step succeeded, and the stage's order is build, then save.
     assert text.index("- name: Base root (mmdebstrap") < text.index("- name: Save the apt cache (base root)")
     assert text.index("- name: Kernel and module tree") < text.index("- name: Save the apt cache (kernel)")
+
+
+# ---- prefill from mirrors ---------------------------------------------------------------------
+
+import http.server  # noqa: E402
+import importlib.util  # noqa: E402
+import lzma  # noqa: E402
+import threading  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("prefill_apt_cache", REPO / "room-kit" / "vm" / "prefill_apt_cache.py")
+prefill = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(prefill)
+
+
+def _serve(files):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = files.get(self.path)
+            self.send_response(200 if body is not None else 404)
+            self.end_headers()
+            if body is not None:
+                self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}/"
+
+
+def test_archive_and_pool_names_differ_by_the_epoch():
+    assert prefill.archive_name("a", "1:2.0-1", "all") == "a_1%3a2.0-1_all.deb"
+    assert prefill.pool_name("a", "1:2.0-1", "all") == "a_2.0-1_all.deb"
+
+
+def test_prefill_takes_a_file_only_from_a_source_whose_bytes_match_the_lock(tmp_path, monkeypatch):
+    good, evil = b"the real deb", b"swapped bytes"
+    sha = hashlib.sha256(good).hexdigest()
+    index = f"Package: foo\nVersion: 1:1.0-1\nArchitecture: all\nFilename: pool/main/f/foo/foo_1.0-1_all.deb\nSHA256: {sha}\n\n"
+    snap, snap_url = _serve({"/dists/noble/main/binary-amd64/Packages.xz": lzma.compress(index.encode())})
+    bad, bad_url = _serve({"/pool/main/f/foo/foo_1.0-1_all.deb": evil})
+    ok, ok_url = _serve({"/pool/main/f/foo/foo_1.0-1_all.deb": good})
+    lock = tmp_path / "x.lock"
+    lock.write_text(f"foo 1:1.0-1 all {sha}\nbar 2 all {'0' * 64}\n")
+    monkeypatch.setattr(prefill, "MIRRORS", [bad_url, ok_url])
+    monkeypatch.setattr(prefill, "LAUNCHPAD", bad_url + "none/")
+    cache = tmp_path / "cache"
+    rc = prefill.main([str(lock), str(cache), "--snapshot-url", snap_url, "--suite", "noble", "--arch", "amd64", "--index-minutes", "0"])
+    assert rc == 0
+    assert [p.name for p in cache.iterdir()] == ["foo_1%3a1.0-1_all.deb"]
+    assert (cache / "foo_1%3a1.0-1_all.deb").read_bytes() == good
+    # Only the wrong-bytes source: nothing is written.
+    monkeypatch.setattr(prefill, "MIRRORS", [bad_url])
+    other = tmp_path / "other"
+    prefill.main([str(lock), str(other), "--snapshot-url", snap_url, "--suite", "noble", "--arch", "amd64", "--index-minutes", "0"])
+    assert list(other.iterdir()) == []
+
+
+def test_prefill_falls_back_to_launchpad_when_the_index_is_down(tmp_path, monkeypatch):
+    good = b"deb from the file store"
+    sha = hashlib.sha256(good).hexdigest()
+    lp, lp_url = _serve({"/foo_1.0-1_all.deb": good})
+    lock = tmp_path / "x.lock"
+    lock.write_text(f"foo 1.0-1 all {sha}\n")
+    monkeypatch.setattr(prefill, "MIRRORS", [])
+    monkeypatch.setattr(prefill, "LAUNCHPAD", lp_url)
+    cache = tmp_path / "cache"
+    prefill.main([str(lock), str(cache), "--snapshot-url", "http://127.0.0.1:9/", "--suite", "noble", "--arch", "amd64", "--index-minutes", "0"])
+    assert (cache / "foo_1.0-1_all.deb").read_bytes() == good
+
+
+def test_build_script_prefills_then_prunes_then_retries_the_whole_build():
+    body = _pinned_root_text()
+    assert body.index("prefill_apt_cache.py") < body.index('prune-cache "$want"') < body.index("until ( export SOURCE_DATE_EPOCH")
+    assert "mmdebstrap failed" in body and "sleep $((attempt * 60))" in body
