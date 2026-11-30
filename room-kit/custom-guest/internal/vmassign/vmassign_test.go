@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -142,7 +143,7 @@ func unhex(t *testing.T, s string) []byte {
 
 func TestConstantsEqualTheVectors(t *testing.T) {
 	c := load(t).Constants
-	if c.IdentitySchema != IdentitySchemaV2 || c.HostDataDomainHex != hex.EncodeToString([]byte(HostDataDomainV2)) ||
+	if c.IdentitySchema != vmidentity.SchemaV2 || c.HostDataDomainHex != hex.EncodeToString([]byte(vmidentity.HostDataDomainV2)) ||
 		c.AssignmentSchema != AssignmentSchema || c.AssignmentDomainHex != hex.EncodeToString([]byte(AssignmentDomain)) ||
 		c.AuthorizedKeysMax != AuthorizedKeysMax || c.MailboxMagicHex != hex.EncodeToString(mailboxMagic[:]) ||
 		c.LiveReportDomainHex != hex.EncodeToString([]byte(ReportDomainV2)) || c.ReportBytes != ReportBytes ||
@@ -196,7 +197,7 @@ func TestMailboxFrameAndSlots(t *testing.T) {
 func TestIdentityV2Vectors(t *testing.T) {
 	v := load(t)
 	for name, want := range v.Identities {
-		id, err := ParseIdentityV2([]byte(want.IdentityUTF8))
+		id, err := vmidentity.ParseV2([]byte(want.IdentityUTF8))
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -207,7 +208,7 @@ func TestIdentityV2Vectors(t *testing.T) {
 		}
 		built, err := vmidentity.Canonical(vmidentity.Object{
 			"assignment_public_key": want.AssignmentPublicKey, "base_root_data_bytes": id.BaseRootDataBytes,
-			"base_root_verity": id.BaseRootVerity, "salt_hex": want.SaltHex, "schema": IdentitySchemaV2,
+			"base_root_verity": id.BaseRootVerity, "salt_hex": want.SaltHex, "schema": vmidentity.SchemaV2,
 			"version": 2, "vm_id": want.VMID,
 		})
 		if err != nil || string(built) != want.IdentityUTF8 {
@@ -230,16 +231,16 @@ func TestIdentityV2Vectors(t *testing.T) {
 		if err != nil || named != want.IdentitySHA256 {
 			t.Fatalf("%s: the cmdline does not name the identity", name)
 		}
-		checked, err := CheckIdentityV2(id.Raw, "initrd=initrd "+want.Cmdline+"\n")
+		checked, err := vmidentity.CheckV2(id.Raw, "initrd=initrd "+want.Cmdline+"\n")
 		if err != nil || checked.SHA256Hex() != want.IdentitySHA256 {
-			t.Fatalf("%s: CheckIdentityV2 failed: %v", name, err)
+			t.Fatalf("%s: CheckV2 failed: %v", name, err)
 		}
 	}
 }
 
 func TestRefusedIdentities(t *testing.T) {
 	for _, c := range load(t).Refused.Identities {
-		if _, err := ParseIdentityV2([]byte(c.IdentityUTF8)); err == nil {
+		if _, err := vmidentity.ParseV2([]byte(c.IdentityUTF8)); err == nil {
 			t.Errorf("%s: accepted", c.Name)
 		}
 	}
@@ -248,10 +249,10 @@ func TestRefusedIdentities(t *testing.T) {
 func TestCheckIdentityV2RefusesAnIdentityTheCmdlineDoesNotName(t *testing.T) {
 	v := load(t)
 	a, b := v.Identities["a"], v.Identities["b"]
-	if _, err := CheckIdentityV2([]byte(a.IdentityUTF8), "initrd=initrd "+b.Cmdline+"\n"); err == nil {
+	if _, err := vmidentity.CheckV2([]byte(a.IdentityUTF8), "initrd=initrd "+b.Cmdline+"\n"); err == nil {
 		t.Fatal("identity a was accepted under identity b's cmdline")
 	}
-	if _, err := CheckIdentityV2([]byte(a.IdentityUTF8), a.Cmdline+"\n"); err == nil {
+	if _, err := vmidentity.CheckV2([]byte(a.IdentityUTF8), a.Cmdline+"\n"); err == nil {
 		t.Fatal("a cmdline without OVMF's prefix was accepted")
 	}
 }
@@ -266,21 +267,28 @@ func TestIdentityV2RefusesNestedObjects(t *testing.T) {
 		if raw == good {
 			t.Fatal("test identity changed shape")
 		}
-		if _, err := ParseIdentityV2([]byte(raw)); err == nil {
+		if _, err := vmidentity.ParseV2([]byte(raw)); err == nil {
 			t.Fatalf("an object nested %d deep was accepted", depth)
 		}
 	}
 }
 
-// The tripwire of this change: the measured guest still takes v1 only. The
-// change that teaches vmidentity v2 replaces the first loop.
-func TestNoRuntimeEffectV1ParserRefusesV2AndKeepsV1(t *testing.T) {
+// Parse and Check stay v1 only (as vm_measure.parse_identity), so a caller
+// not taught v2 still refuses it; the VM init's CheckV1OrV2 takes both. A v1
+// identity reads exactly as before: same fields, same HOST_DATA, same errors.
+func TestV1StaysV1AndTheInitTakesV2(t *testing.T) {
 	for name, want := range load(t).Identities {
 		if _, err := vmidentity.Parse([]byte(want.IdentityUTF8)); err == nil {
 			t.Fatalf("%s: vmidentity.Parse accepts a v2 identity", name)
 		}
-		if _, err := vmidentity.Check([]byte(want.IdentityUTF8), "initrd=initrd "+want.Cmdline+"\n"); err == nil {
+		proc := "initrd=initrd " + want.Cmdline + "\n"
+		if _, err := vmidentity.Check([]byte(want.IdentityUTF8), proc); err == nil {
 			t.Fatalf("%s: vmidentity.Check accepts a v2 identity", name)
+		}
+		id, err := vmidentity.CheckV1OrV2([]byte(want.IdentityUTF8), proc)
+		hd := id.HostData()
+		if err != nil || id.Version != 2 || id.SSHPublicKey != "" || hex.EncodeToString(hd[:]) != want.HostDataHex {
+			t.Fatalf("%s: CheckV1OrV2 did not take the v2 identity: %v", name, err)
 		}
 	}
 	raw, err := os.ReadFile("../../../../tests/fixtures/vm_measure_v1.json")
@@ -298,18 +306,30 @@ func TestNoRuntimeEffectV1ParserRefusesV2AndKeepsV1(t *testing.T) {
 		t.Fatal("v1 vectors unreadable")
 	}
 	for name, want := range v1.Identities {
-		id, err := vmidentity.Parse([]byte(want.IdentityUTF8))
+		proc := "initrd=initrd " + want.Cmdline + "\n"
+		id, err := vmidentity.Check([]byte(want.IdentityUTF8), proc)
 		if err != nil {
 			t.Fatalf("v1 %s: %v", name, err)
 		}
-		if hd := id.HostData(); hex.EncodeToString(hd[:]) != want.HostDataHex {
-			t.Fatalf("v1 %s: HOST_DATA moved", name)
+		if hd := id.HostData(); hex.EncodeToString(hd[:]) != want.HostDataHex || id.Version != 1 {
+			t.Fatalf("v1 %s: HOST_DATA or version moved", name)
 		}
-		if _, err := ParseIdentityV2([]byte(want.IdentityUTF8)); err == nil {
+		either, err := vmidentity.CheckV1OrV2([]byte(want.IdentityUTF8), proc)
+		if err != nil || !reflect.DeepEqual(either, id) {
+			t.Fatalf("v1 %s: CheckV1OrV2 reads a v1 identity differently", name)
+		}
+		if _, err := vmidentity.ParseV2([]byte(want.IdentityUTF8)); err == nil {
 			t.Fatalf("v1 %s: accepted as v2", name)
 		}
-		if _, err := CheckIdentityV2([]byte(want.IdentityUTF8), "initrd=initrd "+want.Cmdline+"\n"); err == nil {
-			t.Fatalf("v1 %s: CheckIdentityV2 accepts a v1 identity", name)
+		if _, err := vmidentity.CheckV2([]byte(want.IdentityUTF8), proc); err == nil {
+			t.Fatalf("v1 %s: CheckV2 accepts a v1 identity", name)
+		}
+		// A broken v1 document keeps the v1 parser's own error.
+		broken := strings.Replace(want.IdentityUTF8, `"version":1`, `"version":3`, 1)
+		_, want1 := vmidentity.Check([]byte(broken), proc)
+		_, got := vmidentity.CheckV1OrV2([]byte(broken), proc)
+		if want1 == nil || got == nil || got.Error() != want1.Error() {
+			t.Fatalf("v1 %s: CheckV1OrV2 error %v, Check error %v", name, got, want1)
 		}
 	}
 }
@@ -318,7 +338,7 @@ func TestAssignmentVectors(t *testing.T) {
 	v := load(t)
 	for name, want := range v.Assignments {
 		identity := v.Identities[want.Identity]
-		id, err := ParseIdentityV2([]byte(identity.IdentityUTF8))
+		id, err := vmidentity.ParseV2([]byte(identity.IdentityUTF8))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -380,7 +400,7 @@ func TestRefusedAssignments(t *testing.T) {
 		}
 		// Where the bytes alone check under the identity's key, another rule refused the case.
 		valid := false
-		if id, err := ParseIdentityV2([]byte(c.IdentityUTF8)); err == nil && len(signature) == ed25519.SignatureSize {
+		if id, err := vmidentity.ParseV2([]byte(c.IdentityUTF8)); err == nil && len(signature) == ed25519.SignatureSize {
 			valid = ed25519.Verify(id.AssignmentPublicKey, AssignmentMessage([]byte(c.AssignmentUTF8)), signature)
 		}
 		if valid != c.SignatureValid {

@@ -178,6 +178,8 @@ type FinishConfig struct {
 	Link          []byte
 	KernelRelease string // the module tree in the initrd at /usr/lib/modules/<release>
 	Tools         []Bind
+	// AssignIdentity is a v2 VM's identity bytes (WriteAssignRuntime); nil for v1, which adds nothing.
+	AssignIdentity []byte
 }
 
 const runtimeMountOptions = "mode=0755,size=20%,nr_inodes=800k"
@@ -290,6 +292,9 @@ func (m *Mounted) Finish(cfg FinishConfig) error {
 		if err := bindReadOnly(tool.Source, runRoot, dest, 0); err != nil {
 			return fmt.Errorf("bind %s: %w", tool.Name, err)
 		}
+	}
+	if cfg.AssignIdentity != nil {
+		return WriteAssignRuntime(runRoot, cfg.AssignIdentity)
 	}
 	return nil
 }

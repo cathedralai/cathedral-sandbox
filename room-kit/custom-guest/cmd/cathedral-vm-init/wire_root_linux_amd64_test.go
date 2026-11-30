@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmdisk"
+	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmidentity"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmkey"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmmailbox"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmroot"
@@ -213,7 +214,7 @@ type hybridRoot struct {
 	h *hybrid
 }
 
-func (r hybridRoot) Start(ctx context.Context, fsArea *os.File, link []byte, ready func() error) error {
+func (r hybridRoot) Start(ctx context.Context, fsArea *os.File, link []byte, id vmidentity.Identity, ready func() error) error {
 	if r.err != nil {
 		return r.err
 	}
@@ -222,7 +223,11 @@ func (r hybridRoot) Start(ctx context.Context, fsArea *os.File, link []byte, rea
 	if err != nil {
 		return err
 	}
-	if err := m.Finish(vmroot.FinishConfig{Link: link, KernelRelease: r.release, Tools: r.binds}); err != nil {
+	cfg := vmroot.FinishConfig{Link: link, KernelRelease: r.release, Tools: r.binds}
+	if id.Version == 2 {
+		cfg.AssignIdentity = id.Raw
+	}
+	if err := m.Finish(cfg); err != nil {
 		return err
 	}
 	if err := ready(); err != nil { // the status record, as the real SwitchRoot calls it first

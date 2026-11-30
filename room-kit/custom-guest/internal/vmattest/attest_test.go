@@ -131,3 +131,78 @@ func mustHex(t *testing.T, s string) []byte {
 	}
 	return raw
 }
+
+// A v1 answer keeps its four members in the same order: the v2 members never appear.
+func TestV1AnswerBytesUnchanged(t *testing.T) {
+	c := vectors(t)[0]
+	ans, err := Run([]string{c.ChallengeHex}, 0, func() ([]byte, error) { return []byte(c.HostKeyLine), nil }, fakeCollect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := Encode(ans)
+	want := `{"schema":"cathedral.vm.guest-report/v1","verification":"not_checked","source":"SNP_GET_REPORT","report_b64":"` + ans.Report + "\"}\n"
+	if string(out) != want {
+		t.Fatalf("v1 stdout changed:\n%s", out)
+	}
+}
+
+// Live attest v2 equals the shared vectors (vm_identity_v2.json live_attest, PR 842) and carries the
+// installed assignment's sha256 and this launch's ack for the verifier.
+func TestRunV2EqualsTheSharedVectors(t *testing.T) {
+	raw, err := os.ReadFile("../../../../tests/fixtures/vm_identity_v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		LiveAttest []struct {
+			ChallengeHex     string `json:"challenge_hex"`
+			HostKeyBlobHex   string `json:"host_key_blob_hex"`
+			AssignmentSHA256 string `json:"assignment_sha256"`
+			ReportDataHex    string `json:"report_data_hex"`
+		} `json:"live_attest"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil || len(v.LiveAttest) < 2 {
+		t.Fatalf("vectors: %v", err)
+	}
+	for i, c := range v.LiveAttest {
+		blob, _ := hex.DecodeString(c.HostKeyBlobHex)
+		line := []byte("ssh-ed25519 " + base64.StdEncoding.EncodeToString(blob) + " root@vm\n")
+		var got [64]byte
+		collect := func(data [64]byte) ([]byte, error) { got = data; return fakeCollect(data) }
+		ack := []byte(`{"ack":"this launch"}`)
+		claimed := func() (string, []byte, error) { return c.AssignmentSHA256, ack, nil }
+		ans, err := RunV2([]string{c.ChallengeHex}, 0, func() ([]byte, error) { return line, nil }, collect, claimed)
+		if err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
+		if hex.EncodeToString(got[:]) != c.ReportDataHex || ans.Schema != "cathedral.vm.guest-report/v2" ||
+			ans.AssignmentSHA256 != c.AssignmentSHA256 || ans.Ack != base64.StdEncoding.EncodeToString(ack) {
+			t.Fatalf("case %d: %+v", i, ans)
+		}
+		v1Data, _ := ReportData([32]byte(must(hex.DecodeString(c.ChallengeHex))), blob)
+		if v1Data == got {
+			t.Fatalf("case %d: v2 REPORT_DATA equals v1's", i)
+		}
+	}
+	notClaimed := func() (string, []byte, error) { return "", nil, errors.New("not claimed in this launch") }
+	c := v.LiveAttest[0]
+	blob, _ := hex.DecodeString(c.HostKeyBlobHex)
+	line := []byte("ssh-ed25519 " + base64.StdEncoding.EncodeToString(blob))
+	key := func() ([]byte, error) { return line, nil }
+	if _, err := RunV2([]string{c.ChallengeHex}, 0, key, fakeCollect, notClaimed); err == nil {
+		t.Fatal("an unclaimed v2 VM attested")
+	}
+	if _, err := RunV2([]string{c.ChallengeHex}, 1000, key, fakeCollect, func() (string, []byte, error) { return c.AssignmentSHA256, nil, nil }); err == nil {
+		t.Fatal("non-root attested")
+	}
+	if _, err := RunV2([]string{c.ChallengeHex}, 0, key, fakeCollect, nil); err == nil {
+		t.Fatal("RunV2 without a claim reader ran")
+	}
+}
+
+func must(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
