@@ -230,6 +230,10 @@ func TestIdentityV2Vectors(t *testing.T) {
 		if err != nil || named != want.IdentitySHA256 {
 			t.Fatalf("%s: the cmdline does not name the identity", name)
 		}
+		checked, err := CheckIdentityV2(id.Raw, "initrd=initrd "+want.Cmdline+"\n")
+		if err != nil || checked.SHA256Hex() != want.IdentitySHA256 {
+			t.Fatalf("%s: CheckIdentityV2 failed: %v", name, err)
+		}
 	}
 }
 
@@ -237,6 +241,33 @@ func TestRefusedIdentities(t *testing.T) {
 	for _, c := range load(t).Refused.Identities {
 		if _, err := ParseIdentityV2([]byte(c.IdentityUTF8)); err == nil {
 			t.Errorf("%s: accepted", c.Name)
+		}
+	}
+}
+
+func TestCheckIdentityV2RefusesAnIdentityTheCmdlineDoesNotName(t *testing.T) {
+	v := load(t)
+	a, b := v.Identities["a"], v.Identities["b"]
+	if _, err := CheckIdentityV2([]byte(a.IdentityUTF8), "initrd=initrd "+b.Cmdline+"\n"); err == nil {
+		t.Fatal("identity a was accepted under identity b's cmdline")
+	}
+	if _, err := CheckIdentityV2([]byte(a.IdentityUTF8), a.Cmdline+"\n"); err == nil {
+		t.Fatal("a cmdline without OVMF's prefix was accepted")
+	}
+}
+
+// vm_measure.NESTING_MAX is 6 and every identity field is a scalar, so a
+// nested object is refused at any depth, in Python and here.
+func TestIdentityV2RefusesNestedObjects(t *testing.T) {
+	good := load(t).Identities["a"].IdentityUTF8
+	for _, depth := range []int{2, 7} {
+		nested := `"x"` + strings.Repeat(`:{"x"`, depth-2) + `:1` + strings.Repeat(`}`, depth-2)
+		raw := strings.Replace(good, `"vm_id":"vm-0123456789ab"`, `"vm_id":"vm-0123456789ab","z":{`+nested+`}`, 1)
+		if raw == good {
+			t.Fatal("test identity changed shape")
+		}
+		if _, err := ParseIdentityV2([]byte(raw)); err == nil {
+			t.Fatalf("an object nested %d deep was accepted", depth)
 		}
 	}
 }
@@ -260,6 +291,7 @@ func TestNoRuntimeEffectV1ParserRefusesV2AndKeepsV1(t *testing.T) {
 		Identities map[string]struct {
 			IdentityUTF8 string `json:"identity_utf8"`
 			HostDataHex  string `json:"host_data_hex"`
+			Cmdline      string `json:"cmdline"`
 		} `json:"identities"`
 	}
 	if err := json.Unmarshal(raw, &v1); err != nil || len(v1.Identities) < 2 {
@@ -275,6 +307,9 @@ func TestNoRuntimeEffectV1ParserRefusesV2AndKeepsV1(t *testing.T) {
 		}
 		if _, err := ParseIdentityV2([]byte(want.IdentityUTF8)); err == nil {
 			t.Fatalf("v1 %s: accepted as v2", name)
+		}
+		if _, err := CheckIdentityV2([]byte(want.IdentityUTF8), "initrd=initrd "+want.Cmdline+"\n"); err == nil {
+			t.Fatalf("v1 %s: CheckIdentityV2 accepts a v1 identity", name)
 		}
 	}
 }

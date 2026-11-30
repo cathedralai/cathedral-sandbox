@@ -117,7 +117,10 @@ func (id IdentityV2) HostData() [32]byte {
 }
 
 // ParseIdentityV2 accepts exactly a v2 identity. A v1 document, or v1 and v2
-// fields mixed, is refused: there is no ssh_public_key in v2.
+// fields mixed, is refused: there is no ssh_public_key in v2. Depth 1 admits
+// no nested object; vm_measure.parse_identity_v2 refuses nesting past
+// NESTING_MAX and then any field that is not a string or an integer, so both
+// accept the same documents.
 func ParseIdentityV2(raw []byte) (IdentityV2, error) {
 	fail := func(msg string) (IdentityV2, error) { return IdentityV2{}, errors.New("identity: " + msg) }
 	if len(raw) == 0 || len(raw) > vmidentity.DocMax {
@@ -155,6 +158,26 @@ func ParseIdentityV2(raw []byte) (IdentityV2, error) {
 	id.BaseRootDataBytes, ok = vmidentity.Int(doc, "base_root_data_bytes")
 	if !ok || id.BaseRootDataBytes < 4096 || id.BaseRootDataBytes > fileMax || id.BaseRootDataBytes%4096 != 0 {
 		return fail("base_root_data_bytes invalid")
+	}
+	return id, nil
+}
+
+// CheckIdentityV2 is vmidentity.Check for a v2 identity: the bytes must be the
+// ones the measured cmdline names. v2 keeps the v1 cmdline byte for byte, so
+// vmidentity's cmdline rule applies unchanged. It lives here, not in
+// vmidentity, because the VM init links vmidentity and its sha256 is pinned in
+// room-kit/vm/vm_initrd_closure.json: any v2 code there changes that binary.
+func CheckIdentityV2(identityRaw []byte, procCmdline string) (IdentityV2, error) {
+	id, err := ParseIdentityV2(identityRaw)
+	if err != nil {
+		return IdentityV2{}, err
+	}
+	named, err := vmidentity.IdentityFromProcCmdline(procCmdline)
+	if err != nil {
+		return IdentityV2{}, err
+	}
+	if id.SHA256Hex() != named {
+		return IdentityV2{}, errors.New("identity sha256 differs from cathedral.vm")
 	}
 	return id, nil
 }
@@ -259,7 +282,7 @@ func AssignmentMessage(assignmentRaw []byte) []byte {
 
 // VerifyAssignment is the guest's rule: these keys may log in to this
 // identity. Every check must pass. identityRaw must be the bytes the measured
-// cmdline names; that check is the caller's (vmidentity.Check today).
+// cmdline names; that check is the caller's (CheckIdentityV2).
 func VerifyAssignment(identityRaw, assignmentRaw, signature []byte) (Assignment, error) {
 	fail := func(msg string) (Assignment, error) { return Assignment{}, errors.New("assignment: " + msg) }
 	id, err := ParseIdentityV2(identityRaw)
