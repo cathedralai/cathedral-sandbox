@@ -13,7 +13,8 @@ import socket
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Mapping
 
 from cathedral.sandbox_provider import SandboxOpError
@@ -32,9 +33,12 @@ _DROP_REQUEST = frozenset({
     "x-access-token", "x-api-key", "cookie",
 })
 
+# Sec-WebSocket-Extensions is not forwarded: the hotel pumps raw bytes and the
+# broker relays no extension answer, so a negotiated extension (permessage-deflate
+# sets RSV1) would leave the client reading frames it never agreed to.
 _WS_FORWARD = frozenset({
     "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol",
-    "sec-websocket-extensions", "origin",
+    "origin",
 })
 
 _WS_HEAD_MAX = 64 << 10
@@ -46,6 +50,8 @@ class GuestWsDial:
 
     sock: socket.socket
     rest: bytes  # bytes already read past the response head
+    # The guest's own handshake answer headers (lower-case names).
+    headers: Mapping[str, str] = field(default_factory=dict)
 
 
 def _forward_headers(headers: Mapping[str, str]) -> dict[str, str]:
@@ -129,13 +135,13 @@ def dial_loopback_ws(
     sock.settimeout(timeout_seconds)
     try:
         sock.sendall(_handshake_request(port, target=target, headers=headers or {}, sec_websocket_key=sec_websocket_key))
-        status, _hdr, rest = _read_http_head(sock)
+        status, answer, rest = _read_http_head(sock)
         if status != 101:
             sock.close()
             raise SandboxOpError("port_ws_refused", status if 100 <= status <= 599 else 502,
                                  f"guest localhost answered {status} to the WebSocket handshake")
         sock.settimeout(None)
-        return GuestWsDial(sock=sock, rest=rest)
+        return GuestWsDial(sock=sock, rest=rest, headers=answer)
     except SandboxOpError:
         raise
     except (OSError, ValueError) as exc:
@@ -309,7 +315,8 @@ def _run_ws_subprocess(argv: list[str], port: int, timeout_seconds: float, *, in
         meta = json.loads(head_line.decode("utf-8"))
         status = int(meta["status"])
         rest_len = int(meta.get("rest_len", 0))
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        answer = {str(k).lower(): str(v) for k, v in dict(meta.get("headers") or {}).items()}
+    except (KeyError, TypeError, ValueError, AttributeError, json.JSONDecodeError) as exc:
         proc.kill()
         raise SandboxOpError("port_unreachable", 502, "hotel dial returned a broken handshake") from exc
     if status != 101:
@@ -317,7 +324,7 @@ def _run_ws_subprocess(argv: list[str], port: int, timeout_seconds: float, *, in
         raise SandboxOpError("port_ws_refused", status if 100 <= status <= 599 else 502,
                              f"guest localhost answered {status} to the WebSocket handshake")
     rest = proc.stdout.read(rest_len) if rest_len else b""
-    return GuestWsDial(sock=_SubprocessWsSocket(proc, rest), rest=b"")
+    return GuestWsDial(sock=_SubprocessWsSocket(proc, rest), rest=b"", headers=answer)
 
 
 class _SubprocessWsSocket:
@@ -351,26 +358,48 @@ class _SubprocessWsSocket:
         if self._closed:
             return
         self._closed = True
+        # Kill first: a thread blocked reading stdout then sees EOF at once.
+        try:
+            self._proc.kill()
+        except OSError:
+            pass
         try:
             if self._stdin:
                 self._stdin.close()
         except OSError:
             pass
         try:
+            self._proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
             if self._stdout:
                 self._stdout.close()
         except OSError:
-            pass
-        try:
-            self._proc.kill()
-            self._proc.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
             pass
 
     def shutdown(self, _how: int) -> None:
         self.close()
 
     def settimeout(self, _value: float | None) -> None:
+        pass
+
+
+def _close_both_ends(sock) -> None:
+    """Unblock any thread reading *sock*, then close it.
+
+    shutdown() first: on Linux, close() from one thread does not wake a recv()
+    blocked in another.
+    """
+    shutdown = getattr(sock, "shutdown", None)
+    if shutdown is not None:
+        try:
+            shutdown(socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+    try:
+        sock.close()
+    except OSError:
         pass
 
 
@@ -381,30 +410,38 @@ def pump_ws(
     *,
     idle_seconds: float = 600.0,
 ) -> None:
-    """Copy raw WebSocket bytes between the guest connection and the room dial."""
+    """Copy raw WebSocket bytes between the guest connection and the room dial.
 
-    def pipe(dst, src, stop: threading.Event) -> None:
-        while not stop.is_set():
-            try:
-                data = src.read(32 << 10) if hasattr(src, "read") else src.recv(32 << 10)
-            except OSError:
-                break
-            if not data:
-                break
-            try:
-                if hasattr(dst, "sendall"):
-                    dst.sendall(data)
-                else:
-                    dst.write(data)
-                    if hasattr(dst, "flush"):
-                        dst.flush()
-            except OSError:
-                break
+    Ends, and closes BOTH sides, as soon as either direction ends or no byte has
+    moved in either direction for *idle_seconds*. Closing the far side is what
+    unblocks the other direction's read, so an abandoned socket never pins a
+    thread or an nsenter process.
+    """
+    done = threading.Event()
+    last_moved = [time.monotonic()]
 
-    stop = threading.Event()
-    timer = threading.Timer(idle_seconds, stop.set)
-    timer.daemon = True
-    timer.start()
+    def pipe(dst, src) -> None:
+        try:
+            while not done.is_set():
+                try:
+                    data = src.read(32 << 10) if hasattr(src, "read") else src.recv(32 << 10)
+                except (OSError, ValueError):
+                    break
+                if not data:
+                    break
+                last_moved[0] = time.monotonic()
+                try:
+                    if hasattr(dst, "sendall"):
+                        dst.sendall(data)
+                    else:
+                        dst.write(data)
+                        if hasattr(dst, "flush"):
+                            dst.flush()
+                except (OSError, ValueError):
+                    break
+        finally:
+            done.set()
+
     # Bytes already past the guest localhost handshake head.
     if upstream.rest:
         try:
@@ -413,34 +450,19 @@ def pump_ws(
             else:
                 guest.write(upstream.rest)
         except OSError:
-            upstream.sock.close()
-            timer.cancel()
+            _close_both_ends(upstream.sock)
             return
 
-    class _RestReader:
-        def __init__(self, initial: bytes, inner) -> None:
-            self._buf = initial
-            self._inner = inner
-
-        def read(self, n: int) -> bytes:
-            if self._buf:
-                out = self._buf[:n]
-                self._buf = self._buf[n:]
-                return out
-            return self._inner.read(n)
-
-        def recv(self, n: int) -> bytes:
-            return self.read(n)
-
-    if guest_read is guest:
-        from_client = guest
-    else:
-        from_client = _RestReader(b"", guest_read)
-    t1 = threading.Thread(target=pipe, args=(upstream.sock, from_client, stop), daemon=True)
-    t2 = threading.Thread(target=pipe, args=(guest, upstream.sock, stop), daemon=True)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
-    timer.cancel()
-    upstream.sock.close()
+    from_client = guest if guest_read is guest else guest_read
+    threading.Thread(target=pipe, args=(upstream.sock, from_client), daemon=True).start()
+    threading.Thread(target=pipe, args=(guest, upstream.sock), daemon=True).start()
+    while not done.is_set():
+        remaining = idle_seconds - (time.monotonic() - last_moved[0])
+        if remaining <= 0:
+            break
+        done.wait(timeout=min(remaining, 1.0))
+    done.set()
+    _close_both_ends(upstream.sock)
+    # The client socket is closed by the request handler once we return; shutdown
+    # here so its reader thread (if still blocked) ends now.
+    _close_both_ends(guest)

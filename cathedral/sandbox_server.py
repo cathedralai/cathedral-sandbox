@@ -1309,6 +1309,14 @@ class _Handler(BaseHTTPRequestHandler):
         """GET /v1/sandboxes/{id}/ports/{port}/ws — dial guest localhost WebSocket (AB#605)."""
         from cathedral.guest_port_ws import pump_ws
 
+        # Same Bearer gate as the REST routes, before any provider call (and so
+        # before docker inspect / nsenter). The broker dials this route with the
+        # hotel key as Bearer, so its path is unchanged.
+        try:
+            self.app._authenticate(dict(self.headers))  # noqa: SLF001
+        except SandboxOpError as exc:
+            self._ws_fail(exc.http_status, exc.code, str(exc))
+            return
         try:
             port_num = int(port)
         except (TypeError, ValueError):
@@ -1333,6 +1341,29 @@ class _Handler(BaseHTTPRequestHandler):
             return
         from cathedral import agent_websocket as ws
 
+        # The 101 is built from the guest's own answer. The guest picks ONE
+        # subprotocol from the client's offer; extensions are never negotiated.
+        answer = {str(k).lower(): v for k, v in (getattr(dial, "headers", None) or {}).items()}
+        proto = (answer.get("sec-websocket-protocol") or "").strip()
+        offered = [
+            p.strip()
+            for p in (self.headers.get("Sec-WebSocket-Protocol") or "").split(",")
+            if p.strip()
+        ]
+        bad = None
+        if answer.get("sec-websocket-extensions"):
+            bad = "the guest answered with a WebSocket extension that was not offered"
+        elif proto and proto not in offered:
+            bad = "the guest chose a subprotocol the client did not offer"
+        elif re.search(r"[\r\n]", proto):
+            bad = "the guest answered with a malformed subprotocol"
+        if bad:
+            try:
+                dial.sock.close()
+            except OSError:
+                pass
+            self._ws_fail(502, "port_ws_bad_handshake", bad)
+            return
         accept = ws.accept_key(key)
         lines = [
             "HTTP/1.1 101 Switching Protocols",
@@ -1340,7 +1371,6 @@ class _Handler(BaseHTTPRequestHandler):
             "Connection: Upgrade",
             f"Sec-WebSocket-Accept: {accept}",
         ]
-        proto = self.headers.get("Sec-WebSocket-Protocol")
         if proto:
             lines.append(f"Sec-WebSocket-Protocol: {proto}")
         lines.extend(["", ""])
