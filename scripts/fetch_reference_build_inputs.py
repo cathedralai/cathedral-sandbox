@@ -12,9 +12,13 @@ A file whose bytes do not match its pin is deleted and the run fails. Nothing is
 """
 import argparse
 import hashlib
+import http.client
 import json
 import re
+import ssl
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -24,6 +28,11 @@ GROUPS = ("verity", "kernel", "kernel-host", "go", "python")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~%-]{0,200}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 LIMIT = 512 << 20
+# Download attempts per file and the first wait; waits double (5, 10, 20, 40, 80 s).
+ATTEMPTS = 6
+BACKOFF_SECONDS = 5
+# Not OSError as a whole: a target that already exists must still fail at once.
+TRANSIENT = (urllib.error.URLError, http.client.HTTPException, ssl.SSLError, TimeoutError, ConnectionError)
 
 
 def plan():
@@ -54,15 +63,27 @@ def plan():
 def fetch(url, sha256, target):
     # http is acceptable only because the bytes are checked against the pin before any use.
     request = urllib.request.Request(url, headers={"User-Agent": "cathedral-reference-build"})
-    digest = hashlib.sha256()
-    size = 0
-    with urllib.request.urlopen(request, timeout=120) as response, target.open("xb") as out:
-        while chunk := response.read(1 << 20):
-            size += len(chunk)
-            if size > LIMIT:
-                break
-            digest.update(chunk)
-            out.write(chunk)
+    for attempt in range(ATTEMPTS):
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response, target.open("xb") as out:
+                while chunk := response.read(1 << 20):
+                    size += len(chunk)
+                    if size > LIMIT:
+                        break
+                    digest.update(chunk)
+                    out.write(chunk)
+            break
+        except TRANSIENT as error:
+            # A busy or reset archive is not a reason to fail the build: the pin below decides
+            # what is accepted. A 4xx other than 429 will not change on a retry, so it fails now.
+            target.unlink(missing_ok=True)
+            code = getattr(error, "code", None)
+            if attempt == ATTEMPTS - 1 or (isinstance(code, int) and code < 500 and code != 429):
+                raise
+            print(f"{target.name}: {error}; retry {attempt + 1} of {ATTEMPTS - 1}", file=sys.stderr)
+            time.sleep(BACKOFF_SECONDS * 2 ** attempt)
     if size > LIMIT or digest.hexdigest() != sha256:
         target.unlink()
         raise ValueError(f"{target.name}: sha256 differs from its pin")
