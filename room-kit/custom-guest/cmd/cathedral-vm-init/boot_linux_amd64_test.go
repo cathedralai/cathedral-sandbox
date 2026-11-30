@@ -65,6 +65,9 @@ type fake struct {
 	diskErr     error
 	gotConfig   vmdisk.Config
 	status      []string
+	derivedFor  [32]byte
+	firstBootID vmidentity.Identity
+	startedID   vmidentity.Identity
 	startErr    error
 	statusErr   error
 }
@@ -105,6 +108,9 @@ func (f *fake) Report(data [64]byte) ([]byte, error) {
 		f.call("report-boot")
 	}
 	id, err := vmidentity.Parse(f.identity)
+	if err != nil {
+		id, err = vmidentity.ParseV2(f.identity)
+	}
 	hostData := [32]byte{}
 	if err == nil {
 		hostData = id.HostData()
@@ -119,6 +125,7 @@ func (f *fake) Report(data [64]byte) ([]byte, error) {
 }
 func (f *fake) DeriveKey(hostData [32]byte) (vmkey.Material, error) {
 	f.call("derive")
+	f.derivedFor = hostData
 	return f.key, nil
 }
 func (f *fake) CryptsetupFloor() error { f.call("floor"); return f.floorErr }
@@ -141,12 +148,14 @@ func (f *fake) Log(string)       {}
 type fakeRoot struct{ f *fake }
 
 func (r fakeRoot) CheckLink(raw []byte) error { r.f.call("link"); return r.f.linkErr }
-func (r fakeRoot) FirstBoot(context.Context, *os.File, Base, vmidentity.Identity, func(string) error) ([32]byte, error) {
+func (r fakeRoot) FirstBoot(_ context.Context, _ *os.File, _ Base, id vmidentity.Identity, _ func(string) error) ([32]byte, error) {
 	r.f.call("firstboot")
+	r.f.firstBootID = id
 	return [32]byte{1}, nil
 }
-func (r fakeRoot) Start(_ context.Context, fs *os.File, link []byte, ready func() error) error {
+func (r fakeRoot) Start(_ context.Context, fs *os.File, link []byte, id vmidentity.Identity, ready func() error) error {
 	r.f.call("start")
+	r.f.startedID = id
 	if !bytes.Equal(r.f.gotConfig.Passphrase, make([]byte, 32)) {
 		r.f.t.Error("the root started with the disk key still in memory")
 	}
@@ -194,6 +203,42 @@ func TestBootReadyOrder(t *testing.T) {
 	setup := cfg.Setup.(rootSetup)
 	if setup.base.DataBytes != 8192 || setup.base.RootHash != strings.Repeat("1", 64) || setup.base.DiskBytes != 1<<20 {
 		t.Fatalf("base %+v", setup.base)
+	}
+}
+
+// A v2 identity (premade VMs) boots the same steps in the same order; the key is derived over HOST_DATA
+// v2 and Start gets the v2 identity, which is what makes Finish add the assign-wait files. A v1 boot
+// hands Start a v1 identity, so it adds nothing.
+func TestBootV2Identity(t *testing.T) {
+	const v2 = `{"assignment_public_key":"f59c626418587be60798de9f56009fce26457b740115795b445ee58ebb6bbbd6",` +
+		`"base_root_data_bytes":8192,"base_root_verity":"1111111111111111111111111111111111111111111111111111111111111111",` +
+		`"salt_hex":"000102030405060708090a0b0c0d0e0f","schema":"cathedral.vm.identity/v2","version":2,"vm_id":"vm-0123456789ab"}`
+	f := newFake(t)
+	f.identity = []byte(v2)
+	id, err := vmidentity.ParseV2(f.identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _ := vmidentity.Cmdline(id.SHA256Hex())
+	f.cmdline = ovmf + line + "\n"
+	if err := boot(context.Background(), f); err == nil || !strings.Contains(err.Error(), "switch_root returned (fake)") {
+		t.Fatalf("boot: %v", err)
+	}
+	want := []string{"modules", "kernel", "fw_cfg", "cmdline", "link", "entropy", "report-boot", "derive", "floor",
+		"devices", "disk", "key:" + string(rune('0'+1)), "report-zero", "start", "status:new", "switch_root"}
+	if !slices.Equal(f.calls, want) {
+		t.Fatalf("calls\n got %v\nwant %v", f.calls, want)
+	}
+	if f.derivedFor != id.HostData() || f.startedID.Version != 2 || !bytes.Equal(f.startedID.Raw, id.Raw) ||
+		f.gotConfig.Identity.SHA256Hex() != id.SHA256Hex() || f.startedID.SSHPublicKey != "" {
+		t.Fatalf("v2 identity not carried: derived %x started %+v", f.derivedFor, f.startedID)
+	}
+
+	v1 := newFake(t)
+	boot(context.Background(), v1)
+	v1ID, _ := vmidentity.Parse(v1.identity)
+	if v1.derivedFor != v1ID.HostData() || v1.startedID.Version != 1 || v1.startedID.SSHPublicKey != v1ID.SSHPublicKey {
+		t.Fatalf("v1 boot changed: %+v", v1.startedID)
 	}
 }
 

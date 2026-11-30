@@ -2,10 +2,10 @@
 """Vectors for the premade sealed VM: identity v2, the signed assignment and its ack (AB 1033).
 
 This is the Python reference for the layouts below and the one writer of
-tests/fixtures/vm_identity_v2.json. NOTHING AT RUNTIME USES IT YET: vm_measure.py, vm_mailbox.py
-and the guest still accept v1 only, and tests pin that. Later changes move each layout into the
-module that owns it and must keep these vectors byte for byte. The Go reference is
-room-kit/custom-guest/internal/vmassign, which no binary imports yet.
+tests/fixtures/vm_identity_v2.json. vm_measure.py and vm_mailbox.py still accept v1 only, and
+tests pin that. The guest takes v2 (internal/vmidentity, internal/vmclaim, sbx-4). Later changes
+move each layout into the module that owns it and must keep these vectors byte for byte. The Go
+reference is room-kit/custom-guest/internal/vmassign.
 
 The rule the layouts carry. A VM's disk key comes from the chip key for (policy, measurement)
 mixed with HOST_DATA in software, so root in any guest of one measurement can derive every disk

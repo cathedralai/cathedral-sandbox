@@ -14,7 +14,8 @@ module and `room-kit/vm`.
 | `internal/vmrecovery` | The recovery key record and the line `recovery show` prints. |
 | `internal/vmattest` | REPORT_DATA and the answer of the in-guest attest tool. |
 | `cmd/cathedral-vm-attest` | Packed as `/run/cathedral/bin/cathedral-attest`. |
-| `cmd/cathedral-vm` | `sudo cathedral-vm recovery show`. `slots prune` is a follow-up. |
+| `internal/vmclaim` | The premade VM's guest service (`cathedral-vm assign-wait`, AB 1033): claim fence, key install, ack. Pure Go. |
+| `cmd/cathedral-vm` | `sudo cathedral-vm recovery show`, and `assign-wait` (v2 VMs only). `slots prune` is a follow-up. |
 | `room-kit/vm/build-vm-initrd.py` | The VM initrd recipe and its checks. |
 | `scripts/build_vm_initrd_tools.py` | The static C tools build. |
 
@@ -131,6 +132,35 @@ signing oracle is the only way a host could make an answer, the same exposure as
 stdout is one JSON object with `report_b64`. The Go result equals `verify_vm.report_data` on
 `tests/fixtures/vm_attest_report_data_v1.json`, made by `scripts/make_vm_attest_vectors.py`. It is
 not the dedicated guest's path or domain.
+
+## Identity v2: the premade VM hand-over (AB 1033, spec r6 2, r5 3.7)
+
+A v2 identity names an assignment key instead of an SSH key. Only a VM launched with one takes this
+path; a v1 VM boots, attests and lays out its root exactly as before.
+
+- The init takes v2 through `vmidentity.CheckV1OrV2` (v1 first, unchanged); the disk key is derived
+  over HOST_DATA v2 (D1: format at the pool first boot). The first boot writes no `authorized_keys`.
+- Every v2 boot, `Finish` writes into the fresh `/run` tmpfs (guest memory): the checked identity at
+  `/run/cathedral/vm-identity.json`, the unit `cathedral-vm-assign.service` and its
+  `multi-user.target.wants` link. The unit runs `/run/cathedral/bin/cathedral-vm assign-wait`
+  beside sshd, `Restart=on-failure`, exit 3 final.
+- `assign-wait` writes status `waiting` to slot 0, polls slot 4 every 10 ms (O_DIRECT, the 4 KiB
+  header block first) and ignores anything that is not a record whose header, sha256, canonical body
+  and signature check (R2). The first valid assignment is fenced in `/run/cathedral/claim/assign`
+  (exclusive create), stored at `/var/lib/cathedral/assignment.json` (root 0600), and its keys
+  written to `~cathedral/.ssh/authorized_keys` (chowned before it has its name, 0600), then the
+  install marker `/var/lib/cathedral/installed` (root 0600, `installed <sha256>`, fsynced with its
+  directory). Then the ack (`installed`, the assignment's sha256, REPORT_DATA per
+  `vmassign.AckReportData`) goes to slot 5, body first and header last, and status `claimed` to
+  slot 0. A restart in the same launch reads the fence and installs nothing else; a reboot reads the
+  stored copy and acks it for the new launch. Keys are written only while the marker is absent (no
+  installed ack was ever sent), so a crash before the marker finishes the first install. Once it is
+  there, removed or changed keys, a marker that is torn or names another assignment, a marker with no
+  stored copy, or a bad stored copy at boot ack `refused` (r5 3.7 table) and write no key: a customer
+  who deletes `authorized_keys` stays locked out across reboots.
+- `cathedral-attest` on a v2 VM answers `cathedral.vm.guest-report/v2`: REPORT_DATA is live attest
+  v2 (adds the installed assignment's sha256), and the answer carries that sha256 and this launch's
+  ack (`ack_b64`), so verify_vm v2 gets both reports over one connection.
 
 ## Recovery (7.5)
 

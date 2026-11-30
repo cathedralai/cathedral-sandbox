@@ -9,10 +9,10 @@ import (
 
 // The assign (kind 4) and assign-ack (kind 5) records, spec r6 piece 4. The frame is vmmailbox's
 // for kinds 1 to 3: magic, kind, body length, sha256(body), the body, zero to the slot's end. It
-// is its own code here because the VM init links vmmailbox and its sha256 is pinned in
-// room-kit/vm/vm_initrd_closure.json. The O_DIRECT read of slot 4 and write of slot 5 come with
-// the guest service (sbx-4), which changes that pin on purpose. The host side is the last section
-// of room-kit/vm/vm_mailbox.py, on the same vectors.
+// is its own code here so the VM init's own mailbox code (vmmailbox) still refuses kinds 4 and 5.
+// The guest service (internal/vmclaim, cathedral-vm assign-wait) does the O_DIRECT read of slot 4
+// and write of slot 5. The host side is the last section of room-kit/vm/vm_mailbox.py, on the same
+// vectors.
 
 const (
 	slotBytes   = 64 << 10 // vmmailbox.SlotBytes

@@ -16,7 +16,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
+	"syscall"
+
+	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmassign"
 )
 
 const (
@@ -69,17 +73,39 @@ func challengeFrom(arg string) ([32]byte, error) {
 }
 
 // Answer is the one JSON object printed on stdout. verify_vm.py reads only report_b64; the other
-// members are labels, not evidence.
+// members are labels, not evidence. A v1 answer has no v2 members, so its bytes are unchanged.
 type Answer struct {
 	Schema       string `json:"schema"`
 	Verification string `json:"verification"`
 	Source       string `json:"source"`
 	Report       string `json:"report_b64"`
+	// v2 only: the assignment this launch installed and the ack its assign-wait wrote (see RunV2).
+	AssignmentSHA256 string `json:"assignment_sha256,omitempty"`
+	Ack              string `json:"ack_b64,omitempty"`
 }
 
 // Run checks args and the caller's uid, reads the host key, and collects the report. A report of
 // the wrong size, or one whose REPORT_DATA is not the requested value, is refused.
 func Run(args []string, uid int, readKey func() ([]byte, error), collect func([64]byte) ([]byte, error)) (Answer, error) {
+	return run(args, uid, readKey, collect, nil)
+}
+
+// RunV2 is Run on a v2 VM (premade, spec r5 3.7): REPORT_DATA is vmassign.LiveReportDataV2, which
+// adds the sha256 of the assignment installed in this launch. claimed returns that sha256 and the
+// ack body assign-wait wrote, which the answer carries, so a verifier gets the live report and the
+// ack over one connection. The answer proves nothing alone: verify_vm v2 must still check the
+// chip chain, the sealed policy and the measurement of both reports, require ack REPORT_ID == live
+// REPORT_ID, and run verify_attestation on the slot proof's front report (piece 8).
+func RunV2(args []string, uid int, readKey func() ([]byte, error), collect func([64]byte) ([]byte, error),
+	claimed func() (string, []byte, error)) (Answer, error) {
+	if claimed == nil {
+		return Answer{}, errors.New("no claim reader")
+	}
+	return run(args, uid, readKey, collect, claimed)
+}
+
+func run(args []string, uid int, readKey func() ([]byte, error), collect func([64]byte) ([]byte, error),
+	claimed func() (string, []byte, error)) (Answer, error) {
 	if uid != 0 {
 		return Answer{}, errors.New("root required")
 	}
@@ -102,6 +128,17 @@ func Run(args []string, uid int, readKey func() ([]byte, error), collect func([6
 	if err != nil {
 		return Answer{}, err
 	}
+	answer := Answer{Schema: "cathedral.vm.guest-report/v1"}
+	if claimed != nil {
+		sha, ack, err := claimed()
+		if err != nil {
+			return Answer{}, err
+		}
+		if data, err = vmassign.LiveReportDataV2(challenge, blob, sha); err != nil {
+			return Answer{}, err
+		}
+		answer = Answer{Schema: "cathedral.vm.guest-report/v2", AssignmentSHA256: sha, Ack: base64.StdEncoding.EncodeToString(ack)}
+	}
 	report, err := collect(data)
 	if err != nil {
 		return Answer{}, err
@@ -109,8 +146,32 @@ func Run(args []string, uid int, readKey func() ([]byte, error), collect func([6
 	if len(report) != reportBytes || !bytes.Equal(report[0x50:0x90], data[:]) {
 		return Answer{}, errors.New("report does not carry the requested REPORT_DATA")
 	}
-	return Answer{Schema: "cathedral.vm.guest-report/v1", Verification: "not_checked", Source: "SNP_GET_REPORT",
-		Report: base64.StdEncoding.EncodeToString(report)}, nil
+	answer.Verification, answer.Source, answer.Report = "not_checked", "SNP_GET_REPORT", base64.StdEncoding.EncodeToString(report)
+	return answer, nil
+}
+
+// ReadHostKey opens HostKeyPath without following links and requires a root-owned regular file
+// that no one else can write, so a non-root login cannot swap the key between the read and the
+// report. cathedral-attest and assign-wait both read it.
+func ReadHostKey() ([]byte, error) {
+	fd, err := syscall.Open(HostKeyPath, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), HostKeyPath)
+	defer f.Close()
+	var meta syscall.Stat_t
+	if err = syscall.Fstat(fd, &meta); err != nil {
+		return nil, err
+	}
+	if meta.Mode&syscall.S_IFMT != syscall.S_IFREG || meta.Uid != 0 || meta.Mode&0022 != 0 || meta.Size > 4096 {
+		return nil, os.ErrPermission
+	}
+	buf := make([]byte, meta.Size)
+	if _, err = f.ReadAt(buf, 0); err != nil && meta.Size != 0 {
+		return nil, err
+	}
+	return buf, nil
 }
 
 // Encode is the stdout bytes of an answer: one JSON object and a newline.

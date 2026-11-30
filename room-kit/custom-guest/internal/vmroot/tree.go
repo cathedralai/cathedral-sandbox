@@ -17,7 +17,10 @@ import (
 type Identity struct {
 	VMID           string
 	IdentitySHA256 string
-	SSHPublicKey   string // "<type> <base64>", no comment
+	SSHPublicKey   string // "<type> <base64>", no comment; empty for a v2 identity
+	// AwaitsAssignment is a v2 identity (premade VMs, AB 1033): the first boot writes no
+	// authorized_keys, and keys come only from the signed assignment (cathedral-vm assign-wait).
+	AwaitsAssignment bool
 }
 
 const (
@@ -66,7 +69,11 @@ const (
 // off, on a mounted pristine copy of the base root. A cut leaves a partial tree, which the next
 // boot throws away by copying the base again (7.2 step 4: "repeats from step 1").
 func PrepareTree(root *os.Root, o TreeOptions) error {
-	if !keyLineRe.MatchString(o.Identity.SSHPublicKey) {
+	if o.Identity.AwaitsAssignment {
+		if o.Identity.SSHPublicKey != "" {
+			return errors.New("vmroot: an identity that awaits its assignment carries no ssh key")
+		}
+	} else if !keyLineRe.MatchString(o.Identity.SSHPublicKey) {
 		return errors.New("vmroot: the identity's ssh key is not one OpenSSH public key")
 	}
 	if err := addUser(root, o); err != nil {
@@ -136,12 +143,15 @@ func addUser(root *os.Root, o TreeOptions) error {
 			return err
 		}
 	}
-	keys := "home/" + userName + "/.ssh/authorized_keys"
-	if err := writeNew(root, keys, []byte(o.Identity.SSHPublicKey+"\n"), 0o600); err != nil {
-		return err
-	}
-	if err := o.chown(root, keys, userID, userID); err != nil {
-		return err
+	// A v2 identity gets no key here: nobody can log in until assign-wait installs the signed set.
+	if !o.Identity.AwaitsAssignment {
+		keys := "home/" + userName + "/.ssh/authorized_keys"
+		if err := writeNew(root, keys, []byte(o.Identity.SSHPublicKey+"\n"), 0o600); err != nil {
+			return err
+		}
+		if err := o.chown(root, keys, userID, userID); err != nil {
+			return err
+		}
 	}
 	// The old cloud-init config gave the user sudo without a password (f7b3ed3 vm_ctl.py make_seed);
 	// verify_vm.py runs `sudo -n cathedral-attest`.
@@ -285,6 +295,45 @@ func WriteRecovery(root *os.Root, o TreeOptions) (vmrecovery.Record, error) {
 		return vmrecovery.Record{}, err
 	}
 	return rec, o.cut(CutRecovery)
+}
+
+// AssignUnitName is the guest service of a v2 VM (spec r5 3.7, r6 2.1): it runs beside sshd, which
+// starts with no authorized_keys. Exit status 3 is a final refusal, so systemd does not restart it.
+const AssignUnitName = "cathedral-vm-assign.service"
+
+const assignUnit = `[Unit]
+Description=Cathedral VM: wait for the signed assignment and install its login keys
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/run/cathedral/bin/cathedral-vm assign-wait
+Restart=on-failure
+RestartSec=1
+RestartPreventExitStatus=3
+`
+
+// WriteAssignRuntime is a v2 VM's part of every boot, under the new root's fresh /run (guest
+// memory, never the disk): the identity bytes the init checked, for assign-wait and the attest
+// tool to check again against /proc/cmdline, and the unit with its wants link. A v1 VM never
+// gets these files.
+func WriteAssignRuntime(run *os.Root, identity []byte) error {
+	if len(identity) == 0 || len(identity) > 16384 {
+		return errors.New("vmroot: identity size invalid")
+	}
+	if err := mkdirAllMode(run, "cathedral", 0o755); err != nil {
+		return err
+	}
+	if err := writeNew(run, "cathedral/vm-identity.json", identity, 0o644); err != nil {
+		return err
+	}
+	if err := mkdirAllMode(run, "systemd/system/multi-user.target.wants", 0o755); err != nil {
+		return err
+	}
+	if err := writeNew(run, "systemd/system/"+AssignUnitName, []byte(assignUnit), 0o644); err != nil {
+		return err
+	}
+	return run.Symlink("../"+AssignUnitName, "systemd/system/multi-user.target.wants/"+AssignUnitName)
 }
 
 // WriteNetwork writes the runtime network file under /run of the new root, never /etc.
