@@ -15,8 +15,8 @@
 //
 // # Kinds
 //
-// This build writes and understands six kinds: reserved, released,
-// delete_observed, unresolved, resolved, control. The loader accepts any other
+// This build writes and understands eight kinds: reserved, released,
+// delete_observed, unresolved, resolved, control, open_attest, open_skip. The loader accepts any other
 // event name as an unknown kind: it checks only the envelope and the size
 // bound, counts it, and keeps the line on disk byte for byte. The journal never
 // rewrites the file (appends, and cuts a torn fragment off the end), so an
@@ -87,7 +87,10 @@ var (
 	errResvNotLoaded   = errors.New("reservation journal: never loaded")
 )
 
-var resvSHA256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var (
+	resvSHA256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	resvPassIDRE = regexp.MustCompile(`^[0-9a-f]{16}$`)
+)
 
 // resvEnvelope is the set of keys every line carries.
 type resvEnvelope struct {
@@ -151,7 +154,25 @@ type resvControl struct {
 	Kind string `json:"kind"`
 }
 
-// resvPayload is what a caller hands to Append: one of the six structs above
+type resvOpenAttest struct {
+	resvEnvelope
+	AsOf        int64  `json:"as_of"`
+	Host        string `json:"host"`
+	PassID      string `json:"pass_id"`
+	ReservedSeq int64  `json:"reserved_seq"`
+	HeldFrom    int64  `json:"held_from"`
+	PrefixSeq   int64  `json:"prefix_seq"`
+}
+
+type resvOpenSkip struct {
+	resvEnvelope
+	Host   string `json:"host"`
+	PassID string `json:"pass_id"`
+	Why    string `json:"why"`
+	Since  int64  `json:"since"`
+}
+
+// resvPayload is what a caller hands to Append: one of the structs above
 // with Event, Seq, AppendedAt and ClockAnomaly left zero.
 type resvPayload interface {
 	kind() string
@@ -165,11 +186,15 @@ func (p resvDeleteObserved) kind() string         { return "delete_observed" }
 func (p resvUnresolved) kind() string             { return "unresolved" }
 func (p resvResolved) kind() string               { return "resolved" }
 func (p resvControl) kind() string                { return "control" }
+func (p resvOpenAttest) kind() string             { return "open_attest" }
+func (p resvOpenSkip) kind() string               { return "open_skip" }
 func (p resvReserved) envelopeOf() resvEnvelope   { return p.resvEnvelope }
 func (p resvReleased) envelopeOf() resvEnvelope   { return p.resvEnvelope }
 func (p resvUnresolved) envelopeOf() resvEnvelope { return p.resvEnvelope }
 func (p resvResolved) envelopeOf() resvEnvelope   { return p.resvEnvelope }
 func (p resvControl) envelopeOf() resvEnvelope    { return p.resvEnvelope }
+func (p resvOpenAttest) envelopeOf() resvEnvelope { return p.resvEnvelope }
+func (p resvOpenSkip) envelopeOf() resvEnvelope   { return p.resvEnvelope }
 func (p resvDeleteObserved) envelopeOf() resvEnvelope {
 	return p.resvEnvelope
 }
@@ -196,6 +221,14 @@ func (p resvResolved) stamped(seq, at int64, anomaly bool) resvPayload {
 }
 func (p resvControl) stamped(seq, at int64, anomaly bool) resvPayload {
 	p.stamp("control", seq, at, anomaly)
+	return p
+}
+func (p resvOpenAttest) stamped(seq, at int64, anomaly bool) resvPayload {
+	p.stamp("open_attest", seq, at, anomaly)
+	return p
+}
+func (p resvOpenSkip) stamped(seq, at int64, anomaly bool) resvPayload {
+	p.stamp("open_skip", seq, at, anomaly)
 	return p
 }
 
@@ -247,9 +280,15 @@ func (p resvControl) norm() resvControl {
 	return p
 }
 
+var resvOpenSkipWhys = map[string]bool{
+	"creating": true, "issue_open": true, "op_in_flight": true, "outcome_unknown": true,
+	"listing_failed": true, "changed_during_pass": true, "clock_unhealthy": true, "stale_listing": true,
+}
+
 func resvKnownKind(k string) bool {
 	switch k {
-	case "reserved", "released", "delete_observed", "unresolved", "resolved", "control":
+	case "reserved", "released", "delete_observed", "unresolved", "resolved", "control",
+		"open_attest", "open_skip":
 		return true
 	}
 	return false
@@ -353,6 +392,34 @@ func validateResv(p resvPayload) error {
 		if !resvStr(v.Kind) {
 			return resvBad("kind")
 		}
+	case resvOpenAttest:
+		switch {
+		case v.AsOf <= 0:
+			return resvBad("as_of")
+		case !resvStr(v.Host):
+			return resvBad("host")
+		case !resvPassIDRE.MatchString(v.PassID):
+			return resvBad("pass_id")
+		case v.ReservedSeq < 1:
+			return resvBad("reserved_seq")
+		case v.HeldFrom <= 0:
+			return resvBad("held_from")
+		case v.PrefixSeq < 0:
+			return resvBad("prefix_seq")
+		case v.EffectiveAt != v.AsOf:
+			return resvBad("effective_at must equal as_of")
+		}
+	case resvOpenSkip:
+		switch {
+		case !resvStr(v.Host):
+			return resvBad("host")
+		case !resvPassIDRE.MatchString(v.PassID):
+			return resvBad("pass_id")
+		case !resvOpenSkipWhys[v.Why]:
+			return resvBad("why %q", v.Why)
+		case v.Since <= 0:
+			return resvBad("since")
+		}
 	}
 	return nil
 }
@@ -455,6 +522,18 @@ func parseResvLine(b []byte) (resvParsed, error) {
 			err = errors.New("empty kind")
 		}
 		pp.known = v
+	case "open_attest":
+		var v resvOpenAttest
+		if err = resvNeed(keys, "as_of", "host", "pass_id", "reserved_seq", "held_from", "prefix_seq"); err == nil {
+			err = json.Unmarshal(b, &v)
+		}
+		pp.known = v
+	case "open_skip":
+		var v resvOpenSkip
+		if err = resvNeed(keys, "host", "pass_id", "why", "since"); err == nil {
+			err = json.Unmarshal(b, &v)
+		}
+		pp.known = v
 	}
 	if err != nil {
 		return resvParsed{}, fmt.Errorf("%s: %w", env.Event, err)
@@ -505,6 +584,12 @@ type resvVMView struct {
 	// that carry clock_anomaly (an unresolved line never gets an issue for itself).
 	AnomalySeqs  []int64
 	OpenIssueIDs []string
+
+	// Open attest writer state (vm_reservations_open_attest.go), rebuilt from the journal.
+	UsableAttestAsOf  int64
+	LastOpenSkipAt    int64 // unix of the last skip line's effective_at
+	LastOpenSkipWhy   string
+	LastOpenSkipSince int64
 }
 
 type resvVM struct {
@@ -650,6 +735,14 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 		if _, ok := resvFind(x.controlBodies, p.norm()); !ok {
 			x.controlBodies = append(x.controlBodies, resvSeqBody[resvControl]{env.Seq, p.norm()})
 		}
+	case resvOpenAttest:
+		v := x.vmFor(env)
+		if resvOpenAttestUsable(v, p, x) && p.AsOf > v.UsableAttestAsOf {
+			v.UsableAttestAsOf = p.AsOf
+		}
+	case resvOpenSkip:
+		v := x.vmFor(env)
+		v.LastOpenSkipWhy, v.LastOpenSkipAt, v.LastOpenSkipSince = p.Why, env.EffectiveAt, p.Since
 	}
 }
 

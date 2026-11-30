@@ -133,6 +133,17 @@ func validateVMConfig(c config) error {
 	if c.VMReservationJournal && !c.VMsEnabled {
 		return errors.New("config: vm_reservation_journal needs vms_enabled")
 	}
+	if c.VMReservationOpenAttest {
+		if !c.VMsEnabled {
+			return errors.New("config: vm_reservation_open_attest needs vms_enabled")
+		}
+		if !c.VMReservationJournal {
+			return errors.New("config: vm_reservation_open_attest needs vm_reservation_journal")
+		}
+		if strings.TrimSpace(c.VMReservationOpenAttestReaderRelease) == "" {
+			return errors.New("config: vm_reservation_open_attest needs vm_reservation_open_attest_reader_release")
+		}
+	}
 	if c.VMsEnabled {
 		if c.StateDir == "" {
 			return errors.New("config: vms_enabled needs state_dir (vms.json)")
@@ -250,6 +261,7 @@ type vmStore struct {
 	newID      func() string                        // newVMID; a test makes it repeat an id
 	resv       *vmResvJournal                       // nil unless vm_reservation_journal is on (vm_reservations_wiring.go)
 	rl         resvLive                             // live recovery state of the journal (vm_reservations_recovery.go)
+	oa         *resvOpenAttestLive                  // nil unless vm_reservation_open_attest is on (vm_reservations_open_attest.go)
 	appendHook func(file string, line []byte) error // tests: fail an append before it writes
 	saveHook   func() error                         // tests: fail a vms.json save before it writes
 
@@ -310,7 +322,19 @@ func (b *broker) loadVMs() error {
 			s.resvRecover() // startup recovery: before replay and the listeners, no host call (vm_reservations_startup.go)
 		}
 	}
+	if b.cfg.VMReservationOpenAttest {
+		if s.resv == nil {
+			return fmt.Errorf("vm_reservation_open_attest needs a readable reservation journal")
+		}
+		s.oa = &resvOpenAttestLive{
+			readerRelease: strings.TrimSpace(b.cfg.VMReservationOpenAttestReaderRelease),
+			lastPass:      map[string]time.Time{},
+		}
+	}
 	b.vms = s
+	if s.oa != nil {
+		log.Printf("vms: open attest pass writer armed (reader release %q)", s.oa.readerRelease)
+	}
 	log.Printf("vms: on, %d host(s), %d VM(s) from %s", len(s.hosts), len(s.recs), vmsFile)
 	return nil
 }
