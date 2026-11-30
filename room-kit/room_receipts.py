@@ -172,6 +172,7 @@ import json
 import os
 import re
 import select
+import selectors
 import shutil
 import socket
 import socketserver
@@ -4441,6 +4442,22 @@ def pump_tls_ws(client: socket.socket, room: socket.socket, *, from_client: byte
     reason = None
     ended_at = None  # when one side ended: the other direction's buffer gets a short time to flush
     client_wants = {"read": False, "write": False}  # an SSL call is waiting on this socket direction
+    # epoll/poll, never select(): select() raises ValueError for any descriptor number of 1024 or more, and a
+    # busy front (every room stream and exec holds descriptors) is well past that. Registered masks are kept
+    # in step with what each loop round wants.
+    sel = selectors.DefaultSelector()
+    registered: dict[int, int] = {}
+
+    def watch(sock, mask: int) -> None:
+        fd = sock.fileno()
+        if registered.get(fd) == mask:
+            return
+        if fd in registered:
+            sel.unregister(sock)
+            del registered[fd]
+        if mask:
+            sel.register(sock, mask)
+            registered[fd] = mask
 
     def stop(why: str) -> None:
         nonlocal reason, ended_at
@@ -4496,7 +4513,10 @@ def pump_tls_ws(client: socket.socket, room: socket.socket, *, from_client: byte
                     client_wants["read"] = True
                 break
             except (OSError, ValueError):
+                # A hard send error (reset, broken pipe): this socket takes nothing more. Drop what was queued
+                # for it, or select() keeps reporting it writable and the flush wait becomes a busy loop.
                 stop("client_closed" if sock is client else "room_closed")
+                buf.clear()
                 break
             if n <= 0:
                 break
@@ -4534,28 +4554,29 @@ def pump_tls_ws(client: socket.socket, room: socket.socket, *, from_client: byte
                 continue  # more may be ready: go round before waiting
             if ssl_client and client.pending() and reason is None and len(to_room) < PORT_WS_TLS_BUF_MAX:
                 continue
-            rlist, wlist = [], []
+            want_client = want_room = 0
             if reason is None:
-                if len(to_room) < PORT_WS_TLS_BUF_MAX or client_wants["read"]:
-                    rlist.append(client)
+                if len(to_room) < PORT_WS_TLS_BUF_MAX:
+                    want_client |= selectors.EVENT_READ
                 if len(to_client) < PORT_WS_TLS_BUF_MAX:
-                    rlist.append(room)
-            elif client_wants["read"]:
-                rlist.append(client)
-            if client_wants["read"] and client not in rlist:
-                rlist.append(client)
+                    want_room |= selectors.EVENT_READ
+            if client_wants["read"]:
+                want_client |= selectors.EVENT_READ
             if to_room:
-                wlist.append(room)
+                want_room |= selectors.EVENT_WRITE
             if to_client or client_wants["write"]:
-                wlist.append(client)
+                want_client |= selectors.EVENT_WRITE
             limits = [max_session_seconds - (now - started), idle_seconds - (now - last_moved), 1.0]
             if ended_at is not None:
                 limits.append(PORT_WS_TLS_FLUSH_SECONDS - (now - ended_at))
             try:
-                select.select(rlist, wlist, [], max(min(limits), 0.01))
+                watch(client, want_client)
+                watch(room, want_room)
+                sel.select(max(min(limits), 0.01))
             except (OSError, ValueError):
                 stop("client_closed")
     finally:
+        sel.close()
         for sock in (room, client):
             try:
                 sock.shutdown(socket.SHUT_RDWR)

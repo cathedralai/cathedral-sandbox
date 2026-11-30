@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import os
+import selectors
 import socket
 import ssl
 import struct
@@ -155,6 +156,41 @@ def read_exact(sock: socket.socket, n: int, first: bytes = b"", within: float = 
     return bytes(out)
 
 
+def exchange(sock: ssl.SSLSocket, to_send: bytes, want: int, first: bytes = b"", within: float = 30) -> bytes:
+    """Send to_send and read `want` bytes on ONE thread. An SSL socket must not be read and written from two
+    threads (the rule the front's pump follows), so the test client follows it too."""
+    sock.setblocking(False)
+    out = bytearray(first)
+    view = memoryview(to_send)
+    end = time.monotonic() + within
+    sel = selectors.DefaultSelector()
+    sel.register(sock, selectors.EVENT_READ | selectors.EVENT_WRITE)
+    try:
+        while len(out) < want and time.monotonic() < end:
+            sel.modify(sock, selectors.EVENT_READ | (selectors.EVENT_WRITE if view else 0))
+            sel.select(0.5)
+            while view:
+                try:
+                    n = sock.send(view[:65536])
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+                    break
+                view = view[n:]
+            while True:
+                try:
+                    chunk = sock.recv(65536)
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+                    break
+                except (ssl.SSLError, OSError):
+                    return bytes(out)
+                if not chunk:
+                    return bytes(out)
+                out += chunk
+    finally:
+        sel.close()
+        sock.setblocking(True)
+    return bytes(out)
+
+
 def closes(sock: socket.socket, within: float = 5.0) -> bool:
     sock.settimeout(within)
     try:
@@ -222,10 +258,7 @@ def test_one_mebibyte_each_way_arrives_intact(front):
     sock, status, _head, rest = connect(port)
     assert status == 101
     blob = os.urandom(1 << 20)
-    sender = threading.Thread(target=lambda: sock.sendall(blob), daemon=True)
-    sender.start()
-    got = read_exact(sock, len(blob), rest)
-    sender.join(20)
+    got = exchange(sock, blob, len(blob), rest)
     assert hashlib.sha256(got).digest() == hashlib.sha256(blob).digest()
     sock.close()
 
@@ -447,12 +480,46 @@ def test_failure_paths_leak_no_guest_content(front, capfd, reply):
 
 def test_a_broken_connection_to_the_api_is_a_typed_502(front):
     ledger, start = front
-    api = Api(echo)
-    port = start(api)
-    api.listener.close()  # nothing answers
+    # A port nothing listens on. (Closing a listener another thread is blocked in accept() on does not
+    # stop it from accepting on Linux, so the test names a port that was never listened on.)
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    dead = probe.getsockname()[1]
+    probe.close()
+
+    class Dead:
+        port = dead
+
+    port = start(Dead())
     sock, status, head, rest = connect(port)
     assert status == 502
     sock.close()
+
+
+def test_the_pump_works_when_descriptor_numbers_pass_1024(front):
+    """select() raises ValueError for a descriptor of 1024 or more, which a busy front reaches. The pump uses
+    epoll/poll, so a live port socket still passes bytes."""
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 1500
+    if hard != resource.RLIM_INFINITY and hard < want + 200:
+        pytest.skip("hard descriptor limit too low")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, want + 200), hard))
+    held = [os.open(os.devnull, os.O_RDONLY) for _ in range(want)]
+    try:
+        ledger, start = front
+        port = start(Api(echo))
+        sock, status, _head, rest = connect(port)
+        assert status == 101
+        assert sock.fileno() > 1024 or max(held) > 1024
+        blob = os.urandom(200_000)
+        assert exchange(sock, blob, len(blob), rest) == blob
+        sock.close()
+    finally:
+        for fd in held:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 # ------------------------------------------------------------------ the pump on its own, real SSL pair
@@ -528,3 +595,22 @@ def test_pump_tls_ws_counts_bytes_as_they_go_out(tmp_path):
     t.join(5)
     assert totals == {"client": 1000, "room": 500}
     room_b.close()
+
+
+def test_pump_tls_ws_drops_the_queue_of_a_socket_that_fails_hard_instead_of_spinning(tmp_path):
+    server_side, client = _ssl_pair(tmp_path)
+    room_a, room_b = socket.socketpair()
+    room_b.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    room_b.close()  # the room end is gone: every write to it fails
+    began = time.monotonic()
+    out: list = []
+    # 100 KB already queued for the room when its socket turns out to be dead.
+    t = threading.Thread(target=lambda: out.append(rr.pump_tls_ws(server_side, room_a, from_client=b"x" * 100_000)),
+                         daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive()
+    assert out == ["room_closed"]
+    # The flush wait is 2 s: ending sooner means the failed queue was dropped, not retried until it ran out.
+    assert time.monotonic() - began < rr.PORT_WS_TLS_FLUSH_SECONDS
+    client.close()
