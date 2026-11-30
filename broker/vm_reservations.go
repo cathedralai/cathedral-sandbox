@@ -186,8 +186,8 @@ func (p resvDeleteObserved) kind() string         { return "delete_observed" }
 func (p resvUnresolved) kind() string             { return "unresolved" }
 func (p resvResolved) kind() string               { return "resolved" }
 func (p resvControl) kind() string                { return "control" }
-func (p resvOpenAttest) kind() string              { return "open_attest" }
-func (p resvOpenSkip) kind() string                { return "open_skip" }
+func (p resvOpenAttest) kind() string             { return "open_attest" }
+func (p resvOpenSkip) kind() string               { return "open_skip" }
 func (p resvReserved) envelopeOf() resvEnvelope   { return p.resvEnvelope }
 func (p resvReleased) envelopeOf() resvEnvelope   { return p.resvEnvelope }
 func (p resvUnresolved) envelopeOf() resvEnvelope { return p.resvEnvelope }
@@ -586,10 +586,10 @@ type resvVMView struct {
 	OpenIssueIDs []string
 
 	// Open attest writer state (vm_reservations_open_attest.go), rebuilt from the journal.
-	UsableAttestAsOf   int64
-	LastOpenSkipAt     int64 // unix of the last skip line's effective_at
-	LastOpenSkipWhy    string
-	LastOpenSkipSince  int64
+	UsableAttestAsOf  int64
+	LastOpenSkipAt    int64 // unix of the last skip line's effective_at
+	LastOpenSkipWhy   string
+	LastOpenSkipSince int64
 }
 
 type resvVM struct {

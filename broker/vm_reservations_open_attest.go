@@ -32,9 +32,12 @@ type resvOpenAttestLive struct {
 type resvOACapture struct {
 	id, account, accountSource, host string
 	reservedSeq, prefixHW, heldFrom  int64
-	eligible                         bool
-	skipWhy                          string
-	changed                          bool // journal grew while the host was listing
+	// This VM's own journal state at capture. A pass writes for a VM only while these still hold, so another
+	// VM's append (or this pass's own attest for a neighbour) never marks it changed.
+	releasedSeq, observedSeq int64
+	openIssues               int
+	eligible                 bool
+	skipWhy                  string
 }
 
 // resvOpenAttestLoop ticks and runs a host pass when its interval has elapsed.
@@ -98,13 +101,18 @@ func (s *vmStore) resvOpenAttestHostPass(ctx context.Context, hostID string, h v
 		s.resvOpenAttestListingFailed(cap, hostID, passID, asOf)
 		return
 	}
+	// A listing without a vms array is no listing: an empty byName would read as every VM being absent.
+	vms, ok := doc["vms"].([]any)
+	if !ok {
+		log.Printf("vms: open attest pass %s: listing has no vms array", hostID)
+		s.resvOpenAttestListingFailed(cap, hostID, passID, asOf)
+		return
+	}
 	byName := map[string]bool{}
-	if vms, ok := doc["vms"].([]any); ok {
-		for _, x := range vms {
-			if m, ok := x.(map[string]any); ok {
-				if name, ok := m["name"].(string); ok {
-					byName[name] = true
-				}
+	for _, x := range vms {
+		if m, ok := x.(map[string]any); ok {
+			if name, ok := m["name"].(string); ok {
+				byName[name] = true
 			}
 		}
 	}
@@ -164,6 +172,7 @@ func (s *vmStore) resvOpenAttestCapture(hostID string) ([]resvOACapture, error) 
 		out = append(out, resvOACapture{
 			id: id, account: acct, accountSource: asrc, host: hostID,
 			reservedSeq: v.ReservedSeq, prefixHW: prefix, heldFrom: held,
+			releasedSeq: v.ReleasedSeq, observedSeq: v.DeleteObservedSeq, openIssues: len(v.OpenIssueIDs),
 			eligible: eligible, skipWhy: why,
 		})
 	}
@@ -245,16 +254,12 @@ func (s *vmStore) resvOpenAttestPublish(cap []resvOACapture, onHost map[string]b
 	}
 	clockOK := resvOpenAttestClockOK(s.resv, now)
 	for _, c := range cap {
-		if c.changed {
-			s.resvOpenAttestWriteSkip(c, hostID, passID, asOf, "changed_during_pass")
-			continue
-		}
 		v, seen, err := s.resv.VM(c.id)
 		if err != nil || !seen {
 			continue
 		}
-		hw, _ := s.resv.HighWater()
-		if hw != c.prefixHW {
+		if v.ReservedSeq != c.reservedSeq || v.ReleasedSeq != c.releasedSeq || v.DeleteObservedSeq != c.observedSeq ||
+			len(v.OpenIssueIDs) != c.openIssues {
 			s.resvOpenAttestWriteSkip(c, hostID, passID, asOf, "changed_during_pass")
 			continue
 		}

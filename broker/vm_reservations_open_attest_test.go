@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func tOpenAttest(n int) resvOpenAttest {
@@ -11,7 +14,7 @@ func tOpenAttest(n int) resvOpenAttest {
 	pass := strings.Repeat("a", 16)
 	return resvOpenAttest{
 		resvEnvelope: resvEnvelope{VM: vm, Account: "acct-1", AccountSource: "reserved", EffectiveAt: 1_800_000_100},
-		AsOf: 1_800_000_100, Host: "vmh-a", PassID: pass, ReservedSeq: 1, HeldFrom: 1_800_000_000, PrefixSeq: 1,
+		AsOf:         1_800_000_100, Host: "vmh-a", PassID: pass, ReservedSeq: 1, HeldFrom: 1_800_000_000, PrefixSeq: 1,
 	}
 }
 
@@ -19,7 +22,7 @@ func tOpenSkip(n int, why string) resvOpenSkip {
 	vm := resvVMID(n)
 	return resvOpenSkip{
 		resvEnvelope: resvEnvelope{VM: vm, Account: "acct-1", AccountSource: "reserved", EffectiveAt: 1_800_000_200},
-		Host: "vmh-a", PassID: strings.Repeat("b", 16), Why: why, Since: 1_800_000_150,
+		Host:         "vmh-a", PassID: strings.Repeat("b", 16), Why: why, Since: 1_800_000_150,
 	}
 }
 
@@ -49,8 +52,8 @@ func TestVMResvOpenAttestAppendValidation(t *testing.T) {
 	j, dir, _ := newResvT(t)
 	mustAppend(t, j, tReserved(1))
 	bad := map[string]resvPayload{
-		"bad pass id":  func() resvPayload { p := tOpenAttest(1); p.PassID = "short"; return p }(),
-		"bad why":      tOpenSkip(1, "nope"),
+		"bad pass id": func() resvPayload { p := tOpenAttest(1); p.PassID = "short"; return p }(),
+		"bad why":     tOpenSkip(1, "nope"),
 		"as_of mismatch": func() resvPayload {
 			p := tOpenAttest(1)
 			p.EffectiveAt = 1
@@ -132,8 +135,8 @@ func TestResvOpenAttestCadenceGating(t *testing.T) {
 func TestVMResvOpenAttestConfigGate(t *testing.T) {
 	c := vmConfig(t, true, t.TempDir())
 	c.VMReservationJournal = true
-	mustNotLoad(t, c, "vm_reservation_open_attest_reader_release")
 	c.VMReservationOpenAttest = true
+	mustNotLoad(t, c, "vm_reservation_open_attest_reader_release")
 	c.VMReservationOpenAttestReaderRelease = "polaris-v2-r8"
 	if err := validateVMConfig(c); err != nil {
 		t.Fatal(err)
@@ -141,4 +144,107 @@ func TestVMResvOpenAttestConfigGate(t *testing.T) {
 	c.VMReservationOpenAttest = true
 	c.VMReservationJournal = false
 	mustNotLoad(t, c, "vm_reservation_open_attest needs vm_reservation_journal")
+}
+
+// openAttestWire is a journalled broker with three VMs on one host and the pass writer armed.
+func openAttestWire(t *testing.T) (*wireBroker, string, []string) {
+	t.Helper()
+	w := newWireBroker(t, true)
+	w.now = time.Now().Add(time.Hour) // after the journal's own clock, so the pass clock is healthy
+	w.answer(okAnswer)
+	var ids []string
+	for i := 0; i < 3; i++ {
+		ids = append(ids, w.create(t, map[string]any{"vcpus": 1, "host": "vmh-b", "request_id": fmt.Sprintf("r%d", i)})["id"].(string))
+	}
+	host := w.b.vms.recs[ids[0]].Host
+	for _, id := range ids {
+		if w.b.vms.recs[id].Host != host {
+			t.Fatalf("VMs landed on different hosts")
+		}
+	}
+	w.b.vms.oa = &resvOpenAttestLive{readerRelease: "r", lastPass: map[string]time.Time{}}
+	return w, host, ids
+}
+
+func (w *wireBroker) linesOf(t *testing.T, kind string) []map[string]any {
+	var out []map[string]any
+	for _, m := range w.journal(t) {
+		if m["event"] == kind {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func TestResvOpenAttestHostPassAttestsEveryVMOnTheHost(t *testing.T) {
+	w, host, ids := openAttestWire(t)
+	w.answer(func(args []string) ([]byte, int, error) {
+		if args[0] == "list" {
+			var names []string
+			for _, id := range ids {
+				names = append(names, fmt.Sprintf(`{"name":%q}`, id))
+			}
+			return []byte(`{"vms":[` + strings.Join(names, ",") + `]}`), 0, nil
+		}
+		return okAnswer(args)
+	})
+	w.b.vms.resvOpenAttestHostPass(context.Background(), host, w.b.vms.hosts[host])
+	if got := len(w.linesOf(t, "open_attest")); got != len(ids) {
+		t.Fatalf("open_attest lines = %d, want %d (one per VM); skips: %v", got, len(ids), w.linesOf(t, "open_skip"))
+	}
+	if skips := w.linesOf(t, "open_skip"); len(skips) != 0 {
+		t.Fatalf("unexpected skips: %v", skips)
+	}
+}
+
+func TestResvOpenAttestHostPassSkipsAVMThatChangedNotOneThatDidNot(t *testing.T) {
+	w, host, ids := openAttestWire(t)
+	rel := tReleased(0, w.now.Unix())
+	rel.VM = ids[0]
+	w.answer(func(args []string) ([]byte, int, error) {
+		if args[0] == "list" {
+			w.b.vms.resv.Append(rel)
+			var names []string
+			for _, id := range ids {
+				names = append(names, fmt.Sprintf(`{"name":%q}`, id))
+			}
+			return []byte(`{"vms":[` + strings.Join(names, ",") + `]}`), 0, nil
+		}
+		return okAnswer(args)
+	})
+	w.b.vms.resvOpenAttestHostPass(context.Background(), host, w.b.vms.hosts[host])
+	if got := len(w.linesOf(t, "open_attest")); got != len(ids)-1 {
+		t.Fatalf("open_attest lines = %d, want %d", got, len(ids)-1)
+	}
+	skips := w.linesOf(t, "open_skip")
+	if len(skips) != 1 || skips[0]["vm"] != ids[0] || skips[0]["why"] != "changed_during_pass" {
+		t.Fatalf("skips: %v", skips)
+	}
+}
+
+func TestResvOpenAttestHostPassNoVMsArrayIsAFailedListing(t *testing.T) {
+	for name, answer := range map[string]string{"missing": `{"ok":true}`, "null": `{"vms":null}`, "not an array": `{"vms":"x"}`} {
+		t.Run(name, func(t *testing.T) {
+			w, host, ids := openAttestWire(t)
+			w.answer(func(args []string) ([]byte, int, error) {
+				if args[0] == "list" {
+					return []byte(answer), 0, nil
+				}
+				return okAnswer(args)
+			})
+			w.b.vms.resvOpenAttestHostPass(context.Background(), host, w.b.vms.hosts[host])
+			if n := len(w.linesOf(t, "unresolved")); n != 0 {
+				t.Fatalf("a listing with no vms array raised %d issue(s)", n)
+			}
+			skips := w.linesOf(t, "open_skip")
+			if len(skips) != len(ids) {
+				t.Fatalf("skips = %d, want %d", len(skips), len(ids))
+			}
+			for _, sk := range skips {
+				if sk["why"] != "listing_failed" {
+					t.Fatalf("skip: %v", sk)
+				}
+			}
+		})
+	}
 }
