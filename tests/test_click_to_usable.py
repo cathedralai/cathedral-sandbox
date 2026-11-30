@@ -20,27 +20,57 @@ SENTINEL = "ctu-sentinel-" + "k3y" * 12
 
 
 class Fake:
-    """VM and sandbox routes. Each GET moves a create one state along its script."""
+    """VM and sandbox routes with polariscomputer's rules at 80f3f99. Each GET moves a create one state along.
 
-    def __init__(self, sandbox_script=None, pooled=None, drop_first_create=False):
-        self.sandbox_script = sandbox_script or {}  # run number -> states its GETs answer
-        self.pooled = pooled or {}
-        self.drop_first_create = drop_first_create
-        self.fail_replays, self.replays, self.no_id = 0, 0, False
-        self.creates, self.deletes, self.auth, self.by_key = [], [], set(), {}
+    VM: stop needs a created VM and changes nothing on a repeat; DELETE refuses (409) while the VM is
+    creating or its run has not stopped; a deleted VM answers 404 and leaves the list; a create sells out
+    (503 vm_sold_out, nothing stored) while another VM holds the room. Sandbox: DELETE needs an
+    Idempotency-Key (422 without), in any state; the list leaves deleted ones out.
+    """
+
+    def __init__(self):
+        self.sandbox_script, self.pooled, self.exec_status = {}, {}, {}  # run id -> states, pooled, exec status
+        self.drop_first_create, self.fail_replays, self.replays, self.no_id = False, 0, 0, False
+        self.creates, self.deletes, self.conflicts, self.auth, self.by_key = [], [], [], set(), {}
+        self.vms: dict[str, list] = {}  # id -> [phase, GETs seen in it]: created, started, stopping, deleted
+        self.creating_gets, self.stop_hangs, self.sold_out, self.echo = 1, False, 0, ""
+        self.out_of_credit: set[str] = set()  # started VMs whose run is still active past its paid cutoff
+        self.list_fails, self.vm_calls = False, []
+        self.listed_sandboxes: dict[str, str] = {}
+        self.delete_sticks: set[str] = set()  # sandboxes a DELETE leaves listed as deleting
         self.gets: dict[str, int] = {}
-        self.exec_status: dict[str, int] = {}
+
+    def vm_state(self, vid):
+        phase, n = self.vms[vid]
+        if phase == "created":
+            return "creating" if n < self.creating_gets else "stopped"
+        if phase == "started":
+            return "out_of_credit" if vid in self.out_of_credit else ("starting" if n == 0 else "running")
+        return "stopping" if n < 2 or self.stop_hangs else "stopped"
 
     def answer(self, method, path, idem):
         if method == "GET" and path == "/v1/vms/quote":
             return 200, {"sizes": [{"size": "vm-big", "vcpu": 4, "memory_gib": 16, "disk_gib": 50, "available": True},
                                    {"size": "vm-tiny", "vcpu": 1, "memory_gib": 1, "disk_gib": 10, "available": False},
                                    {"size": "vm-small", "vcpu": 2, "memory_gib": 4, "disk_gib": 20, "available": True}]}
+        if method == "GET" and path in ("/v1/vms", "/v1/sandboxes") and self.list_fails:
+            return 500, {"error": "internal"}
+        if method == "GET" and path == "/v1/vms":
+            return 200, {"vms": [{"id": v, "state": self.vm_state(v)} for v, (p, _) in self.vms.items() if p != "deleted"]}
+        if method == "GET" and path == "/v1/sandboxes":
+            return 200, {"sandboxes": [{"id": v, "state": st} for v, st in self.listed_sandboxes.items()], "has_more": False}
         if method == "POST" and path in ("/v1/vms", "/v1/sandboxes"):
             replay = idem in self.by_key
+            if path == "/v1/vms" and not replay and any(p != "deleted" for p, _ in self.vms.values()):
+                self.sold_out += 1
+                return 503, {"error": "vm_sold_out" + self.echo, "message": "No VM capacity is available."}
             if not replay:
                 self.creates.append(path)
-                self.by_key[idem] = f"{'vm' if path == '/v1/vms' else 'sb'}{len(self.creates)}"
+                vid = self.by_key[idem] = f"{'vm' if path == '/v1/vms' else 'sb'}{len(self.creates)}"
+                if path == "/v1/vms":
+                    self.vms[vid] = ["created", 0]
+                else:
+                    self.listed_sandboxes[vid] = "creating"
             vid = self.by_key[idem]
             self.replays += replay
             if self.drop_first_create and len(self.creates) == 1 and not replay:
@@ -51,21 +81,46 @@ class Fake:
             if self.no_id:
                 return 201, {"vm": {"state": "creating"}}
             return (201, {"vm": {"id": vid, "state": "creating"}}) if vid.startswith("vm") else (202, {"id": vid, "state": "pending"})
-        kind, vid, *rest = path.split("/")[2:5] + [""]
-        tail = rest[0]
-        if method == "DELETE":
+        kind, vid, tail = (path.split("/") + ["", ""])[2:5]
+        if kind == "vms":
+            self.vm_calls.append(f"{method} {tail or vid}")
+            if vid not in self.vms or (self.vms[vid][0] == "deleted" and method != "DELETE"):
+                return 404, {"error": "not_found"}
+            if self.vms[vid][0] == "deleted":
+                return 202, {"vm": {"id": vid, "state": "deleted"}}  # a repeat answers the same
+            state, n = self.vm_state(vid), self.vms[vid][1]
+            if method == "GET":
+                self.vms[vid][1] += 1
+                ssh = {"host": "127.0.0.1", "port": 2222, "user": "cathedral"} if self.vms[vid][0] == "started" else None
+                return 200, {"vm": {"id": vid, "state": state, "ssh": ssh, "ssh_ready": (n >= 2) if ssh else None}}
+            if method == "POST" and tail == "start":
+                if state != "stopped":
+                    return 409, {"error": "vm_state_conflict", "message": f"The VM is {state}; it cannot start now."}
+                self.vms[vid] = ["started", 0]
+                return 202, {"vm": {"id": vid, "state": "starting"}}
+            if method == "POST" and tail == "stop":
+                if state == "creating":
+                    return 409, {"error": "vm_state_conflict", "message": "The VM is creating; it cannot stop now."}
+                if state in ("starting", "running", "out_of_credit"):
+                    self.vms[vid] = ["stopping", 0]
+                return 202, {"vm": {"id": vid, "state": self.vm_state(vid)}}
+            if method == "DELETE":
+                if state != "stopped":
+                    self.conflicts.append(f"DELETE {vid} {state}")
+                    return 409, {"error": "vm_state_conflict",
+                                 "message": "Stop the VM and wait until it has stopped before deleting it."}
+                self.vms[vid][0] = "deleted"
+                self.deletes.append(vid)
+                return 202, {"vm": {"id": vid, "state": "deleted"}}
+        if kind == "sandboxes" and method == "DELETE":
+            if not idem:
+                return 422, {"detail": [{"loc": ["header", "Idempotency-Key"], "msg": "Field required"}]}
             self.deletes.append(vid)
-            return 202, {}
-        if kind == "vms" and method == "POST" and tail == "start":
-            self.gets[vid] = 10
-            return 202, {"vm": {"id": vid, "state": "starting"}}
-        if kind == "vms" and method == "GET":
-            n = self.gets.get(vid, 0)
-            self.gets[vid] = n + 1
-            if n < 10:
-                return 200, {"vm": {"id": vid, "state": "creating" if n == 0 else "stopped", "ssh": None, "ssh_ready": None}}
-            ssh = {"host": "127.0.0.1", "port": 2222, "user": "cathedral"}
-            return 200, {"vm": {"id": vid, "state": "starting" if n == 10 else "running", "ssh": ssh, "ssh_ready": n >= 12}}
+            if vid in self.delete_sticks:
+                self.listed_sandboxes[vid] = "deleting"
+            else:
+                self.listed_sandboxes.pop(vid, None)
+            return 202, {"id": vid, "state": "deleting"}
         if kind == "sandboxes" and method == "GET" and tail == "receipts":
             pooled = self.pooled.get(vid)
             return 200, {"room_receipt": {"checks": [{"check": "pooled", "result": "ok" if pooled else "failed"}]}}
@@ -76,7 +131,7 @@ class Fake:
             return 200, {"id": vid, "state": script[min(n, len(script) - 1)]}
         if kind == "sandboxes" and method == "POST" and tail == "exec":
             if vid in self.exec_status:
-                return self.exec_status[vid], {"error": "exec_failed"}
+                return self.exec_status[vid], {"detail": {"error": "exec_failed" + self.echo}}  # FastAPI's shape
             return 200, {"exit_code": 0, "stdout": "", "stderr": ""}
         return 404, {"error": "not_found"}
 
@@ -114,6 +169,8 @@ def api(monkeypatch):
     monkeypatch.setattr(ctu, "POLL_S", 0)
     monkeypatch.setattr(ctu, "STEP_TIMEOUT_S", 2)
     monkeypatch.setattr(ctu, "REPLAY_WAITS_S", (0, 0, 0, 0))
+    monkeypatch.setattr(ctu, "CLEANUP_POLL_S", 0.01)
+    monkeypatch.setattr(ctu, "GONE_TIMEOUT_S", 0.2)
     monkeypatch.setattr(ctu, "new_key", lambda tmp: (f"{tmp}/k", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest test"))
     monkeypatch.setattr(ctu, "port_open", lambda host, port: True)
     monkeypatch.setattr(ctu, "ssh_login", lambda key, host, port, user: True)
@@ -138,7 +195,8 @@ def test_vm_runs_report_every_step_and_run_1_apart(api, tmp_path, capsys):
     on_demand = report["summary_runs_2_to_n"]["on demand"]
     assert list(on_demand) == ctu.STEPS["vm"] and {v["n"] for v in on_demand.values()} == {2}
     assert report["run_1_view"]["run"] == 1 and report["measured"] is True and report["utc"].endswith("Z")
-    assert sorted(api.deletes) == ["vm1", "vm2", "vm3"]
+    assert api.deletes == ["vm1", "vm2", "vm3"] and api.conflicts == [] and api.sold_out == 0  # each stopped first
+    assert [r["deleted"] for r in report["runs"]] == [True] * 3 and [r["left_over"] for r in report["runs"]] == [None] * 3
 
 
 def test_failed_run_is_deleted_reported_and_left_out(api, tmp_path):
@@ -158,6 +216,70 @@ def test_pooled_and_cold_runs_are_reported_apart(api, tmp_path):
     assert code == 0 and [r["pooled"] for r in report["runs"]] == [True, True, False]
     assert set(report["summary_runs_2_to_n"]) == {"pooled", "cold"}
     assert list(report["summary_runs_2_to_n"]["cold"]) == ctu.STEPS["sandbox"]
+
+
+def test_a_vm_still_creating_is_waited_out_then_deleted(api, capsys):
+    api.creating_gets = 3  # the API refuses both stop and DELETE until the create has finished
+    client, run = ctu.Api(os.environ["CATHEDRAL_API_URL"], SENTINEL), ctu.Run(1)
+    ctu.send_create(client, run, "/v1/vms", {"size": "vm-small"})
+    assert ctu.delete(client, "vm", run) is True and api.deletes == ["vm1"]
+    assert api.conflicts[0] == "DELETE vm1 creating" and "DELETE FAILED" not in capsys.readouterr().err
+
+
+def test_a_vm_that_never_stops_stops_the_whole_run(api, tmp_path, capsys):
+    api.stop_hangs = True
+    code, report = run(tmp_path, "vm", "--runs", "3")
+    err = capsys.readouterr().err
+    assert code == 1 and api.creates == ["/v1/vms"] and api.sold_out == 0 and api.deletes == []  # no second create
+    assert len(report["runs"]) == 1 and report["runs"][0]["left_over"] == "not deleted"
+    assert "DELETE FAILED for run 1: vm vm1" in err and "STOPPED after run 1: vm vm1 is still there (not deleted)" in err
+
+
+def test_a_vm_out_of_credit_with_a_live_run_is_stopped_when_its_delete_is_refused(api, tmp_path):
+    api.out_of_credit = {"vm1"}  # shown out_of_credit while its run is still active: the DELETE answers 409
+    code, report = run(tmp_path, "vm", "--runs", "1")
+    assert code == 1 and report["runs"][0]["error"] == "state out_of_credit" and report["runs"][0]["deleted"] is True
+    assert api.conflicts == ["DELETE vm1 out_of_credit"] and api.deletes == ["vm1"]
+
+
+def test_a_delete_whose_answer_was_lost_is_not_sent_twice(api, monkeypatch):
+    client, run, real_call = ctu.Api(os.environ["CATHEDRAL_API_URL"], SENTINEL), ctu.Run(1), ctu.Api.call
+    ctu.send_create(client, run, "/v1/vms", {"size": "vm-small"})
+
+    def call(self, method, path, *a, **k):
+        doc = real_call(self, method, path, *a, **k)
+        if method == "DELETE":
+            monkeypatch.setattr(ctu.Api, "call", real_call)
+            raise KeyboardInterrupt  # the VM is deleted, but the answer never reached the tool
+        return doc
+
+    monkeypatch.setattr(ctu.Api, "call", call)
+    assert ctu.delete(client, "vm", run) is True and api.deletes == ["vm1"]
+    assert api.vm_calls[-2:] == ["DELETE vm1", "GET vm1"]  # the retry saw the 404 and sent no second DELETE
+
+
+def test_an_unreadable_list_stops_the_run(api, tmp_path, capsys):
+    api.list_fails = True
+    code, report = run(tmp_path, "sandbox", "--runs", "2")
+    assert code == 1 and api.creates == ["/v1/sandboxes"] and report["runs"][0]["left_over"] == "list not read (BenchError)"
+    assert "STOPPED after run 1" in capsys.readouterr().err
+
+
+def test_a_sandbox_still_listed_after_its_delete_stops_the_run(api, tmp_path, capsys):
+    api.delete_sticks = {"sb1"}
+    code, report = run(tmp_path, "sandbox", "--runs", "3")
+    assert code == 1 and api.creates == ["/v1/sandboxes"] and api.deletes == ["sb1"]
+    assert report["runs"][0]["deleted"] is True and report["runs"][0]["left_over"] == "deleting"
+    assert "STOPPED after run 1: sandbox sb1 is still there (deleting); no more creates" in capsys.readouterr().err
+
+
+def test_a_refused_create_names_the_api_error_and_leaves_other_vms_alone(api, tmp_path, capsys):
+    api.vms["vm0"] = ["started", 5]  # another VM holds the room: the create sells out and stores nothing
+    code, report = run(tmp_path, "vm", "--runs", "2")
+    failed = report["runs"][0]
+    assert code == 1 and len(report["runs"]) == 1 and api.creates == [] and api.deletes == []
+    assert failed["error"] == "POST /v1/vms failed: HTTP 503 vm_sold_out" and failed["failed_after"] == "before create answered"
+    assert api.vms["vm0"][0] == "started" and "STOPPED after run 1" in capsys.readouterr().err
 
 
 def test_a_lost_create_answer_is_replayed_and_deleted(api, tmp_path):
@@ -210,23 +332,23 @@ def test_a_signal_mid_run_deletes_the_create_and_stops(api, tmp_path, monkeypatc
 
 def test_the_cleanup_survives_an_interrupt_during_the_delete_or_the_replay(capsys, monkeypatch):
     class Interrupted:
-        def __init__(self, interrupts):
-            self.interrupts, self.calls = interrupts, []
+        def __init__(self, *interrupted):
+            self.interrupted, self.calls = interrupted, []
 
         def call(self, method, path, body=None, idem=None):
             self.calls.append(f"{method} {path}")
-            if len(self.calls) <= self.interrupts:
+            if len(self.calls) in self.interrupted:
                 raise KeyboardInterrupt
-            return {"id": "sb1"} if method == "POST" else {}
+            return {"id": "sb1"} if method == "POST" else {"vm": {"state": "stopped"}}
 
     monkeypatch.setattr(ctu, "REPLAY_WAITS_S", (0, 0))
     run, lost = ctu.Run(1), ctu.Run(2)
     run.id, run.create = "vm1", ("/v1/vms", {"size": "vm-small"}, "idem-1")
     lost.create = ("/v1/sandboxes", {"template": "sealed-1x2"}, "idem-2")  # its create answer never came
-    once, twice, replayed = Interrupted(1), Interrupted(2), Interrupted(1)
+    once, twice, replayed = Interrupted(2), Interrupted(2, 4), Interrupted(1)  # Ctrl-C during the DELETE
     try:
-        assert ctu.delete(once, "vm", run) is True and once.calls == ["DELETE /v1/vms/vm1"] * 2
-        assert ctu.delete(twice, "vm", run) is False and len(twice.calls) == 2
+        assert ctu.delete(once, "vm", run) is True and once.calls == ["GET /v1/vms/vm1", "DELETE /v1/vms/vm1"] * 2
+        assert ctu.delete(twice, "vm", run) is False and len(twice.calls) == 4
         assert ctu.delete(replayed, "sandbox", lost) is True
         assert replayed.calls == ["POST /v1/sandboxes"] * 2 + ["DELETE /v1/sandboxes/sb1"]
     except KeyboardInterrupt:
@@ -249,7 +371,7 @@ def test_a_bad_gap_is_a_usage_error(monkeypatch, capsys, gap):
 def test_the_key_never_appears_in_output(api, tmp_path, capsys, monkeypatch):
     # Failing runs too: vm2 meets an exception that names the key, sb4 a refused state, sb5 an HTTP error.
     api.sandbox_script = {"sb4": ["failed"]}  # ids count every create: vm1, vm2, then sb3, sb4, sb5
-    api.exec_status = {"sb5": 500}
+    api.exec_status, api.echo = {"sb5": 500}, f" Bearer {SENTINEL}"  # an error code that echoes the key
     real_port_open = ctu.port_open
 
     def port_open(host, port):
@@ -262,6 +384,7 @@ def test_the_key_never_appears_in_output(api, tmp_path, capsys, monkeypatch):
     for args in (["vm", "--runs", "2"], ["sandbox", "--runs", "3"]):
         codes.append(run(tmp_path, *args)[0])
         outputs.append((tmp_path / "report.json").read_text())
+    assert "HTTP 500 exec_failed Bearer [key]" in outputs[1]  # the API's error code, scrubbed
     assert codes == [1, 1] and outputs[0].count('"usable": false') == 1 and outputs[1].count('"usable": false') == 2
     captured = capsys.readouterr()
     assert f"Bearer {SENTINEL}" in api.auth  # positive control: the key did reach the API

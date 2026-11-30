@@ -22,8 +22,10 @@ compare across dates; the premade claim path will add "claim answered" and "assi
 A GET step is the first poll (every 0.2 s) that saw it, so it can be one interval plus one GET late.
 A plain sandbox create takes a pre-made room when one is ready; after the timed path, the `pooled`
 check of GET .../receipts/verify?claim=1 marks the run pooled or cold. Every create is deleted, also
-when its run fails; a failed run is reported with the last step it reached and left out of the
-statistics. Run 1 is reported apart; with --after-restart it is "first after broker restart" (restart
+when its run fails: a VM is stopped first, because the API deletes a VM only once its run has stopped.
+After each run the list of VMs or sandboxes must no longer show the run's create; if it does, the
+tool makes no more creates and exits 1. A failed run is reported with the last step it reached and
+left out of the statistics. Run 1 is reported apart; with --after-restart it is "first after broker restart" (restart
 the broker first: this tool cannot). The key and URL come from the environment; the key goes into the
 Authorization header and nowhere else, and is scrubbed from any error text. A host not in NOT_PRODUCTION
 counts as production and needs --production, which needs words from Toby or Fred.
@@ -45,6 +47,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import uuid
 
@@ -57,6 +60,8 @@ STEPS = {"vm": ["create answered", "created", "start answered", "running", "ssh 
          "sandbox": ["create answered", "running", "first exec"]}
 POLL_S, STEP_TIMEOUT_S = 0.2, 600
 REPLAY_WAITS_S = (0, 1, 2, 4)  # backoff between replays of a create whose answer was lost
+CLEANUP_POLL_S, GONE_TIMEOUT_S = 1.0, 120  # cleanup is not timed, so it polls gently
+LISTS = {"vm": ("/v1/vms", "vms"), "sandbox": ("/v1/sandboxes?limit=100", "sandboxes")}  # newest first, no deleted
 VM_BAD, SANDBOX_BAD = {"failed", "sold_out", "out_of_credit", "deleted"}, {"failed", "deleted"}
 NOT_PRODUCTION = {"localhost", "127.0.0.1", "api-staging.cathedral.computer"}  # exact hosts only
 MODE_NAMES = {"vm": "VM, on-demand path",
@@ -66,7 +71,7 @@ MODE_NAMES = {"vm": "VM, on-demand path",
 class Run:
     def __init__(self, n: int):
         self.n, self.id, self.create, self.t0, self.ms = n, None, None, 0.0, {}
-        self.error, self.pooled, self.deleted = None, None, None
+        self.error, self.pooled, self.deleted, self.left = None, None, None, None
 
     def mark(self, step: str) -> None:
         self.ms[step] = round((time.perf_counter() - self.t0) * 1000, 1)
@@ -108,6 +113,25 @@ def new_key(tmp: str) -> tuple[str, str]:
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "click-to-usable", "-f", path], check=True)
     with open(path + ".pub") as f:
         return path, f.read().strip()
+
+
+def status_of(exc: BaseException) -> int | None:
+    cause = exc.__cause__
+    return cause.code if isinstance(cause, urllib.error.HTTPError) else None
+
+
+def explain(exc: Exception, key: str) -> str:
+    """The error text plus the API's error code when it answered one (VM routes, then FastAPI's detail)."""
+    text = str(exc)
+    if isinstance(exc.__cause__, urllib.error.HTTPError):
+        try:
+            doc = json.loads(exc.__cause__.read() or b"{}")
+            code = doc.get("error") or (doc.get("detail") or {}).get("error")
+        except (OSError, ValueError, AttributeError):
+            code = None
+        if isinstance(code, str):
+            text += f" {code}"
+    return text.replace(key, "[key]")[:200] or type(exc).__name__
 
 
 def created_id(doc: dict) -> str:
@@ -166,6 +190,61 @@ def sandbox_run(api: Api, run: Run, size: str) -> None:
         pass  # pooled stays unknown; the timing stands
 
 
+def took(api: Api, method: str, path: str) -> bool:
+    """True when the API took the call; False on 409, the VM is not in a state for it yet."""
+    try:
+        api.call(method, path)
+        return True
+    except BenchError as exc:
+        if status_of(exc) != 409:
+            raise
+        return False
+
+
+def remove(api: Api, mode: str, run: Run) -> None:
+    path = f"{run.create[0]}/{run.id}"
+    if mode == "sandbox":  # any state; the DELETE needs its own key, and the same key makes a retry the same delete
+        api.call("DELETE", path, idem=f"ctu-delete-{run.create[2]}")
+        return
+    end = time.monotonic() + STEP_TIMEOUT_S
+    while True:
+        try:
+            state = api.call("GET", path)["vm"]["state"]
+        except BenchError as exc:
+            if status_of(exc) == 404:
+                return  # a deleted VM answers 404
+            raise
+        if state in ("starting", "running"):
+            took(api, "POST", f"{path}/stop")
+        elif state != "stopping":
+            if took(api, "DELETE", path):
+                return
+            took(api, "POST", f"{path}/stop")  # 409: out_of_credit or sold_out may still hold a run; creating waits
+        if time.monotonic() > end:
+            raise BenchError(f"the VM is still {state}")
+        time.sleep(CLEANUP_POLL_S)
+
+
+def left_over(api: Api, mode: str, run: Run) -> str | None:
+    """None when the run left nothing: the list, which leaves deleted ones out, no longer shows its create."""
+    if run.deleted is None:
+        return None
+    if run.deleted is False:
+        return "not deleted"
+    path, kind = LISTS[mode]
+    end = time.monotonic() + GONE_TIMEOUT_S
+    try:
+        while True:
+            state = next((r.get("state") or "listed" for r in api.call("GET", path)[kind] if r.get("id") == run.id), None)
+            if state is None:
+                return None
+            if time.monotonic() > end:
+                return state
+            time.sleep(CLEANUP_POLL_S)
+    except BaseException as exc:  # a list it cannot read proves nothing
+        return f"list not read ({type(exc).__name__})"
+
+
 def delete(api: Api, mode: str, run: Run) -> bool | None:
     """True deleted, None nothing was sent, False not deleted and the DELETE FAILED line printed.
 
@@ -180,9 +259,9 @@ def delete(api: Api, mode: str, run: Run) -> bool | None:
             break
         except BaseException:
             pass
-    for _ in range(2) if run.id else ():  # one retry
+    for _ in range(2) if run.id else ():  # one retry of the whole cleanup
         try:
-            api.call("DELETE", f"{path}/{run.id}")
+            remove(api, mode, run)
             return True
         except BaseException:
             pass
@@ -204,14 +283,18 @@ def measure(api: Api, a: argparse.Namespace, size: str, key: str) -> list[Run]:
                 time.sleep(a.gap if a.gap is not None else (60 if a.mode == "sandbox" else 5))
             (vm_run if a.mode == "vm" else sandbox_run)(api, run, size)
         except Exception as exc:  # any failure is a failed run; its create is still deleted
-            run.error = (str(exc).replace(key, "[key]")[:200]) or type(exc).__name__
+            run.error = explain(exc, key)
         except BaseException as exc:  # Ctrl-C, SIGTERM or SIGHUP: delete this run's create, then stop
             run.error, stop = f"interrupted {exc}".strip(), True
         finally:
             run.deleted = delete(api, a.mode, run)
+            run.left = left_over(api, a.mode, run)
         runs.append(run)
         print(json.dumps(view(run, a.mode)), flush=True)
-        if stop:
+        if run.left is not None:
+            print(f"STOPPED after run {i}: {a.mode} {run.id or '(id unknown)'} is still there ({run.left}); "
+                  "no more creates", file=sys.stderr, flush=True)
+        if stop or run.left is not None:
             break
     return runs
 
@@ -233,7 +316,7 @@ def summarize(runs: list[Run], mode: str) -> dict:
 
 
 def view(run: Run, mode: str) -> dict:
-    out = {"run": run.n, "usable": run.error is None, "ms": run.ms, "deleted": run.deleted}
+    out = {"run": run.n, "usable": run.error is None, "ms": run.ms, "deleted": run.deleted, "left_over": run.left}
     if mode == "sandbox":
         out["pooled"] = run.pooled
     if run.error is not None:
@@ -273,7 +356,7 @@ def main(argv: list[str] | None = None) -> int:
             (s for s in api.call("GET", "/v1/vms/quote")["sizes"] if s.get("available") is not False),
             key=lambda s: (s["memory_gib"], s["vcpu"], s["disk_gib"]))["size"])
     except (BenchError, KeyError, ValueError) as exc:
-        print(f"no size: {str(exc).replace(key, '[key]')}", file=sys.stderr)
+        print(f"no size: {explain(exc, key)}", file=sys.stderr)
         return 1
     report = {"measured": True, "mode": MODE_NAMES[a.mode], "size": size, "host": host, "runs_planned": a.runs,
               "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "poll_s": POLL_S,
@@ -297,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.out:
         with open(a.out, "w") as f:
             json.dump(report, f, indent=2)
-    return 1 if failed or any(r.deleted is False for r in runs) else 0
+    return 1 if failed or any(r.deleted is False or r.left is not None for r in runs) else 0
 
 
 if __name__ == "__main__":
