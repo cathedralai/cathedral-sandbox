@@ -95,8 +95,19 @@ jobs:
     steps:
       - name: Toolchain
         run: |
-          apt-get update -q
-          apt-get install -y -q --no-install-recommends gcc libc6-dev make pkg-config python3 xz-utils binutils bzip2 patch ca-certificates
+          # The Canonical archive can be unreachable for hours: ask again with timeouts, then move the
+          # image's sources to a public mirror of the same archive (apt still checks its signed indexes).
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' > /etc/apt/apt.conf.d/00cathedral-retries
+          sources=$(ls /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null || true)
+          ok=0
+          for mirror in "" http://mirrors.edge.kernel.org/ubuntu/ http://mirror.math.princeton.edu/pub/ubuntu/; do
+            if [ -n "$mirror" ]; then
+              echo "archive.ubuntu.com unreachable; trying $mirror"
+              sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#$mirror#g" $sources
+            fi
+            if apt-get update -q && apt-get install -y -q --no-install-recommends gcc libc6-dev make pkg-config python3 xz-utils binutils bzip2 patch ca-certificates; then ok=1; break; fi
+          done
+          [ "$ok" = 1 ] || { echo "no Ubuntu archive answered" >&2; exit 1; }
           mkdir "$RUNNER_TEMP/record"
           { gcc --version | head -n 1; make --version | head -n 1; python3 --version; } | tee "$RUNNER_TEMP/record/toolchain.txt"
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
