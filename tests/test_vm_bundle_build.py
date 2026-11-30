@@ -621,14 +621,14 @@ def test_prune_cache_keeps_only_debs_whose_sha256_the_lock_names(tmp_path):
     (cache / "partial").mkdir(parents=True)
     (cache / "partial" / "half.deb").write_bytes(good)
     (cache / "curl_8.5_amd64.deb").write_bytes(good)
-    (cache / "renamed_1_all.deb").write_bytes(good)  # the name is not trusted, the bytes are
+    (cache / "renamed_1_all.deb").write_bytes(good)  # right bytes, but not the name of the lock entry that has them
     (cache / "bad_1_all.deb").write_bytes(bad)
     (cache / "lock").write_bytes(b"")
     (cache / "link.deb").symlink_to(cache / "curl_8.5_amd64.deb")
     done = _lock_tool("prune-cache", str(lock), str(cache))
     assert done.returncode == 0, done.stderr
-    assert sorted(p.name for p in cache.iterdir()) == ["curl_8.5_amd64.deb", "renamed_1_all.deb"]
-    assert "kept 2" in done.stderr and "deleted 4" in done.stderr
+    assert sorted(p.name for p in cache.iterdir()) == ["curl_8.5_amd64.deb"]
+    assert "kept 1" in done.stderr and "deleted 5" in done.stderr
     # A damaged lock is an error, not an empty allow list.
     lock.write_text("not a lock line\n")
     assert _lock_tool("prune-cache", str(lock), str(cache)).returncode != 0
@@ -658,22 +658,6 @@ def test_apt_cache_lives_outside_the_chroot_and_is_pruned_before_it_is_used():
     assert '[ "$LOCK_UPDATE" != 1 ]' in body
     # The directory the image keeps is root's again.
     assert 'chown 0:0 "$1/var/cache/apt/archives"' in body
-
-
-def test_workflow_caches_the_debs_per_stage_by_snapshot_suite_and_lock():
-    text = WORKFLOW.read_text()
-    assert "VM_BUNDLE_APT_CACHE=$RUNNER_TEMP/apt-cache" in text
-    for stage in ("base-root", "kernel"):
-        assert text.count(f"steps.apt-{stage}.outputs.cache-hit") == 2
-        key = (f"vm-bundle-apt-v1-${{{{ env.VM_BUNDLE_SUITE }}}}-{stage}-${{{{ env.VM_BUNDLE_SNAPSHOT }}}}"
-               f"-${{{{ hashFiles('room-kit/vm/locks/{stage}.packages.lock') }}}}")
-        assert text.count(f"key: {key}") == 2  # restore and save use one key
-        assert f"path: ${{{{ runner.temp }}}}/apt-cache/{stage}" in text
-    # Lanes share a cache: nothing in a key or path names the lane.
-    assert "matrix.lane" not in "".join(l for l in text.splitlines() if "apt-cache" in l or "vm-bundle-apt-v1" in l)
-    # The save runs only after the stage's build step succeeded, and the stage's order is build, then save.
-    assert text.index("- name: Base root (mmdebstrap") < text.index("- name: Save the apt cache (base root)")
-    assert text.index("- name: Kernel and module tree") < text.index("- name: Save the apt cache (kernel)")
 
 
 # ---- prefill from mirrors ---------------------------------------------------------------------
@@ -781,3 +765,24 @@ def test_tools_fetch_rejects_a_mirror_that_serves_other_bytes_and_takes_the_next
     monkeypatch.setattr(tools, "candidate_urls", lambda u: [bad_url + "pool/x/y_1_all.deb"])
     with pytest.raises(SystemExit, match="any source"):
         tools.fetch(tmp_path / "in2")
+
+
+def test_prune_cache_ties_each_hash_to_its_own_file_name(tmp_path):
+    a, b = b"deb of a", b"deb of b"
+    lock = tmp_path / "x.lock"
+    lock.write_text(f"a 1:1 all {hashlib.sha256(a).hexdigest()}\nb 2 all {hashlib.sha256(b).hexdigest()}\n")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "a_1%3a1_all.deb").write_bytes(b)  # named for A, holds B's bytes: both hashes are in the lock
+    (cache / "b_2_all.deb").write_bytes(b)
+    done = _lock_tool("prune-cache", str(lock), str(cache))
+    assert done.returncode == 0, done.stderr
+    assert [p.name for p in cache.iterdir()] == ["b_2_all.deb"]
+
+
+def test_workflow_uses_no_shared_cache_and_every_toolchain_try_starts_from_the_original_sources():
+    text = WORKFLOW.read_text()
+    assert "actions/cache" not in text
+    step = text.split("- name: Toolchain", 1)[1].split("- uses:", 1)[0]
+    assert '"$RUNNER_TEMP/orig-sources/$(basename "$f")" > "$f"' in step
+    assert "sed -i" not in step
