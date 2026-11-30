@@ -33,6 +33,9 @@ if "-O" in args:
     op = args[args.index("-O") + 1]
     sys.exit(int(os.environ.get("FAKE_SSH_CHECK_EXIT", "0")) if op == "check" else 0)
 if "-N" in args:
+    if os.environ.get("FAKE_SSH_OPEN_HOLD"):
+        import subprocess
+        subprocess.Popen(["sleep", os.environ["FAKE_SSH_OPEN_HOLD"]])
     sys.exit(int(os.environ.get("FAKE_SSH_OPEN_EXIT", "0")))
 def bump(d):
     def f():
@@ -88,8 +91,32 @@ func channelHost(t *testing.T, on bool) vmHostConfig {
 		d = t.TempDir()
 	}
 	t.Cleanup(func() { os.RemoveAll(d) })
-	return vmHostConfig{ID: "h1", SSHTarget: "root@192.0.2.1", SSHKeyFile: "/k/id", KnownHostsFile: "/k/kh",
+	h := vmHostConfig{ID: "h1", SSHTarget: "root@192.0.2.1", SSHKeyFile: "/k/id", KnownHostsFile: "/k/kh",
 		SSHControlMaster: on, SSHControlDir: filepath.Join(d, "c")}
+	if on {
+		// The channel names its socket by these files' contents, so they must be readable.
+		h.SSHKeyFile, h.KnownHostsFile = filepath.Join(d, "id"), filepath.Join(d, "kh")
+		writeChannelFile(t, h.SSHKeyFile, "key one\n")
+		writeChannelFile(t, h.KnownHostsFile, "192.0.2.1 ssh-ed25519 AAAAone\n")
+	}
+	return h
+}
+
+func writeChannelFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// controlPath is the ControlPath= value in argv, or "" when there is none.
+func controlPath(argv []string) string {
+	for _, a := range argv {
+		if strings.HasPrefix(a, "ControlPath=") {
+			return strings.TrimPrefix(a, "ControlPath=")
+		}
+	}
+	return ""
 }
 
 func has(argv []string, want string) bool {
@@ -148,10 +175,68 @@ func TestVMChannelOnAddsTheMasterOptions(t *testing.T) {
 	}
 	// A changed key means a new socket, never the old master.
 	h2 := h
-	h2.SSHKeyFile = "/k/rotated"
-	other, _ := vmSSHBase(h2)
-	if reflect.DeepEqual(got, other) {
+	h2.SSHKeyFile = filepath.Join(filepath.Dir(h.SSHKeyFile), "rotated")
+	writeChannelFile(t, h2.SSHKeyFile, "key two\n")
+	other, mux2 := vmSSHBase(h2)
+	if !mux2 || controlPath(other) == "" || controlPath(other) == controlPath(got) {
 		t.Fatal("a rotated key reused the same control path")
+	}
+}
+
+// PR 879 HOLD at a3a2f212: the socket was named from the key and known_hosts
+// paths only, so after an operator rewrote known_hosts to revoke a host, calls
+// kept riding the master opened under the old trust. The next call after a
+// rewrite of either file must use a new socket, so the old master is not used.
+func TestVMChannelRewrittenHostFilesGetANewMaster(t *testing.T) {
+	log := fakeSSH(t)
+	h := channelHost(t, true)
+	run := func() string {
+		t.Helper()
+		if _, code, err := (sshVMExecutor{}).Run(context.Background(), h, nil, "status", "vm-abc"); err != nil || code != 0 {
+			t.Fatalf("run: %d %v", code, err)
+		}
+		calls := fakeCalls(t, log)
+		p := controlPath(calls[len(calls)-1])
+		if p == "" {
+			t.Fatalf("no control path: %v", calls[len(calls)-1])
+		}
+		return p
+	}
+	first := run()
+	if again := run(); again != first {
+		t.Fatalf("unchanged files changed the socket: %s then %s", first, again)
+	}
+	writeChannelFile(t, h.KnownHostsFile, "192.0.2.1 ssh-ed25519 AAAAtwo\n")
+	revoked := run()
+	if revoked == first {
+		t.Fatal("a rewritten known_hosts reused the master opened under the old one")
+	}
+	writeChannelFile(t, h.SSHKeyFile, "key two\n")
+	if rotated := run(); rotated == revoked || rotated == first {
+		t.Fatal("a rewritten key file reused an old master")
+	}
+}
+
+// A key or known_hosts file the broker cannot read names no socket: the host
+// falls back to one ssh per call, the exact argv of the setting off.
+func TestVMChannelUnreadableHostFileFallsBackToOneSSHPerCall(t *testing.T) {
+	for _, which := range []string{"known_hosts", "key"} {
+		h := channelHost(t, true)
+		h.ID = "unreadable-" + which
+		path := h.KnownHostsFile
+		if which == "key" {
+			path = h.SSHKeyFile
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		plain := h
+		plain.SSHControlMaster = false
+		off, _ := vmSSHBase(plain)
+		got, mux := vmSSHBase(h)
+		if mux || !reflect.DeepEqual(got, off) {
+			t.Fatalf("%s unreadable: channel still on or argv not the one-ssh-per-call argv: %v", which, got)
+		}
 	}
 }
 
@@ -164,7 +249,6 @@ func TestVMChannelFallsBackToOneSSHPerCallOnAnUnsafeControlDir(t *testing.T) {
 		t.Cleanup(func() { os.RemoveAll(d) })
 		return d
 	}
-	off, _ := vmSSHBase(channelHost(t, false))
 	loose := filepath.Join(short(), "loose")
 	if err := os.Mkdir(loose, 0o755); err != nil {
 		t.Fatal(err)
@@ -189,6 +273,9 @@ func TestVMChannelFallsBackToOneSSHPerCallOnAnUnsafeControlDir(t *testing.T) {
 		h := channelHost(t, true)
 		h.ID = "fallback-" + strings.ReplaceAll(name, " ", "-")
 		h.SSHControlDir = dir
+		plain := h
+		plain.SSHControlMaster = false
+		off, _ := vmSSHBase(plain)
 		got, mux := vmSSHBase(h)
 		if mux {
 			t.Fatalf("%s: channel stayed on", name)
@@ -230,12 +317,12 @@ func TestVMChannelStopAndWarmUseTheSameHostKeySettings(t *testing.T) {
 		t.Fatalf("calls %v", calls)
 	}
 	for _, c := range calls {
-		for _, o := range []string{"StrictHostKeyChecking=yes", "UserKnownHostsFile=/k/kh", "GlobalKnownHostsFile=/dev/null", "IdentitiesOnly=yes", "BatchMode=yes", "ClearAllForwardings=yes"} {
+		for _, o := range []string{"StrictHostKeyChecking=yes", "UserKnownHostsFile=" + h.KnownHostsFile, "GlobalKnownHostsFile=/dev/null", "IdentitiesOnly=yes", "BatchMode=yes", "ClearAllForwardings=yes"} {
 			if !has(c, o) {
 				t.Fatalf("%s missing from %v", o, c)
 			}
 		}
-		if !containsArg(c, "-i") || !containsArg(c, "/k/id") || c[len(c)-1] != "root@192.0.2.1" && !containsArg(c, "vm-abc") {
+		if !containsArg(c, "-i") || !containsArg(c, h.SSHKeyFile) || c[len(c)-1] != "root@192.0.2.1" && !containsArg(c, "vm-abc") {
 			t.Fatalf("identity or target missing: %v", c)
 		}
 		for _, bad := range []string{"StrictHostKeyChecking=no", "StrictHostKeyChecking=accept-new"} {
@@ -366,5 +453,25 @@ func TestVMChannelWarmOpensOnlyWhenNeeded(t *testing.T) {
 	t.Setenv("FAKE_SSH_OPEN_EXIT", "255")
 	if err := warmVMChannel(context.Background(), on); err == nil {
 		t.Fatal("a failed open was not reported")
+	}
+}
+
+// -f sends the master to the background. One that keeps the warm-up's stderr
+// open must not hold the warm-up goroutine: it returns about a second after
+// ssh exits, and exit 0 is an opened master, not an error.
+func TestVMChannelWarmDoesNotWaitOnAHeldPipe(t *testing.T) {
+	fakeSSH(t)
+	t.Setenv("FAKE_SSH_CHECK_EXIT", "255")
+	t.Setenv("FAKE_SSH_OPEN_HOLD", "8")
+	h := channelHost(t, true)
+	done := make(chan error, 1)
+	go func() { done <- warmVMChannel(context.Background(), h) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("an opened master read as a failure: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("the warm-up is still waiting on a pipe the background master holds")
 	}
 }

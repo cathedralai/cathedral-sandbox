@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -78,15 +79,27 @@ func ensureVMChannelDir(dir string) error {
 	return nil
 }
 
-// vmChannelPath names the socket by what the master was opened with, so a
-// changed target, key or known_hosts file gets a new master and the old one
-// idles out, instead of calls riding a connection made with the old key.
+// vmChannelPath names the socket by what the master was opened with: the
+// target and the key and known_hosts files, by path and by contents, read at
+// every call. A rewritten known_hosts (a revoked host key) or a rotated key
+// gets a new master and the old one idles out, instead of calls riding a
+// connection made under the old trust. A file that cannot be read is an
+// error, so the host falls back to one ssh per call and no socket is reused.
 func vmChannelPath(h vmHostConfig) (string, error) {
 	dir := vmChannelDir(h)
 	if err := ensureVMChannelDir(dir); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(strings.Join([]string{h.ID, h.SSHTarget, h.SSHKeyFile, h.KnownHostsFile}, "\x00")))
+	parts := []string{h.ID, h.SSHTarget, h.SSHKeyFile, h.KnownHostsFile}
+	for _, f := range []string{h.SSHKeyFile, h.KnownHostsFile} {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			return "", fmt.Errorf("read %s for the channel name: %w", f, err)
+		}
+		fileSum := sha256.Sum256(raw)
+		parts = append(parts, hex.EncodeToString(fileSum[:]))
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return filepath.Join(dir, hex.EncodeToString(sum[:])[:vmChannelNameLen]), nil
 }
 
@@ -166,9 +179,14 @@ func warmVMChannel(ctx context.Context, h vmHostConfig) error {
 	if exec.CommandContext(ctx, "ssh", append(append([]string{}, base...), "-O", "check", "--", h.SSHTarget)...).Run() == nil {
 		return nil
 	}
-	// -N: no remote command, so the forced command is not started.
+	// -N: no remote command, so the forced command is not started. -f sends the
+	// master to the background; one that keeps our stderr open there must not
+	// hold this goroutine, so the pipe is closed a second after ssh exits, and
+	// exit 0 with the pipe still held (ErrWaitDelay) is an opened master.
 	argv := append(append([]string{}, base...), "-o", "ControlMaster=yes", "-f", "-N", "--", h.SSHTarget)
-	if out, err := exec.CommandContext(ctx, "ssh", argv...).CombinedOutput(); err != nil {
+	cmd := exec.CommandContext(ctx, "ssh", argv...)
+	cmd.WaitDelay = time.Second
+	if out, err := cmd.CombinedOutput(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return fmt.Errorf("open channel: %v: %s", err, strings.TrimSpace(string(out[:min(len(out), 200)])))
 	}
 	return nil
