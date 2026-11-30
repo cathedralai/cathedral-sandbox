@@ -401,8 +401,8 @@ def test_the_unit_exposes_every_path_the_launcher_reads(host, monkeypatch):  # n
     argv, opened = launcher_reads(monkeypatch, host.root / "vm1")
     assert {f"{d}/vm.env", f"{d}/vm-identity.json"} <= opened  # the P1 #2 inputs are read
     reads, writes = argv_paths(argv)
-    # The launcher's own code: ExecStart names it, python3 -I imports the two modules beside it.
-    code = {str(LAUNCHER.resolve()), str((KIT / "snp_qemu.py").resolve()), str((KIT / "vm_measure.py").resolve())}
+    # The launcher's own code: ExecStart names it, python3 -I imports the three modules beside it.
+    code = {str(LAUNCHER.resolve())} | {str((KIT / m).resolve()) for m in ("snp_qemu.py", "vm_measure.py", "vm_mailbox.py")}
     exposed = ro + rw
     for path in sorted((opened | code) - {os.path.realpath(host.config)}):
         assert under(path, exposed), f"the launcher reads {path}, which the unit hides"

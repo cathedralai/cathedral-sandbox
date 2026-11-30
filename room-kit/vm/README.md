@@ -44,6 +44,8 @@ sudo ./vm-ctl.sh cancel vm1 <generation>    # close a run in any state (see Exec
 ./vm-ctl.sh history vm1 <generation>         # read only, works after delete
 sudo ./vm-ctl.sh rebundle vm1 --generation G --expect-revision N --op-id <32 hex> --to <B2>
 sudo ./vm-ctl.sh rewrap vm1 --generation G < answer.json   # the answer on stdin only
+sudo ./vm-ctl.sh create pool1 --vcpus 2 --mem-gib 4 --disk-gib 20 --ssh-port 22002 --pool --assignment-key <64 hex>
+sudo ./vm-ctl.sh assign pool1 --generation 1 < assign.json  # running pool VM: slot 4, then the ack
 sudo ./vm-ctl.sh delete vm1 --confirm vm1   # the only command that removes the disk
 sudo ./vm-ctl.sh capacity [--broker-max-vcpus N --broker-max-mem-gib N --broker-max-disk-gib N]
 ```
@@ -470,6 +472,30 @@ exit 2). It is written only while G is the current, open generation (`stale_gene
 `generation_closed`) and the unit is active, and only for the offer now in the offer slot:
 `no_rewrap_offer` or `rewrap_offer_changed`, exit 3. One `pwrite` of the answer slot, then
 `fsync`; the same answer again is not written again (`"written": false`).
+
+## Pool VMs: create --pool and assign (premade VMs, AB 1033; VM GA spec r6 2.1, 2.2)
+
+**`create --pool --assignment-key K`** makes a VM whose identity is v2: it names the slot's
+Ed25519 assignment key K (64 hex) and no SSH key (`--ssh-key-file` or a key on stdin:
+`invalid_option`). `launch.json` carries HOST_DATA v2. The keeper authorizes and starts it as any
+VM; its guest boots with no login key and waits (status `vm_state` `waiting`).
+
+**`assign <name> [--generation G]`**, the assign record body on stdin only (at most 16384 bytes).
+Under the VM's lock, so vm-ctl is the one host writer of the mailbox: the VM must be a pool VM
+(`not_a_pool_vm`), running (`not_running`), its guest's live status `waiting`
+(`guest_not_waiting`, with `guest_state`: spec r6 R3, nothing is written), the assignment must name
+this VM and identity (`assignment_mismatch`, exit 2) and be the one it took, if any
+(`already_assigned`). Then slot 4 is written body first, header last, and `assignment.json` (root,
+0600) keeps its sha256. Without the lock, slot 5 is read every 10 ms for `VM_ASSIGN_ACK_WAIT`
+(5 s, R9): `ack_timeout` (exit 1; the same body again writes nothing and waits again),
+`assignment_refused` or `assigned_other` (exit 3), or the answer with `assignment_sha256`,
+`written`, `host_key_sha256` and `ack_b64`. The host checks shape and binding; the guest checks the
+signature.
+
+Status of a pool VM adds `assignment` (spec r5 5.2): `state`, `assignment_sha256` and `matches`
+(the ack names the stored assignment), read from slot 5 now. Advisory: verify_vm's REPORT_ID check
+is the proof. The launcher zeroes slot 5 before every launch of a pool VM (start, reboot,
+`Restart=`), so an ack the host reads is this launch's; a v1 VM's mailbox is never written.
 
 ## Not here yet
 

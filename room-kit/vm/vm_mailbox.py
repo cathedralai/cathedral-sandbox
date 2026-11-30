@@ -192,7 +192,7 @@ def body_sha256(body: bytes) -> str:
 # Its own section and frame code because #822 rewrites the lines above: fold into SLOT_KIND,
 # BODY_MAX and SCHEMAS after #822 lands. Layouts and the shared vectors:
 # scripts/make_vm_identity_v2_vectors.py and tests/fixtures/vm_identity_v2.json; the guest side is
-# internal/vmassign. Nothing calls this section yet (vm-ctl assign is a later change).
+# internal/vmassign. vm_ctl.py assign writes slot 4 and reads slot 5 through it.
 
 ASSIGN_OFFSET, ACK_OFFSET = 192 << 10, 256 << 10
 KIND_ASSIGN, KIND_ACK = 4, 5
@@ -379,7 +379,7 @@ def write_assign_record(fd: int, body: bytes) -> bool:
     then the 45-byte header, fsync. Read between the two, by a guest or after a crash, the slot
     still has its old header: an empty one reads empty, and a torn one reads torn (or as this
     record, if that header was already this record's). The guest ignores empty and torn alike and
-    keeps polling. It assumes one writer per mailbox; vm-ctl's lock, a later piece, holds that."""
+    keeps polling. It assumes one writer per mailbox: vm-ctl assign writes under the VM's lock."""
     slot = encode_record(KIND_ASSIGN, body)
     try:
         present = decode_record(os.pread(fd, SLOT_BYTES, ASSIGN_OFFSET), KIND_ASSIGN)
