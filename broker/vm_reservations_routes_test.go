@@ -523,12 +523,13 @@ func TestVMResvModuleOneOperatorDecisionPerVM(t *testing.T) {
 	env := func(vm string) resvEnvelope {
 		return resvEnvelope{VM: vm, Account: "acct-1", AccountSource: "record", EffectiveAt: 1}
 	}
-	for _, x := range []struct{ vm, id string }{{"vm-0000000000a1", "x"}, {"vm-0000000000a1", "y"}, {"vm-0000000000a1", "z"}, {"vm-0000000000b2", "w"}} {
+	for _, x := range []struct{ vm, id string }{{"vm-0000000000a1", "u"}, {"vm-0000000000a1", "x"}, {"vm-0000000000a1", "y"}, {"vm-0000000000a1", "z"}, {"vm-0000000000b2", "w"}} {
 		mustAppend(t, j, resvUnresolved{resvEnvelope: env(x.vm), IssueID: x.id, Why: "birth_missing", Detail: json.RawMessage(`{}`)})
 	}
 	res := func(vm, id, outcome string, from, to int64) resvResolved {
 		return resvResolved{resvEnvelope: env(vm), IssueID: id, Outcome: outcome, EffectiveFrom: from, EffectiveTo: to, Note: "n"}
 	}
+	mustAppend(t, j, res("vm-0000000000a1", "u", "deleted", 0, 0)) // not an operator decision
 	mustAppend(t, j, res("vm-0000000000a1", "x", resvBillable, 10, 20))
 	for name, p := range map[string]resvResolved{
 		"other interval": res("vm-0000000000a1", "y", resvBillable, 10, 30),
@@ -539,7 +540,7 @@ func TestVMResvModuleOneOperatorDecisionPerVM(t *testing.T) {
 		}
 	}
 	mustAppend(t, j, res("vm-0000000000a1", "y", resvBillable, 10, 20)) // the same decision
-	mustAppend(t, j, res("vm-0000000000a1", "z", "deleted", 0, 0))      // not an operator outcome
+	mustAppend(t, j, res("vm-0000000000a1", "z", "deleted", 0, 0))      // not an operator decision
 	mustAppend(t, j, res("vm-0000000000b2", "w", resvNotBilled, 0, 0))  // another VM
 }
 
@@ -909,5 +910,12 @@ func TestVMResvFeedServesTheAPIFixture(t *testing.T) {
 	}
 	if got := run(expected.Filtered); fmt.Sprint(got) != fmt.Sprint(expected.Filtered.Seqs) {
 		t.Fatalf("filtered: seqs %v, fixture says %v", got, expected.Filtered.Seqs)
+	}
+	// Not in the fixture: account A's feed carries vm-nobirth1 (no birth; owner
+	// from its own lines): the birth_missing issue, the release and the
+	// operator's decision, so the reader can close the hold it opens.
+	got := fmt.Sprint(run(page{Request: "after=0&limit=500&account=acct_11111111-1111-4111-8111-111111111111", NextAfter: 25}))
+	if !strings.Contains(got, " 19 20 21 ") {
+		t.Fatalf("account A: seqs %v, want 19 20 21 (vm-nobirth1)", got)
 	}
 }
