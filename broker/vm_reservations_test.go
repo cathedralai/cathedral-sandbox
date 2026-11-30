@@ -764,6 +764,37 @@ func TestVMResvAppendValidation(t *testing.T) {
 	mustAppend(t, j, tUnresolved(1, "q:void:vm-000000000001:12"))
 }
 
+// TestVMResvClaimBirthAccepted: piece 13 (AB#1033) allows a pool claim to write
+// the journal's birth with Source "claim" (VM GA spec r6 2.3). It is inert
+// today: nothing on main writes it yet. This guards the contract so a later
+// piece that appends Source "claim" is not a data-refusal surprise.
+func TestVMResvClaimBirthAccepted(t *testing.T) {
+	j, dir, _ := newResvT(t)
+	r := tReserved(1)
+	r.Source = "claim"
+	l, existed, err := j.Append(r)
+	if err != nil {
+		t.Fatalf("append claim birth: %v", err)
+	}
+	if existed {
+		t.Fatal("claim birth reported as an existing repeat")
+	}
+	if l.Event != "reserved" || l.Seq != 1 {
+		t.Fatalf("claim birth line: %+v", l)
+	}
+	// The claim birth must load back exactly.
+	v, seen, err := j.VM(resvVMID(1))
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if !seen || v.Reserved == nil || v.Reserved.Source != "claim" {
+		t.Fatalf("claim birth not read back: seen=%v view=%+v", seen, v.Reserved)
+	}
+	if f, err := os.Stat(filepath.Join(dir, "vm-reservation-events.jsonl")); err != nil || f.Size() == 0 {
+		t.Fatalf("journal file not written: %v", err)
+	}
+}
+
 func TestVMResvConcurrentAppends(t *testing.T) {
 	noSync(t)
 	j, dir, _ := newResvT(t)

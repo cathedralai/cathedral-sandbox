@@ -355,7 +355,7 @@ func validateResv(p resvPayload) error {
 			return resvBad("created_at")
 		case !resvSHA256RE.MatchString(v.RequestIDSHA256):
 			return resvBad("request_id_sha256")
-		case v.Source != "create" && v.Source != "migration":
+		case v.Source != "create" && v.Source != "migration" && v.Source != "claim":
 			return resvBad("source %q", v.Source)
 		}
 	case resvReleased:
