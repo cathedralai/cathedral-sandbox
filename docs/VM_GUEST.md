@@ -148,11 +148,16 @@ path; a v1 VM boots, attests and lays out its root exactly as before.
   header block first) and ignores anything that is not a record whose header, sha256, canonical body
   and signature check (R2). The first valid assignment is fenced in `/run/cathedral/claim/assign`
   (exclusive create), stored at `/var/lib/cathedral/assignment.json` (root 0600), and its keys
-  written to `~cathedral/.ssh/authorized_keys` (chowned before it has its name, 0600). Then the ack
-  (`installed`, the assignment's sha256, REPORT_DATA per `vmassign.AckReportData`) goes to slot 5,
-  body first and header last, and status `claimed` to slot 0. A restart in the same launch reads the
-  fence and installs nothing else; a reboot reads the stored copy and acks it for the new launch.
-  Changed keys or a bad stored copy at boot ack `refused` (r5 3.7 table).
+  written to `~cathedral/.ssh/authorized_keys` (chowned before it has its name, 0600), then the
+  install marker `/var/lib/cathedral/installed` (root 0600, `installed <sha256>`, fsynced with its
+  directory). Then the ack (`installed`, the assignment's sha256, REPORT_DATA per
+  `vmassign.AckReportData`) goes to slot 5, body first and header last, and status `claimed` to
+  slot 0. A restart in the same launch reads the fence and installs nothing else; a reboot reads the
+  stored copy and acks it for the new launch. Keys are written only while the marker is absent (no
+  installed ack was ever sent), so a crash before the marker finishes the first install. Once it is
+  there, removed or changed keys, a marker that is torn or names another assignment, a marker with no
+  stored copy, or a bad stored copy at boot ack `refused` (r5 3.7 table) and write no key: a customer
+  who deletes `authorized_keys` stays locked out across reboots.
 - `cathedral-attest` on a v2 VM answers `cathedral.vm.guest-report/v2`: REPORT_DATA is live attest
   v2 (adds the installed assignment's sha256), and the answer carries that sha256 and this launch's
   ack (`ack_b64`), so verify_vm v2 gets both reports over one connection.

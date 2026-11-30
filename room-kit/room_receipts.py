@@ -172,6 +172,7 @@ import json
 import os
 import re
 import select
+import selectors
 import shutil
 import socket
 import socketserver
@@ -4405,6 +4406,185 @@ def parse_expires_at(value, now: float) -> float | None:
     return epoch if now < epoch <= now + EXPIRES_MAX_SECONDS else None
 
 
+# The port WebSocket over the guest-TLS line (miner hotels) is passed by ONE thread that owns both sockets.
+# Why not the two-thread pump the plain line uses: an ssl.SSLSocket keeps one SSL object for reads and writes,
+# and it is not safe for one thread to recv() while another send()s on it (a TLS read can need a write, a write
+# can need a read, and both touch the same record state). Why not select() on blocking sockets: select() sees the
+# kernel socket, but the SSL layer may already hold decrypted bytes it read ahead, so a silent peer would strand
+# them until more bytes arrive. So: non-blocking sockets, select(), pending() drained before every wait,
+# SSLWantRead / SSLWantWrite honoured, and a bounded buffer each way (a full buffer stops reading the other side,
+# which is the back pressure).
+PORT_WS_TLS_BUF_MAX = 256 << 10
+PORT_WS_TLS_CHUNK = 64 << 10
+# After one side ends, the bytes already read for the other side get this long to go out before both close.
+PORT_WS_TLS_FLUSH_SECONDS = 2.0
+# Backstop for a port socket's whole life, busy or not. The hotel API ends it at 2 hours itself
+# (PORT_WS_MAX_SESSION_SECONDS in cathedral/guest_port_ws.py); the front is 30 s later so the API's close comes first.
+PORT_WS_FRONT_MAX_SESSION_SECONDS = 2 * 60 * 60 + 30
+
+
+def pump_tls_ws(client: socket.socket, room: socket.socket, *, from_client: bytes = b"", from_room: bytes = b"",
+                sent=None, idle_seconds: float = WS_IDLE_SECONDS,
+                max_session_seconds: float = PORT_WS_FRONT_MAX_SESSION_SECONDS) -> str:
+    """Pass raw bytes between a client socket (TLS or plain) and the room socket from ONE thread.
+
+    *from_client* are bytes already read from the client (past the handshake), *from_room* bytes already read from
+    the room. *sent(side, data)* is called as bytes go out: side "client" for bytes written to the room (they came
+    from the client), side "room" for bytes written to the client. Returns why it ended: "client_closed",
+    "room_closed", "idle" or "session_bound". Both sockets are shut down on return.
+    """
+    ssl_client = isinstance(client, ssl.SSLSocket)
+    client.setblocking(False)
+    room.setblocking(False)
+    to_room = bytearray(from_client)
+    to_client = bytearray(from_room)
+    started = last_moved = time.monotonic()
+    reason = None
+    ended_at = None  # when one side ended: the other direction's buffer gets a short time to flush
+    client_wants = {"read": False, "write": False}  # an SSL call is waiting on this socket direction
+    # epoll/poll, never select(): select() raises ValueError for any descriptor number of 1024 or more, and a
+    # busy front (every room stream and exec holds descriptors) is well past that. Registered masks are kept
+    # in step with what each loop round wants.
+    sel = selectors.DefaultSelector()
+    registered: dict[int, int] = {}
+
+    def watch(sock, mask: int) -> None:
+        fd = sock.fileno()
+        if registered.get(fd) == mask:
+            return
+        if fd in registered:
+            sel.unregister(sock)
+            del registered[fd]
+        if mask:
+            sel.register(sock, mask)
+            registered[fd] = mask
+
+    def stop(why: str) -> None:
+        nonlocal reason, ended_at
+        if reason is None:
+            reason = why
+            ended_at = time.monotonic()
+
+    def read_some(sock, buf, why_ended: str) -> bool:
+        """Read what is ready into buf. True when bytes moved."""
+        moved = False
+        while len(buf) < PORT_WS_TLS_BUF_MAX:
+            try:
+                data = sock.recv(PORT_WS_TLS_CHUNK)
+            except (BlockingIOError, InterruptedError):
+                break
+            except ssl.SSLWantReadError:
+                if sock is client:
+                    client_wants["read"] = True
+                break
+            except ssl.SSLWantWriteError:
+                if sock is client:
+                    client_wants["write"] = True
+                break
+            except (ssl.SSLZeroReturnError, ssl.SSLEOFError):
+                stop(why_ended)
+                break
+            except (OSError, ValueError):
+                stop(why_ended)
+                break
+            if not data:
+                stop(why_ended)
+                break
+            buf += data
+            moved = True
+            if ssl_client and sock is client and client.pending() == 0:
+                break
+        return moved
+
+    def write_some(sock, buf, side: str) -> bool:
+        moved = False
+        while buf:
+            chunk = bytes(buf[:PORT_WS_TLS_CHUNK])
+            try:
+                n = sock.send(chunk)
+            except (BlockingIOError, InterruptedError):
+                break
+            except ssl.SSLWantWriteError:
+                if sock is client:
+                    client_wants["write"] = True
+                break
+            except ssl.SSLWantReadError:
+                if sock is client:
+                    client_wants["read"] = True
+                break
+            except (OSError, ValueError):
+                # A hard send error (reset, broken pipe): this socket takes nothing more. Drop what was queued
+                # for it, or select() keeps reporting it writable and the flush wait becomes a busy loop.
+                stop("client_closed" if sock is client else "room_closed")
+                buf.clear()
+                break
+            if n <= 0:
+                break
+            del buf[:n]
+            moved = True
+            if sent is not None:
+                sent(side, chunk[:n])
+        return moved
+
+    try:
+        while True:
+            now = time.monotonic()
+            if reason is None:
+                if now - started >= max_session_seconds:
+                    stop("session_bound")
+                elif now - last_moved >= idle_seconds:
+                    stop("idle")
+            if reason is not None:
+                # Let what was already read for the surviving side go out, briefly, then close both.
+                done = (not to_room and not to_client) or now - ended_at >= PORT_WS_TLS_FLUSH_SECONDS
+                if reason in ("idle", "session_bound"):
+                    done = True
+                if done:
+                    break
+            client_wants["read"] = client_wants["write"] = False
+            moved = False
+            if reason is None:
+                # SSL read-ahead first: pending() bytes never show up in select().
+                moved |= read_some(client, to_room, "client_closed")
+                moved |= read_some(room, to_client, "room_closed")
+            moved |= write_some(room, to_room, "client")
+            moved |= write_some(client, to_client, "room")
+            if moved:
+                last_moved = time.monotonic()
+                continue  # more may be ready: go round before waiting
+            if ssl_client and client.pending() and reason is None and len(to_room) < PORT_WS_TLS_BUF_MAX:
+                continue
+            want_client = want_room = 0
+            if reason is None:
+                if len(to_room) < PORT_WS_TLS_BUF_MAX:
+                    want_client |= selectors.EVENT_READ
+                if len(to_client) < PORT_WS_TLS_BUF_MAX:
+                    want_room |= selectors.EVENT_READ
+            if client_wants["read"]:
+                want_client |= selectors.EVENT_READ
+            if to_room:
+                want_room |= selectors.EVENT_WRITE
+            if to_client or client_wants["write"]:
+                want_client |= selectors.EVENT_WRITE
+            limits = [max_session_seconds - (now - started), idle_seconds - (now - last_moved), 1.0]
+            if ended_at is not None:
+                limits.append(PORT_WS_TLS_FLUSH_SECONDS - (now - ended_at))
+            try:
+                watch(client, want_client)
+                watch(room, want_room)
+                sel.select(max(min(limits), 0.01))
+            except (OSError, ValueError):
+                stop("client_closed")
+    finally:
+        sel.close()
+        for sock in (room, client):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except (OSError, ValueError):
+                pass
+    return reason or "room_closed"
+
+
 def wants_websocket(headers) -> bool:
     """Whether a request asks for a WebSocket: Upgrade: websocket and an upgrade token in Connection."""
     if (headers.get("Upgrade") or "").strip().lower() != "websocket":
@@ -5078,13 +5258,21 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
             self.release_turn()
 
+    def client_bytes_read_ahead(self) -> bytes:
+        """Bytes the buffered request reader already took past the handshake, without waiting for more."""
+        self.connection.setblocking(False)
+        try:
+            return self.rfile.read1(PORT_WS_TLS_CHUNK) or b""
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return b""
+        except (OSError, ValueError):
+            return b""
+
     def handle_port_ws(self, ledger: "Ledger", room: str, port: str, forward_path: str):
         """A guest port WebSocket: signed open, raw bytes both ways, signed close (like port_http auth)."""
         self.close_connection = True
         if not self.authorized():
             return self.reply(401, b'{"error":"unauthorized"}')
-        if isinstance(self.connection, ssl.SSLSocket):
-            return self.reply(501, b'{"error":{"code":"websocket_unsupported","message":"no port socket over this port"}}')
         base = {"target": f"GET {forward_path}", "sandbox_id": room, "port": port,
                 "customer_request_sha256": sha(b""), "command_sha256": None, "image": None, "image_digest": None}
         lines = [f"GET {forward_path} HTTP/1.1", f"Host: 127.0.0.1:{self.server.api_port}", "Upgrade: websocket",
@@ -5166,6 +5354,16 @@ class Handler(BaseHTTPRequestHandler):
         reader = None
         try:
             self.wfile.write(("\r\n".join(reply) + "\r\n\r\n").encode("latin-1"))
+            if isinstance(self.connection, ssl.SSLSocket):
+                # The guest-TLS line: one thread owns both sockets (see pump_tls_ws).
+                def count(side: str, data: bytes) -> None:
+                    streams[side][0] += len(data)
+                    streams[side][1].update(data)
+
+                end(pump_tls_ws(self.connection, up, from_client=self.client_bytes_read_ahead(), from_room=rest,
+                                sent=count, idle_seconds=WS_IDLE_SECONDS,
+                                max_session_seconds=PORT_WS_FRONT_MAX_SESSION_SECONDS))
+                return
             self.connection.settimeout(WS_IDLE_SECONDS)
             up.settimeout(None)
             reader = threading.Thread(target=from_client, daemon=True, name="room-port-ws")

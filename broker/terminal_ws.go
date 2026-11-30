@@ -254,6 +254,20 @@ func writeSwitching(bw *bufio.Writer, hdr http.Header) error {
 // reads the guest connection through the hijack's buffer, so bytes the guest
 // sent right after its handshake are kept.
 func pumpWebSocket(guest net.Conn, fromGuest io.Reader, hotel io.ReadWriteCloser, idle time.Duration) {
+	pumpWebSocketWatched(guest, fromGuest, hotel, idle, nil)
+}
+
+// socketWatch ends a pumped socket from outside the byte flow. Every is how
+// often Alive is asked (0: never); a false answer closes both ends. MaxSession
+// (0: none) closes both ends that long after the pump starts, busy or not.
+type socketWatch struct {
+	Every      time.Duration
+	Alive      func() bool
+	MaxSession time.Duration
+}
+
+// pumpWebSocketWatched is pumpWebSocket plus a watch (nil: none).
+func pumpWebSocketWatched(guest net.Conn, fromGuest io.Reader, hotel io.ReadWriteCloser, idle time.Duration, watch *socketWatch) {
 	var once sync.Once
 	closeBoth := func() {
 		once.Do(func() {
@@ -263,6 +277,31 @@ func pumpWebSocket(guest net.Conn, fromGuest io.Reader, hotel io.ReadWriteCloser
 	}
 	timer := time.AfterFunc(idle, closeBoth)
 	defer timer.Stop()
+	if watch != nil {
+		stop := make(chan struct{})
+		defer close(stop)
+		if watch.MaxSession > 0 {
+			session := time.AfterFunc(watch.MaxSession, closeBoth)
+			defer session.Stop()
+		}
+		if watch.Every > 0 && watch.Alive != nil {
+			go func() {
+				tick := time.NewTicker(watch.Every)
+				defer tick.Stop()
+				for {
+					select {
+					case <-stop:
+						return
+					case <-tick.C:
+						if !watch.Alive() {
+							closeBoth()
+							return
+						}
+					}
+				}
+			}()
+		}
+	}
 	pipe := func(dst io.Writer, src io.Reader) {
 		defer closeBoth()
 		buf := make([]byte, 32<<10)

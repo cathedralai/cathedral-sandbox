@@ -19,9 +19,48 @@ func guestPortWSTail(tail string) bool {
 	return len(parts) == 3 && parts[0] == "ports" && parts[1] != "" && parts[2] == "ws"
 }
 
+const (
+	// guestPortWSVersion is the newest guest_port_ws version the broker speaks.
+	// The hotel advertises its own in /room/health; 0 or absent is unsupported.
+	guestPortWSVersion1 = 1
+	// guestPortWSMaxSession ends a port socket this long after it opened, busy
+	// or idle, so no socket outlives a grant forever. The hotel enforces the
+	// same bound; this is the broker's own backstop.
+	guestPortWSMaxSession = 2 * time.Hour
+	// guestPortWSRecheck is how often a live socket re-checks that its room
+	// still exists and runs.
+	guestPortWSRecheck = 5 * time.Second
+)
+
+// guestPortWSVersion turns a health field into a version: absent or below 1 is 0.
+func guestPortWSVersion(v *int) int32 {
+	if v == nil || *v < guestPortWSVersion1 || *v > 1<<20 {
+		return 0
+	}
+	return int32(*v)
+}
+
+// portSocketRoomLive reports whether the broker still holds the room, running,
+// on a hotel it still has.
+func (b *broker) portSocketRoomLive(h *hotel, hid string) bool {
+	if b.hotelByID(h.cfg.ID) != h {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rm := h.rooms[hid]
+	return rm != nil && rm.state == stRunning
+}
+
 // proxyGuestPortWS passes a room port WebSocket to the hotel. hid is the
 // hotel's room id, bid the guest-facing id, tail ports/<port>/ws.
 func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hotel, hid, bid, tail string) {
+	// Fail closed: only a hotel that advertised the capability in its last good
+	// /room/health is dialed. Unknown, absent or not yet heard from is unsupported.
+	if h.guestPortWS.Load() < guestPortWSVersion1 {
+		writeErr(w, 501, "guest_port_ws_unsupported", "this room's hotel does not forward private-port WebSockets")
+		return
+	}
 	key := r.Header.Get("Sec-WebSocket-Key")
 	if key == "" || r.Header.Get("Sec-WebSocket-Version") != "13" {
 		writeErr(w, 400, "invalid_websocket", "a WebSocket handshake needs Sec-WebSocket-Key and Sec-WebSocket-Version: 13")
@@ -31,7 +70,9 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 		writeErr(w, 501, "websocket_unsupported", "the port WebSocket is served on the native API only")
 		return
 	}
-	if h.cfg.MinerHotkey != "" && (h.tlsPinErr != nil || !strings.HasPrefix(h.cfg.API, "https://")) {
+	// A guest TLS hotel (miner, or "guest_tls": true) gets the hotel key only over
+	// its verified TLS pin; keyedCallErr is the rule every keyed call uses.
+	if h.keyedCallErr(h.cfg.API) != nil {
 		writeErr(w, 502, "hotel_unreachable", "hotel "+h.cfg.ID+" did not answer")
 		return
 	}
@@ -92,5 +133,17 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 	if idle <= 0 {
 		idle = defaultTerminalWSIdle
 	}
-	pumpWebSocket(conn, brw.Reader, upstream, idle)
+	maxSession := b.portWSMaxSession
+	if maxSession <= 0 {
+		maxSession = guestPortWSMaxSession
+	}
+	recheck := b.portWSRecheck
+	if recheck <= 0 {
+		recheck = guestPortWSRecheck
+	}
+	pumpWebSocketWatched(conn, brw.Reader, upstream, idle, &socketWatch{
+		Every:      recheck,
+		Alive:      func() bool { return b.portSocketRoomLive(h, hid) },
+		MaxSession: maxSession,
+	})
 }

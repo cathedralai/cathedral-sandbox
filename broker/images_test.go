@@ -45,6 +45,7 @@ type fakeHotel struct {
 	createDelay   time.Duration
 	healthFail    bool
 	healthRuntime string           // "runtime" in the /room/health answer; empty: omitted
+	guestPortWS   *int             // "guest_port_ws" in the /room/health answer; nil: omitted (guest_port_ws_test.go)
 	healthLive    map[string]any   // "live" in the /room/health answer; nil: omitted (disk_test.go)
 	answerDelay   time.Duration    // wait between starting a room and answering its create (disk_test.go)
 	listFail      bool             // answer every room list 503 (disk_test.go)
@@ -358,6 +359,8 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(f.attestation)
 	case p == "/room/health" && f.healthFail:
 		writeErr(w, 503, "busy", "health did not answer")
+	case p == "/room/health" && f.guestPortWS != nil:
+		writeJSON(w, 200, map[string]any{"guest_port_ws": *f.guestPortWS})
 	case p == "/room/health" && f.healthLive != nil:
 		writeJSON(w, 200, map[string]any{"live": f.healthLive})
 	case p == "/room/health" && f.healthRuntime != "":

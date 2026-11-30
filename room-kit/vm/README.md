@@ -366,6 +366,38 @@ yours, or open to others refuses (`pin_store_invalid`). R is never printed. Pinn
 with the same values is a no-op (`unchanged`); other values refuse `pin_exists` and leave
 the pin as it was. VM6 re-wrap reads R with `load_pin`.
 
+### A premade VM: v2 identity (AB 1033, VM GA spec r6 2.4, r5 3.9)
+
+The identity picks the path. A v1 identity takes the checks above, unchanged; a v1 identity
+with any flag below is refused (`identity_version`, exit 2). A v2 identity names a slot key
+and no SSH key, so `--create-key` and `pin` are refused for it (`identity_version`,
+`pin_v2`). Flags for v2:
+
+- `--slot-proof FILE`: the `cathedral.vm.slot-proof/v1` bytes you got at claim (required).
+- `--ssh-keys FILE`: your public keys, one per line (default `<--ssh-key>.pub`).
+- `--front-measurement HEX`: a front build you accept, from the published production list;
+  repeat for several (required: no list, no check).
+- `--front-ark-sha256 HEX` (default `--ark-sha256`), `--front-ark-crl FILE` (default
+  `--ark-crl` when the front runs on the VM's family, otherwise fetched live).
+
+| Check | Refusal code |
+|---|---|
+| the proof: canonical, exact fields, at most 32768 bytes and 6 objects deep | `slot_proof_invalid` |
+| both statements signed by the receipt key the front's binding names | `slot_proof_signature` |
+| the slot key statement names your identity's assignment key; the assignment and its statement name your VM and identity | `slot_proof_identity` |
+| the assignment is signed by that key | `assignment_signature` |
+| its `authorized_keys` equal your `--ssh-keys`, canonical, byte for byte | `assignment_keys_mismatch` |
+| the front: `verify_receipts.verify_attestation` with the AMD chain (binding, REPORT_DATA, no debug, no migration agent, no `cathedral.debug=1`, MEASUREMENT on your list, TCB floor of its generation), then current certificates and the CRL | `front_attestation` |
+| the guest names your assignment as installed in this launch | `assignment_not_installed` |
+| the live report: every v1 report check, with REPORT_DATA v2 = `sha512(b"cathedral-vm-report/v2\0" \|\| challenge \|\| sha256(host key blob) \|\| assignment sha256)` and HOST_DATA v2 | the v1 codes |
+| the ack: installed, your assignment, this SSH host key | `ack_invalid`, `ack_mismatch` |
+| the ack's report: every v1 report check over the ack REPORT_DATA | `ack_` plus the v1 code |
+| the ack's CHIP_ID and REPORT_ID equal the live report's (this launch) | `ack_chip_mismatch`, `ack_stale` |
+
+The last five rows check the answer of the one SSH connection; the rest run before it. The output names what it
+does not prove: a second instance of the same launch (keep the SSH host key it shows and
+refuse any other), disk freshness, erasure of the slot key, and what ran before the claim.
+
 ## Rebundle (AB#999, PR VM6 host side; spec r3 7.5 step 1)
 
 A VM moves to another bundle (a kernel fix) only with its customer: the new measurement

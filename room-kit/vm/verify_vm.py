@@ -25,12 +25,23 @@ the chip and the SSH host key locally, keyed by identity sha256, only when every
 `verify` with a pin also refuses another SSH host key (host_key_changed) or another chip
 (chip_id_changed). The pin store is ${XDG_DATA_HOME:-~/.local/share}/cathedral/vm-pins/.
 
+A premade VM (AB 1033, VM GA spec r6 2.4, r5 3.9) has a v2 identity, which names a slot key
+and no SSH key. The identity picks the path: a v1 identity takes the v1 checks above, unchanged; a
+v2 identity takes verify_v2, which needs the slot proof you got at claim and your key list:
+
+  verify_vm.py verify --identity vm-identity.json --slot-proof proof.json [--ssh-keys FILE]
+                      --front-measurement HEX [--front-ark-sha256 HEX] [--front-ark-crl FILE] ...
+
+It checks the front that signed the slot (verify_receipts.verify_attestation plus current AMD
+certificates), the slot proof and your assignment in it, then the live report v2 and the guest's
+ack over one SSH connection, and binds them: one identity, one assignment, one launch.
+
 One JSON line on stdout. Exit 0 PASS; 1 FAIL (the VM's evidence was refused); 2 ERROR (the
 check could not run: local inputs, the pin store, sev-snp-measure, SSH or AMD KDS unreachable).
 
 Needs Python 3.11+, cryptography>=42 and sev-snp-measure 0.0.12 (requirements/vm-measure.txt),
-with vm_measure.py beside this file and verify_receipts.py one folder up, from one reviewed
-checkout.
+with vm_measure.py and vm_mailbox.py beside this file and verify_receipts.py one folder up, from
+one reviewed checkout.
 """
 from __future__ import annotations
 
@@ -54,10 +65,12 @@ from pathlib import Path
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 VM_KIT = Path(__file__).resolve().parent
 sys.path[:0] = [str(VM_KIT), str(VM_KIT.parent)]
 import verify_receipts as vr
+import vm_mailbox
 import vm_measure
 
 SCHEMA = "cathedral.vm.verify/v1"
@@ -656,6 +669,335 @@ def pin(*, exchange=exchange, pin_dir: Path | None = None, **inputs) -> dict:
     return result
 
 
+# ---- v2: a premade VM (AB 1033, VM GA spec r6 2.4, r5 3.4, 3.5 and 3.9) --------------------
+# Layouts: scripts/make_vm_identity_v2_vectors.py and the slot proof addendum to spec r5. Shared
+# vectors: tests/fixtures/vm_identity_v2.json and vm_slot_proof_v1.json. The guest side is
+# internal/vmassign, internal/vmclaim and vmattest.RunV2.
+
+SCHEMA_V2 = "cathedral.vm.verify/v2"
+REPORT_DATA_DOMAIN_V2 = b"cathedral-vm-report/v2\0"  # vmassign.ReportDomainV2
+SLOT_PROOF_SCHEMA = "cathedral.vm.slot-proof/v1"
+SLOT_PROOF_FIELDS = frozenset({"assignment_b64", "assignment_signature_b64", "assignment_statement",
+                               "attestation", "schema", "slot_key_statement"})
+ATTESTATION_FIELDS = frozenset({"binding", "binding_sha256", "report_b64"})
+# (schema, purpose, fields without signature_b64) of the two statements the front's receipt key signs.
+SLOT_KEY_STATEMENT = ("cathedral.vm.slot-key/v1", "cathedral vm slot key v1",
+                      frozenset({"assignment_public_key", "binding_sha256", "hotel", "purpose", "schema",
+                                 "slot_id"}))
+ASSIGNMENT_STATEMENT = ("cathedral.vm.assignment-statement/v1", "cathedral vm assignment v1",
+                        frozenset({"assignment_sha256", "binding_sha256", "hotel", "identity_sha256", "purpose",
+                                   "schema", "slot_id"}))
+SLOT_PROOF_MAX = 32768
+SLOT_PROOF_DEPTH = 6  # objects, the proof counting as 1: vm_measure.NESTING_MAX, which the pre-scan applies
+SLOT_ID_RE = re.compile(r"slot-[0-9a-f]{12}")
+INT64 = (-(1 << 63), (1 << 63) - 1)
+# The front's binding as room_receipts writes it for a sealed hotel; verify_attestation reads these.
+FRONT_BINDING_SCHEMA = "cathedral_sealed_hotel_binding_v1"
+FRONT_BINDING_STRINGS = ("hotel", "measurement", "chip_id", "reported_tcb", "policy", "host_data")
+MEASUREMENT_RE = re.compile(r"[0-9a-f]{96}")
+SSH_KEYS_MAX = vm_measure.DOC_MAX
+ACK_B64_MAX = 4 * ((vm_mailbox.RECORD_MAX[vm_mailbox.KIND_ACK] + 2) // 3)
+V2_FLAGS = ("slot_proof", "ssh_keys", "front_measurement", "front_ark_sha256", "front_ark_crl")
+CHECKS_V2 = (
+    "identity v2 and your SSH key list", "slot proof: canonical, exact fields, size and depth",
+    "front: binding and REPORT_DATA", "front: not debug, no migration agent, not a debug build",
+    "front: MEASUREMENT on your --front-measurement list", "front: AMD chain, current certificates, TCB floor",
+    "slot key statement: the front's receipt key, naming your identity's assignment key",
+    "assignment statement: the front's receipt key, naming this slot, your identity and the assignment",
+    "assignment: signed by the slot key, names your VM and identity, keys byte-equal to yours",
+    "bundle and identity", "SSH connection host key", "the VM installed your assignment",
+    "live report: version, CPU, AMD chain, POLICY 0x30000, VMPL 0, VCEK, TCB floor",
+    "live REPORT_DATA v2: challenge, SSH host key and your assignment", "live MEASUREMENT and HOST_DATA v2",
+    "ack: installed, your assignment, this SSH host key",
+    "ack report: the same checks as the live report", "ack REPORT_ID and CHIP_ID equal the live report's")
+DOES_NOT_PROVE_V2 = [
+    "that no second instance of this VM's launch exists: the operator can start a copy and replay your "
+    "assignment into it; keep the SSH host key shown here and refuse any other (spec r6 2.4, R12)",
+    "disk freshness, or that the slot key was erased after it signed",
+    "what ran in the VM before your assignment: its current launch started under the pool account; the "
+    "measured code allows no login without an assignment (keys only, no root login, console and shells masked)",
+    "what runs after switch_root: your own OS and software",
+    "availability",
+    "that a later connection reaches this VM, unless it checks this host key and attests again",
+    "that the VM stays on one chip across reports: verify_vm.py pin takes v1 identities only",
+]
+
+
+def identity_version(identity_raw: bytes) -> int:
+    """2 only for a document v1 refuses and v2 accepts. Anything else is 1, so the v1 path keeps
+    every input it had and refuses the rest exactly as before."""
+    try:
+        vm_measure.parse_identity(identity_raw)
+        return 1
+    except vm_measure.Refusal:
+        pass
+    try:
+        vm_measure.parse_identity_v2(identity_raw)
+        return 2
+    except vm_measure.Refusal:
+        return 1
+
+
+def expected_values_v2(bundle: Path, identity_raw: bytes, vcpus: int, cpu_family: str, tool: str | None) -> dict:
+    """expected_values for a v2 identity: the v1 cmdline naming it, and HOST_DATA v2."""
+    try:
+        manifest, manifest_raw = vm_measure.read_manifest(bundle)
+    except (vm_measure.Refusal, OSError) as exc:
+        raise CannotCheck("bundle_invalid", str(exc) or type(exc).__name__) from None
+    try:
+        identity = vm_measure.parse_identity_v2(identity_raw)
+    except vm_measure.Refusal as exc:
+        raise CannotCheck("identity_invalid", str(exc)) from None
+    need(manifest["cpu_family"] == cpu_family, "bundle_cpu_family",
+         f"the bundle is built for {manifest['cpu_family']}, not --cpu-family {cpu_family}", CannotCheck)
+    need(identity["base_root_verity"] == manifest["base_root_verity"]
+         and identity["base_root_data_bytes"] == manifest["base_root_data_bytes"],
+         "identity_bundle_mismatch", "the identity names another base root than this bundle's manifest")
+    identity_hex = hashlib.sha256(identity_raw).hexdigest()
+    try:
+        line = vm_measure.cmdline(manifest["cmdline_template"], identity_hex)
+        measured = vm_measure.expected_measurement(bundle, manifest, line, vcpus,
+                                                   tool or vm_measure.default_tool())
+    except (vm_measure.Refusal, OSError) as exc:
+        raise CannotCheck("expected_values", str(exc) or type(exc).__name__) from None
+    return {"bundle": hashlib.sha256(manifest_raw).hexdigest(), "identity_sha256": identity_hex, "cmdline": line,
+            "host_data": vm_measure.host_data_v2(identity_raw).hex(), "expected_measurement": measured,
+            "vm_id": identity["vm_id"], "assignment_public_key": identity["assignment_public_key"]}
+
+
+def local_key_list(text: str) -> bytes:
+    """Your SSH public keys as the one canonical authorized_keys file the assignment must hold
+    byte for byte (spec r5 3.5): comments dropped, unique, sorted, one per line."""
+    try:
+        keys = sorted({vm_measure.ssh_public_key(line) for line in text.splitlines() if line.strip()})
+        raw = "".join(key + "\n" for key in keys).encode("ascii")
+        vm_mailbox.check_authorized_keys(raw)
+    except (vm_measure.Refusal, vm_mailbox.Refusal) as exc:
+        raise CannotCheck("ssh_keys", f"--ssh-keys: {exc}") from None
+    return raw
+
+
+def _b64_exact(value: object, size: int | None, code: str, label: str) -> bytes:
+    need(type(value) is str, code, f"{label} is not a string")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        raise Refused(code, f"{label} is not base64") from None
+    need(base64.b64encode(raw).decode("ascii") == value and (size is None or len(raw) == size), code,
+         f"{label} is not {'' if size is None else f'{size} bytes in '}canonical base64")
+    return raw
+
+
+def _within_int64(value: object) -> bool:
+    if type(value) is dict:
+        return all(_within_int64(item) for item in value.values())
+    return type(value) is not int or INT64[0] <= value <= INT64[1]
+
+
+def _statement(signed: object, kind: tuple, receipt: Ed25519PublicKey, binding_sha256: str, hotel: str) -> dict:
+    """One statement the front's receipt key signed: exact fields, its schema and purpose, this
+    binding and hotel, a slot id, and the signature over its canonical bytes."""
+    schema, purpose, fields = kind
+    need(type(signed) is dict and set(signed) == fields | {"signature_b64"}
+         and all(type(v) is str for v in signed.values()), "slot_proof_invalid",
+         f"a {schema} statement has other fields")
+    need(signed["schema"] == schema and signed["purpose"] == purpose and signed["binding_sha256"] == binding_sha256
+         and signed["hotel"] == hotel and SLOT_ID_RE.fullmatch(signed["slot_id"]) is not None,
+         "slot_proof_invalid", f"the {schema} statement does not name this front's binding, hotel and a slot")
+    message = {k: v for k, v in signed.items() if k != "signature_b64"}
+    try:
+        receipt.verify(_b64_exact(signed["signature_b64"], 64, "slot_proof_signature", "a statement signature"),
+                       vm_measure.canonical(message))
+    except InvalidSignature:
+        raise Refused("slot_proof_signature", f"the {schema} statement is not signed by the receipt key the "
+                      "front's attested binding names") from None
+    return message
+
+
+def check_slot_proof(proof_raw: bytes, identity_raw: bytes) -> dict:
+    """The proof bytes alone (spec r5 addendum checks 1 to 7), for this v2 identity. It does not
+    check the front's report: check_front does, and verify_v2 always runs both."""
+    need(type(proof_raw) is bytes and 0 < len(proof_raw) <= SLOT_PROOF_MAX, "slot_proof_invalid",
+         f"the slot proof must be 1 to {SLOT_PROOF_MAX} bytes")
+    # Bounded before any recursive parse, as vm_measure.parse_document does for smaller documents.
+    need(vm_measure._nesting_ok(proof_raw), "slot_proof_invalid", "the slot proof nests too deep")
+    try:
+        doc = json.loads(proof_raw.decode("ascii"), object_pairs_hook=_unique, parse_constant=_no_constant)
+        need(type(doc) is dict and vm_measure.canonical(doc) == proof_raw and _within_int64(doc),
+             "slot_proof_invalid", "the slot proof is not one canonical JSON object")
+    except (UnicodeError, ValueError, RecursionError):
+        raise Refused("slot_proof_invalid", "the slot proof is not one canonical JSON object") from None
+    need(set(doc) == SLOT_PROOF_FIELDS and doc["schema"] == SLOT_PROOF_SCHEMA, "slot_proof_invalid",
+         f"the slot proof is not a {SLOT_PROOF_SCHEMA} with exactly its fields")
+    att = doc["attestation"]
+    need(type(att) is dict and set(att) == ATTESTATION_FIELDS and type(att["binding"]) is dict
+         and type(att["binding"].get("hotel")) is str, "slot_proof_invalid",
+         "the slot proof has no front attestation (binding, binding_sha256, report_b64)")
+    binding = att["binding"]
+    receipt_raw = _b64_exact(binding.get("receipt_key_ed25519_b64"), 32, "slot_proof_invalid", "the receipt key")
+    binding_sha256 = hashlib.sha256(vm_measure.canonical(binding)).hexdigest()
+    need(att["binding_sha256"] == binding_sha256, "slot_proof_invalid", "binding_sha256 is not the binding's")
+    report = _b64_exact(att["report_b64"], REPORT_BYTES, "slot_proof_invalid", "the front's report")
+    need(report[0x50:0x90] == bytes.fromhex(binding_sha256) + bytes(32), "slot_proof_invalid",
+         "the front's REPORT_DATA does not commit to its binding")
+    receipt = Ed25519PublicKey.from_public_bytes(receipt_raw)
+    slot = _statement(doc["slot_key_statement"], SLOT_KEY_STATEMENT, receipt, binding_sha256, binding["hotel"])
+    named = _statement(doc["assignment_statement"], ASSIGNMENT_STATEMENT, receipt, binding_sha256, binding["hotel"])
+    need(slot["slot_id"] == named["slot_id"], "slot_proof_invalid", "the two statements name other slots")
+    try:
+        identity = vm_measure.parse_identity_v2(identity_raw)
+    except vm_measure.Refusal as exc:
+        raise CannotCheck("identity_invalid", str(exc)) from None
+    identity_hex = hashlib.sha256(identity_raw).hexdigest()
+    need(slot["assignment_public_key"] == identity["assignment_public_key"], "slot_proof_identity",
+         "the slot key the front signed for is not the one your identity names")
+    # The identity's key, as the guest uses it (vmassign.VerifyAssignment); the statement must name it too.
+    slot_raw = bytes.fromhex(identity["assignment_public_key"])
+    need(slot_raw != receipt_raw, "slot_proof_invalid", "the receipt key and the slot key must differ")
+    assignment_raw = _b64_exact(doc["assignment_b64"], None, "slot_proof_invalid", "the assignment")
+    try:
+        assignment = vm_mailbox.parse_assignment(assignment_raw)
+    except vm_mailbox.Refusal as exc:
+        raise Refused("slot_proof_invalid", f"the assignment: {exc}") from None
+    need(assignment["vm_id"] == identity["vm_id"] and assignment["identity_sha256"] == identity_hex
+         and named["identity_sha256"] == identity_hex, "slot_proof_identity",
+         "the assignment or its statement names another VM or identity than yours")
+    assignment_sha256 = hashlib.sha256(assignment_raw).hexdigest()
+    need(named["assignment_sha256"] == assignment_sha256, "slot_proof_invalid",
+         "the assignment statement names another assignment")
+    for line in assignment["authorized_keys"].decode("ascii").splitlines():
+        # One key, one role, as the guest (vmassign.VerifyAssignment): the slot key never logs in.
+        need(slot_raw not in base64.b64decode(line.split(" ")[1]), "slot_proof_invalid",
+             "the assignment key is in authorized_keys")
+    try:
+        Ed25519PublicKey.from_public_bytes(slot_raw).verify(
+            _b64_exact(doc["assignment_signature_b64"], 64, "assignment_signature", "the assignment signature"),
+            vm_mailbox.assignment_message(assignment_raw))
+    except (InvalidSignature, ValueError):
+        raise Refused("assignment_signature",
+                      "the assignment is not signed by the slot key your identity names") from None
+    return {"slot_id": slot["slot_id"], "hotel": binding["hotel"], "binding_sha256": binding_sha256,
+            "assignment_sha256": assignment_sha256, "assignment_id": assignment["assignment_id"],
+            "authorized_keys": assignment["authorized_keys"], "attestation": att}
+
+
+def check_front(attestation: dict, *, measurements: list[str], ark_sha256: list[str], cache: str,
+                ark_crl: bytes | None, cpu_family: str, vm_ark_crl: bytes | None) -> dict:
+    """The front that signed the slot (spec r5 3.9 item 3): verify_receipts.verify_attestation with
+    the AMD chain on, your measurement list and the approved TCB floor of its generation, then its
+    certificates as current as the VM's own (validity and the ARK's CRL). verify_slot_proof checks
+    none of this, so a proof is worth nothing without it (piece 5 review, 30 Nov)."""
+    binding = attestation["binding"]
+    need(binding.get("schema") == FRONT_BINDING_SCHEMA
+         and all(type(binding.get(k)) is str for k in FRONT_BINDING_STRINGS)
+         and type(binding.get("kernel_cmdline", "")) is str, "front_attestation",
+         "the front's binding is not a sealed hotel binding: no SNP launch to check")
+    floors = {family: dict(cpu["floor"]) for family, cpu in APPROVED_CPUS.items()}
+    try:
+        checked = vr.verify_attestation(attestation, measurements, None, cache, ark_sha256, skip_amd=False,
+                                        min_tcb=floors)
+        report = base64.b64decode(attestation["report_b64"], validate=True)
+        rep = vr.parse_report(report)
+        product = vr.product(rep, None)
+        if ark_crl is None and product.lower() == cpu_family:
+            ark_crl = vm_ark_crl  # signed by the VM family's ARK: it serves a front of that family only
+        checked["amd"] = vr.verify_amd(report, rep, product, cache, ark_sha256, current_certificates=True,
+                                       ark_crl=ark_crl)
+    except OSError as exc:
+        raise CannotCheck("kds_unavailable", f"AMD KDS: {exc}") from None
+    except (vr.Fail, InvalidSignature, ValueError, TypeError, KeyError, x509.ExtensionNotFound) as exc:
+        raise Refused("front_attestation",
+                      f"the front that signed your slot: {str(exc) or type(exc).__name__}") from None
+    return {"hotel": binding["hotel"], "binding_sha256": checked["binding_sha256"],
+            "measurement": checked["measurement"], "policy": checked["policy"],
+            "kernel_cmdline": checked["kernel_cmdline"], "amd": checked["amd"], "tcb_floor": checked["tcb_floor"]}
+
+
+def live_report_data_v2(challenge: bytes, host_blob: bytes, assignment_sha256: str) -> bytes:
+    """sha512("cathedral-vm-report/v2\\0" || challenge || sha256(host key blob) || assignment sha256)."""
+    report_data(challenge, host_blob)  # the same challenge and host key checks as v1
+    return hashlib.sha512(REPORT_DATA_DOMAIN_V2 + challenge + hashlib.sha256(host_blob).digest()
+                          + bytes.fromhex(assignment_sha256)).digest()
+
+
+def parse_answer_v2(raw: bytes) -> tuple[bytes, str, bytes]:
+    """The report, the assignment sha256 the guest names and its ack body (vmattest.RunV2). The
+    sha256 is unsigned here: it can only refuse, since REPORT_DATA is checked against yours."""
+    report = parse_answer(raw)  # bounds, strict JSON, report_b64
+    doc = json.loads(raw.decode("ascii"), object_pairs_hook=_unique, parse_constant=_no_constant)
+    sha, ack = doc.get("assignment_sha256"), doc.get("ack_b64")
+    need(type(sha) is str and HEX64_RE.fullmatch(sha) is not None
+         and type(ack) is str and 0 < len(ack) <= ACK_B64_MAX, "answer_invalid",
+         "the answer names no assignment and ack: the VM reports no claim in this launch")
+    return report, sha, _b64_exact(ack, None, "ack_invalid", "ack_b64")
+
+
+def verify_v2(*, bundle: Path, identity_raw: bytes, ssh_keys: str, slot_proof_raw: bytes,
+              front_measurements: list[str], front_ark_sha256: list[str] | None, front_ark_crl: bytes | None,
+              vcpus: int, cpu_family: str,
+              ark_sha256: str, host: str, port: int, user: str, ssh_key: str, floor: dict, cache: str,
+              ark_crl: bytes | None, tool: str | None, exchange=exchange) -> dict:
+    """Every check of spec r6 2.4 / r5 3.9 for a premade VM, or Refused / CannotCheck naming the
+    first that did not pass. Local evidence first; then one SSH connection."""
+    need(type(ark_sha256) is str and HEX64_RE.fullmatch(ark_sha256.lower()) is not None, "ark_sha256",
+         "--ark-sha256 must be 64 hex characters", CannotCheck)
+    front_pins = [p.lower() for p in (front_ark_sha256 or [ark_sha256])]
+    need(all(type(p) is str and HEX64_RE.fullmatch(p) for p in front_pins), "ark_sha256",
+         "--front-ark-sha256 must be 64 hex characters", CannotCheck)
+    need(front_measurements
+         and all(type(m) is str and MEASUREMENT_RE.fullmatch(m.lower()) for m in front_measurements),
+         "front_measurement", "--front-measurement: give the front measurements you accept, 96 hex each", CannotCheck)
+    host = host.lower() if type(host) is str else host
+    need(identity_version(identity_raw) == 2, "identity_invalid", "not a v2 identity", CannotCheck)
+    keys = local_key_list(ssh_keys)
+    proof = check_slot_proof(slot_proof_raw, identity_raw)
+    need(proof["authorized_keys"] == keys, "assignment_keys_mismatch",
+         "the assignment names other login keys than your --ssh-keys, byte for byte")
+    front = check_front(proof["attestation"], measurements=[m.lower() for m in front_measurements],
+                        ark_sha256=front_pins, cache=cache, ark_crl=front_ark_crl, cpu_family=cpu_family,
+                        vm_ark_crl=ark_crl)
+    expected = expected_values_v2(bundle, identity_raw, vcpus, cpu_family, tool)
+    sha = proof["assignment_sha256"]
+    challenge = new_challenge()
+    remote = GUEST_ATTEST_COMMAND.format(challenge_hex=challenge.hex())
+    out, host_blob = exchange(host, port, user, ssh_key, challenge, remote)
+    host_key = "ssh-ed25519 " + base64.b64encode(host_blob).decode()
+    report, installed, ack_raw = parse_answer_v2(out)
+    need(installed == sha, "assignment_not_installed",
+         "the VM reports another assignment installed in this launch than the one your slot proof names")
+    rules = {"expected": expected, "cpu_family": cpu_family, "floor": floor, "ark_sha256": ark_sha256.lower(),
+             "cache": cache, "ark_crl": ark_crl}
+    live = check_report(report, report_data_bytes=live_report_data_v2(challenge, host_blob, sha), **rules)
+    try:
+        ack = vm_mailbox.parse_ack_body(ack_raw)
+    except vm_mailbox.Refusal as exc:
+        raise Refused("ack_invalid", f"the ack: {exc}") from None
+    need(ack["state"] == "installed", "ack_mismatch", f"the ack says {ack['state']}, not installed")
+    need(ack["assignment_sha256"] == sha, "ack_mismatch", "the ack names another assignment than yours")
+    host_key_sha256 = vm_mailbox.host_key_sha256(host_blob)
+    need(ack["host_key_sha256"] == host_key_sha256, "ack_mismatch", "the ack names another SSH host key")
+    try:
+        acked = check_report(ack["report_bytes"], report_data_bytes=vm_mailbox.ack_report_data(
+            "installed", sha, host_key_sha256), **rules)
+    except CannotCheck:
+        raise
+    except Refused as exc:
+        raise Refused("ack_" + exc.code, f"the ack's report: {exc}") from None
+    need(acked["report"]["chip_id"] == live["report"]["chip_id"], "ack_chip_mismatch",
+         "the ack's report is from another chip than the live report")
+    need(acked["report"]["report_id"] == live["report"]["report_id"], "ack_stale",
+         "the ack's REPORT_ID differs from the live report's: it is not from this launch of the VM")
+    return {"schema": SCHEMA_V2, "verdict": "PASS", "vm_id": expected["vm_id"],
+            "identity_sha256": expected["identity_sha256"], "bundle": expected["bundle"], "cpu_family": cpu_family,
+            "vcpus": vcpus, "challenge_hex": challenge.hex(),
+            "assignment": {"sha256": sha, "assignment_id": proof["assignment_id"], "slot_id": proof["slot_id"],
+                           "authorized_keys": keys.decode("ascii").splitlines()},
+            "front": front, "ssh": {"host": host, "port": port, "user": user, "channel_binding": "verified",
+                                    "host_key": host_key},
+            **live, "ack": {"state": ack["state"], "report_id": acked["report"]["report_id"], "amd": acked["amd"]},
+            "checks": list(CHECKS_V2), "does_not_prove": DOES_NOT_PROVE_V2}
+
+
 # ---- command line -------------------------------------------------------------------
 
 def _read_limited(path: str, limit: int, code: str) -> bytes:
@@ -684,6 +1026,36 @@ def _add_inputs(p: argparse.ArgumentParser) -> None:
     p.add_argument("--kds-cache", default=os.path.expanduser("~/.cache/amd-kds"))
     p.add_argument("--tool", help="sev-snp-measure 0.0.12 path (default: beside this Python, then PATH)")
     p.add_argument("--pin-dir", help="the pin store (default: ${XDG_DATA_HOME:-~/.local/share}/cathedral/vm-pins)")
+    v2 = p.add_argument_group("a premade VM (v2 identity) only")
+    v2.add_argument("--slot-proof", help="the slot proof you got at claim (cathedral.vm.slot-proof/v1 bytes)")
+    v2.add_argument("--ssh-keys", help="your SSH public keys, one per line (default: <--ssh-key>.pub)")
+    v2.add_argument("--front-measurement", action="append",
+                    help="a front measurement you accept (96 hex), from the published production list; repeat")
+    v2.add_argument("--front-ark-sha256", action="append",
+                    help="the AMD root you trust for the front's chip (default: --ark-sha256); repeat")
+    v2.add_argument("--front-ark-crl", help="a current DER CRL of the front's AMD family (default: --ark-crl when "
+                                            "the front is on the VM's family, otherwise fetched live)")
+
+
+def _main_v2(args: argparse.Namespace, identity_raw: bytes) -> dict:
+    """The v2 path of main: a premade VM's flags in, verify_v2's verdict out."""
+    need(args.command == "verify", "pin_v2", "pin takes a v1 identity only: run verify for a premade VM", CannotCheck)
+    need(args.create_key is None, "identity_version", "--create-key is for a v1 identity: give --ssh-keys", CannotCheck)
+    need(args.slot_proof is not None, "slot_proof_missing", "a v2 identity needs --slot-proof", CannotCheck)
+    keys_raw = _read_limited(args.ssh_keys or args.ssh_key + ".pub", SSH_KEYS_MAX, "ssh_keys")
+    try:
+        ssh_keys = keys_raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise CannotCheck("ssh_keys", "--ssh-keys: not an ASCII public key file") from None
+    # Read with room to spare: an oversize proof is the evidence's fault (FAIL), not a local one.
+    proof_raw = _read_limited(args.slot_proof, 4 * SLOT_PROOF_MAX, "slot_proof_invalid")
+    crl = _read_limited(args.ark_crl, CRL_MAX, "ark_crl") if args.ark_crl else None
+    front_crl = _read_limited(args.front_ark_crl, CRL_MAX, "ark_crl") if args.front_ark_crl else None
+    return verify_v2(bundle=Path(args.bundle), identity_raw=identity_raw, ssh_keys=ssh_keys, slot_proof_raw=proof_raw,
+                     front_measurements=args.front_measurement, front_ark_sha256=args.front_ark_sha256,
+                     front_ark_crl=front_crl, vcpus=args.vcpus, cpu_family=args.cpu_family, ark_sha256=args.ark_sha256,
+                     host=args.host, port=args.port, user=args.user, ssh_key=args.ssh_key,
+                     floor=floor_for(args.cpu_family, args.min_tcb), cache=args.kds_cache, ark_crl=crl, tool=args.tool)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -695,6 +1067,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         identity_raw = _read_limited(args.identity, vm_measure.DOC_MAX, "identity_invalid")
+        if identity_version(identity_raw) == 2:
+            print(json.dumps(_main_v2(args, identity_raw), sort_keys=True))
+            return 0
+        given = [f"--{flag.replace('_', '-')}" for flag in V2_FLAGS if getattr(args, flag) is not None]
+        need(not given, "identity_version", f"{', '.join(given)}: for a v2 (premade) identity; this one is not",
+             CannotCheck)
         create_raw = _read_limited(args.create_key or args.ssh_key + ".pub", vm_measure.DOC_MAX, "create_key")
         try:
             create_key = create_raw.decode("ascii")
