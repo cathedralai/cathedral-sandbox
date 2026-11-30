@@ -185,7 +185,7 @@ func VerifySlotProof(proofRaw, identityRaw []byte) (SlotProof, error) {
 	if !bytes.Equal(report[reportDataOffset:reportDataOffset+64], want) {
 		return fail("report REPORT_DATA mismatch")
 	}
-	id, err := vmidentity.ParseV2(identityRaw)
+	id, err := ParseIdentityV2(identityRaw)
 	if err != nil {
 		return SlotProof{}, err
 	}

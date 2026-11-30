@@ -1,13 +1,13 @@
 // Package vmassign is the Go reference for the premade sealed VM layouts
-// (AB 1033): the signed assignment, the mailbox assign and assign-ack bodies,
-// and the ack and live attest v2 REPORT_DATA. Identity v2 itself lives in
-// vmidentity (ParseV2, CheckV2). It must agree byte for byte with
-// scripts/make_vm_identity_v2_vectors.py, whose docstring states each layout;
-// tests/fixtures/vm_identity_v2.json holds the shared vectors.
+// (AB 1033): identity v2, the signed assignment, the mailbox assign and
+// assign-ack bodies, and the ack and live attest v2 REPORT_DATA. It must agree
+// byte for byte with scripts/make_vm_identity_v2_vectors.py, whose docstring
+// states each layout; tests/fixtures/vm_identity_v2.json holds the shared
+// vectors.
 //
 // NO BINARY IMPORTS THIS PACKAGE YET. The VM init and the guest tools still
-// run identity v1 only (vmidentity.Check), and a vmidentity test pins that.
-// The guest service that uses this package is a later change.
+// accept identity v1 only (vmidentity.Parse), and a test here pins that. The
+// guest service that uses it is a later change.
 //
 // The rule the layouts carry: a VM's disk key comes from the chip key for
 // (policy, measurement) mixed with HOST_DATA in software, so root in any guest
@@ -34,6 +34,10 @@ import (
 )
 
 const (
+	IdentitySchemaV2 = "cathedral.vm.identity/v2"
+	// HostDataDomainV2 keeps a v2 launch from reading as a v1 one, whatever the identity bytes.
+	HostDataDomainV2 = "cathedral-vm-v2\x00"
+
 	AssignmentSchema = "cathedral.vm.assignment/v1"
 	// AssignmentDomain is in front of the assignment bytes the key signs.
 	AssignmentDomain  = "cathedral.vm.assignment/v1\x00"
@@ -56,6 +60,7 @@ const (
 	NoAssignmentSHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
 	reportDataOffset = 0x50
+	fileMax          = 64 << 30 // vmidentity's bound on base_root_data_bytes
 )
 
 // State is the ack's state. Its byte, not its text, is in the REPORT_DATA commitment.
@@ -85,6 +90,97 @@ var (
 	ed25519BlobPrefix = []byte("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
 	mailboxMagic      = [8]byte{'C', 'V', 'M', 'M', 'B', 'X', '1', 0}
 )
+
+// ---- identity v2 ----
+
+// IdentityV2 is a parsed v2 vm-identity.json. Raw keeps the exact bytes.
+type IdentityV2 struct {
+	Raw                 []byte
+	VMID                string
+	SaltHex             string
+	AssignmentPublicKey ed25519.PublicKey
+	BaseRootVerity      string
+	BaseRootDataBytes   int64
+}
+
+func (id IdentityV2) SHA256() [32]byte { return sha256.Sum256(id.Raw) }
+
+func (id IdentityV2) SHA256Hex() string {
+	h := id.SHA256()
+	return hex.EncodeToString(h[:])
+}
+
+// HostData is sha256("cathedral-vm-v2\0" || sha256(vm-identity.json)).
+func (id IdentityV2) HostData() [32]byte {
+	h := id.SHA256()
+	return sha256.Sum256(append([]byte(HostDataDomainV2), h[:]...))
+}
+
+// ParseIdentityV2 accepts exactly a v2 identity. A v1 document, or v1 and v2
+// fields mixed, is refused: there is no ssh_public_key in v2. Depth 1 admits
+// no nested object; vm_measure.parse_identity_v2 refuses nesting past
+// NESTING_MAX and then any field that is not a string or an integer, so both
+// accept the same documents.
+func ParseIdentityV2(raw []byte) (IdentityV2, error) {
+	fail := func(msg string) (IdentityV2, error) { return IdentityV2{}, errors.New("identity: " + msg) }
+	if len(raw) == 0 || len(raw) > vmidentity.DocMax {
+		return fail("must be 1 to 16384 bytes")
+	}
+	doc, err := vmidentity.ParseCanonical(raw, 1)
+	if err != nil {
+		return fail("not canonical JSON")
+	}
+	if !vmidentity.Fields(doc, "version", "schema", "vm_id", "salt_hex", "assignment_public_key", "base_root_verity", "base_root_data_bytes") {
+		return fail("missing or unknown field")
+	}
+	version, ok := vmidentity.Int(doc, "version")
+	schema, _ := vmidentity.String(doc, "schema")
+	if !ok || version != 2 || schema != IdentitySchemaV2 {
+		return fail("unsupported version or schema")
+	}
+	id := IdentityV2{Raw: bytes.Clone(raw)}
+	if id.VMID, ok = vmidentity.String(doc, "vm_id"); !ok || !vmIDRE.MatchString(id.VMID) {
+		return fail("vm_id invalid")
+	}
+	if id.SaltHex, ok = vmidentity.String(doc, "salt_hex"); !ok || !hex32RE.MatchString(id.SaltHex) {
+		return fail("salt_hex invalid")
+	}
+	// 32 raw bytes as lowercase hex: not an OpenSSH key line, so nothing reads it as a login key.
+	key, ok := vmidentity.String(doc, "assignment_public_key")
+	if !ok || !hex64RE.MatchString(key) {
+		return fail("assignment_public_key invalid")
+	}
+	public, _ := hex.DecodeString(key)
+	id.AssignmentPublicKey = ed25519.PublicKey(public)
+	if id.BaseRootVerity, ok = vmidentity.String(doc, "base_root_verity"); !ok || !hex64RE.MatchString(id.BaseRootVerity) {
+		return fail("base_root_verity invalid")
+	}
+	id.BaseRootDataBytes, ok = vmidentity.Int(doc, "base_root_data_bytes")
+	if !ok || id.BaseRootDataBytes < 4096 || id.BaseRootDataBytes > fileMax || id.BaseRootDataBytes%4096 != 0 {
+		return fail("base_root_data_bytes invalid")
+	}
+	return id, nil
+}
+
+// CheckIdentityV2 is vmidentity.Check for a v2 identity: the bytes must be the
+// ones the measured cmdline names. v2 keeps the v1 cmdline byte for byte, so
+// vmidentity's cmdline rule applies unchanged. It lives here, not in
+// vmidentity, because the VM init links vmidentity and its sha256 is pinned in
+// room-kit/vm/vm_initrd_closure.json: any v2 code there changes that binary.
+func CheckIdentityV2(identityRaw []byte, procCmdline string) (IdentityV2, error) {
+	id, err := ParseIdentityV2(identityRaw)
+	if err != nil {
+		return IdentityV2{}, err
+	}
+	named, err := vmidentity.IdentityFromProcCmdline(procCmdline)
+	if err != nil {
+		return IdentityV2{}, err
+	}
+	if id.SHA256Hex() != named {
+		return IdentityV2{}, errors.New("identity sha256 differs from cathedral.vm")
+	}
+	return id, nil
+}
 
 // ---- authorized_keys ----
 
@@ -165,7 +261,7 @@ func ParseAssignment(raw []byte) (Assignment, error) {
 
 // AssignmentDocument is the canonical assignment for an identity and a
 // canonical key file. The signer builds it; the guest only parses.
-func AssignmentDocument(id vmidentity.IdentityV2, assignmentID string, keys []byte) ([]byte, error) {
+func AssignmentDocument(id IdentityV2, assignmentID string, keys []byte) ([]byte, error) {
 	raw, err := vmidentity.Canonical(vmidentity.Object{
 		"assignment_id": assignmentID, "authorized_keys_b64": base64.StdEncoding.EncodeToString(keys),
 		"identity_sha256": id.SHA256Hex(), "schema": AssignmentSchema, "vm_id": id.VMID,
@@ -186,10 +282,10 @@ func AssignmentMessage(assignmentRaw []byte) []byte {
 
 // VerifyAssignment is the guest's rule: these keys may log in to this
 // identity. Every check must pass. identityRaw must be the bytes the measured
-// cmdline names; that check is the caller's (vmidentity.CheckV2).
+// cmdline names; that check is the caller's (CheckIdentityV2).
 func VerifyAssignment(identityRaw, assignmentRaw, signature []byte) (Assignment, error) {
 	fail := func(msg string) (Assignment, error) { return Assignment{}, errors.New("assignment: " + msg) }
-	id, err := vmidentity.ParseV2(identityRaw)
+	id, err := ParseIdentityV2(identityRaw)
 	if err != nil {
 		return Assignment{}, err
 	}
