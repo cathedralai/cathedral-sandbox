@@ -13,7 +13,11 @@ name: VM bundle build
 # requires the base root to equal the pin byte for byte. Every
 # download is checked against a sha256 in scripts/vm_bundle_build_inputs.json,
 # scripts/vm_initrd_tools_inputs.json or requirements/vm-measure.txt, and both package sets
-# against the snapshot's signed indexes. GitHub-hosted only: never a hotel or Contabo.
+# against the snapshot's signed indexes. Each root's downloaded .debs are cached between runs
+# (one cache per stage, shared by both lanes, keyed by suite, snapshot and the committed lock),
+# so an archive that fails for hours blocks only the first fill; a cached .deb is deleted unless
+# its sha256 is one the committed lock names (packages_lock.py prune-cache), and the roots must
+# still equal the locks and the pin. GitHub-hosted only: never a hotel or Contabo.
 # The lanes build; they do not boot a VM. The initrd-check job then boots the published kernel and
 # initrd in plain QEMU (no SNP) and runs the VM disk's first boot in that initramfs.
 
@@ -91,8 +95,19 @@ jobs:
     steps:
       - name: Toolchain
         run: |
-          apt-get update -q
-          apt-get install -y -q --no-install-recommends gcc libc6-dev make pkg-config python3 xz-utils binutils bzip2 patch ca-certificates
+          # The Canonical archive can be unreachable for hours: ask again with timeouts, then move the
+          # image's sources to a public mirror of the same archive (apt still checks its signed indexes).
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' > /etc/apt/apt.conf.d/00cathedral-retries
+          sources=$(ls /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null || true)
+          ok=0
+          for mirror in "" http://mirrors.edge.kernel.org/ubuntu/ http://mirror.math.princeton.edu/pub/ubuntu/; do
+            if [ -n "$mirror" ]; then
+              echo "archive.ubuntu.com unreachable; trying $mirror"
+              sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#$mirror#g" $sources
+            fi
+            if apt-get update -q && apt-get install -y -q --no-install-recommends gcc libc6-dev make pkg-config python3 xz-utils binutils bzip2 patch ca-certificates; then ok=1; break; fi
+          done
+          [ "$ok" = 1 ] || { echo "no Ubuntu archive answered" >&2; exit 1; }
           mkdir "$RUNNER_TEMP/record"
           { gcc --version | head -n 1; make --version | head -n 1; python3 --version; } | tee "$RUNNER_TEMP/record/toolchain.txt"
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -192,6 +207,7 @@ jobs:
           VM_BUNDLE_BASE_LOCK=$GITHUB_WORKSPACE/room-kit/vm/locks/base-root.packages.lock
           VM_BUNDLE_KERNEL_LOCK=$GITHUB_WORKSPACE/room-kit/vm/locks/kernel.packages.lock
           VM_BUNDLE_TOOLS=$RUNNER_TEMP/tools
+          VM_BUNDLE_APT_CACHE=$RUNNER_TEMP/apt-cache
           SOURCE_DATE_EPOCH=$epoch
           VM_BUNDLE_OVMF=$RUNNER_TEMP/ovmf/usr/share/ovmf/OVMF.amdsev.fd
           VM_BUNDLE_OVMF_SOURCE=$VM_BUNDLE_OVMF_SOURCE
@@ -202,20 +218,68 @@ jobs:
           VM_BUNDLE_QEMU_VERSION=$VM_BUNDLE_QEMU_VERSION
           EOF
           cat "$RUNNER_TEMP/bundle.env"
+      - name: Restore the apt cache (base root)
+        id: apt-base-root
+        # The .debs of this lock, shared by both lanes (see the header). Whatever is restored is
+        # pruned against the committed lock before the build uses it; a restore-keys hit carries
+        # over the .debs a changed lock still names and nothing else.
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/apt-cache/base-root
+          key: vm-bundle-apt-v1-${{ env.VM_BUNDLE_SUITE }}-base-root-${{ env.VM_BUNDLE_SNAPSHOT }}-${{ hashFiles('room-kit/vm/locks/base-root.packages.lock') }}
+          restore-keys: vm-bundle-apt-v1-${{ env.VM_BUNDLE_SUITE }}-base-root-
       - name: Base root (mmdebstrap, ext4, dm-verity)
         run: |
           sudo -n bash room-kit/vm/build-bundle.sh base-root "$RUNNER_TEMP/bundle.env"
           # File by file, so the summary can say which file differs if the images do.
           sudo -n /usr/bin/python3 -I scripts/vm_bundle_build_summary.py tree "$RUNNER_TEMP/bundle/build/base-root" > "$RUNNER_TEMP/lane/base-root.tree.txt"
+      - name: Keep only the .debs of the base root apt cache
+        run: |
+          d="$RUNNER_TEMP/apt-cache/base-root"
+          sudo -n find "$d" -mindepth 1 ! -name '*.deb' -delete
+          sudo -n chown -R "$(id -u):$(id -g)" "$d"
+          echo "base-root apt cache: $(find "$d" -name '*.deb' | wc -l) .debs, exact key hit: $EXACT_HIT"
+        env:
+          EXACT_HIT: ${{ steps.apt-base-root.outputs.cache-hit }}
+      - name: Save the apt cache (base root)
+        if: steps.apt-base-root.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/apt-cache/base-root
+          key: vm-bundle-apt-v1-${{ env.VM_BUNDLE_SUITE }}-base-root-${{ env.VM_BUNDLE_SNAPSHOT }}-${{ hashFiles('room-kit/vm/locks/base-root.packages.lock') }}
       - name: Base root boot units (sshd must start at boot)
         # B5 (28 Nov) booted to multi-user.target with no sshd: ssh.service required the masked
         # ssh.socket, so systemd dropped it from the boot. The initrd check boots its own check
         # root, not this one, so the unit links of the real base root are checked here.
         run: sudo -n /usr/bin/python3 -I scripts/vm_bundle_build_summary.py units "$RUNNER_TEMP/bundle/build/base-root"
+      - name: Restore the apt cache (kernel)
+        id: apt-kernel
+        # The .debs of this lock, shared by both lanes (see the header). Whatever is restored is
+        # pruned against the committed lock before the build uses it; a restore-keys hit carries
+        # over the .debs a changed lock still names and nothing else.
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/apt-cache/kernel
+          key: vm-bundle-apt-v1-${{ env.VM_BUNDLE_SUITE }}-kernel-${{ env.VM_BUNDLE_SNAPSHOT }}-${{ hashFiles('room-kit/vm/locks/kernel.packages.lock') }}
+          restore-keys: vm-bundle-apt-v1-${{ env.VM_BUNDLE_SUITE }}-kernel-
       - name: Kernel and module tree
         run: |
           sudo -n bash room-kit/vm/build-bundle.sh kernel "$RUNNER_TEMP/bundle.env"
           cat "$RUNNER_TEMP/bundle/build/kernel-release" "$RUNNER_TEMP/bundle/build/boot-modules.txt"
+      - name: Keep only the .debs of the kernel apt cache
+        run: |
+          d="$RUNNER_TEMP/apt-cache/kernel"
+          sudo -n find "$d" -mindepth 1 ! -name '*.deb' -delete
+          sudo -n chown -R "$(id -u):$(id -g)" "$d"
+          echo "kernel apt cache: $(find "$d" -name '*.deb' | wc -l) .debs, exact key hit: $EXACT_HIT"
+        env:
+          EXACT_HIT: ${{ steps.apt-kernel.outputs.cache-hit }}
+      - name: Save the apt cache (kernel)
+        if: steps.apt-kernel.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/apt-cache/kernel
+          key: vm-bundle-apt-v1-${{ env.VM_BUNDLE_SUITE }}-kernel-${{ env.VM_BUNDLE_SNAPSHOT }}-${{ hashFiles('room-kit/vm/locks/kernel.packages.lock') }}
       - name: VM initrd closure (pin while unpinned, else build and check)
         run: |
           kver=$(cat "$RUNNER_TEMP/bundle/build/kernel-release")
@@ -348,8 +412,12 @@ jobs:
         run: |
           if [ ! -f "$RUNNER_TEMP/vm-bundle/initrd.cpio.zst" ]; then echo "closure unpinned: no initrd to boot"; exit 0; fi
           python3 -I scripts/fetch_vm_bundle_inputs.py --out "$RUNNER_TEMP/inputs" --group go
-          sudo -n apt-get update -q
-          sudo -n apt-get install -y -q --no-install-recommends qemu-system-x86 cpio e2fsprogs
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' | sudo -n tee /etc/apt/apt.conf.d/00cathedral-retries > /dev/null
+          for attempt in 1 2 3; do
+            sudo -n apt-get update -q && sudo -n apt-get install -y -q --no-install-recommends qemu-system-x86 cpio e2fsprogs && break
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep $((attempt * 30))
+          done
           mkdir "$RUNNER_TEMP/go-root" "$RUNNER_TEMP/check"
           tar -xzf "$RUNNER_TEMP/inputs/go/go1.26.11.linux-amd64.tar.gz" -C "$RUNNER_TEMP/go-root"
           (cd room-kit/custom-guest && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local GOFLAGS=-mod=readonly \

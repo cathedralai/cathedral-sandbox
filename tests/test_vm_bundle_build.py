@@ -601,3 +601,183 @@ def test_workflow_takes_the_epoch_from_the_pin_and_the_commit_time_only_when_unp
     assert "SOURCE_DATE_EPOCH=$epoch" in step
     # The summary checks against the committed pin, never one a step names.
     assert "vm_bundle_build_summary.py compare --lanes" in text and "--pin" not in text
+
+
+# ---- the apt .deb cache of the Bundle lanes ------------------------------------------------
+
+BUILD_BUNDLE = REPO / "room-kit" / "vm" / "build-bundle.sh"
+LOCK_TOOL = REPO / "room-kit" / "sealed" / "packages_lock.py"
+
+
+def _lock_tool(*args):
+    return subprocess.run([sys.executable, "-I", str(LOCK_TOOL), *args], capture_output=True, text=True)
+
+
+def test_prune_cache_keeps_only_debs_whose_sha256_the_lock_names(tmp_path):
+    good, bad = b"a deb the lock names", b"a deb with other bytes"
+    lock = tmp_path / "x.packages.lock"
+    lock.write_text(f"curl 8.5 amd64 {hashlib.sha256(good).hexdigest()}\n")
+    cache = tmp_path / "cache"
+    (cache / "partial").mkdir(parents=True)
+    (cache / "partial" / "half.deb").write_bytes(good)
+    (cache / "curl_8.5_amd64.deb").write_bytes(good)
+    (cache / "renamed_1_all.deb").write_bytes(good)  # the name is not trusted, the bytes are
+    (cache / "bad_1_all.deb").write_bytes(bad)
+    (cache / "lock").write_bytes(b"")
+    (cache / "link.deb").symlink_to(cache / "curl_8.5_amd64.deb")
+    done = _lock_tool("prune-cache", str(lock), str(cache))
+    assert done.returncode == 0, done.stderr
+    assert sorted(p.name for p in cache.iterdir()) == ["curl_8.5_amd64.deb", "renamed_1_all.deb"]
+    assert "kept 2" in done.stderr and "deleted 4" in done.stderr
+    # A damaged lock is an error, not an empty allow list.
+    lock.write_text("not a lock line\n")
+    assert _lock_tool("prune-cache", str(lock), str(cache)).returncode != 0
+
+
+def _pinned_root_text():
+    text = BUILD_BUNDLE.read_text()
+    return text[text.index("pinned_root() {"):].split("\n}\n", 1)[0]
+
+
+def test_build_hooks_set_retries_and_timeouts_and_remove_them_before_the_image_is_sealed():
+    body = _pinned_root_text()
+    for option in ('Acquire::Retries \\"8\\"', 'Acquire::http::Timeout \\"30\\"', 'Acquire::https::Timeout \\"30\\"'):
+        assert option in body, option
+    assert "--setup-hook=" in body and 'rm -f \\"\\$1$net\\"' in body
+    assert "--aptopt='APT::Install-Recommends" in body and body.count("--aptopt=") == 1  # no option stays in the root
+
+
+def test_apt_cache_lives_outside_the_chroot_and_is_pruned_before_it_is_used():
+    body = _pinned_root_text()
+    # mmdebstrap(1) EXAMPLES: sync-in before the download, sync-out once the install is done.
+    assert 'sync-in $(printf \'%q\' "$cache") /var/cache/apt/archives' in body
+    assert 'sync-out /var/cache/apt/archives $(printf \'%q\' "$cache")' in body
+    assert "--skip=essential/unlink" in body  # the essential .debs must still be there to sync out
+    assert body.index('prune-cache "$want" "$cache"') < body.index("mmdebstrap --variant=minbase")
+    # The cache is off when there is no committed lock to prune against.
+    assert '[ "$LOCK_UPDATE" != 1 ]' in body
+    # The directory the image keeps is root's again.
+    assert 'chown 0:0 "$1/var/cache/apt/archives"' in body
+
+
+def test_workflow_caches_the_debs_per_stage_by_snapshot_suite_and_lock():
+    text = WORKFLOW.read_text()
+    assert "VM_BUNDLE_APT_CACHE=$RUNNER_TEMP/apt-cache" in text
+    for stage in ("base-root", "kernel"):
+        assert text.count(f"steps.apt-{stage}.outputs.cache-hit") == 2
+        key = (f"vm-bundle-apt-v1-${{{{ env.VM_BUNDLE_SUITE }}}}-{stage}-${{{{ env.VM_BUNDLE_SNAPSHOT }}}}"
+               f"-${{{{ hashFiles('room-kit/vm/locks/{stage}.packages.lock') }}}}")
+        assert text.count(f"key: {key}") == 2  # restore and save use one key
+        assert f"path: ${{{{ runner.temp }}}}/apt-cache/{stage}" in text
+    # Lanes share a cache: nothing in a key or path names the lane.
+    assert "matrix.lane" not in "".join(l for l in text.splitlines() if "apt-cache" in l or "vm-bundle-apt-v1" in l)
+    # The save runs only after the stage's build step succeeded, and the stage's order is build, then save.
+    assert text.index("- name: Base root (mmdebstrap") < text.index("- name: Save the apt cache (base root)")
+    assert text.index("- name: Kernel and module tree") < text.index("- name: Save the apt cache (kernel)")
+
+
+# ---- prefill from mirrors ---------------------------------------------------------------------
+
+import http.server  # noqa: E402
+import importlib.util  # noqa: E402
+import lzma  # noqa: E402
+import threading  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("prefill_apt_cache", REPO / "room-kit" / "vm" / "prefill_apt_cache.py")
+prefill = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(prefill)
+
+
+def _serve(files):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = files.get(self.path)
+            self.send_response(200 if body is not None else 404)
+            self.end_headers()
+            if body is not None:
+                self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}/"
+
+
+def test_archive_and_pool_names_differ_by_the_epoch():
+    assert prefill.archive_name("a", "1:2.0-1", "all") == "a_1%3a2.0-1_all.deb"
+    assert prefill.pool_name("a", "1:2.0-1", "all") == "a_2.0-1_all.deb"
+
+
+def test_prefill_takes_a_file_only_from_a_source_whose_bytes_match_the_lock(tmp_path, monkeypatch):
+    good, evil = b"the real deb", b"swapped bytes"
+    sha = hashlib.sha256(good).hexdigest()
+    index = f"Package: foo\nVersion: 1:1.0-1\nArchitecture: all\nFilename: pool/main/f/foo/foo_1.0-1_all.deb\nSHA256: {sha}\n\n"
+    snap, snap_url = _serve({"/dists/noble/main/binary-amd64/Packages.xz": lzma.compress(index.encode())})
+    bad, bad_url = _serve({"/pool/main/f/foo/foo_1.0-1_all.deb": evil})
+    ok, ok_url = _serve({"/pool/main/f/foo/foo_1.0-1_all.deb": good})
+    lock = tmp_path / "x.lock"
+    lock.write_text(f"foo 1:1.0-1 all {sha}\nbar 2 all {'0' * 64}\n")
+    monkeypatch.setattr(prefill, "MIRRORS", [bad_url, ok_url])
+    monkeypatch.setattr(prefill, "LAUNCHPAD", bad_url + "none/")
+    cache = tmp_path / "cache"
+    rc = prefill.main([str(lock), str(cache), "--snapshot-url", snap_url, "--suite", "noble", "--arch", "amd64", "--index-minutes", "0"])
+    assert rc == 0
+    assert [p.name for p in cache.iterdir()] == ["foo_1%3a1.0-1_all.deb"]
+    assert (cache / "foo_1%3a1.0-1_all.deb").read_bytes() == good
+    # Only the wrong-bytes source: nothing is written.
+    monkeypatch.setattr(prefill, "MIRRORS", [bad_url])
+    other = tmp_path / "other"
+    prefill.main([str(lock), str(other), "--snapshot-url", snap_url, "--suite", "noble", "--arch", "amd64", "--index-minutes", "0"])
+    assert list(other.iterdir()) == []
+
+
+def test_prefill_falls_back_to_launchpad_when_the_index_is_down(tmp_path, monkeypatch):
+    good = b"deb from the file store"
+    sha = hashlib.sha256(good).hexdigest()
+    lp, lp_url = _serve({"/foo_1.0-1_all.deb": good})
+    lock = tmp_path / "x.lock"
+    lock.write_text(f"foo 1.0-1 all {sha}\n")
+    monkeypatch.setattr(prefill, "MIRRORS", [])
+    monkeypatch.setattr(prefill, "LAUNCHPAD", lp_url)
+    cache = tmp_path / "cache"
+    prefill.main([str(lock), str(cache), "--snapshot-url", "http://127.0.0.1:9/", "--suite", "noble", "--arch", "amd64", "--index-minutes", "0"])
+    assert (cache / "foo_1.0-1_all.deb").read_bytes() == good
+
+
+def test_build_script_prefills_then_prunes_then_retries_the_whole_build():
+    body = _pinned_root_text()
+    assert body.index("prefill_apt_cache.py") < body.index('prune-cache "$want"') < body.index("until ( export SOURCE_DATE_EPOCH")
+    assert "mmdebstrap failed" in body and "sleep $((attempt * 60))" in body
+
+
+# ---- mirrors for the pinned input fetches ----------------------------------------------------
+
+import build_vm_initrd_tools as tools  # noqa: E402
+
+
+def test_pool_urls_get_mirrors_and_launchpad_and_other_urls_stay_alone():
+    url = "http://archive.ubuntu.com/ubuntu/pool/main/a/argon2/libargon2-dev_0~20190702%2Bdfsg-5_amd64.deb"
+    urls = tools.candidate_urls(url)
+    assert urls[0] == url and len(urls) == 5
+    assert urls[-1].endswith("/+files/libargon2-dev_0~20190702%2Bdfsg-5_amd64.deb")
+    assert tools.candidate_urls("https://example.org/x.tgz") == ["https://example.org/x.tgz"]
+    snap = "https://snapshot.ubuntu.com/ubuntu/20261126T000000Z/pool/main/e/edk2/ovmf-amdsev_1_all.deb"
+    got = fetch.sources(snap)
+    assert got[0] == snap and any(u.startswith("http://archive.ubuntu.com/ubuntu/pool/main/e/edk2/") for u in got)
+    assert fetch.sources("https://go.dev/dl/go.tgz") == "https://go.dev/dl/go.tgz"
+
+
+def test_tools_fetch_rejects_a_mirror_that_serves_other_bytes_and_takes_the_next(tmp_path, monkeypatch):
+    good, evil = b"pinned bytes", b"other bytes"
+    sha = hashlib.sha256(good).hexdigest()
+    _, bad_url = _serve({"/pool/x/y_1_all.deb": evil})
+    _, ok_url = _serve({"/pool/x/y_1_all.deb": good})
+    monkeypatch.setattr(tools, "load_lock", lambda: {"y_1_all.deb": {"sha256": sha, "url": "http://archive.ubuntu.com/ubuntu/pool/x/y_1_all.deb"}})
+    monkeypatch.setattr(tools, "candidate_urls", lambda u: [bad_url + "pool/x/y_1_all.deb", ok_url + "pool/x/y_1_all.deb"])
+    tools.fetch(tmp_path / "in")
+    assert (tmp_path / "in" / "y_1_all.deb").read_bytes() == good
+    monkeypatch.setattr(tools, "candidate_urls", lambda u: [bad_url + "pool/x/y_1_all.deb"])
+    with pytest.raises(SystemExit, match="any source"):
+        tools.fetch(tmp_path / "in2")
