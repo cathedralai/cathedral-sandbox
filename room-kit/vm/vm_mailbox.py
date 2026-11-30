@@ -7,6 +7,9 @@ Slots (offsets in bytes; the rest of the file is zero and unused):
   [0, 64 KiB)         status  written by the guest init on every boot (7.2 step 5)
   [64 KiB, 128 KiB)   offer   written by the guest init when its root disk is locked
   [128 KiB, 192 KiB)  answer  written by the host (vm-ctl.sh rewrap), only there
+  [192 KiB, 256 KiB)  assign  premade VMs: written by the host, read by the guest
+  [256 KiB, 320 KiB)  assign-ack  premade VMs: written by the guest once it installs the assignment
+  (kinds 4 and 5: the section at the end of this file)
 A slot is empty (its header all zero) or holds one record, written in one write at the slot's
 offset: magic b"CVMMBX1\\0" (8) | kind (1) | body length (4, big-endian) | sha256(body) (32) | body.
 The body is canonical JSON (vm_measure.canonical, D 8.1), at most 64 KiB minus the 45-byte
@@ -26,6 +29,7 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import struct
 import sys
@@ -182,3 +186,182 @@ def body_sha256(body: bytes) -> str:
     """An offer's name: the sha256 of its body, which holds the report (spec 7.5 step 3, the AAD),
     as in the offer record's header."""
     return hashlib.sha256(body).hexdigest()
+
+
+# ---- assign and assign-ack, kinds 4 and 5 (premade VMs, AB 1033) -----------------------------
+# Its own section and frame code because #822 rewrites the lines above: fold into SLOT_KIND,
+# BODY_MAX and SCHEMAS after #822 lands. Layouts and the shared vectors:
+# scripts/make_vm_identity_v2_vectors.py and tests/fixtures/vm_identity_v2.json; the guest side is
+# internal/vmassign. Nothing calls this section yet (vm-ctl assign is a later change).
+
+ASSIGN_OFFSET, ACK_OFFSET = 192 << 10, 256 << 10
+KIND_ASSIGN, KIND_ACK = 4, 5
+RECORD_MAX = {KIND_ASSIGN: 16384, KIND_ACK: 4096}
+ASSIGN_SCHEMA = "cathedral.vm.assign/v1"
+ACK_SCHEMA = "cathedral.vm.assign-ack/v1"
+ASSIGNMENT_SCHEMA = "cathedral.vm.assignment/v1"
+AUTHORIZED_KEYS_MAX = 8192
+ACK_DOMAIN = b"cathedral-vm-assign-ack/v1\0"
+ACK_STATE_BYTE = {"installed": 0x01, "refused": 0x02}
+NO_ASSIGNMENT_SHA256 = "0" * 64  # what a refused ack names when the guest holds no assignment
+REPORT_DATA_OFFSET = 0x50
+ED25519_BLOB_PREFIX = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
+
+
+def encode_record(kind: int, body: bytes) -> bytes:
+    """encode_slot for kinds 4 and 5. It refuses a body its parser refuses, so a writer never
+    frames a record the reader drops."""
+    need(kind in RECORD_MAX, "not an assign or assign-ack record")
+    (parse_assign_body if kind == KIND_ASSIGN else parse_ack_body)(body)
+    return HEADER.pack(MAGIC, kind, len(body), hashlib.sha256(body).digest()) + body + \
+        bytes(SLOT_BYTES - HEADER.size - len(body))
+
+
+def decode_record(slot: bytes, kind: int) -> bytes | None:
+    """decode_slot for kinds 4 and 5: None for an empty slot (header all zero), Torn otherwise."""
+    need(kind in RECORD_MAX and type(slot) is bytes and len(slot) == SLOT_BYTES, "a slot is 64 KiB")
+    head = slot[:HEADER.size]
+    if not any(head):
+        return None
+    magic, got_kind, length, digest = HEADER.unpack(head)
+    need(magic == MAGIC and got_kind == kind, "bad magic or another record kind", Torn)
+    need(0 < length <= RECORD_MAX[kind], "a length over the bound", Torn)
+    body = slot[HEADER.size:HEADER.size + length]
+    need(hashlib.sha256(body).digest() == digest, "the body does not match its sha256", Torn)
+    return body
+
+
+def _match(pattern: re.Pattern, value: object, label: str) -> str:
+    need(type(value) is str and pattern.fullmatch(value) is not None, f"{label} is invalid")
+    return value
+
+
+def _b64_exact(value: object, label: str) -> bytes:
+    """Padded standard base64 in its one canonical spelling."""
+    need(type(value) is str, f"{label} is a string")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        raise Refusal(f"{label} is not base64") from None
+    need(base64.b64encode(raw).decode("ascii") == value, f"{label} is not canonical base64")
+    return raw
+
+
+def _document(raw: bytes, label: str, fields: set, schema: str) -> dict:
+    """A canonical document (vm_measure.parse_document) with exactly these fields and schema."""
+    try:
+        doc = vm_measure.parse_document(raw, label)
+    except vm_measure.Refusal as exc:
+        raise Refusal(str(exc)) from None
+    need(set(doc) == fields, f"{label}: fields must be exactly {', '.join(sorted(fields))}")
+    need(doc["schema"] == schema, f"{label}: schema must be {schema}")
+    return doc
+
+
+def check_authorized_keys(raw: bytes) -> list[str]:
+    """The one canonical key file (vmassign.CheckAuthorizedKeys): 1 to 8192 bytes, each line
+    exactly 'type base64' as vm_measure.ssh_public_key gives it, sorted, unique, newline ended."""
+    need(type(raw) is bytes and 0 < len(raw) <= AUTHORIZED_KEYS_MAX and raw.endswith(b"\n"),
+         "authorized_keys: 1 to 8192 bytes, every line ending in a newline")
+    try:
+        lines = raw.decode("ascii")[:-1].split("\n")
+        # Equality with the normal form refuses comments, options, tabs, CR and blank lines.
+        normal = [vm_measure.ssh_public_key(line) if line else None for line in lines]
+    except (UnicodeError, vm_measure.Refusal):
+        raise Refusal("authorized_keys: a line is not one public key") from None
+    need(normal == lines, "authorized_keys: a line is not 'type base64'")
+    need(lines == sorted(set(lines)), "authorized_keys: lines must be sorted and unique")
+    return lines
+
+
+def parse_assignment(raw: bytes) -> dict:
+    """A canonical assignment (vmassign.ParseAssignment) plus "authorized_keys", the file bytes."""
+    fields = {"assignment_id", "authorized_keys_b64", "identity_sha256", "schema", "vm_id"}
+    doc = _document(raw, "assignment", fields, ASSIGNMENT_SCHEMA)
+    _match(vm_measure.HEX32_RE, doc["assignment_id"], "assignment_id")
+    _match(HEX64_RE, doc["identity_sha256"], "identity_sha256")
+    _match(vm_measure.VM_ID_RE, doc["vm_id"], "vm_id")
+    keys = _b64_exact(doc["authorized_keys_b64"], "authorized_keys_b64")
+    check_authorized_keys(keys)
+    return {**doc, "authorized_keys": keys}
+
+
+def parse_assign_body(body: bytes) -> tuple[bytes, bytes, dict]:
+    """(assignment bytes, signature, parsed assignment) of an assign body. Shape only: the guest
+    checks the signature with its identity's assignment key."""
+    need(type(body) is bytes and 0 < len(body) <= RECORD_MAX[KIND_ASSIGN],
+         "assign: 1 to 16384 bytes")
+    doc = _document(body, "assign", {"assignment_b64", "schema", "signature_b64"}, ASSIGN_SCHEMA)
+    assignment = _b64_exact(doc["assignment_b64"], "assignment_b64")
+    signature = _b64_exact(doc["signature_b64"], "signature_b64")
+    need(len(signature) == 64, "signature_b64 must be 64 bytes")
+    return assignment, signature, parse_assignment(assignment)
+
+
+def host_key_sha256(host_key_blob: bytes) -> str:
+    """sha256 of the VM's ssh-ed25519 host key wire blob, as hex."""
+    need(type(host_key_blob) is bytes and len(host_key_blob) == len(ED25519_BLOB_PREFIX) + 32
+         and host_key_blob.startswith(ED25519_BLOB_PREFIX),
+         "host key must be a wire-format Ed25519 blob")
+    return hashlib.sha256(host_key_blob).hexdigest()
+
+
+def ack_report_data(state: object, assignment_sha256: object, host_key_sha256_hex: object) -> bytes:
+    """sha512("cathedral-vm-assign-ack/v1\\0" || state byte || assignment sha || host key sha)."""
+    need(type(state) is str and state in ACK_STATE_BYTE, "ack state: installed or refused")
+    pair = (assignment_sha256, host_key_sha256_hex)
+    digests = [bytes.fromhex(_match(HEX64_RE, h, "ack digest")) for h in pair]
+    return hashlib.sha512(ACK_DOMAIN + bytes([ACK_STATE_BYTE[state]]) + b"".join(digests)).digest()
+
+
+def parse_ack_body(body: bytes) -> dict:
+    """An ack whose report commits to its own state, assignment and host key. The layout check
+    only: the verifier checks the report's AMD signature, measurement, HOST_DATA and REPORT_ID."""
+    need(type(body) is bytes and 0 < len(body) <= RECORD_MAX[KIND_ACK], "ack: 1 to 4096 bytes")
+    fields = {"assignment_sha256", "host_key_sha256", "report", "schema", "state"}
+    doc = _document(body, "ack", fields, ACK_SCHEMA)
+    report = _b64_exact(doc["report"], "report")
+    need(len(report) == SNP_REPORT_BYTES, "report must be an SNP report")
+    want = ack_report_data(doc["state"], doc["assignment_sha256"], doc["host_key_sha256"])
+    need(report[REPORT_DATA_OFFSET:REPORT_DATA_OFFSET + 64] == want,
+         "ack: the report does not commit to this state, assignment and host key")
+    need(doc["state"] != "installed" or doc["assignment_sha256"] != NO_ASSIGNMENT_SHA256,
+         "ack: installed must name an assignment")
+    return {**doc, "report_bytes": report}
+
+
+def check_ack_installed(body: bytes, assignment_sha256: str, host_key_blob: bytes) -> dict:
+    """The ack says installed, for this assignment, on this host key."""
+    doc = parse_ack_body(body)
+    need(doc["state"] == "installed" and doc["assignment_sha256"] == assignment_sha256
+         and doc["host_key_sha256"] == host_key_sha256(host_key_blob),
+         "ack: not installed for this assignment on this host key")
+    return doc
+
+
+def write_assign_record(fd: int, body: bytes) -> bool:
+    """Write the assign record into slot 4 of an open mailbox (spec r6 R2). True when written; False
+    when slot 4 already holds this record, so a replay writes nothing. Any other well-framed record
+    is refused, even one whose body this parser refuses, since a guest parser may differ. An empty
+    slot, or one whose frame is torn, is written body first: the body and its zero padding, fsync,
+    then the 45-byte header, fsync. Read between the two, by a guest or after a crash, the slot
+    still has its old header: an empty one reads empty, and a torn one reads torn (or as this
+    record, if that header was already this record's). The guest ignores empty and torn alike and
+    keeps polling. It assumes one writer per mailbox; vm-ctl's lock, a later piece, holds that."""
+    slot = encode_record(KIND_ASSIGN, body)
+    try:
+        present = decode_record(os.pread(fd, SLOT_BYTES, ASSIGN_OFFSET), KIND_ASSIGN)
+    except Torn:  # a frame no guest takes (R2), so it may be written over
+        present = None
+    if present == body:
+        return False
+    need(present is None, "slot 4 already holds another assignment")
+    body_part, header_part = slot[HEADER.size:], slot[:HEADER.size]
+    for offset, part in ((ASSIGN_OFFSET + HEADER.size, body_part), (ASSIGN_OFFSET, header_part)):
+        view = memoryview(part)
+        while view:
+            written = os.pwrite(fd, view, offset + len(part) - len(view))
+            need(written > 0, "slot 4: a write made no progress", OSError)
+            view = view[written:]
+        os.fsync(fd)
+    return True
