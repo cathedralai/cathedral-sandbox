@@ -115,7 +115,7 @@ func checkStatement(signed vmidentity.Object, fields []string, schema, purpose, 
 
 // VerifySlotProof is the guest's rule for a premade slot proof. Every check
 // must pass. identityRaw must be the bytes the measured cmdline names; that
-// check is the caller's (vmidentity.Check today).
+// check is the caller's (vmidentity.CheckV2).
 func VerifySlotProof(proofRaw, identityRaw []byte) (SlotProof, error) {
 	fail := func(msg string) (SlotProof, error) { return SlotProof{}, errors.New("slot proof: " + msg) }
 	if len(proofRaw) > SlotProofMax {
@@ -185,7 +185,7 @@ func VerifySlotProof(proofRaw, identityRaw []byte) (SlotProof, error) {
 	if !bytes.Equal(report[reportDataOffset:reportDataOffset+64], want) {
 		return fail("report REPORT_DATA mismatch")
 	}
-	id, err := ParseIdentityV2(identityRaw)
+	id, err := vmidentity.ParseV2(identityRaw)
 	if err != nil {
 		return SlotProof{}, err
 	}

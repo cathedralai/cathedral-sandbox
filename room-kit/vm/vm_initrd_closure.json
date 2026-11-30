@@ -9,9 +9,9 @@
     "virtio_net"
   ],
   "executables": {
-    "init": "87c7177fc842e72914a48a83c54c1f7c192f71934b450beb18887aaaba17bb27",
-    "usr/lib/cathedral/cathedral-vm": "c7395a7a32c4b1816a8b422380b0cf70286f3c90284a49b23e7835913b80fad1",
-    "usr/lib/cathedral/cathedral-vm-attest": "39f4e4818b98816204026729ad93b3cf0c180051fe660a50b39228f6f965dd6c",
+    "init": "78585dcb120ebeee8c80ea6ae1a5106a54cd83f8c938d7b4348bb61c5b67db55",
+    "usr/lib/cathedral/cathedral-vm": "7c7aa39c23f9f223ad928bb9e3a5e8e91f1a352521eb895ea69329956aff4006",
+    "usr/lib/cathedral/cathedral-vm-attest": "ddd9be933eb3286a5b08d62f9b84ff1f50e9a56f2209bc80189bcfd1b42a09fc",
     "usr/lib/cathedral/cryptsetup": "462da7294fa26fb594f033e8b3e3c4630538003f80e3264f12d4bc19661717cc",
     "usr/lib/cathedral/mke2fs": "099686e23e99441c59d1183075c11375eaed91e13e5c8d151df94ceb20f716f6",
     "usr/lib/cathedral/resize2fs": "994c957157bf5497f0cf4cc0602932e5111277fe9a148f99ba82f64990bf5268",

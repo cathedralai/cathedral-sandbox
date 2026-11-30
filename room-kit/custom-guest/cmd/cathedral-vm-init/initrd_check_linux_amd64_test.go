@@ -159,7 +159,7 @@ func TestInitrdDiskCheck(t *testing.T) {
 
 	// Step 5 as boot_linux_amd64.go runs it, with the status record left out: the platform's own
 	// Root mounts the file system area, runs Finish and switches into it. Success never returns.
-	err = p.Root().Start(ctx, out.FSArea, []byte(checkLink), func() error {
+	err = p.Root().Start(ctx, out.FSArea, []byte(checkLink), vmidentity.Identity{}, func() error {
 		t.Log("switch_root into the check root")
 		return nil
 	})
