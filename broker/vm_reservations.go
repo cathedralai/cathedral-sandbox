@@ -70,7 +70,11 @@ const (
 	vmResvMaxField   = 64
 	vmResvMaxAccount = 128 // the longest account the broker accepts (vmAccountRE)
 	vmResvMaxIssueID = 96
+	vmResvMaxNote    = 120 // an operator's note on a resolution (the contract's feed_release bound)
 	vmResvMaxPage    = 500
+
+	resvBillable  = "operator_closed_billable"
+	resvNotBilled = "operator_closed_not_billable"
 )
 
 var (
@@ -139,6 +143,7 @@ type resvResolved struct {
 	Outcome       string `json:"outcome"`
 	EffectiveFrom int64  `json:"effective_from,omitempty"`
 	EffectiveTo   int64  `json:"effective_to,omitempty"`
+	Note          string `json:"note,omitempty"` // operator resolutions only
 }
 
 type resvControl struct {
@@ -341,6 +346,9 @@ func validateResv(p resvPayload) error {
 		if v.EffectiveFrom < 0 || v.EffectiveTo < 0 {
 			return resvBad("effective_from and effective_to must not be negative")
 		}
+		if len(v.Note) > vmResvMaxNote {
+			return resvBad("note over %d bytes", vmResvMaxNote)
+		}
 	case resvControl:
 		if !resvStr(v.Kind) {
 			return resvBad("kind")
@@ -510,11 +518,14 @@ type resvVM struct {
 type resvIssueState struct {
 	VM            string
 	Why           string
+	Account       string // the owner on the unresolved line, which a resolution copies
+	AccountSource string
 	OpenSeq       int64 // 0 when the issue was only ever seen as resolved
 	ClosedSeq     int64 // 0 while open
 	Outcome       string
 	EffectiveFrom int64
 	EffectiveTo   int64
+	Note          string
 }
 
 type resvIssue struct {
@@ -612,12 +623,13 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 	case resvUnresolved:
 		v := x.vmFor(env)
 		if x.issues[p.IssueID] == nil {
-			x.issues[p.IssueID] = &resvIssue{resvIssueState: resvIssueState{VM: env.VM, Why: p.Why, OpenSeq: env.Seq}, openBody: p.body()}
+			x.issues[p.IssueID] = &resvIssue{resvIssueState: resvIssueState{VM: env.VM, Why: p.Why, Account: env.Account, AccountSource: env.AccountSource, OpenSeq: env.Seq}, openBody: p.body()}
 			v.issueIDs = append(v.issueIDs, p.IssueID)
 		} else if iss := x.issues[p.IssueID]; iss.OpenSeq == 0 {
 			// Resolved before it was seen open (a file written by another
 			// writer): keep the unresolved line as the stored opening.
 			iss.VM, iss.Why, iss.OpenSeq, iss.openBody = env.VM, p.Why, env.Seq, p.body()
+			iss.Account, iss.AccountSource = env.Account, env.AccountSource
 			v.issueIDs = append(v.issueIDs, p.IssueID)
 		}
 	case resvResolved:
@@ -628,7 +640,7 @@ func (x *resvIndex) apply(pp resvParsed, lineLen int64) {
 			x.issues[p.IssueID] = iss
 		}
 		if iss.ClosedSeq == 0 {
-			iss.ClosedSeq, iss.Outcome, iss.EffectiveFrom, iss.EffectiveTo = env.Seq, p.Outcome, p.EffectiveFrom, p.EffectiveTo
+			iss.ClosedSeq, iss.Outcome, iss.EffectiveFrom, iss.EffectiveTo, iss.Note = env.Seq, p.Outcome, p.EffectiveFrom, p.EffectiveTo, p.Note
 			iss.body = p.norm()
 		}
 	case resvControl:
@@ -856,6 +868,9 @@ func (j *vmResvJournal) repeatLocked(p resvPayload) (int64, bool, error) {
 			}
 			return 0, false, fmt.Errorf("%w: issue %s is already resolved", errResvConflict, v.IssueID)
 		}
+		if other, ok := x.otherDecision(v); ok {
+			return 0, false, fmt.Errorf("%w: issue %s of %s is closed with another operator decision", errResvConflict, other, v.VM)
+		}
 	case resvControl:
 		seq, ok := resvFind(x.controlBodies, v.norm())
 		return seq, ok, nil
@@ -1009,34 +1024,44 @@ func (j *vmResvJournal) readSpan(start, end, first, last int64) ([][]byte, error
 // the seq of the last line scanned (after when the page is empty). The offsets
 // are copied under the lock; the file is read outside it.
 func (j *vmResvJournal) Page(after int64, limit int) ([]resvLine, int64, error) {
+	out, last, _, err := j.PageHW(after, limit)
+	return out, last, err
+}
+
+// PageHW is Page plus the high water of the same snapshot, so the seq of the
+// last line scanned never passes it.
+func (j *vmResvJournal) PageHW(after int64, limit int) ([]resvLine, int64, int64, error) {
 	limit = min(max(limit, 1), vmResvMaxPage)
 	after = max(after, 0)
 	j.mu.Lock()
 	if err := j.readableLocked(); err != nil {
 		j.mu.Unlock()
-		return nil, after, err
+		return nil, after, 0, err
 	}
 	hi := j.idx.lastSeq
 	if after >= hi {
 		j.mu.Unlock()
-		return nil, after, nil
+		return nil, after, hi, nil
 	}
 	last := min(hi, after+int64(limit))
 	start, end := j.span(after+1, last)
 	j.mu.Unlock()
 	parts, err := j.readSpan(start, end, after+1, last)
 	if err != nil {
-		return nil, after, err
+		return nil, after, 0, err
 	}
 	out := make([]resvLine, len(parts))
 	for i, raw := range parts {
 		var head struct {
 			Event string `json:"event"`
 		}
-		_ = json.Unmarshal(raw, &head)
+		if err := json.Unmarshal(raw, &head); err != nil || head.Event == "" {
+			// Every line was parsed at load, so the file changed under us.
+			return nil, after, 0, fmt.Errorf("reservation journal: line %d does not parse", after+1+int64(i))
+		}
 		out[i] = resvLine{Seq: after + 1 + int64(i), Event: head.Event, Raw: raw}
 	}
-	return out, last, nil
+	return out, last, hi, nil
 }
 
 // VM returns a copy of what the index holds for one VM.
@@ -1095,6 +1120,89 @@ func (j *vmResvJournal) Issue(id string) (resvIssueState, bool, error) {
 		return resvIssueState{}, false, nil
 	}
 	return iss.resvIssueState, true, nil
+}
+
+// resvOperatorOutcome: an outcome only an operator gives.
+func resvOperatorOutcome(o string) bool { return o == resvBillable || o == resvNotBilled }
+
+// resvSameDecision: what the API reader compares between two operator decisions
+// for one VM: the outcome, and the interval when billable.
+func resvSameDecision(st resvIssueState, p resvResolved) bool {
+	return st.Outcome == p.Outcome && (p.Outcome != resvBillable || (st.EffectiveFrom == p.EffectiveFrom && st.EffectiveTo == p.EffectiveTo))
+}
+
+// otherDecision finds another issue of p's VM closed with a different operator
+// decision. The reader holds such a VM for good, so Append refuses p; checked
+// under the journal lock, so two writers can never both land.
+func (x *resvIndex) otherDecision(p resvResolved) (string, bool) {
+	v := x.vms[p.VM]
+	if !resvOperatorOutcome(p.Outcome) || v == nil {
+		return "", false
+	}
+	for _, id := range v.issueIDs {
+		if o := x.issues[id]; id != p.IssueID && o.ClosedSeq != 0 && resvOperatorOutcome(o.Outcome) && !resvSameDecision(o.resvIssueState, p) {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// VMIssues returns every issue opened for one VM, by id.
+func (j *vmResvJournal) VMIssues(vm string) (map[string]resvIssueState, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.readableLocked(); err != nil {
+		return nil, err
+	}
+	out := map[string]resvIssueState{}
+	if v := j.idx.vms[vm]; v != nil {
+		for _, id := range v.issueIDs {
+			out[id] = j.idx.issues[id].resvIssueState
+		}
+	}
+	return out, nil
+}
+
+// resvOwnerLocked is the account the feed files a VM under: its first accepted
+// birth's, else the first account any of its lines named (approved spec 5).
+func resvOwnerLocked(v *resvVM) string {
+	if v.Reserved != nil {
+		return v.Reserved.Account
+	}
+	return v.Account
+}
+
+// Owners maps each VM id the index holds to its feed owner, in one lock hold.
+func (j *vmResvJournal) Owners(vms []string) (map[string]string, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.readableLocked(); err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, id := range vms {
+		if v := j.idx.vms[id]; v != nil {
+			out[id] = resvOwnerLocked(v)
+		}
+	}
+	return out, nil
+}
+
+// ReservedAt maps each VM id with a published birth to that birth's
+// effective_at, in one lock hold.
+func (j *vmResvJournal) ReservedAt(vms []string) (map[string]int64, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.readableLocked(); err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	for _, id := range vms {
+		if v := j.idx.vms[id]; v != nil && v.Reserved != nil {
+			out[id] = v.Reserved.EffectiveAt
+		}
+	}
+	return out, nil
 }
 
 type resvStats struct {

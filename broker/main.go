@@ -3526,6 +3526,10 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.handleSelfServe(w, r, strings.TrimPrefix(p, "/v1/broker/self-serve")) // operator key only (self_serve.go)
 		return
 	}
+	if b.resvRoute(p) {
+		b.handleResvOperator(w, r, p) // operator key only, journal on only (vm_reservations_routes.go)
+		return
+	}
 	if p == "/v1/broker/vms" || strings.HasPrefix(p, "/v1/broker/vms/") {
 		b.handleVMs(w, r, strings.TrimPrefix(p, "/v1/broker/vms")) // operator key only (vms.go)
 		return

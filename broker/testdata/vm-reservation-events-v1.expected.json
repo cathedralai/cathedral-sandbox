@@ -1,0 +1,85 @@
+{
+ "schema": "cathedral.broker.vm-reservation-feed-fixture/v1",
+ "pages": [
+  {
+   "request": "after=0&limit=10",
+   "next_after": 10,
+   "high_water": 25
+  },
+  {
+   "request": "after=10&limit=10",
+   "next_after": 20,
+   "high_water": 25
+  },
+  {
+   "request": "after=20&limit=10",
+   "next_after": 25,
+   "high_water": 25
+  },
+  {
+   "request": "after=25&limit=10",
+   "next_after": 25,
+   "high_water": 25,
+   "events": []
+  }
+ ],
+ "filtered_account_B": {
+  "request": "after=0&limit=500&account=acct_22222222-2222-4222-8222-222222222222",
+  "seqs": [
+   1,
+   14,
+   15,
+   16,
+   17,
+   18
+  ],
+  "next_after": 25
+ },
+ "expected_billing": [
+  {
+   "vm": "vm-normal01",
+   "billable_seconds": 3600,
+   "state": "final"
+  },
+  {
+   "vm": "vm-refused1",
+   "billable_seconds": 0,
+   "state": "final"
+  },
+  {
+   "vm": "vm-aborted1",
+   "billable_seconds": 0,
+   "state": "final"
+  },
+  {
+   "vm": "vm-unknown1",
+   "billable_seconds": 600,
+   "state": "final",
+   "note": "held from seq 10 to seq 13"
+  },
+  {
+   "vm": "vm-uncert01",
+   "billable_seconds": 4900,
+   "state": "final",
+   "note": "held from seq 16; interval comes from the operator resolution, not from the release"
+  },
+  {
+   "vm": "vm-nobirth1",
+   "billable_seconds": 0,
+   "state": "final",
+   "note": "held until seq 21"
+  },
+  {
+   "vm": "vm-legacy01",
+   "billable_seconds": null,
+   "state": "open",
+   "note": "still reserved; which price applies to pre-journal VMs is the API migration decision"
+  },
+  {
+   "vm": "vm-clock001",
+   "billable_seconds": null,
+   "state": "held",
+   "note": "open issue, never clamp a negative interval"
+  }
+ ]
+}
