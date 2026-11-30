@@ -273,3 +273,23 @@ func TestGuestPortWSStaysOpenWhileRoomRuns(t *testing.T) {
 		t.Fatalf("echo %q", got)
 	}
 }
+
+// A guest_tls config hotel (not only a miner hotel) is never sent the hotel key
+// over a base that is not attested HTTPS.
+func TestGuestPortWSGuestTLSHotelNeedsAttestedHTTPS(t *testing.T) {
+	hotel := &portWSHotel{}
+	tc, room, srv := portWSChain(t, hotel)
+	tc.b.mu.Lock()
+	tc.b.hotelByID("b").cfg.GuestTLS = true // the test hotel's API is plain http
+	tc.b.mu.Unlock()
+	_, _, resp := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/8080/ws", nil, "")
+	if resp.StatusCode != 502 {
+		t.Fatalf("status %d, want 502", resp.StatusCode)
+	}
+	hotel.mu.Lock()
+	n := len(hotel.got)
+	hotel.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("the hotel was dialed %d times", n)
+	}
+}
