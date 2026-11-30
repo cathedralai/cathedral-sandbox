@@ -226,6 +226,12 @@ install -m 0644 "$KIT/room_ingress.py" "$ROOM_OPT/bin/room_ingress.py"
 install -m 0644 "$KIT/room_acme.py" "$ROOM_OPT/bin/room_acme.py"
 install -m 0755 "$KIT/room_egress.py" "$ROOM_OPT/bin/room_egress.py"
 install -m 0755 "$KIT/room_image_gc.py" "$ROOM_OPT/bin/room_image_gc.py"
+if [ "${ROOM_VM_SIGNER:-0}" = 1 ]; then
+  # Premade VM slot signer (AB 1033): the kit modules the front loads beside itself. Off: none is installed.
+  install -m 0644 "$KIT/verify_receipts.py" "$ROOM_OPT/bin/verify_receipts.py"
+  install -m 0644 "$KIT/vm/vm_measure.py" "$ROOM_OPT/bin/vm_measure.py"
+  install -m 0644 "$KIT/vm/vm_mailbox.py" "$ROOM_OPT/bin/vm_mailbox.py"
+fi
 
 # ---------------------------------------------------------------- 5. Caddy (pinned, sha512)
 fetch "$CADDY_URL" sha512 "$CADDY_SHA512" "$ROOM_OPT/cache/caddy-$CADDY_VERSION.tar.gz"
@@ -608,6 +614,13 @@ if [ "${ROOM_SEALED_EXEC:-0}" = 1 ]; then
 # key and seals each answer back. Off: the unit is as before.
 cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
 Environment=ROOM_SEALED_EXEC=1
+EOF
+fi
+if [ "${ROOM_VM_SIGNER:-0}" = 1 ]; then
+# Premade VM slot signer (AB 1033): POST /room/vm-slot-key and /room/vm-assign.
+# Off: the unit is as before.
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=ROOM_VM_SIGNER=1
 EOF
 fi
 if [ "${ROOM_VOLUMES:-0}" = 1 ]; then

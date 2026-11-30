@@ -2,6 +2,7 @@
 shared vectors that internal/vmassign reads too (tests/fixtures/vm_identity_v2.json)."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import json
@@ -265,3 +266,29 @@ def test_kinds_1_to_3_are_unchanged_and_refuse_4_and_5():
     for kind in (M.KIND_ASSIGN, M.KIND_ACK):
         with pytest.raises(M.Refusal):
             M.encode_slot(kind, GOOD_BODY)
+
+
+# ---- assignment_document: the front builds the bytes the slot key signs (piece 5) ---------------
+
+KEY_FILE_REFUSALS = ("the assignment key as an authorized key", "keys not sorted", "a key twice",
+                     "a key with a comment", "a key with an option", "no final newline", "CRLF line end",
+                     "a blank line", "no keys", "unknown key type")
+
+
+@pytest.mark.parametrize("name", sorted(V["assignments"]))
+def test_assignment_document_equals_the_vectors(name):
+    case = V["assignments"][name]
+    identity = V["identities"][case["identity"]]["identity_utf8"].encode("ascii")
+    raw = M.assignment_document(identity, case["assignment_id"], case["authorized_keys_utf8"].encode("ascii"))
+    assert raw == case["assignment_utf8"].encode("ascii")
+    assert M.assignment_message(raw).hex() == case["signed_message_hex"]
+    assert M.ASSIGNMENT_DOMAIN.hex() == V["constants"]["assignment_domain_hex"]
+
+
+@pytest.mark.parametrize("name", KEY_FILE_REFUSALS + ("a v1 identity", "uppercase assignment_id"))
+def test_assignment_document_refuses_what_the_guest_refuses(name):
+    case = next(c for c in V["refused"]["assignments"] if c["name"] == name)
+    doc = json.loads(case["assignment_utf8"])
+    keys = base64.b64decode(doc["authorized_keys_b64"])
+    with pytest.raises(M.Refusal):
+        M.assignment_document(case["identity_utf8"].encode("ascii"), doc["assignment_id"], keys)
