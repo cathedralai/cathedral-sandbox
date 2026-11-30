@@ -1339,20 +1339,32 @@ class _Handler(BaseHTTPRequestHandler):
             self._ws_fail(429, refused, "too many open port sockets for this room or hotel")
             return
         self._ws_101_sent = False
+        released = []
+
+        def release() -> None:
+            # Exactly once, and BEFORE any error answer is written: a client that
+            # retries the moment it sees the refusal must not meet a stale count.
+            if not released:
+                released.append(True)
+                limiter.release(sandbox_id)
+
         try:
-            self._ws_guest_port_serve(sandbox_id, port_num, key, api_key)
+            self._ws_guest_port_serve(sandbox_id, port_num, key, api_key, release)
         except Exception:  # noqa: BLE001
             # Typed and bounded: never the exception text, a guest answer or a
             # traceback (the default handler would print one to stderr).
+            release()
             if not self._ws_101_sent:
                 try:
                     self._ws_fail(502, "port_unreachable", "the hotel could not open the port socket")
                 except OSError:
                     pass
         finally:
-            limiter.release(sandbox_id)
+            release()
 
-    def _ws_guest_port_serve(self, sandbox_id: str, port_num: int, key: str, api_key: str | None) -> None:
+    def _ws_guest_port_serve(
+        self, sandbox_id: str, port_num: int, key: str, api_key: str | None, release: Callable[[], None]
+    ) -> None:
         from cathedral.guest_port_ws import pump_ws
 
         target = self.headers.get("X-Guest-Target") or self.headers.get("x-guest-target") or "/"
@@ -1370,6 +1382,7 @@ class _Handler(BaseHTTPRequestHandler):
                 sec_websocket_key=key,
             )
         except SandboxOpError as exc:
+            release()
             self._ws_fail(exc.http_status, exc.code, str(exc))
             return
         from cathedral import agent_websocket as ws
@@ -1395,6 +1408,7 @@ class _Handler(BaseHTTPRequestHandler):
                 dial.sock.close()
             except OSError:
                 pass
+            release()
             self._ws_fail(502, "port_ws_bad_handshake", bad)
             return
         accept = ws.accept_key(key)
