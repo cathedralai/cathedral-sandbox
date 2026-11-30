@@ -15,6 +15,13 @@
 // then to the encrypted root. A restart of this service in the same launch reads the fence; a
 // reboot reads the root. Either way the first valid assignment wins and no other is installed.
 // Rolling the encrypted disk back between launches is disk freshness, out of scope (r5 3.1).
+//
+// The install marker (PR 876 review): after the keys and before the first installed ack, a marker
+// naming the assignment's sha256 is made durable on the encrypted root. From then on the keys
+// belong to the customer: a later boot that finds them removed or changed acks refused and never
+// writes them again, so a customer who deletes authorized_keys to cut off a leaked key stays cut
+// off across reboots. No marker means no installed ack was ever sent from this disk, so the
+// install is still the first one and may finish.
 package vmclaim
 
 import (
@@ -41,7 +48,13 @@ const (
 	AckPath      = "run/cathedral/claim/ack"        // the ack body this launch wrote
 	StoredPath   = "var/lib/cathedral/assignment.json"
 	KeysPath     = "home/cathedral/.ssh/authorized_keys"
+	// The install marker: installedMarker(sha), durable before the first installed ack.
+	InstalledPath = "var/lib/cathedral/installed"
 )
+
+// installedMarker is the whole body of the install marker for one assignment. Any other bytes at
+// InstalledPath (another assignment's, torn, empty) are refused, never rewritten.
+func installedMarker(shaHex string) []byte { return []byte("installed " + shaHex + "\n") }
 
 // Status states written to mailbox slot 0 (vm_state on the host; advisory, as every guest record).
 const (
@@ -142,6 +155,10 @@ func Run(ctx context.Context, c Config) (Outcome, error) {
 	if _, err := os.Lstat(filepath.Join(c.Root, KeysPath)); !errors.Is(err, fs.ErrNotExist) {
 		return finish(k, "", refusal{"authorized_keys exists before any assignment"})
 	}
+	// A marker with no stored copy is a disk that was claimed and lost its record: never claimed again.
+	if _, err := os.Lstat(filepath.Join(c.Root, InstalledPath)); !errors.Is(err, fs.ErrNotExist) {
+		return finish(k, "", refusal{"install marker exists without a stored assignment"})
+	}
 	if err := c.Mailbox.WriteStatus(StatusWaiting); err != nil {
 		c.Log("assign-wait: status waiting not written: " + err.Error())
 	}
@@ -241,8 +258,9 @@ func (k *claim) noteOther(claimed vmassign.Assignment) {
 	}
 }
 
-// install is idempotent for one assignment: the fence, the stored copy, then the keys, each made
-// once and otherwise required to equal what this assignment gives.
+// install is idempotent for one assignment: the fence, the stored copy, the keys, then the install
+// marker, each made once and otherwise required to equal what this assignment gives. The keys are
+// written only while the marker is absent; once it is there they are checked, never written.
 func (k *claim) install(a vmassign.Assignment, body []byte) error {
 	c := k.c
 	if err := os.MkdirAll(filepath.Join(c.Root, filepath.Dir(ClaimPath)), 0o700); err != nil {
@@ -257,12 +275,38 @@ func (k *claim) install(a vmassign.Assignment, body []byte) error {
 	if err := k.writeOnce(StoredPath, body, -1, refusal{"the stored assignment is another one"}); err != nil {
 		return err
 	}
-	if err := k.writeOnce(KeysPath, a.AuthorizedKeys, c.UserUID, refusal{"authorized_keys differs from the assignment"}); err != nil {
-		return err
+	differ := refusal{"authorized_keys differs from the assignment"}
+	marker := installedMarker(a.SHA256Hex())
+	held, err := readPrivate(filepath.Join(c.Root, InstalledPath), len(marker), c.RootUID, true)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		// The marker precedes every installed ack, so none was ever sent from this disk: this is still
+		// the first install. Keys a crash left behind are kept only if they are exactly the assignment's.
+		if err := k.writeOnce(KeysPath, a.AuthorizedKeys, c.UserUID, differ); err != nil {
+			return err
+		}
+		if err := k.writeOnce(InstalledPath, marker, -1, refusal{"the install marker names another assignment"}); err != nil {
+			return err
+		}
+	case err != nil:
+		return refusal{"install marker unreadable: " + err.Error()}
+	case !bytes.Equal(held, marker):
+		return refusal{"install marker is torn or names another assignment"}
+	default:
+		// Installed before: the customer may have removed or changed the keys since. Either is refused.
+		keys, err := os.ReadFile(filepath.Join(c.Root, KeysPath))
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return refusal{"authorized_keys was removed after install"}
+		case err != nil:
+			return refusal{"authorized_keys unreadable after install: " + err.Error()}
+		case !bytes.Equal(keys, a.AuthorizedKeys):
+			return differ
+		}
 	}
 	// r5 3.7: owner and mode are checked before the ack. A file this service did not make that way
 	// (changed after an earlier claim) is a final refusal, not a failure systemd would retry.
-	for path, uid := range map[string]int{StoredPath: c.RootUID, KeysPath: c.UserUID} {
+	for path, uid := range map[string]int{StoredPath: c.RootUID, KeysPath: c.UserUID, InstalledPath: c.RootUID} {
 		if err := checkOwner(filepath.Join(c.Root, path), uid); err != nil {
 			return refusal{err.Error()}
 		}

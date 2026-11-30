@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -294,8 +295,10 @@ func TestSecondValidAssignmentAfterClaimIsRefused(t *testing.T) {
 func TestRestartBetweenFenceAndAckFinishesTheFirst(t *testing.T) {
 	w := claimA(t)
 	// A crash after the fence and before the ack: the restart acks the fenced assignment, not slot 4's.
+	// The crash came before the keys, so before the install marker that follows them too.
 	os.Remove(filepath.Join(w.root, AckPath))
 	os.Remove(filepath.Join(w.root, KeysPath))
+	os.Remove(filepath.Join(w.root, InstalledPath))
 	otherBody, _, _ := second(t, w.v)
 	w.box.slots = [][]byte{slotOf(t, otherBody)}
 	if out, err := w.run(); out != Claimed || err != nil {
@@ -336,6 +339,133 @@ func TestRebootWithChangedKeysAcksRefused(t *testing.T) {
 	if !bytes.Equal(w.file(KeysPath), changed) || w.ack(0).State != vmassign.StateRefused ||
 		w.ack(0).AssignmentSHA256 != w.v.Assignments["a-one-key"].AssignmentSHA256 {
 		t.Fatal("changed keys were not refused as r5 3.7 says, or were touched")
+	}
+}
+
+// The PR 876 HOLD at f850124a: a customer deletes authorized_keys to cut off a leaked key and
+// reboots. The keys must stay gone, slot 5 must say refused and attest must not say installed.
+func TestRebootWithKeysDeletedAcksRefused(t *testing.T) {
+	w := claimA(t)
+	if err := os.Remove(filepath.Join(w.root, KeysPath)); err != nil {
+		t.Fatal(err)
+	}
+	w.newLaunch()
+	if out, err := w.run(); out != Refused || err != nil {
+		t.Fatalf("reboot: %v %v %v", out, err, w.logs)
+	}
+	if w.file(KeysPath) != nil {
+		t.Fatal("the deleted authorized_keys came back")
+	}
+	if len(w.box.acks) != 1 || w.ack(0).State != vmassign.StateRefused ||
+		w.ack(0).AssignmentSHA256 != w.v.Assignments["a-one-key"].AssignmentSHA256 {
+		t.Fatal("not acked refused for the claimed assignment")
+	}
+	if _, _, err := InstalledThisLaunch(w.root, os.Getuid()); err == nil {
+		t.Fatal("attest would say installed")
+	}
+}
+
+// The first install is fence, stored copy, keys, install marker, ack. A crash before the marker has
+// sent no installed ack, so the next run, a restart or a reboot, finishes the first install. A crash
+// after the marker acks the keys as they are.
+func TestCrashDuringFirstInstallFinishes(t *testing.T) {
+	want := load(t).Assignments["a-one-key"]
+	cases := map[string][]string{ // what the crash left unwritten, besides the ack
+		"before the keys":   {KeysPath, InstalledPath},
+		"before the marker": {InstalledPath},
+		"before the ack":    nil,
+	}
+	for name, unwritten := range cases {
+		for _, reboot := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s reboot=%v", name, reboot), func(t *testing.T) {
+				w := claimA(t)
+				for _, f := range append([]string{AckPath}, unwritten...) {
+					if err := os.Remove(filepath.Join(w.root, f)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if reboot {
+					w.newLaunch()
+				}
+				acks := len(w.box.acks)
+				if out, err := w.run(); out != Claimed || err != nil {
+					t.Fatalf("%v %v %v", out, err, w.logs)
+				}
+				if string(w.file(KeysPath)) != want.AuthorizedKeysUTF8 ||
+					!bytes.Equal(w.file(InstalledPath), installedMarker(want.AssignmentSHA256)) ||
+					len(w.box.acks) != acks+1 || w.ack(acks).State != vmassign.StateInstalled ||
+					w.ack(acks).AssignmentSHA256 != want.AssignmentSHA256 {
+					t.Fatal("the first install was not finished and acked installed")
+				}
+			})
+		}
+	}
+}
+
+// A marker that is not exactly this assignment's (another one's, torn, empty, not root's private
+// regular file) is refused on reboot whether the keys are intact or gone, and nothing is written.
+func TestRebootWithBadMarkerRefusesAndWritesNothing(t *testing.T) {
+	v := load(t)
+	good := installedMarker(v.Assignments["a-one-key"].AssignmentSHA256)
+	write := func(b []byte) func(t *testing.T, path string) {
+		return func(t *testing.T, path string) {
+			if err := os.WriteFile(path, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	cases := map[string]func(t *testing.T, path string){
+		"another assignment's": write(installedMarker(v.Assignments["b-three-keys"].AssignmentSHA256)),
+		"empty":                write(nil),
+		"torn":                 write(good[:len(good)/2]),
+		"no newline":           write(good[:len(good)-1]),
+		"longer":               write(append(bytes.Clone(good), 'x')),
+		"garbage":              write(bytes.Repeat([]byte{0xff}, len(good))),
+		"readable by others": func(t *testing.T, path string) {
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a link to a good copy": func(t *testing.T, path string) {
+			elsewhere := filepath.Join(t.TempDir(), "installed")
+			write(good)(t, elsewhere)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(elsewhere, path); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a directory": func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, spoil := range cases {
+		for _, keysGone := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s keysGone=%v", name, keysGone), func(t *testing.T) {
+				w := claimA(t)
+				spoil(t, filepath.Join(w.root, InstalledPath))
+				if keysGone {
+					if err := os.Remove(filepath.Join(w.root, KeysPath)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				keys := w.file(KeysPath)
+				w.newLaunch()
+				if out, err := w.run(); out != Refused || err != nil {
+					t.Fatalf("%v %v %v", out, err, w.logs)
+				}
+				if !bytes.Equal(w.file(KeysPath), keys) || len(w.box.acks) != 1 || w.ack(0).State != vmassign.StateRefused ||
+					w.ack(0).AssignmentSHA256 != v.Assignments["a-one-key"].AssignmentSHA256 {
+					t.Fatal("a bad marker was not refused, or the keys were touched")
+				}
+			})
+		}
 	}
 }
 
@@ -431,6 +561,12 @@ func TestRefusalsBeforeAnyClaim(t *testing.T) {
 		},
 		"identity not the cmdline's": func(w *world) {
 			os.WriteFile(filepath.Join(w.root, IdentityPath), []byte(w.v.Identities["b"].IdentityUTF8), 0o644)
+		},
+		// Claimed once, then the stored copy and the keys were removed: slot 4 still holds the
+		// assignment, and installing it again would undo the removal.
+		"install marker without a stored assignment": func(w *world) {
+			os.MkdirAll(filepath.Join(w.root, filepath.Dir(InstalledPath)), 0o700)
+			os.WriteFile(filepath.Join(w.root, InstalledPath), installedMarker(w.v.Assignments["a-one-key"].AssignmentSHA256), 0o600)
 		},
 	}
 	for name, setup := range cases {
