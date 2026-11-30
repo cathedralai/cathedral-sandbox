@@ -412,8 +412,12 @@ jobs:
         run: |
           if [ ! -f "$RUNNER_TEMP/vm-bundle/initrd.cpio.zst" ]; then echo "closure unpinned: no initrd to boot"; exit 0; fi
           python3 -I scripts/fetch_vm_bundle_inputs.py --out "$RUNNER_TEMP/inputs" --group go
-          sudo -n apt-get update -q
-          sudo -n apt-get install -y -q --no-install-recommends qemu-system-x86 cpio e2fsprogs
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' | sudo -n tee /etc/apt/apt.conf.d/00cathedral-retries > /dev/null
+          for attempt in 1 2 3; do
+            sudo -n apt-get update -q && sudo -n apt-get install -y -q --no-install-recommends qemu-system-x86 cpio e2fsprogs && break
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep $((attempt * 30))
+          done
           mkdir "$RUNNER_TEMP/go-root" "$RUNNER_TEMP/check"
           tar -xzf "$RUNNER_TEMP/inputs/go/go1.26.11.linux-amd64.tar.gz" -C "$RUNNER_TEMP/go-root"
           (cd room-kit/custom-guest && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local GOFLAGS=-mod=readonly \

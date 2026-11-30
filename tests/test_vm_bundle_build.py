@@ -750,3 +750,34 @@ def test_build_script_prefills_then_prunes_then_retries_the_whole_build():
     body = _pinned_root_text()
     assert body.index("prefill_apt_cache.py") < body.index('prune-cache "$want"') < body.index("until ( export SOURCE_DATE_EPOCH")
     assert "mmdebstrap failed" in body and "sleep $((attempt * 60))" in body
+
+
+# ---- mirrors for the pinned input fetches ----------------------------------------------------
+
+import build_vm_initrd_tools as tools  # noqa: E402
+
+
+def test_pool_urls_get_mirrors_and_launchpad_and_other_urls_stay_alone():
+    url = "http://archive.ubuntu.com/ubuntu/pool/main/a/argon2/libargon2-dev_0~20190702%2Bdfsg-5_amd64.deb"
+    urls = tools.candidate_urls(url)
+    assert urls[0] == url and len(urls) == 5
+    assert urls[-1].endswith("/+files/libargon2-dev_0~20190702%2Bdfsg-5_amd64.deb")
+    assert tools.candidate_urls("https://example.org/x.tgz") == ["https://example.org/x.tgz"]
+    snap = "https://snapshot.ubuntu.com/ubuntu/20261126T000000Z/pool/main/e/edk2/ovmf-amdsev_1_all.deb"
+    got = fetch.sources(snap)
+    assert got[0] == snap and any(u.startswith("http://archive.ubuntu.com/ubuntu/pool/main/e/edk2/") for u in got)
+    assert fetch.sources("https://go.dev/dl/go.tgz") == "https://go.dev/dl/go.tgz"
+
+
+def test_tools_fetch_rejects_a_mirror_that_serves_other_bytes_and_takes_the_next(tmp_path, monkeypatch):
+    good, evil = b"pinned bytes", b"other bytes"
+    sha = hashlib.sha256(good).hexdigest()
+    _, bad_url = _serve({"/pool/x/y_1_all.deb": evil})
+    _, ok_url = _serve({"/pool/x/y_1_all.deb": good})
+    monkeypatch.setattr(tools, "load_lock", lambda: {"y_1_all.deb": {"sha256": sha, "url": "http://archive.ubuntu.com/ubuntu/pool/x/y_1_all.deb"}})
+    monkeypatch.setattr(tools, "candidate_urls", lambda u: [bad_url + "pool/x/y_1_all.deb", ok_url + "pool/x/y_1_all.deb"])
+    tools.fetch(tmp_path / "in")
+    assert (tmp_path / "in" / "y_1_all.deb").read_bytes() == good
+    monkeypatch.setattr(tools, "candidate_urls", lambda u: [bad_url + "pool/x/y_1_all.deb"])
+    with pytest.raises(SystemExit, match="any source"):
+        tools.fetch(tmp_path / "in2")

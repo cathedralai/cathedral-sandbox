@@ -49,6 +49,24 @@ def plan():
     return result
 
 
+POOL_MIRRORS = (
+    "http://archive.ubuntu.com/ubuntu/",
+    "http://mirrors.edge.kernel.org/ubuntu/",
+    "http://mirror.math.princeton.edu/pub/ubuntu/",
+)
+
+
+def sources(url):
+    """A snapshot pool URL, then the same pool path on public mirrors and Launchpad's file store.
+    Whichever answers, fetch() accepts only bytes with the pinned sha256."""
+    marker = "/pool/"
+    if not url.startswith("https://snapshot.ubuntu.com/ubuntu/") or marker not in url:
+        return url
+    path = "pool/" + url.split(marker, 1)[1]
+    return [url, *(m + path for m in POOL_MIRRORS),
+            "https://launchpad.net/ubuntu/+archive/primary/+files/" + path.rsplit("/", 1)[1]]
+
+
 def fetch(url, sha256, target):
     """Download one pinned file. url is one URL or a list tried in turn; the sha256 pin decides."""
     urls = (url,) if isinstance(url, str) else tuple(url)
@@ -108,7 +126,7 @@ def main():
         directory = args.out / group
         directory.mkdir()
         for name, (url, sha256) in sorted(pins[group].items()):
-            fetched[f"{group}/{name}"] = {"sha256": sha256, "bytes": fetch(url, sha256, directory / name)}
+            fetched[f"{group}/{name}"] = {"sha256": sha256, "bytes": fetch(sources(url), sha256, directory / name)}
     print(json.dumps(fetched, sort_keys=True, indent=1))
     return 0
 
