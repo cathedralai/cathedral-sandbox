@@ -254,6 +254,9 @@ type vmStore struct {
 	receipts map[vmRunKey]vmRunLine
 	tombs    map[string]vmRunLine
 	hist     map[vmRunKey]vmHistoryLine
+	pool     map[string]vmPoolVM // vm-pool.jsonl (vm_pool_history.go): pool VMs only
+	poolErr  error               // vm-pool.jsonl did not read: pool writes and run answers refused
+	alert    func(text string)   // an OPS-ALERT (log and ops chat); nil in a bare store
 	// Intents of vm-runs.jsonl: a close is open until its receipt exists, an
 	// authorize until its answer (authRes: accepted) or a receipt.
 	closeIntents map[vmRunKey]vmRunLine
@@ -314,6 +317,13 @@ func (b *broker) loadVMs() error {
 			}
 			s.recs[r.ID] = &r
 		}
+	}
+	s.alert = func(text string) {
+		if b.alerts == nil {
+			log.Printf("[OPS-ALERT] %s", text)
+			return
+		}
+		b.alerts.send("OPS-ALERT", b.alerts.opsChat, text, nil, nil)
 	}
 	if err := s.loadRuns(); err != nil {
 		return err // never start with run history forgotten
