@@ -94,6 +94,13 @@ func resvUnavailable(w http.ResponseWriter) {
 
 // ---------------------------------------------------------------- feed
 
+// resvFeedPage is the feed's answer (contract v1).
+type resvFeedPage struct {
+	Events    []json.RawMessage `json:"events"`
+	NextAfter int64             `json:"next_after"`
+	HighWater int64             `json:"high_water"`
+}
+
 func (s *vmStore) resvFeed(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	after, limit := int64(0), vmResvMaxPage
@@ -132,18 +139,18 @@ func (s *vmStore) resvFeed(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "vm_reservation_cursor_ahead", "after is beyond the journal's last event; the journal is not the one this cursor read")
 		return
 	}
-	events := []json.RawMessage{}
 	keep, err := s.resvFilter(lines, account)
 	if err != nil {
 		resvUnavailable(w)
 		return
 	}
+	page := resvFeedPage{Events: []json.RawMessage{}, NextAfter: next, HighWater: hw}
 	for i, l := range lines {
 		if keep[i] {
-			events = append(events, json.RawMessage(l.Raw)) // the stored bytes, so a replayed page is identical
+			page.Events = append(page.Events, json.RawMessage(l.Raw)) // the stored bytes, so a replayed page is identical
 		}
 	}
-	writeJSON(w, 200, map[string]any{"events": events, "next_after": next, "high_water": hw})
+	writeJSON(w, 200, page)
 }
 
 // resvFilter says which lines an account-filtered page returns: a line with no
