@@ -1040,7 +1040,8 @@ restart.
   resumed), `lapsed`, `over_target` (count lowered, oldest first),
   `no_target`, and the prep failures `slot_key_refused`, `create_failed`,
   `authorize_refused`, `start_refused`, `not_ready`, `history_unavailable`,
-  `state_not_saved`.
+  `state_not_saved`. After a failed prep its entry waits 300 s before the
+  next, so a front or host that keeps refusing does not churn records.
 - Operator routes other than GET answer 409 `vm_in_pool` for a pool VM. If
   `vm-pool-state.json` does not read at start, the broker still starts (an
   OPS-ALERT), the keeper does nothing, the file is never overwritten, and
