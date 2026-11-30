@@ -154,19 +154,21 @@ func (s *vmStore) settleLocked(name string) error {
 		return nil
 	}
 	var restore func()
-	if name == vmRunsFile {
+	var err error
+	switch name {
+	case vmRunsFile:
 		oldR, oldT, oldC, oldA, oldRes, oldAcc, oldRef := s.receipts, s.tombs, s.closeIntents, s.authIntents, s.authRes, s.authAccepted, s.closeRefused
 		restore = func() {
 			s.receipts, s.tombs, s.closeIntents, s.authIntents, s.authRes, s.authAccepted, s.closeRefused = oldR, oldT, oldC, oldA, oldRes, oldAcc, oldRef
 		}
-	} else {
+		err = s.loadRunsFile()
+	case vmPoolFile:
+		oldP := s.pool
+		restore = func() { s.pool = oldP }
+		err = s.loadPoolFile()
+	default:
 		oldH := s.hist
 		restore = func() { s.hist = oldH }
-	}
-	var err error
-	if name == vmRunsFile {
-		err = s.loadRunsFile()
-	} else {
 		err = s.loadHistFile()
 	}
 	if err != nil {
@@ -236,6 +238,7 @@ func (s *vmStore) loadRuns() error {
 	if err := s.loadRunsFile(); err != nil {
 		return err
 	}
+	s.loadPoolAtStart() // never stops the start (vm_pool_history.go)
 	return s.loadHistFile()
 }
 
@@ -1144,10 +1147,20 @@ func (b *broker) getVMRun(w http.ResponseWriter, r *http.Request, id, genText st
 	k := vmRunKey{id, gen}
 	s.mu.Lock()
 	serr := s.settleLocked(vmRunsFile)
+	perr := s.poolReadyLocked()
 	rc, ok := s.receipts[k]
+	var claim *vmPoolLine
+	if c := s.claimOfLocked(id, gen); c != nil {
+		cc := *c
+		claim = &cc
+	}
 	s.mu.Unlock()
 	if serr != nil {
 		writeErr(w, 500, "state_not_saved", "the run journal could not be settled")
+		return
+	}
+	if perr != nil { // any run may be a claimed one: none is answered without the pool history
+		writeErr(w, 503, "vm_pool_unknown", "the pool history is not readable, so this run's billable start is unknown; try again later")
 		return
 	}
 	if !ok {
@@ -1158,16 +1171,31 @@ func (b *broker) getVMRun(w http.ResponseWriter, r *http.Request, id, genText st
 		writeErr(w, 409, "vm_receipt_mismatch", "an older broker recorded another stopped_at for this run than the host's close; settle it by hand")
 		return
 	}
+	// A claimed run started in the pool: started_at is the pool's start, not the
+	// customer's. A reader that does not ask for the claim view gets a 409, as
+	// for a disputed receipt, so it can never bill the pool's time to the customer.
+	if claim != nil && r.URL.Query().Get("claim") != "v1" {
+		writeErr(w, 409, "vm_run_claimed", "this run started in the pool and was handed over at its claim; ask with ?claim=v1 and bill from claimed_at")
+		return
+	}
+	if claim != nil && claim.Account != rc.Account {
+		writeErr(w, 409, "vm_claim_mismatch", "the run's receipt names another account than its claim; settle it by hand")
+		return
+	}
 	hl, cerr := s.storeHistory(r.Context(), id, gen)
 	if cerr != nil {
 		cerr.write(w)
 		return
 	}
-	writeJSON(w, 200, map[string]any{
+	doc := map[string]any{
 		"vm": rc.VM, "account": rc.Account, "host": rc.Host, "generation": gen,
 		"started_at": hl.StartedAt, "stopped_at": rc.StoppedAt, "close_reason": hl.CloseReason,
 		"history_id": fmt.Sprintf("%s:%d:%s", rc.VM, gen, rc.Host),
-	})
+	}
+	if claim != nil {
+		doc["claimed_at"], doc["pool_account"] = claim.At, claim.From
+	}
+	writeJSON(w, 200, doc)
 }
 
 // vmRefusalCode reads the code of a host exit 3 that is a history refusal.
