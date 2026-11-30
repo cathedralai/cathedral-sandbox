@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestVMPoolPrepFailuresRetireAndDelete(t *testing.T) {
@@ -204,5 +205,41 @@ func TestVMPoolPrepFailuresRetireAndDelete(t *testing.T) {
 				t.Fatalf("%s: retire reason = %v, want %q", tc.name, lines[1]["reason"], tc.reason)
 			}
 		})
+	}
+}
+
+func TestVMPoolFailedPrepBacksOff(t *testing.T) {
+	pt := newPoolTest(t, 1)
+	pt.front.answer = func(string) (int, []byte) {
+		return 403, []byte(`{"error":{"code":"vm_signer_disabled"}}`)
+	}
+	pt.pass(t)
+	if len(pt.front.asked()) != 1 {
+		t.Fatalf("asked = %d, want 1", len(pt.front.asked()))
+	}
+	id := pt.only(t)
+	if pt.rec(id).State != "retiring" {
+		t.Fatalf("state = %q, want %q", pt.rec(id).State, "retiring")
+	}
+	pt.pass(t)
+	if pt.rec(id) != nil {
+		t.Fatalf("rec(%q) = %v, want nil", id, pt.rec(id))
+	}
+	if len(pt.front.asked()) != 1 {
+		t.Fatalf("asked = %d, want 1", len(pt.front.asked()))
+	}
+	pt.now = pt.now.Add(299 * time.Second)
+	pt.pass(t)
+	if len(pt.front.asked()) != 1 {
+		t.Fatalf("asked = %d, want 1", len(pt.front.asked()))
+	}
+	pt.front.answer = nil
+	pt.now = pt.now.Add(1 * time.Second)
+	pt.pass(t)
+	if len(pt.front.asked()) != 2 {
+		t.Fatalf("asked = %d, want 2", len(pt.front.asked()))
+	}
+	if pt.rec(pt.only(t)).State != "ready" {
+		t.Fatalf("state = %q, want %q", pt.rec(pt.only(t)).State, "ready")
 	}
 }

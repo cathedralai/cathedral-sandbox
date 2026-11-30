@@ -167,6 +167,7 @@ func (s *vmStore) loadPoolStateAtStart() {
 	s.poolRecs = map[string]*vmPoolRec{}
 	s.poolActive = map[string]bool{}
 	s.poolFilling = map[int]bool{}
+	s.poolPrepAfter = map[int]int64{}
 	recs, err := readPoolStateFile(filepath.Join(s.dir, vmPoolStateFile))
 	if err != nil {
 		s.poolRecsErr = err

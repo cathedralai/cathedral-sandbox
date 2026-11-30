@@ -12,6 +12,7 @@ const (
 	vmPoolTickEvery         = 15 * time.Second
 	vmPoolPaidWindow  int64 = 600 // seconds of paid_through per authorize: first boot plus margin (r5 4.1)
 	vmPoolRenewBefore int64 = 300 // renew once this little is left; host enforce stops at paid_through
+	vmPoolPrepBackoff int64 = 300 // after a failed prep, its vm_pool entry waits this long before the next
 )
 
 // runVMPoolKeeper runs a keeper pass now and every vmPoolTickEvery until ctx
@@ -157,7 +158,7 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 		}
 	}
 	for i, t := range s.poolTargets {
-		if live[i] < t.Count && !s.poolFilling[i] {
+		if live[i] < t.Count && !s.poolFilling[i] && now >= s.poolPrepAfter[i] {
 			s.poolFilling[i] = true
 			wg.Add(1)
 			go func() {

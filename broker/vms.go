@@ -253,15 +253,17 @@ type vmStore struct {
 	// vm-pool-state.json; poolRecsErr: it did not read at start. poolActive: a
 	// prep, renew or retire of this VM runs now; poolFilling: a prep for this
 	// vm_pool entry runs now (both memory only). Guarded by mu.
-	poolRecs     map[string]*vmPoolRec
-	poolRecsErr  error
-	poolTargets  []vmPoolTarget // vm_pool, read at start
-	poolFront    string         // vm_pool_front, read at start
-	poolActive   map[string]bool
-	poolFilling  map[int]bool
-	poolPoll     time.Duration // between ready checks; tests shorten it
-	poolPolls    int           // ready checks before a prep gives up
-	poolSaveHook func() error  // tests: fail a vm-pool-state.json save before it writes
+	poolRecs    map[string]*vmPoolRec
+	poolRecsErr error
+	poolTargets []vmPoolTarget // vm_pool, read at start
+	poolFront   string         // vm_pool_front, read at start
+	poolActive  map[string]bool
+	poolFilling map[int]bool
+	// poolPrepAfter: no prep for this vm_pool entry before this unix time (after a failed one).
+	poolPrepAfter map[int]int64
+	poolPoll      time.Duration // between ready checks; tests shorten it
+	poolPolls     int           // ready checks before a prep gives up
+	poolSaveHook  func() error  // tests: fail a vm-pool-state.json save before it writes
 	// Intents of vm-runs.jsonl: a close is open until its receipt exists, an
 	// authorize until its answer (authRes: accepted) or a receipt.
 	closeIntents map[vmRunKey]vmRunLine

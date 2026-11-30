@@ -16,9 +16,15 @@ import (
 func (b *broker) vmPoolPrep(ctx context.Context, i int) {
 	s := b.vms
 	t := s.poolTargets[i]
+	ready := false
 	defer func() {
 		s.mu.Lock()
 		delete(s.poolFilling, i)
+		if !ready {
+			// A front or host that keeps refusing costs one record every few
+			// minutes, not one every pass.
+			s.poolPrepAfter[i] = s.now().Unix() + vmPoolPrepBackoff
+		}
 		s.mu.Unlock()
 	}()
 
@@ -153,6 +159,8 @@ func (b *broker) vmPoolPrep(ctx context.Context, i int) {
 			if err := s.savePoolStateLocked(); err != nil {
 				*pr = prev // stays prepping: the next pass retires it
 				log.Printf("vms: pool VM %s ready but not saved: %v", id, err)
+			} else {
+				ready = true
 			}
 		}
 		s.mu.Unlock()

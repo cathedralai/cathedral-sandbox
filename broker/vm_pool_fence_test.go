@@ -94,6 +94,7 @@ func TestVMPoolSaveFailureStartsNothing(t *testing.T) {
 	}
 
 	pt.b.vms.poolSaveHook = nil
+	pt.now = pt.now.Add(300 * time.Second) // past the backoff of the failed prep
 	pt.pass(t)
 	id := pt.only(t)
 	if got := pt.rec(id).State; got != "ready" {
