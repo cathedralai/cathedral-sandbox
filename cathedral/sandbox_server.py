@@ -1071,6 +1071,7 @@ _PATH_ITEMS: list[tuple[str, str, str, str]] = [
     ("/v1/sandboxes/{id}/terminals/{tid}/output", "get", "Read terminal output", "Agent IDE G4 REST PTY"),
     ("/v1/sandboxes/{id}/terminals/{tid}/resize", "post", "Resize terminal", "AB#405; PTY mode resizes the room's tty"),
     ("/v1/sandboxes/{id}/terminals/{tid}/ws", "get", "Terminal WebSocket PTY", "Agent IDE G4; Upgrade + ticket"),
+    ("/v1/sandboxes/{id}/ports/{port}/ws", "get", "Guest port WebSocket dial", "AB#605; Upgrade + X-Guest-Target"),
     ("/v1/sandboxes/{id}/publish", "post", "Publish template from sandbox", "Agent IDE G6"),
     ("/v1/sandboxes/{id}/desktop", "get", "Desktop availability", "Agent IDE G5; gated"),
     ("/v1/sandboxes/{id}/desktop/ws", "get", "Desktop RFB WebSocket", "Agent IDE G5; ticket + CATHEDRAL_AGENT_DESKTOP=1"),
@@ -1289,14 +1290,95 @@ class _Handler(BaseHTTPRequestHandler):
         term_match = re.match(
             r"^/v1/sandboxes/(?P<id>[^/]+)/terminals/(?P<tid>[^/]+)/ws$", path
         )
+        port_match = re.match(
+            r"^/v1/sandboxes/(?P<id>[^/]+)/ports/(?P<port>[0-9]+)/ws$", path
+        )
         desk_match = re.match(r"^/v1/sandboxes/(?P<id>[^/]+)/desktop/ws$", path)
         if term_match:
             self._ws_terminal(term_match.group("id"), term_match.group("tid"), ticket, key, ws)
+            return
+        if port_match:
+            self._ws_guest_port(port_match.group("id"), port_match.group("port"), key)
             return
         if desk_match:
             self._ws_desktop(desk_match.group("id"), ticket, key, ws, agent_rfb)
             return
         self._ws_fail(404, "route_not_found", f"no websocket route for {path}")
+
+    def _ws_guest_port(self, sandbox_id: str, port: str, key: str) -> None:
+        """GET /v1/sandboxes/{id}/ports/{port}/ws — dial guest localhost WebSocket (AB#605)."""
+        from cathedral.guest_port_ws import pump_ws
+
+        # Same Bearer gate as the REST routes, before any provider call (and so
+        # before docker inspect / nsenter). The broker dials this route with the
+        # hotel key as Bearer, so its path is unchanged.
+        try:
+            self.app._authenticate(dict(self.headers))  # noqa: SLF001
+        except SandboxOpError as exc:
+            self._ws_fail(exc.http_status, exc.code, str(exc))
+            return
+        try:
+            port_num = int(port)
+        except (TypeError, ValueError):
+            self._ws_fail(400, "invalid_port", "port must be an integer")
+            return
+        target = self.headers.get("X-Guest-Target") or self.headers.get("x-guest-target") or "/"
+        if "?" in target:
+            path, _, query = target.partition("?")
+        else:
+            path, query = target, ""
+        try:
+            dial = self.app.provider.guest_port_ws(
+                sandbox_id,
+                port_num,
+                path=path or "/",
+                query=query,
+                headers=dict(self.headers),
+                sec_websocket_key=key,
+            )
+        except SandboxOpError as exc:
+            self._ws_fail(exc.http_status, exc.code, str(exc))
+            return
+        from cathedral import agent_websocket as ws
+
+        # The 101 is built from the guest's own answer. The guest picks ONE
+        # subprotocol from the client's offer; extensions are never negotiated.
+        answer = {str(k).lower(): v for k, v in (getattr(dial, "headers", None) or {}).items()}
+        proto = (answer.get("sec-websocket-protocol") or "").strip()
+        offered = [
+            p.strip()
+            for p in (self.headers.get("Sec-WebSocket-Protocol") or "").split(",")
+            if p.strip()
+        ]
+        bad = None
+        if answer.get("sec-websocket-extensions"):
+            bad = "the guest answered with a WebSocket extension that was not offered"
+        elif proto and proto not in offered:
+            bad = "the guest chose a subprotocol the client did not offer"
+        elif re.search(r"[\r\n]", proto):
+            bad = "the guest answered with a malformed subprotocol"
+        if bad:
+            try:
+                dial.sock.close()
+            except OSError:
+                pass
+            self._ws_fail(502, "port_ws_bad_handshake", bad)
+            return
+        accept = ws.accept_key(key)
+        lines = [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Accept: {accept}",
+        ]
+        if proto:
+            lines.append(f"Sec-WebSocket-Protocol: {proto}")
+        lines.extend(["", ""])
+        self.wfile.write("\r\n".join(lines).encode("ascii"))
+        self.wfile.flush()
+        # Raw bytes after the 101: read from the TCP socket, not rfile (the
+        # buffered request reader stops at the handshake headers).
+        pump_ws(self.connection, self.connection, dial)
 
     def _ws_terminal(self, sandbox_id: str, terminal_id: str, ticket: str | None, key: str, ws) -> None:
         if not ticket:

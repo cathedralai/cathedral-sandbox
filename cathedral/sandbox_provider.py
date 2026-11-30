@@ -423,6 +423,17 @@ class SandboxProvider(Protocol):
         body: bytes = b"",
         timeout_seconds: float = 30.0,
     ) -> Any: ...
+    def guest_port_ws(
+        self,
+        sandbox_id: str,
+        port: int,
+        *,
+        path: str,
+        query: str = "",
+        headers: Mapping[str, str] | None = None,
+        sec_websocket_key: str,
+        timeout_seconds: float = 30.0,
+    ) -> Any: ...
     def prefetch(self, request: PrefetchRequest, *, owner: str | None = None) -> str: ...
     def image_status(self, ref: str) -> dict[str, Any]: ...
     def quota(self) -> dict[str, Any]: ...
@@ -2030,6 +2041,31 @@ class InMemorySandboxProvider:
             query=query,
             headers=headers,
             body=body,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def guest_port_ws(
+        self,
+        sandbox_id: str,
+        port: int,
+        *,
+        path: str,
+        query: str = "",
+        headers: Mapping[str, str] | None = None,
+        sec_websocket_key: str,
+        timeout_seconds: float = 30.0,
+    ):
+        """Dial 127.0.0.1:<port> WebSocket on the hotel host (in-memory rooms share it)."""
+        from cathedral.guest_port_ws import dial_loopback_ws
+
+        with self._lock:
+            self._require_running(sandbox_id)
+        return dial_loopback_ws(
+            port,
+            path=path,
+            query=query,
+            headers=headers,
+            sec_websocket_key=sec_websocket_key,
             timeout_seconds=timeout_seconds,
         )
 
