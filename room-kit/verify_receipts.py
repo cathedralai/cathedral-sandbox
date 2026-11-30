@@ -451,7 +451,25 @@ TCB_COMPONENT_NAMES = {"fmc": "FMC", "bl": "boot loader", "tee": "TEE", "snp": "
 TCB_OFFSETS = (("current", 0x38), ("reported", 0x180), ("committed", 0x1E0), ("launch", 0x1F0))
 MIN_TCB_HELP = "genoa:bl=N,tee=N,snp=N,ucode=N or turin:fmc=N,bl=N,tee=N,snp=N,ucode=N"
 MIGRATION_AGENT_BIT = 1 << 18
+DEBUG_POLICY_BIT = 1 << 19
 CHIP_ID_RE = re.compile(r"[0-9a-f]{128}")
+
+
+def sealed_policy_problem(policy: int, kernel_cmdline: str) -> str | None:
+    """Why a sealed front's own launch must not be trusted, or None.
+
+    The one rule for the verifier (verify_attestation) and for the front's self-check before it
+    makes VM slot keys (room_receipts.VmSigner): the SNP policy allows debug (bit 19) or a
+    migration agent (bit 18), or the measured kernel cmdline has cathedral.debug=1. A debug build
+    has the same SNP policy but gives the host root SSH into the guest.
+    """
+    if policy & DEBUG_POLICY_BIT:
+        return "guest policy allows debug"
+    if policy & MIGRATION_AGENT_BIT:
+        return "guest policy allows a migration agent (bit 18)"
+    if "cathedral.debug=1" in (kernel_cmdline or "").split():
+        return "debug build: the host can log in to this guest"
+    return None
 
 
 def parse_min_tcb(specs: list[str]) -> dict[str, dict[str, int]]:
@@ -921,12 +939,10 @@ def verify_attestation(att: dict, expected_measurement: str | list[str] | None, 
     need(rep["reported_tcb"].hex() == binding["reported_tcb"], "report TCB differs from the binding")
     need(rep["host_data"] == binding["host_data"], "report HOST_DATA differs from the binding")
     need(hex(rep["policy"]) == binding["policy"], "report policy differs from the binding")
-    need(not rep["policy"] & (1 << 19), "guest policy allows debug")
-    need(not rep["policy"] & MIGRATION_AGENT_BIT, "guest policy allows a migration agent (bit 18)")
-    # A debug build has the same SNP policy but gives the host root SSH into
-    # the guest. The flag is on the measured kernel cmdline.
+    # Debug, a migration agent, or a debug build (cathedral.debug=1 on the measured kernel cmdline).
     cmdline = binding.get("kernel_cmdline") or ""
-    need("cathedral.debug=1" not in cmdline.split(), "debug build: the host can log in to this guest")
+    problem = sealed_policy_problem(rep["policy"], cmdline)
+    need(problem is None, problem)
     if expected_measurement:
         allowed = [expected_measurement] if isinstance(expected_measurement, str) else list(expected_measurement)
         allowed = [m.lower() for m in allowed]
