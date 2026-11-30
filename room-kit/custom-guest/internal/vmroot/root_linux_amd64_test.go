@@ -392,6 +392,29 @@ func TestRootFinishBindsModulesToolsAndWritesTheNetworkFile(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal(err)
 	}
+	// A v1 boot adds none of the v2 files.
+	for _, name := range []string{"run/cathedral/vm-identity.json", "run/systemd/system"} {
+		if _, err := os.Lstat(filepath.Join(m.Path(), name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("v1 Finish wrote %s: %v", name, err)
+		}
+	}
+	// A v2 boot (a second Finish stacks a fresh /run tmpfs) adds them, readable by systemd, under the umask.
+	cfg.AssignIdentity = []byte(`{"schema":"cathedral.vm.identity/v2"}`)
+	old = syscall.Umask(0o077)
+	err = m.Finish(cfg)
+	syscall.Umask(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, mode := range map[string]os.FileMode{"run/cathedral/vm-identity.json": 0o644, "run/systemd/system": 0o755,
+		"run/systemd/system/multi-user.target.wants": 0o755, "run/systemd/system/" + AssignUnitName: 0o644} {
+		if fi, err := os.Lstat(filepath.Join(m.Path(), name)); err != nil || fi.Mode().Perm() != mode {
+			t.Errorf("%s: %v, want %v", name, err, mode)
+		}
+	}
+	if link, err := os.Readlink(filepath.Join(m.Path(), "run/systemd/system/multi-user.target.wants", AssignUnitName)); err != nil || link != "../"+AssignUnitName {
+		t.Errorf("wants link %q %v", link, err)
+	}
 }
 
 func TestSwitchRootGuards(t *testing.T) {

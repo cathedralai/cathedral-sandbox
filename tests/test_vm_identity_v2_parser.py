@@ -2,7 +2,9 @@
 
 The vectors are written by scripts/make_vm_identity_v2_vectors.py, which has its own v2 reference.
 This file holds the shipped functions to those bytes, and holds the v1 functions to refusing v2, so
-launch, verify_vm and the host's create keep failing closed until each is taught v2.
+every caller fails closed until it is taught v2. The host's create (--pool) and launcher take v2 only
+through vm_measure.parse_identity_v1_or_v2 and launch_values(v2=True) (tests/test_vm_pool_assign.py);
+verify_vm still refuses it.
 
 Nothing here writes authorized_keys: a v2 identity has no SSH key field at all.
 """

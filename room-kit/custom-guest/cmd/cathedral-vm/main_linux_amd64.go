@@ -1,6 +1,7 @@
-// Command cathedral-vm is the customer's in-guest tool, bind-mounted at /run/cathedral/bin. This PR
-// has one subcommand: `recovery show`, which verify_vm.py pin runs over the attested SSH connection
-// (spec r3 7.5). `slots prune` is a follow-up. It never prints the key unless run as root.
+// Command cathedral-vm is the customer's in-guest tool, bind-mounted at /run/cathedral/bin. It has
+// two subcommands: `recovery show`, which verify_vm.py pin runs over the attested SSH connection
+// (spec r3 7.5), and `assign-wait`, the premade VM's guest service (assign_linux_amd64.go), which
+// only a v2 VM's unit runs. `slots prune` is a follow-up. It never prints the key unless run as root.
 package main
 
 import (
@@ -69,6 +70,9 @@ func run(args []string, uid int) ([]byte, error) {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "assign-wait" {
+		os.Exit(assignWait(os.Geteuid()))
+	}
 	out, err := run(os.Args[1:], os.Geteuid())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cathedral-vm:", err)

@@ -27,6 +27,11 @@ so it holds with the API and the broker down:
 - enforce (a timer, every 30 s) stops any running VM past paid_through. Disks
   are kept; only delete --confirm <name> removes one.
 
+Pool VMs (premade, AB 1033, VM GA spec r6 2.1, 2.2): create --pool --assignment-key K makes a VM
+whose identity is v2 (it names K and no SSH key); it runs with no login key until assign hands its
+running guest the front-signed assignment in mailbox slot 4 and reads the guest's ack in slot 5.
+A v1 VM is never touched by either.
+
 Execution history (AB#992, docs/VM_EXECUTION_HISTORY.md H1 to H9): <root>/.history/<name>.jsonl
 is an append-only record, outside the VM directory, that delete never removes. A start
 line is durable before a run launches and a close line is durable before the run's
@@ -35,6 +40,7 @@ start time, or proof that a run never started, from `history <name> <generation>
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import datetime
 import fcntl
@@ -104,7 +110,7 @@ KEY_TYPES = (
 NET = ipaddress.IPv4Network("10.216.0.0/16")
 SLOTS = NET.num_addresses // 4
 COMMANDS = ("create", "authorize", "start", "stop", "reboot", "delete", "status", "list", "enforce",
-            "cancel", "history", "rebundle", "rewrap", "terminal-evidence")
+            "cancel", "history", "rebundle", "rewrap", "terminal-evidence", "assign")
 STOP_WAIT = int(os.environ.get("VM_STOP_WAIT", "60"))
 MAILBOX_BYTES = vm_mailbox.MAILBOX_BYTES
 # rewrap reads a torn offer (spec r3 7.5 Read) again this many times, this far apart, under that
@@ -112,6 +118,9 @@ MAILBOX_BYTES = vm_mailbox.MAILBOX_BYTES
 # slow every list on the host.
 MAILBOX_RETRIES = 5
 MAILBOX_RETRY_WAIT = float(os.environ.get("VM_MAILBOX_RETRY_WAIT", "0.2"))
+# assign (spec r6 R9): how long the guest has to ack, and how often slot 5 is read meanwhile.
+ASSIGN_ACK_WAIT = float(os.environ.get("VM_ASSIGN_ACK_WAIT", "5"))
+ASSIGN_POLL = 0.01
 # Rebundle (spec r3 7.5 step 1): the applied op_ids a VM remembers, with their results.
 SELECTION_OPS_MAX = 64
 BUNDLE_ID_RE = re.compile(r"[0-9a-f]{64}")
@@ -1025,9 +1034,52 @@ def status_of(name: str, probe: bool = False) -> dict:
             "disks": {"root": (d / "root.raw").is_file(), "mailbox": (d / "mailbox.raw").is_file()},
             # The caller passes it back as rebundle --expect-revision (spec r3 7.5 step 1).
             "bundle_selection_revision": launch.get("bundle_selection_revision", 0),
-            **mailbox_view(d, env, state == "running")}
+            **mailbox_view(d, env, state == "running"),
+            **({"assignment": assignment_view(d, env)} if pool_identity(d, launch) else {})}
            if launch else {}),
     }
+
+
+def pool_identity(d: Path, launch: dict) -> dict | None:
+    """The VM's v2 identity (a pool VM, create --pool), the one launch.json was computed from, or
+    None: a v1 VM, or a file that is not that identity."""
+    try:
+        with open(d / "vm-identity.json", "rb") as f:
+            raw = f.read(vm_measure.DOC_MAX + 1)
+        if hashlib.sha256(raw).hexdigest() == launch.get("identity_sha256"):
+            return vm_measure.parse_identity_v2(raw)
+    except (OSError, vm_measure.Refusal):
+        pass
+    return None
+
+
+def read_ack(fd: int) -> dict | None:
+    """Slot 5's ack, parsed, with its body; None when empty, torn or not an ack (guest data)."""
+    try:
+        body = vm_mailbox.decode_record(os.pread(fd, vm_mailbox.SLOT_BYTES, vm_mailbox.ACK_OFFSET),
+                                        vm_mailbox.KIND_ACK)
+        return None if body is None else {**vm_mailbox.parse_ack_body(body), "body": body}
+    except Exception:
+        return None
+
+
+def assignment_view(d: Path, env: dict) -> dict:
+    """Spec r5 5.2: a pool VM's slot 5 now. matches: the ack names the assignment assign stored.
+    Advisory, as all guest data here: the proof is verify_vm's REPORT_ID check."""
+    view = {"state": None, "assignment_sha256": None, "matches": False}
+    try:
+        fd = mailbox_open(d, env["VM_USER"])
+    except Exception:
+        return view
+    try:
+        ack = read_ack(fd)
+    finally:
+        os.close(fd)
+    if ack:
+        stored = read_json(d / "assignment.json", {}).get("assignment_sha256")
+        view.update(state=ack["state"], assignment_sha256=ack["assignment_sha256"],
+                    matches=stored == ack["assignment_sha256"])
+    return view
 
 
 def identity_text(d: Path, launch: dict) -> str | None:
@@ -1303,7 +1355,11 @@ WantedBy=timers.target
 
 
 def cmd_create(args: list[str], key_text: str | None) -> dict:
-    opts = parse_opts(args, {"--vcpus", "--mem-gib", "--disk-gib", "--ssh-key-file", "--ssh-port", "--bundle"}, 1)
+    # --pool takes no value: a pool VM (spec r6 2.1), identity v2 naming --assignment-key, no SSH key.
+    pool = "--pool" in args
+    opts = parse_opts([a for a in args if a != "--pool"],
+                      {"--vcpus", "--mem-gib", "--disk-gib", "--ssh-key-file", "--ssh-port", "--bundle",
+                       "--assignment-key"}, 1)
     name = check_name(opts["_"][0])
     for req in ("--vcpus", "--mem-gib", "--disk-gib", "--ssh-port"):
         if req not in opts:
@@ -1312,14 +1368,23 @@ def cmd_create(args: list[str], key_text: str | None) -> dict:
     mem = check_int(opts["--mem-gib"], "mem_gib", 1, 512)
     disk = check_int(opts["--disk-gib"], "disk_gib", 4, 4096)
     port = check_int(opts["--ssh-port"], "ssh_port", 1024, 65535)
-    if key_text is None:
-        if "--ssh-key-file" not in opts:
-            raise Refusal("missing_option", "create needs --ssh-key-file")
-        try:
-            key_text = Path(opts["--ssh-key-file"]).read_text()
-        except (OSError, UnicodeDecodeError):
-            raise Refusal("invalid_ssh_key", "cannot read --ssh-key-file") from None
-    key = check_key(key_text)
+    if pool != ("--assignment-key" in opts):
+        raise Refusal("missing_option", "--pool and --assignment-key go together")
+    if pool:
+        if "--ssh-key-file" in opts or (key_text or "").strip():
+            raise Refusal("invalid_option", "a pool VM takes no SSH key: its keys come with assign")
+        key = opts["--assignment-key"]
+        if not re.fullmatch(r"[0-9a-f]{64}", key):
+            raise Refusal("invalid_assignment_key", "--assignment-key is an Ed25519 public key, 64 hex")
+    else:
+        if key_text is None:
+            if "--ssh-key-file" not in opts:
+                raise Refusal("missing_option", "create needs --ssh-key-file")
+            try:
+                key_text = Path(opts["--ssh-key-file"]).read_text()
+            except (OSError, UnicodeDecodeError):
+                raise Refusal("invalid_ssh_key", "cannot read --ssh-key-file") from None
+        key = check_key(key_text)
     cfg = host_config()
     bundle = opts.get("--bundle", cfg["default_bundle"])
     if bundle not in cfg["bundles"]:
@@ -1336,10 +1401,10 @@ def cmd_create(args: list[str], key_text: str | None) -> dict:
     # The identity and its launch values first: nothing is written and no lock is held while
     # sev-snp-measure runs. The salt comes from the CSPRNG (vm_measure.identity_document).
     try:
-        identity = vm_measure.identity_document(vm_id, key, manifest["base_root_verity"],
-                                                manifest["base_root_data_bytes"])
+        identity = (vm_measure.identity_document_v2 if pool else vm_measure.identity_document)(
+            vm_id, key, manifest["base_root_verity"], manifest["base_root_data_bytes"])
         launch = vm_measure.launch_values(bundle_dir(bundle), identity, vcpus, cfg["cpu_family"],
-                                          cfg.get("sev_snp_measure"))
+                                          cfg.get("sev_snp_measure"), v2=pool)
     except vm_measure.Refusal as e:
         raise Refusal("launch_values", str(e), 1) from None
     launch["vm_id"] = vm_id
@@ -1825,6 +1890,90 @@ def cmd_rewrap(args: list[str], answer: bytes | None) -> dict:
     return {"name": name, "generation": gen, "offer_sha256": doc["offer_sha256"], "written": written}
 
 
+# ---- assign (pool VMs, spec r6 2.2 step 3) ----------------------------------------
+
+def cmd_assign(args: list[str], body: bytes | None) -> dict:
+    """Hand a running pool VM its assignment: the assign record body (front-signed, at most 16384
+    bytes) from stdin only goes to slot 4 while the guest runs, then the guest's ack is awaited in
+    slot 5 for ASSIGN_ACK_WAIT. The write is under the VM lock, so vm-ctl is the one host writer of
+    the mailbox (piece 6 review note 2); the wait is not, so stop and enforce never queue behind it.
+    Refused with nothing written: a v1 VM, a VM not running, a guest whose live status is not
+    `waiting` (R3: retire it, spend no other slot), an assignment that names another VM or identity,
+    and another assignment than the one this VM took. The same body again writes nothing (R9: retry
+    the same VM once) and returns the ack. The host checks shape and binding; the guest checks the
+    signature with the identity's key."""
+    opts = parse_opts(args, {"--generation"}, 1)
+    name = check_name(opts["_"][0])
+    if body is None:
+        body = sys.stdin.buffer.read(vm_mailbox.RECORD_MAX[vm_mailbox.KIND_ASSIGN] + 1)
+    try:
+        assignment_raw, _, assignment = vm_mailbox.parse_assign_body(body)
+    except vm_mailbox.Refusal as e:
+        raise Refusal("invalid_assignment", str(e)) from None
+    sha = hashlib.sha256(assignment_raw).hexdigest()
+    d = vm_dir(name)
+    with Lock(d / ".lock"):
+        begin(name, d)
+        check_generation(opts, auth_of(d))
+        launch = read_json(d / "launch.json", {})
+        identity = pool_identity(d, launch)
+        if identity is None:
+            raise Refusal("not_a_pool_vm", f"VM {name} has no v2 identity: its keys came with create", 3)
+        if (assignment["vm_id"], assignment["identity_sha256"]) != (identity["vm_id"], launch["identity_sha256"]):
+            raise Refusal("assignment_mismatch", "the assignment names another VM or identity")
+        stored = read_json(d / "assignment.json", {}).get("assignment_sha256")
+        if stored not in (None, sha):
+            raise Refusal("already_assigned", f"VM {name} took assignment {stored}", 3)
+        user = read_env(d / "vm.env")["VM_USER"]
+        if not unit_active(name):
+            raise Refusal("not_running", f"VM {name} is not running: no guest waits", 3)
+        launch_id = unit_launch(name)[1]
+        fd = mailbox_open(d, user, write=True)
+        try:
+            ack, written = read_ack(fd), False
+            if ack is None:
+                status = guest_record(fd, vm_mailbox.STATUS_OFFSET)
+                guest_state = status[0]["state"] if status else None
+                if guest_state != "waiting":
+                    raise Refusal("guest_not_waiting", f"the guest's live status is {guest_state}", 3,
+                                  guest_state=guest_state)
+                try:
+                    written = vm_mailbox.write_assign_record(fd, body)
+                except vm_mailbox.Refusal as e:
+                    raise Refusal("slot_holds_another", str(e), 3) from None
+            # After slot 4 holds it (or the guest acked it): status `matches` compares with this.
+            if stored is None and (ack is None or ack["assignment_sha256"] == sha):
+                write_atomic(d / "assignment.json", json.dumps(
+                    {"assignment_sha256": sha, "assigned_at": int(time.time())}, sort_keys=True) + "\n")
+        finally:
+            os.close(fd)
+    if ack is None:
+        ack = wait_ack(d, user)
+    if ack["state"] != "installed":
+        raise Refusal("assignment_refused", "the guest refused the assignment", 3,
+                      ack_assignment_sha256=ack["assignment_sha256"])
+    if ack["assignment_sha256"] != sha:
+        raise Refusal("assigned_other", "the guest installed another assignment", 3,
+                      ack_assignment_sha256=ack["assignment_sha256"])
+    return {"name": name, "assignment_sha256": sha, "written": written, "launch_id": launch_id,
+            "host_key_sha256": ack["host_key_sha256"], "ack_b64": base64.b64encode(ack["body"]).decode()}
+
+
+def wait_ack(d: Path, user: str) -> dict:
+    """The first ack the guest writes to slot 5 within ASSIGN_ACK_WAIT. The launcher zeroed slot 5
+    when this launch began, so an ack here is this launch's (hygiene: the proof is REPORT_ID)."""
+    deadline = time.monotonic() + ASSIGN_ACK_WAIT
+    fd = mailbox_open(d, user)
+    try:
+        while (ack := read_ack(fd)) is None:
+            if time.monotonic() >= deadline:
+                raise Refusal("ack_timeout", f"no ack in slot 5 within {ASSIGN_ACK_WAIT} s", 1)
+            time.sleep(ASSIGN_POLL)
+    finally:
+        os.close(fd)
+    return ack
+
+
 # ---- delete, status, list, enforce ---------------------------------------------
 
 def close_unreached_generation(name: str, d: Path) -> None:
@@ -2161,9 +2310,9 @@ BROKER_SAFE = re.compile(r"[A-Za-z0-9 ._-]{1,512}")
 def from_broker() -> tuple[list[str], str | bytes | None]:
     """authorized_keys forced command: SSH_ORIGINAL_COMMAND split on spaces, never a shell.
 
-    stdin is read only for the two commands that take a document: create (the customer key) and
+    stdin is read only for the three commands that take a document: create (the customer key),
     rewrap (the answer: one byte more than vm_mailbox.ANSWER_MAX, so a longer one is refused,
-    never cut)."""
+    never cut) and assign (the assign record body, the same way)."""
     raw = os.environ.get("SSH_ORIGINAL_COMMAND")
     if raw is None:
         raise Refusal("usage", "--from-broker needs SSH_ORIGINAL_COMMAND")
@@ -2180,6 +2329,8 @@ def from_broker() -> tuple[list[str], str | bytes | None]:
         return args, sys.stdin.read(16385)
     if args[0] == "rewrap":
         return args, sys.stdin.buffer.read(vm_mailbox.ANSWER_MAX + 1)
+    if args[0] == "assign":
+        return args, sys.stdin.buffer.read(vm_mailbox.RECORD_MAX[vm_mailbox.KIND_ASSIGN] + 1)
     return args, None
 
 
@@ -2204,6 +2355,8 @@ def main(argv: list[str]) -> int:
             out(cmd_create(rest, key_text))
         elif cmd == "rewrap":
             out(cmd_rewrap(rest, key_text))
+        elif cmd == "assign":
+            out(cmd_assign(rest, key_text))
         elif cmd == "capacity":
             doc = cmd_capacity(rest)
             out(doc)
