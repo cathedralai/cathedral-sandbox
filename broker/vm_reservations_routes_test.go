@@ -721,6 +721,32 @@ func TestVMResvFeedAnswers503UntilReady(t *testing.T) {
 	}
 }
 
+// A deleted VM whose release is not on the journal yet (here the delete's
+// release append failed; the reconcile pass repairs it). A decision written
+// now lands before the release, and the API reader then holds the VM for good:
+// the release's birth_missing hold arrives after the decision that clears it
+// (vm_reservation_projection.py). The route answers 409 until the release is
+// in; the live pass does not write it, startup recovery does (row G2).
+func TestVMResvResolveWaitsForTheDeletedVMsRelease(t *testing.T) {
+	w, id := birthlessVM(t)
+	iss := w.issue(t, "birth_missing")["issue_id"].(string)
+	w.failLines(lineHas(`"event":"released"`), 0)
+	if st, doc := w.del(t, id); st != 200 {
+		t.Fatalf("delete: %d %v", st, doc)
+	}
+	w.heal()
+	w.settle(t)
+	n := w.lineCount(t)
+	if st, doc := w.resolve(t, iss, notBilled("x")); st != 409 || vmErrCode(doc) != "vm_reservation_release_pending" || w.lineCount(t) != n {
+		t.Fatalf("release not on the journal: %d %v", st, doc)
+	}
+	w = w.reload(t, true)
+	if st, doc := w.resolve(t, iss, notBilled("x")); st != 200 {
+		t.Fatalf("after the repair release: %d %v (%v)", st, doc, w.kinds(t))
+	}
+	sameKinds(t, w.kinds(t), "unresolved:birth_missing", "delete_observed", "released:deleted/repair", "resolved:operator_closed_not_billable")
+}
+
 // The replay answer reads the closing line back and checks it is that issue's
 // resolution before serving it.
 func TestVMResvResolveReplayChecksTheStoredLine(t *testing.T) {

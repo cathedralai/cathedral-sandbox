@@ -79,6 +79,15 @@ func (b *broker) handleResvOperator(w http.ResponseWriter, r *http.Request, p st
 
 // resvReady: the journal was read, is settled, and startup recovery ran to the
 // end. The feed also waits for every queued decision to be published.
+//
+// A resolve does not wait for queued decisions (rl.pend): none can be for a VM
+// with an open issue. A decision is queued only by a create, for a fresh id it
+// holds busy (vms.go create), and the issue pass skips busy and queued VMs
+// (resvSnapshot, resvApply). The one exception, a queued create_outcome_unknown
+// whose append failed but landed, keeps its record, so the resolve answers
+// vm_reservation_vm_present; a delete clears the queue entry only after the
+// release (deleteSteps). Lines of other VMs may land in any order: the reader
+// projects per VM.
 func (s *vmStore) resvReady(feed bool) bool {
 	if _, err := s.resv.HighWater(); err != nil || s.resv.Dirty() {
 		return false
@@ -271,8 +280,15 @@ func (s *vmStore) resvResolve(w http.ResponseWriter, r *http.Request, id string)
 		s.resvResolvedAnswer(w, st, p)
 		return
 	}
-	if s.resvVMPresent(st.VM) {
-		writeErr(w, 409, "vm_reservation_vm_present", "the VM still exists; a resolution ends its billing, so delete the VM first")
+	switch block, err := s.resvVMBlock(st.VM); {
+	case err != nil:
+		resvUnavailable(w, "resolve: vm", err)
+		return
+	case block == "vm_reservation_vm_present":
+		writeErr(w, 409, block, "the VM still exists; a resolution ends its billing, so delete the VM first")
+		return
+	case block != "":
+		writeErr(w, 409, block, "the VM is deleted but its release is not on the journal yet; retry once it is (if the delete could not write it, the broker writes it at its next start)")
 		return
 	}
 	if s.resolveHook != nil {
@@ -285,7 +301,12 @@ func (s *vmStore) resvResolve(w http.ResponseWriter, r *http.Request, id string)
 		// operators can never both land: this issue is closed already (by the
 		// issue pass or another operator), or another issue of the VM is
 		// closed with another decision.
-		if st, ok, rerr := s.resv.Issue(id); rerr == nil && ok && st.ClosedSeq != 0 {
+		st, ok, rerr := s.resv.Issue(id)
+		switch {
+		case rerr != nil:
+			resvUnavailable(w, "resolve: issue", rerr)
+			return
+		case ok && st.ClosedSeq != 0:
 			s.resvResolvedAnswer(w, st, p)
 			return
 		}
@@ -366,13 +387,36 @@ func resvResolutionView(id string, st resvIssueState) map[string]any {
 	return v
 }
 
-// resvVMPresent: the VM's record is in vms.json and no matching tombstone says
-// it was deleted.
-func (s *vmStore) resvVMPresent(vm string) bool {
+// resvVMBlock names why a decision for the VM must wait, or is "".
+//   - vm_reservation_vm_present: the record is in vms.json and no matching
+//     tombstone says it was deleted (Q1).
+//   - vm_reservation_release_pending: a tombstone is on record but the VM's
+//     release is not on the journal yet. The reader clears a release hold only
+//     with a decision that comes after the release (vm_reservation_projection.py),
+//     so an earlier decision would hold the VM for good. The delete writes the
+//     release right after the tombstone; if that append failed, startup
+//     recovery writes it (row G2). Once on the journal it stays, so the check
+//     cannot go stale before the append.
+func (s *vmStore) resvVMBlock(vm string) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	r := s.recs[vm]
-	return r != nil && !s.tombstonedLocked(r)
+	_, tomb := s.tombs[vm]
+	present := r != nil && !s.tombstonedLocked(r)
+	s.mu.Unlock()
+	if present {
+		return "vm_reservation_vm_present", nil
+	}
+	if !tomb {
+		return "", nil
+	}
+	v, seen, err := s.resv.VM(vm) // outside s.mu: journal reads never run under it
+	if err != nil {
+		return "", err
+	}
+	if !seen || v.Released == nil {
+		return "vm_reservation_release_pending", nil
+	}
+	return "", nil
 }
 
 // ---------------------------------------------------------------- VM view
