@@ -13,7 +13,7 @@ calls it when SEALED_SNAPSHOT is set:
   packages_lock.py snapshot-epoch ID  print the Unix time of a snapshot.ubuntu.com id
   packages_lock.py prune-cache LOCK DIR
                                       delete from DIR everything but the .deb files whose
-                                      sha256 is one the lock names (a restored .deb cache
+                                      name and sha256 are one lock entry's (a restored .deb cache
                                       is never trusted on its own; apt does not re-hash an
                                       archive that is already in its cache directory)
 
@@ -117,14 +117,14 @@ def check(root: Path, lock: Path) -> None:
 
 
 def prune_cache(lock: Path, cache: Path) -> tuple[int, int]:
-    """Keep the regular *.deb files of CACHE whose sha256 the lock names; delete the rest.
-    Returns (kept, deleted)."""
-    wanted = {e[3] for e in lock_entries(lock)}
+    """Keep the regular *.deb files of CACHE whose name and sha256 are one lock entry's (the
+    name apt gives the archive: epoch colon as %3a); delete the rest. Returns (kept, deleted)."""
+    wanted = {f"{n}_{v.replace(':', '%3a')}_{a}.deb": h for n, v, a, h in lock_entries(lock)}
     kept = deleted = 0
     for entry in sorted(cache.iterdir()):
         ok = False
         if entry.name.endswith(".deb") and entry.is_file() and not entry.is_symlink():
-            ok = hashlib.sha256(entry.read_bytes()).hexdigest() in wanted
+            ok = hashlib.sha256(entry.read_bytes()).hexdigest() == wanted.get(entry.name)
         if ok:
             kept += 1
             continue
