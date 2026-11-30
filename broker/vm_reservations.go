@@ -1054,7 +1054,10 @@ func (j *vmResvJournal) PageHW(after int64, limit int) ([]resvLine, int64, int64
 		var head struct {
 			Event string `json:"event"`
 		}
-		_ = json.Unmarshal(raw, &head)
+		if err := json.Unmarshal(raw, &head); err != nil || head.Event == "" {
+			// Every line was parsed at load, so the file changed under us.
+			return nil, after, 0, fmt.Errorf("reservation journal: line %d does not parse", after+1+int64(i))
+		}
 		out[i] = resvLine{Seq: after + 1 + int64(i), Event: head.Event, Raw: raw}
 	}
 	return out, last, hi, nil

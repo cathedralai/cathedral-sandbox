@@ -28,6 +28,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -176,7 +177,11 @@ func (s *vmStore) resvFilter(lines []resvLine, account string) ([]bool, error) {
 	heads := make([]head, len(lines))
 	var vms []string
 	for i, l := range lines {
-		_ = json.Unmarshal(l.Raw, &heads[i]) // every published line parsed at load
+		// A line the filter cannot read would pass as feed-wide (no vm); refuse
+		// the page instead of serving it to every account.
+		if err := json.Unmarshal(l.Raw, &heads[i]); err != nil {
+			return nil, fmt.Errorf("line %d: %w", l.Seq, err)
+		}
 		if heads[i].VM != "" {
 			vms = append(vms, heads[i].VM)
 		}

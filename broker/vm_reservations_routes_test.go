@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -698,6 +700,28 @@ func TestVMResvRoutesLogJournalErrors(t *testing.T) {
 	w.b.vms.resv.write = func(*os.File, []byte) (int, error) { return 0, errors.New("injected write failure") }
 	if st, doc := w.resolve(t, iss, notBilled("x")); st != 503 || !strings.Contains(logs.String(), "vms: reservation resolve: append: injected write failure") {
 		t.Fatalf("resolve: %d %v, log %q", st, doc, logs.String())
+	}
+}
+
+// A stored line that no longer reads as the journal wrote it fails the page
+// closed (503) instead of passing an account filter as a feed-wide line.
+func TestVMResvFeedFailsClosedOnAnUnreadableLine(t *testing.T) {
+	w, _, _ := deletedBirthless(t)
+	captureLog(t)
+	corrupt := func(re, with string) {
+		w.b.vms.resv.read = func(f *os.File, buf []byte, off int64) (int, error) {
+			n, err := f.ReadAt(buf, off)
+			copy(buf, regexp.MustCompile(re).ReplaceAllFunc(buf, func(m []byte) []byte { return bytes.Repeat([]byte(with), len(m)) }))
+			return n, err
+		}
+	}
+	corrupt(`"vm-[0-9a-f]{12}"`, "1") // still JSON, same length; vm is now a number
+	if st, doc := w.feed(t, "?after=0&account=acct-1"); st != 503 {
+		t.Fatalf("filtered: %d %v", st, doc)
+	}
+	corrupt(`"`, "'") // not JSON at all
+	if st, doc := w.feed(t, "?after=0"); st != 503 {
+		t.Fatalf("unfiltered: %d %v", st, doc)
 	}
 }
 
