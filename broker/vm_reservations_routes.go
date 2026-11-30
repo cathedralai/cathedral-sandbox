@@ -39,8 +39,6 @@ import (
 const (
 	resvEventsPath = "/v1/broker/vm-reservation-events"
 	resvIssuesPath = "/v1/broker/vm-reservation-issues/"
-	resvBillable   = "operator_closed_billable"
-	resvNotBilled  = "operator_closed_not_billable"
 )
 
 // resvRoute: the path is one of the journal's operator routes and the journal
@@ -240,11 +238,6 @@ func (q resvResolveReq) line(st resvIssueState, id string, now int64) resvResolv
 	return p
 }
 
-// resvSameDecision: what the reader compares between two decisions for a VM.
-func resvSameDecision(st resvIssueState, p resvResolved) bool {
-	return st.Outcome == p.Outcome && (p.Outcome != resvBillable || (st.EffectiveFrom == p.EffectiveFrom && st.EffectiveTo == p.EffectiveTo))
-}
-
 func (s *vmStore) resvResolve(w http.ResponseWriter, r *http.Request, id string) {
 	var req resvResolveReq
 	if !readVMBody(w, r, &req, false) {
@@ -277,28 +270,21 @@ func (s *vmStore) resvResolve(w http.ResponseWriter, r *http.Request, id string)
 		writeErr(w, 409, "vm_reservation_vm_present", "the VM still exists; a resolution ends its billing, so delete the VM first")
 		return
 	}
-	issues, err := s.resv.VMIssues(st.VM)
-	if err != nil {
-		resvUnavailable(w, "resolve: vm issues", err)
-		return
-	}
-	for other, o := range issues {
-		if other != id && o.ClosedSeq != 0 && (o.Outcome == resvBillable || o.Outcome == resvNotBilled) && !resvSameDecision(o, p) {
-			writeJSON(w, 409, map[string]any{
-				"error":      map[string]string{"code": "vm_reservation_decision_conflict", "message": "another issue of this VM was closed with a different decision"},
-				"resolution": resvResolutionView(other, o),
-			})
-			return
-		}
-	}
 	if s.resolveHook != nil {
 		s.resolveHook()
 	}
-	line, existed, err := s.resv.Append(p) // existed: the same line landed meanwhile
+	line, existed, err := s.resv.Append(p) // existed: the same line is already stored
 	switch {
-	case errors.Is(err, errResvConflict): // closed meanwhile, by the issue pass or another operator
-		if st, ok, err := s.resv.Issue(id); err == nil && ok && st.ClosedSeq != 0 {
+	case errors.Is(err, errResvConflict):
+		// The journal checks both under its lock (repeatLocked), so two
+		// operators can never both land: this issue is closed already (by the
+		// issue pass or another operator), or another issue of the VM is
+		// closed with another decision.
+		if st, ok, rerr := s.resv.Issue(id); rerr == nil && ok && st.ClosedSeq != 0 {
 			s.resvResolvedAnswer(w, st, p)
+			return
+		}
+		if s.resvDecisionConflict(w, p) {
 			return
 		}
 		resvUnavailable(w, "resolve: append", err)
@@ -312,6 +298,27 @@ func (s *vmStore) resvResolve(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"existed": existed, "event": json.RawMessage(line.Raw)})
+}
+
+// resvDecisionConflict answers 409 (and says so) when another issue of the
+// VM is closed with a different operator decision: the reader holds a VM with
+// two for good. Called after the journal refused the append for that reason.
+func (s *vmStore) resvDecisionConflict(w http.ResponseWriter, p resvResolved) bool {
+	issues, err := s.resv.VMIssues(p.VM)
+	if err != nil {
+		resvUnavailable(w, "resolve: vm issues", err)
+		return true
+	}
+	for other, o := range issues {
+		if other != p.IssueID && o.ClosedSeq != 0 && resvOperatorOutcome(o.Outcome) && !resvSameDecision(o, p) {
+			writeJSON(w, 409, map[string]any{
+				"error":      map[string]string{"code": "vm_reservation_decision_conflict", "message": "another issue of this VM was closed with a different decision"},
+				"resolution": resvResolutionView(other, o),
+			})
+			return true
+		}
+	}
+	return false
 }
 
 // resvResolvedAnswer answers a resolve of an issue that is already closed: the

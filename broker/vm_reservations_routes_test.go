@@ -494,6 +494,53 @@ func TestVMResvResolveRaceWritesOneLine(t *testing.T) {
 	}
 }
 
+// Two operators closing two issues of one VM with different decisions: the
+// second decision lands between the route's check and its append. The journal
+// refuses it under its lock: one line, and 409 for the loser.
+func TestVMResvResolveDecisionRaceWritesOneLine(t *testing.T) {
+	w, _, first := uncertainEnd(t)
+	st0, _, _ := w.b.vms.resv.Issue(first)
+	second := openIssue(t, w, st0.VM, "clock_anomaly")
+	w.b.vms.resolveHook = func() {
+		w.b.vms.resolveHook = nil
+		mustAppend(t, w.b.vms.resv, resvResolved{resvEnvelope: resvEnvelope{VM: st0.VM, Account: st0.Account, AccountSource: st0.AccountSource, EffectiveAt: 1_800_000_000},
+			IssueID: first, Outcome: resvBillable, EffectiveFrom: 1_799_999_000, EffectiveTo: 1_800_000_000, Note: "a"})
+	}
+	n := w.lineCount(t)
+	st, doc := w.resolve(t, second, notBilled("b"))
+	if st != 409 || vmErrCode(doc) != "vm_reservation_decision_conflict" || resolution(doc)["issue_id"] != first || w.lineCount(t) != n+1 {
+		t.Fatalf("resolve: %d %v, %d new line(s)", st, doc, w.lineCount(t)-n)
+	}
+	if s, _, _ := w.b.vms.resv.Issue(second); s.ClosedSeq != 0 {
+		t.Fatalf("the loser was closed: %+v", s)
+	}
+}
+
+func TestVMResvModuleOneOperatorDecisionPerVM(t *testing.T) {
+	j, _, _ := newResvT(t)
+	env := func(vm string) resvEnvelope {
+		return resvEnvelope{VM: vm, Account: "acct-1", AccountSource: "record", EffectiveAt: 1}
+	}
+	for _, x := range []struct{ vm, id string }{{"vm-0000000000a1", "x"}, {"vm-0000000000a1", "y"}, {"vm-0000000000a1", "z"}, {"vm-0000000000b2", "w"}} {
+		mustAppend(t, j, resvUnresolved{resvEnvelope: env(x.vm), IssueID: x.id, Why: "birth_missing", Detail: json.RawMessage(`{}`)})
+	}
+	res := func(vm, id, outcome string, from, to int64) resvResolved {
+		return resvResolved{resvEnvelope: env(vm), IssueID: id, Outcome: outcome, EffectiveFrom: from, EffectiveTo: to, Note: "n"}
+	}
+	mustAppend(t, j, res("vm-0000000000a1", "x", resvBillable, 10, 20))
+	for name, p := range map[string]resvResolved{
+		"other interval": res("vm-0000000000a1", "y", resvBillable, 10, 30),
+		"not billable":   res("vm-0000000000a1", "y", resvNotBilled, 0, 0),
+	} {
+		if _, _, err := j.Append(p); !errors.Is(err, errResvConflict) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	mustAppend(t, j, res("vm-0000000000a1", "y", resvBillable, 10, 20)) // the same decision
+	mustAppend(t, j, res("vm-0000000000a1", "z", "deleted", 0, 0))      // not an operator outcome
+	mustAppend(t, j, res("vm-0000000000b2", "w", resvNotBilled, 0, 0))  // another VM
+}
+
 // ---------------------------------------------------------------- feed
 
 // feedLife: two VMs of acct-1 (one deleted) and one of acct-2.

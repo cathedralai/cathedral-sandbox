@@ -71,6 +71,9 @@ const (
 	vmResvMaxIssueID = 96
 	vmResvMaxNote    = 120 // an operator's note on a resolution (the contract's feed_release bound)
 	vmResvMaxPage    = 500
+
+	resvBillable  = "operator_closed_billable"
+	resvNotBilled = "operator_closed_not_billable"
 )
 
 var (
@@ -864,6 +867,9 @@ func (j *vmResvJournal) repeatLocked(p resvPayload) (int64, bool, error) {
 			}
 			return 0, false, fmt.Errorf("%w: issue %s is already resolved", errResvConflict, v.IssueID)
 		}
+		if other, ok := x.otherDecision(v); ok {
+			return 0, false, fmt.Errorf("%w: issue %s of %s is closed with another operator decision", errResvConflict, other, v.VM)
+		}
 	case resvControl:
 		seq, ok := resvFind(x.controlBodies, v.norm())
 		return seq, ok, nil
@@ -1110,6 +1116,31 @@ func (j *vmResvJournal) Issue(id string) (resvIssueState, bool, error) {
 		return resvIssueState{}, false, nil
 	}
 	return iss.resvIssueState, true, nil
+}
+
+// resvOperatorOutcome: an outcome only an operator gives.
+func resvOperatorOutcome(o string) bool { return o == resvBillable || o == resvNotBilled }
+
+// resvSameDecision: what the API reader compares between two operator decisions
+// for one VM: the outcome, and the interval when billable.
+func resvSameDecision(st resvIssueState, p resvResolved) bool {
+	return st.Outcome == p.Outcome && (p.Outcome != resvBillable || (st.EffectiveFrom == p.EffectiveFrom && st.EffectiveTo == p.EffectiveTo))
+}
+
+// otherDecision finds another issue of p's VM closed with a different operator
+// decision. The reader holds such a VM for good, so Append refuses p; checked
+// under the journal lock, so two writers can never both land.
+func (x *resvIndex) otherDecision(p resvResolved) (string, bool) {
+	v := x.vms[p.VM]
+	if !resvOperatorOutcome(p.Outcome) || v == nil {
+		return "", false
+	}
+	for _, id := range v.issueIDs {
+		if o := x.issues[id]; id != p.IssueID && o.ClosedSeq != 0 && resvOperatorOutcome(o.Outcome) && !resvSameDecision(o.resvIssueState, p) {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 // VMIssues returns every issue opened for one VM, by id.
