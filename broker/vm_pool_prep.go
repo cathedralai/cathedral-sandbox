@@ -148,8 +148,8 @@ func (b *broker) vmPoolPrep(ctx context.Context, i int) {
 		if cerr != nil {
 			continue
 		}
-		launch, ready := vmPoolReadyLaunch(doc, id)
-		if !ready {
+		launch, isReady := vmPoolReadyLaunch(doc, id)
+		if !isReady {
 			continue
 		}
 		s.mu.Lock()

@@ -1042,6 +1042,8 @@ restart.
   `authorize_refused`, `start_refused`, `not_ready`, `history_unavailable`,
   `state_not_saved`. After a failed prep its entry waits 300 s before the
   next, so a front or host that keeps refusing does not churn records.
+  A retiring VM counts toward its entry's count until it is gone, so a host
+  that refuses deletes never lets the pool grow past its size.
 - Operator routes other than GET answer 409 `vm_in_pool` for a pool VM. If
   `vm-pool-state.json` does not read at start, the broker still starts (an
   OPS-ALERT), the keeper does nothing, the file is never overwritten, and

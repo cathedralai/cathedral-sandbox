@@ -115,12 +115,13 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 			}
 		}
 	}
-	live := make([]int, len(s.poolTargets))
-	for i := range s.poolTargets {
-		for _, pr := range members[i] {
-			if pr.State != vmPoolRetiring {
-				live[i]++
-			}
+	// Every pool VM of an entry counts toward its count until it is gone,
+	// retiring ones too: a host that refuses deletes must not let the pool grow
+	// past its size.
+	held := make([]int, len(s.poolTargets))
+	for id := range s.poolRecs {
+		if i := s.poolTargetOfLocked(id); i >= 0 {
+			held[i]++
 		}
 	}
 	// Step 3: save before any call.
@@ -158,7 +159,7 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 		}
 	}
 	for i, t := range s.poolTargets {
-		if live[i] < t.Count && !s.poolFilling[i] && now >= s.poolPrepAfter[i] {
+		if held[i] < t.Count && !s.poolFilling[i] && now >= s.poolPrepAfter[i] {
 			s.poolFilling[i] = true
 			wg.Add(1)
 			go func() {
