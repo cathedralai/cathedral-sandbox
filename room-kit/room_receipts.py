@@ -3305,7 +3305,15 @@ class _RoomReportHandler(BaseHTTPRequestHandler):
         if not isinstance(raw, str) or not HEX64.fullmatch(raw):
             return self.reply(400, {"error": "report_data_hex must be 128 hex characters (64 bytes)"})
         status, answer, headers = self.server.reports.report(self.server.room, bytes.fromhex(raw))
-        self.reply(status, answer, headers)
+        if status != 410:
+            return self.reply(status, answer, headers)
+        # Gone: the listener closes only after this answer is written. close() ends every accepted
+        # connection, this one included, so a close that ran first cut the answer after its headers.
+        self.close_connection = True
+        try:
+            self.reply(status, answer, headers)
+        finally:
+            threading.Thread(target=self.server.reports.close, args=(self.server.room,), daemon=True).start()
 
 
 class RoomReports:
@@ -3531,8 +3539,7 @@ class RoomReports:
         return None, incarnation, receipt
 
     def _gone(self, room: str) -> tuple[int, dict, dict]:
-        # The answer goes out on this connection first; the listener closes from another thread.
-        threading.Thread(target=self.close, args=(room,), daemon=True).start()
+        # No close here: the handler closes the listener after it has written this answer (do_POST).
         return 410, {"error": "room_gone"}, {}
 
 

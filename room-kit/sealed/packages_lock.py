@@ -11,6 +11,11 @@ calls it when SEALED_SNAPSHOT is set:
                                       lock's (name, version, architecture)
   packages_lock.py kernel LOCK        print the one kernel release the lock names
   packages_lock.py snapshot-epoch ID  print the Unix time of a snapshot.ubuntu.com id
+  packages_lock.py prune-cache LOCK DIR
+                                      delete from DIR everything but the .deb files whose
+                                      sha256 is one the lock names (a restored .deb cache
+                                      is never trusted on its own; apt does not re-hash an
+                                      archive that is already in its cache directory)
 
 A lock line is "<package> <version> <architecture> <sha256>", sorted (C locale).
 The sha256 is the one the archive's Packages index gives for that exact version:
@@ -21,8 +26,10 @@ from __future__ import annotations
 
 import calendar
 import gzip
+import hashlib
 import lzma
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -109,6 +116,26 @@ def check(root: Path, lock: Path) -> None:
         raise SystemExit(f"installed packages differ from {lock}: not in lock {extra}, not installed {missing}")
 
 
+def prune_cache(lock: Path, cache: Path) -> tuple[int, int]:
+    """Keep the regular *.deb files of CACHE whose sha256 the lock names; delete the rest.
+    Returns (kept, deleted)."""
+    wanted = {e[3] for e in lock_entries(lock)}
+    kept = deleted = 0
+    for entry in sorted(cache.iterdir()):
+        ok = False
+        if entry.name.endswith(".deb") and entry.is_file() and not entry.is_symlink():
+            ok = hashlib.sha256(entry.read_bytes()).hexdigest() in wanted
+        if ok:
+            kept += 1
+            continue
+        deleted += 1
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    return kept, deleted
+
+
 def kernel(lock: Path) -> str:
     found = sorted({m.group(1) for e in lock_entries(lock) if (m := KERNEL_PACKAGE.match(e[0]))})
     if len(found) != 1:
@@ -131,6 +158,9 @@ def main(argv: list[str]) -> int:
             sys.stdout.write(emit(Path(root)))
         case ["check", root, lock]:
             check(Path(root), Path(lock))
+        case ["prune-cache", lock, cache]:
+            kept, deleted = prune_cache(Path(lock), Path(cache))
+            print(f"apt cache {cache}: kept {kept} .deb files the lock names, deleted {deleted} other entries", file=sys.stderr)
         case ["kernel", lock]:
             print(kernel(Path(lock)))
         case ["snapshot-epoch", snapshot]:

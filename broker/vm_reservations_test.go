@@ -622,10 +622,12 @@ func TestVMResvUnknownKindKeptOnDisk(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	st := statsOf(j)
-	if st.Lines != 7 || st.Unknown != 6 || st.Kinds["reserved"] != 1 || st.Kinds["feed_hold"] != 1 {
+	if st.Lines != 7 || st.Unknown != 4 || st.Kinds["reserved"] != 1 || st.Kinds["open_attest"] != 1 ||
+		st.Kinds["open_skip"] != 1 || st.Kinds["feed_hold"] != 1 {
 		t.Fatalf("stats: %+v", st)
 	}
-	if v, ok := vmOf(j, vm); !ok || v.Reserved == nil || v.ReservedSeq != 1 {
+	if v, ok := vmOf(j, vm); !ok || v.Reserved == nil || v.ReservedSeq != 1 ||
+		v.UsableAttestAsOf != 1764412900 || v.LastOpenSkipWhy != "creating" {
 		t.Fatalf("the known line beside unknown ones did not load: %+v", v)
 	}
 	if string(resvRead(t, dir)) != body {
@@ -684,7 +686,7 @@ func TestVMResvUnknownKindNeedsEnvelope(t *testing.T) {
 
 type resvFutureKind struct{}
 
-func (resvFutureKind) kind() string                             { return "open_attest" }
+func (resvFutureKind) kind() string                             { return "op_intent" }
 func (resvFutureKind) envelopeOf() resvEnvelope                 { return resvEnvelope{} }
 func (p resvFutureKind) stamped(int64, int64, bool) resvPayload { return p }
 
