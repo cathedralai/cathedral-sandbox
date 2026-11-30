@@ -266,6 +266,9 @@ func (b *broker) capacityDoc(e capacityEntry, now time.Time, mb *minerBudget) ma
 		// last_ok_at: the last good /room/health answer. health_late: rooms
 		// answer but health is slow; the hotel is still up and placed (AB#869).
 		"last_ok_at": lastOKAt(h), "health_late": h.healthLate,
+		// guest_port_ws: version of private-port WebSocket forwarding this hotel
+		// advertises in /room/health; 0 means unsupported (the route is refused).
+		"guest_port_ws": h.guestPortWS.Load(),
 	}
 	if p := b.probationDoc(h); p != nil {
 		d["probation"] = p

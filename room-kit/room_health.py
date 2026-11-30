@@ -39,6 +39,13 @@ _files: dict = {}  # path -> (mtime, parsed); room.env, machine.json and size.js
 SEALED_DATA_STATUS = Path(os.environ.get("ROOM_SEALED_DATA_STATUS", "/run/sealed-data.status"))
 
 
+# Version of private-port WebSocket forwarding this hotel's API serves
+# (GET /v1/sandboxes/{id}/ports/{port}/ws, cathedral/guest_port_ws.py). The broker
+# reads it from this document and refuses the route to a hotel that does not send
+# it, so raise it only together with the route's behaviour.
+GUEST_PORT_WS_VERSION = 1
+
+
 def run(argv: list[str], timeout: float = 60) -> tuple[int, str]:
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
@@ -186,6 +193,7 @@ def document() -> dict:
         "hostname": env.get("ROOM_HOSTNAME"),
         "runtime": "runsc" if probe.get("default_runtime") == "runsc" else probe.get("default_runtime"),
         "kernel_isolation": probe.get("kernel_isolation"),
+        "guest_port_ws": GUEST_PORT_WS_VERSION,
         "isolation_probe": probe,
         "machine": {
             "cpu_model": machine["cpu"]["model"], "threads": machine["cpu"]["threads"],

@@ -2044,6 +2044,19 @@ class InMemorySandboxProvider:
             timeout_seconds=timeout_seconds,
         )
 
+    def room_serves_port_ws(self, sandbox_id: str) -> bool:
+        """Whether a live port socket on this room may stay open.
+
+        False once the room is gone, deleting, stopped, frozen or past its
+        expiry: the same running fence the HTTP port route applies at request time.
+        """
+        with self._lock:
+            try:
+                sandbox = self._require_running(sandbox_id)
+            except SandboxOpError:
+                return False
+            return _now() < sandbox.expires_at
+
     def guest_port_ws(
         self,
         sandbox_id: str,

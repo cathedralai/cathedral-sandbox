@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Mapping
+from typing import Callable, Mapping
 
 from cathedral.sandbox_provider import SandboxOpError
 
@@ -42,6 +42,61 @@ _WS_FORWARD = frozenset({
 })
 
 _WS_HEAD_MAX = 64 << 10
+
+# Live-socket bounds. A port socket is a long-lived hold on a thread and, for
+# docker rooms, an nsenter or docker-exec process, so each is capped and ended
+# when the room or the key behind it goes away.
+PORT_WS_MAX_PER_ROOM = 16
+PORT_WS_MAX_PER_HOTEL = 256
+# No socket outlives this, busy or idle: a grant that was revoked or a room
+# whose state this hotel cannot see still ends within it.
+PORT_WS_MAX_SESSION_SECONDS = 2 * 60 * 60
+# How often a live socket re-checks the room and the key (the checks the HTTP
+# port route makes per request). At most this long after the room goes away or
+# the key is revoked, the socket is closed.
+PORT_WS_RECHECK_SECONDS = 5.0
+
+
+class PortSocketLimiter:
+    """Counts open port sockets per room and per hotel. Thread safe.
+
+    acquire() before any docker or nsenter call; release() in a finally, so
+    every exit path (refused dial, failed 101 write, abnormal close) frees it.
+    """
+
+    def __init__(self, per_room: int = PORT_WS_MAX_PER_ROOM, per_hotel: int = PORT_WS_MAX_PER_HOTEL) -> None:
+        self.per_room = per_room
+        self.per_hotel = per_hotel
+        self._lock = threading.Lock()
+        self._rooms: dict[str, int] = {}
+        self._total = 0
+
+    def acquire(self, room: str) -> str | None:
+        """Take a slot. None on success, else the typed code that refuses."""
+        with self._lock:
+            if self._total >= self.per_hotel:
+                return "port_sockets_hotel_limit"
+            if self._rooms.get(room, 0) >= self.per_room:
+                return "port_sockets_room_limit"
+            self._rooms[room] = self._rooms.get(room, 0) + 1
+            self._total += 1
+            return None
+
+    def release(self, room: str) -> None:
+        with self._lock:
+            n = self._rooms.get(room, 0)
+            if n <= 0:
+                return
+            self._total -= 1
+            if n == 1:
+                del self._rooms[room]
+            else:
+                self._rooms[room] = n - 1
+
+    def counts(self) -> tuple[int, int]:
+        """(open total, rooms holding any), for tests."""
+        with self._lock:
+            return self._total, len(self._rooms)
 
 
 @dataclass(frozen=True)
@@ -138,19 +193,18 @@ def dial_loopback_ws(
         status, answer, rest = _read_http_head(sock)
         if status != 101:
             sock.close()
-            raise SandboxOpError("port_ws_refused", status if 100 <= status <= 599 else 502,
-                                 f"guest localhost answered {status} to the WebSocket handshake")
+            raise SandboxOpError("port_ws_refused", 502, "the guest service refused the WebSocket handshake")
         sock.settimeout(None)
         return GuestWsDial(sock=sock, rest=rest, headers=answer)
     except SandboxOpError:
         raise
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 a malformed guest answer must not escape as a traceback
         sock.close()
         raise SandboxOpError(
             "port_unreachable",
             502,
             f"nothing answered on 127.0.0.1:{port}: {type(exc).__name__}",
-        ) from exc
+        ) from None
 
 
 _NSENTER_WS = r"""
@@ -248,16 +302,19 @@ def dial_container_loopback_ws(
     hdr.setdefault("Sec-WebSocket-Version", "13")
     if port < 1 or port > 65535:
         raise SandboxOpError("invalid_port", 400, f"port must be 1..65535, got {port}")
-    inspect = subprocess.run(
-        [docker, "inspect", "--format",
-         "{{.NetworkSettings.SandboxKey}} {{.State.Running}} {{.HostConfig.Runtime}}", container_id],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    try:
+        inspect = subprocess.run(
+            [docker, "inspect", "--format",
+             "{{.NetworkSettings.SandboxKey}} {{.State.Running}} {{.HostConfig.Runtime}}", container_id],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise SandboxOpError("port_unreachable", 502, "the hotel could not inspect the room") from None
     if inspect.returncode != 0:
-        raise SandboxOpError("sandbox_not_found", 404, f"container {container_id} is gone")
+        raise SandboxOpError("sandbox_not_found", 404, "the room's container is gone")
     parts = inspect.stdout.strip().split()
     if len(parts) < 2 or parts[1].lower() != "true":
         raise SandboxOpError("sandbox_not_running", 409, "the room is not running")
@@ -271,7 +328,7 @@ def dial_container_loopback_ws(
     if not netns or netns == "<no":
         raise SandboxOpError("port_unreachable", 502, "the room has no network namespace to dial")
     if not os.path.exists(netns):
-        raise SandboxOpError("port_unreachable", 502, f"room netns missing: {netns}")
+        raise SandboxOpError("port_unreachable", 502, "the room's network namespace is missing")
     return _run_ws_subprocess(
         [nsenter, f"--net={netns}", sys.executable, "-c", _NSENTER_WS,
          *_ws_script_args(port, path, query, hdr, timeout_seconds)],
@@ -300,7 +357,9 @@ def _run_ws_subprocess(argv: list[str], port: int, timeout_seconds: float, *, in
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            # The relay's stderr names the guest's exception text; nothing reads
+            # it, so it must not sit in a pipe either.
+            stderr=subprocess.DEVNULL,
             bufsize=0,
         )
     except FileNotFoundError as exc:
@@ -321,8 +380,7 @@ def _run_ws_subprocess(argv: list[str], port: int, timeout_seconds: float, *, in
         raise SandboxOpError("port_unreachable", 502, "hotel dial returned a broken handshake") from exc
     if status != 101:
         proc.kill()
-        raise SandboxOpError("port_ws_refused", status if 100 <= status <= 599 else 502,
-                             f"guest localhost answered {status} to the WebSocket handshake")
+        raise SandboxOpError("port_ws_refused", 502, "the guest service refused the WebSocket handshake")
     rest = proc.stdout.read(rest_len) if rest_len else b""
     return GuestWsDial(sock=_SubprocessWsSocket(proc, rest), rest=b"", headers=answer)
 
@@ -409,16 +467,24 @@ def pump_ws(
     upstream: GuestWsDial,
     *,
     idle_seconds: float = 600.0,
-) -> None:
+    max_session_seconds: float = PORT_WS_MAX_SESSION_SECONDS,
+    still_valid: Callable[[], bool] | None = None,
+    recheck_seconds: float = PORT_WS_RECHECK_SECONDS,
+) -> str:
     """Copy raw WebSocket bytes between the guest connection and the room dial.
 
-    Ends, and closes BOTH sides, as soon as either direction ends or no byte has
-    moved in either direction for *idle_seconds*. Closing the far side is what
-    unblocks the other direction's read, so an abandoned socket never pins a
-    thread or an nsenter process.
+    Ends, and closes BOTH sides, as soon as one of these happens, and returns
+    why ("peer_closed", "idle", "session_bound", "revoked"):
+    either direction ends; no byte moved for *idle_seconds*; *max_session_seconds*
+    passed since the start (busy or not); *still_valid* (asked every
+    *recheck_seconds*, on the calling thread) answered False or raised.
+    Closing the far side is what unblocks the other direction's read, so an
+    abandoned socket never pins a thread or an nsenter process.
     """
     done = threading.Event()
-    last_moved = [time.monotonic()]
+    started = time.monotonic()
+    last_moved = [started]
+    last_check = [started]
 
     def pipe(dst, src) -> None:
         try:
@@ -451,18 +517,40 @@ def pump_ws(
                 guest.write(upstream.rest)
         except OSError:
             _close_both_ends(upstream.sock)
-            return
+            return "peer_closed"
 
     from_client = guest if guest_read is guest else guest_read
     threading.Thread(target=pipe, args=(upstream.sock, from_client), daemon=True).start()
     threading.Thread(target=pipe, args=(guest, upstream.sock), daemon=True).start()
+    reason = "peer_closed"
     while not done.is_set():
-        remaining = idle_seconds - (time.monotonic() - last_moved[0])
-        if remaining <= 0:
+        now = time.monotonic()
+        if now - started >= max_session_seconds:
+            reason = "session_bound"
             break
-        done.wait(timeout=min(remaining, 1.0))
+        if now - last_moved[0] >= idle_seconds:
+            reason = "idle"
+            break
+        wait = min(
+            max_session_seconds - (now - started),
+            idle_seconds - (now - last_moved[0]),
+            1.0,
+        )
+        if still_valid is not None:
+            if now - last_check[0] >= recheck_seconds:
+                last_check[0] = now
+                try:
+                    ok = still_valid()
+                except Exception:  # noqa: BLE001 a check that cannot answer ends the socket
+                    ok = False
+                if not ok:
+                    reason = "revoked"
+                    break
+            wait = min(wait, max(recheck_seconds - (now - last_check[0]), 0.01))
+        done.wait(timeout=max(wait, 0.01))
     done.set()
     _close_both_ends(upstream.sock)
-    # The client socket is closed by the request handler once we return; shutdown
-    # here so its reader thread (if still blocked) ends now.
+    # The client socket is closed by the request handler once we return; shut it
+    # down here so its reader thread (if still blocked) ends now.
     _close_both_ends(guest)
+    return reason

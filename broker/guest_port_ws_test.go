@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -40,9 +41,24 @@ func (h *portWSHotel) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// advertiseGuestPortWS makes hotel id answer /room/health with guest_port_ws
+// version v (v < 0: field omitted) and syncs the broker once.
+func advertiseGuestPortWS(tc *testChain, id string, v int) {
+	f := tc.hotels[id]
+	f.mu.Lock()
+	if v < 0 {
+		f.guestPortWS = nil
+	} else {
+		f.guestPortWS = &v
+	}
+	f.mu.Unlock()
+	tc.syncAll(id)
+}
+
 func portWSChain(t *testing.T, hotel *portWSHotel) (tc *testChain, room string, srv *httptest.Server) {
 	t.Helper()
 	tc = newChain(t)
+	advertiseGuestPortWS(tc, "b", 1)
 	room = tc.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"b"}})
 	h := tc.hotels["b"]
 	h.upgrade = hotel.handle
@@ -118,6 +134,7 @@ func TestGuestPortWSPassesThroughToTheHotel(t *testing.T) {
 
 func TestGuestPortWSRefusesBadHandshake(t *testing.T) {
 	tc := newChain(t)
+	advertiseGuestPortWS(tc, "b", 1)
 	room := tc.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"b"}})
 	h := tc.hotels["b"]
 	h.upgrade = func(w http.ResponseWriter, r *http.Request) {
@@ -142,5 +159,117 @@ func TestGuestPortWSTail(t *testing.T) {
 	}
 	if guestPortWSTail("ports/8080/http") {
 		t.Fatal("expected false")
+	}
+}
+
+// A hotel that does not advertise guest_port_ws is refused before any dial:
+// absent, version 0, and a hotel the broker never heard health from.
+func TestGuestPortWSRefusedWhenHotelDoesNotAdvertise(t *testing.T) {
+	for name, v := range map[string]int{"absent": -1, "zero": 0} {
+		t.Run(name, func(t *testing.T) {
+			hotel := &portWSHotel{}
+			tc, room, srv := portWSChain(t, hotel)
+			advertiseGuestPortWS(tc, "b", v)
+			_, _, resp := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/8080/ws", nil, "")
+			if resp.StatusCode != 501 {
+				t.Fatalf("status %d, want 501", resp.StatusCode)
+			}
+			if code := termErrBody(t, resp)["error"].(map[string]any)["code"]; code != "guest_port_ws_unsupported" {
+				t.Fatalf("code %v", code)
+			}
+			hotel.mu.Lock()
+			n := len(hotel.got)
+			hotel.mu.Unlock()
+			if n != 0 {
+				t.Fatalf("the hotel was dialed %d times before the refusal", n)
+			}
+		})
+	}
+}
+
+func TestGuestPortWSUnknownHotelIsUnsupported(t *testing.T) {
+	hotel := &portWSHotel{}
+	tc, room, srv := portWSChain(t, hotel)
+	tc.b.hotelByID("b").guestPortWS.Store(0) // never advertised
+	_, _, resp := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/8080/ws", nil, "")
+	if resp.StatusCode != 501 {
+		t.Fatalf("status %d, want 501", resp.StatusCode)
+	}
+}
+
+func TestGuestPortWSCapabilityIsInTheCapacityAnswer(t *testing.T) {
+	tc := newChain(t)
+	advertiseGuestPortWS(tc, "b", 1)
+	_, cat := tc.call(t, "operator-key", "GET", "/v1/broker/capacity", nil)
+	e, ok := catalogEntry(cat, "b")
+	if !ok || e["guest_port_ws"] != float64(1) {
+		t.Fatalf("capacity entry %v", e)
+	}
+	advertiseGuestPortWS(tc, "b", -1)
+	_, cat = tc.call(t, "operator-key", "GET", "/v1/broker/capacity", nil)
+	if e, _ := catalogEntry(cat, "b"); e["guest_port_ws"] != float64(0) {
+		t.Fatalf("capacity entry after the field went away %v", e)
+	}
+}
+
+// expectEOF waits for the broker to close conn.
+func expectPortWSClosed(t *testing.T, conn net.Conn, rd *bufio.Reader, within time.Duration) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(within))
+	buf := make([]byte, 16)
+	for {
+		if _, err := rd.Read(buf); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				t.Fatalf("the socket stayed open for %s", within)
+			}
+			return
+		}
+	}
+}
+
+func holdOpen(conn net.Conn, rd *bufio.Reader) { _, _ = io.Copy(io.Discard, rd) }
+
+func TestGuestPortWSCutWhenRoomIsGone(t *testing.T) {
+	hotel := &portWSHotel{serve: holdOpen}
+	tc, room, srv := portWSChain(t, hotel)
+	tc.b.portWSRecheck = 50 * time.Millisecond
+	conn, rd, resp := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/8080/ws", nil, "")
+	if resp.StatusCode != 101 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	// The room is deleted at the hotel: the sync loop marks it deleting.
+	tc.b.mu.Lock()
+	for _, rm := range tc.b.hotelByID("b").rooms {
+		rm.state = stDeleting
+	}
+	tc.b.mu.Unlock()
+	expectPortWSClosed(t, conn, rd, 3*time.Second)
+}
+
+func TestGuestPortWSCutAtTheSessionBound(t *testing.T) {
+	hotel := &portWSHotel{serve: holdOpen}
+	tc, room, srv := portWSChain(t, hotel)
+	tc.b.portWSMaxSession = 300 * time.Millisecond
+	conn, rd, resp := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/8080/ws", nil, "")
+	if resp.StatusCode != 101 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	expectPortWSClosed(t, conn, rd, 3*time.Second)
+}
+
+func TestGuestPortWSStaysOpenWhileRoomRuns(t *testing.T) {
+	hotel := &portWSHotel{}
+	tc, room, srv := portWSChain(t, hotel)
+	tc.b.portWSRecheck = 30 * time.Millisecond
+	conn, rd, resp := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/8080/ws", nil, "")
+	if resp.StatusCode != 101 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	if got := termReadN(t, io.MultiReader(rd), 4); got != "ping" {
+		t.Fatalf("echo %q", got)
 	}
 }
