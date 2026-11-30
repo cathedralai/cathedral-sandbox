@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -718,5 +722,102 @@ func TestVMResvReservedAtOnGetAndList(t *testing.T) {
 		if _, has := v["reserved_at"]; has {
 			t.Fatalf("unreadable journal: %v", v)
 		}
+	}
+}
+
+// ---------------------------------------------------------------- the API reader's fixture
+
+// TestVMResvFeedServesTheAPIFixture loads the API reader's own v1 feed fixture
+// as the journal. Every expected page must come back from the route, pass the
+// reader's page rules and carry the fixture's events. The two files in
+// testdata are copied byte for byte from bigailabs/polariscomputer main at
+// 80f3f990b984c3e3c68737f7795f7c79a28fdbd5: docs/fixtures/vm-reservation-events-v1.jsonl
+// and docs/fixtures/vm-reservation-events-v1.expected.json (both last changed in
+// 0e5775f90a4d57881b247e4877ac3de2a65f058e). Refresh them from there; never edit them here.
+func TestVMResvFeedServesTheAPIFixture(t *testing.T) {
+	fixture, err := os.ReadFile(filepath.Join("testdata", "vm-reservation-events-v1.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawExpected, err := os.ReadFile(filepath.Join("testdata", "vm-reservation-events-v1.expected.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type page struct {
+		Request   string  `json:"request"`
+		NextAfter int64   `json:"next_after"`
+		HighWater *int64  `json:"high_water"`
+		Seqs      []int64 `json:"seqs"`
+		Events    *[]any  `json:"events"`
+	}
+	var expected struct {
+		Pages    []page `json:"pages"`
+		Filtered page   `json:"filtered_account_B"`
+	}
+	if err := json.Unmarshal(rawExpected, &expected); err != nil {
+		t.Fatal(err)
+	}
+	if len(expected.Pages) == 0 || expected.Filtered.Request == "" {
+		t.Fatalf("fixture has no pages: %s", rawExpected)
+	}
+	stored := map[int64]map[string]any{}
+	for _, l := range resvLines(fixture) {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatal(err)
+		}
+		stored[int64(m["seq"].(float64))] = m
+	}
+
+	w := newWireBroker(t, true)
+	resvWrite(t, w.dir, fixture)
+	w = w.reload(t, true)
+	// Startup recovery must add nothing, or high_water and the pages move. It
+	// adds nothing today because the fixture's vm ids (vm-normal01 ...) are not
+	// broker ids, so every line recovery would write is refused as invalid. A
+	// fixture with broker ids would get the broker's own issues here (no record
+	// for vm-legacy01 is row H) and fail this check first.
+	if got := w.read(t, vmResvFile); got != string(fixture) {
+		t.Fatalf("loading the fixture changed the journal:\n%s", strings.TrimPrefix(got, string(fixture)))
+	}
+
+	run := func(p page) []int64 {
+		t.Helper()
+		q, err := url.ParseQuery(p.Request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		st, doc := w.feed(t, "?"+p.Request)
+		if st != 200 {
+			t.Fatalf("%s: %d %v", p.Request, st, doc)
+		}
+		next, events := checkV1Page(t, doc, after, q.Get("account"), limit)
+		if next != p.NextAfter || (p.HighWater != nil && int64(doc["high_water"].(float64)) != *p.HighWater) {
+			t.Fatalf("%s: next_after %d high_water %v, fixture says next_after %d", p.Request, next, doc["high_water"], p.NextAfter)
+		}
+		if p.Events != nil && len(events) != len(*p.Events) {
+			t.Fatalf("%s: %d events, fixture says %d", p.Request, len(events), len(*p.Events))
+		}
+		var seqs []int64
+		for _, e := range events {
+			seq := int64(e["seq"].(float64))
+			if !reflect.DeepEqual(e, stored[seq]) {
+				t.Fatalf("%s: seq %d served as %v, fixture line %v", p.Request, seq, e, stored[seq])
+			}
+			seqs = append(seqs, seq)
+		}
+		return seqs
+	}
+	var all []int64
+	for _, p := range expected.Pages {
+		all = append(all, run(p)...)
+	}
+	if len(all) != len(stored) {
+		t.Fatalf("the pages served %d of %d events: %v", len(all), len(stored), all)
+	}
+	if got := run(expected.Filtered); fmt.Sprint(got) != fmt.Sprint(expected.Filtered.Seqs) {
+		t.Fatalf("filtered: seqs %v, fixture says %v", got, expected.Filtered.Seqs)
 	}
 }
