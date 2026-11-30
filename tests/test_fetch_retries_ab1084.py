@@ -113,6 +113,20 @@ def test_a_second_source_is_tried_in_turn(mod, monkeypatch, tmp_path):
     monkeypatch.setattr(mod.urllib.request, "urlopen", urlopen)
     assert mod.fetch(["https://first.invalid/x.deb", "http://second.invalid/x.deb"], PIN, tmp_path / "x.deb") == len(BODY)
     assert asked == ["https://first.invalid/x.deb", "http://second.invalid/x.deb"]  # a 404 on one source moves on
+    assert mod.waits == [5]  # the second source is asked on the next attempt, after one wait
+
+
+def test_a_file_over_the_size_limit_fails_at_once_by_name(mod, monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "LIMIT", 8)
+    calls = serve(mod, monkeypatch, [Answer([b"123456789"]), Answer([BODY])])
+    with pytest.raises(ValueError, match="larger than the 8 byte limit"):
+        mod.fetch(URL, PIN, tmp_path / "x.deb")
+    assert len(calls) == 1 and mod.waits == [] and not (tmp_path / "x.deb").exists()
+
+
+def test_a_request_timeout_answer_is_retried(mod, monkeypatch, tmp_path):
+    calls = serve(mod, monkeypatch, [busy(408), Answer([BODY])])
+    assert mod.fetch(URL, PIN, tmp_path / "x.deb") == len(BODY) and len(calls) == 2
 
 
 def test_the_kernel_source_pin_names_a_second_source():

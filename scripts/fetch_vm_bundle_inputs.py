@@ -67,16 +67,19 @@ def fetch(url, sha256, target):
                     out.write(chunk)
         except TRANSIENT as error:
             # A busy or reset server is not a reason to fail the build: the pin below decides
-            # what is accepted. A 4xx other than 429 will not change on a retry of one URL.
+            # what is accepted. A 4xx other than 408 or 429 will not change on a retry of one URL.
             target.unlink(missing_ok=True)
             code = getattr(error, "code", None)
-            final = isinstance(code, int) and code < 500 and code != 429 and len(urls) == 1
+            final = isinstance(code, int) and code < 500 and code not in (408, 429) and len(urls) == 1
             if last or final:
                 raise
             why = str(error)
         else:
             if size <= LIMIT and digest.hexdigest() == sha256:
                 return size
+            if size > LIMIT:
+                target.unlink()
+                raise ValueError(f"{target.name}: larger than the {LIMIT} byte limit")
             # A busy server can answer 200 with an error page, so wrong bytes get the same retries.
             target.unlink()
             why = f"sha256 differs from its pin ({size} bytes received)"
