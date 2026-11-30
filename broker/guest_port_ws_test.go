@@ -2,8 +2,6 @@ package main
 
 import (
 	"bufio"
-	"encoding/json"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,9 +13,9 @@ import (
 
 // portWSHotel is the hotel end of a guest port socket.
 type portWSHotel struct {
-	mu   sync.Mutex
-	got  []http.Header
-	path string
+	mu    sync.Mutex
+	got   []http.Header
+	path  string
 	serve func(conn net.Conn, rd *bufio.Reader)
 }
 
@@ -62,11 +60,11 @@ func portWSDial(t *testing.T, srv *httptest.Server, path string, extra map[strin
 	t.Cleanup(func() { conn.Close() })
 	hdr := map[string]string{
 		"Authorization":         "Bearer key1",
-		"Upgrade":                 "websocket",
-		"Connection":              "keep-alive, Upgrade",
-		"Sec-WebSocket-Key":       testWSKey,
-		"Sec-WebSocket-Version":   "13",
-		"X-Guest-Target":          "/app",
+		"Upgrade":               "websocket",
+		"Connection":            "keep-alive, Upgrade",
+		"Sec-WebSocket-Key":     testWSKey,
+		"Sec-WebSocket-Version": "13",
+		"X-Guest-Target":        "/app",
 	}
 	for k, v := range extra {
 		hdr[k] = v
@@ -107,11 +105,13 @@ func TestGuestPortWSPassesThroughToTheHotel(t *testing.T) {
 	if target != "/app" {
 		t.Errorf("hotel X-Guest-Target %q", target)
 	}
+	if got := termReadN(t, rd, 5); got != "early" {
+		t.Errorf("pipelined bytes: %q", got)
+	}
 	if _, err := conn.Write([]byte("ping")); err != nil {
 		t.Fatal(err)
 	}
-	got := termReadN(t, io.MultiReader(rd), 4)
-	if got != "PING" {
+	if got := termReadN(t, rd, 4); got != "ping" {
 		t.Errorf("echo %q", got)
 	}
 }
