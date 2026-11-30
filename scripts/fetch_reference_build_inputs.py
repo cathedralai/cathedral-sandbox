@@ -12,9 +12,13 @@ A file whose bytes do not match its pin is deleted and the run fails. Nothing is
 """
 import argparse
 import hashlib
+import http.client
 import json
 import re
+import ssl
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -24,6 +28,12 @@ GROUPS = ("verity", "kernel", "kernel-host", "go", "python")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~%-]{0,200}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 LIMIT = 512 << 20
+# Download attempts per file and the first wait; waits double (5, 10, 20, 40, 80 s).
+ATTEMPTS = 6
+BACKOFF_SECONDS = 5
+AGENT = "cathedral-reference-build"
+# Not OSError as a whole: a target that already exists must still fail at once.
+TRANSIENT = (urllib.error.URLError, http.client.HTTPException, ssl.SSLError, TimeoutError, ConnectionError)
 
 
 def plan():
@@ -51,22 +61,59 @@ def plan():
     return result
 
 
+def mirrors():
+    """Return {name: [url, ...]}: other places that serve the same pinned file, tried after "url".
+
+    http is acceptable only because the bytes are checked against the pin before any use.
+    """
+    result = {}
+    for name, entry in json.loads((SCRIPTS / "reference_build_inputs.json").read_text())["files"].items():
+        extra = entry.get("mirrors", [])
+        if not isinstance(extra, list) or not all(isinstance(u, str) and u.startswith(("https://", "http://")) for u in extra):
+            raise ValueError(f"bad mirrors for {name}")
+        if extra:
+            result[name] = extra
+    return result
+
+
 def fetch(url, sha256, target):
-    # http is acceptable only because the bytes are checked against the pin before any use.
-    request = urllib.request.Request(url, headers={"User-Agent": "cathedral-reference-build"})
-    digest = hashlib.sha256()
-    size = 0
-    with urllib.request.urlopen(request, timeout=120) as response, target.open("xb") as out:
-        while chunk := response.read(1 << 20):
-            size += len(chunk)
+    """Download one pinned file. url is one URL or a list tried in turn; the sha256 pin decides."""
+    urls = (url,) if isinstance(url, str) else tuple(url)
+    for attempt in range(ATTEMPTS):
+        last = attempt == ATTEMPTS - 1
+        request = urllib.request.Request(urls[attempt % len(urls)], headers={"User-Agent": AGENT})
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response, target.open("xb") as out:
+                while chunk := response.read(1 << 20):
+                    size += len(chunk)
+                    if size > LIMIT:
+                        break
+                    digest.update(chunk)
+                    out.write(chunk)
+        except TRANSIENT as error:
+            # A busy or reset server is not a reason to fail the build: the pin below decides
+            # what is accepted. A 4xx other than 408 or 429 will not change on a retry of one URL.
+            target.unlink(missing_ok=True)
+            code = getattr(error, "code", None)
+            final = isinstance(code, int) and code < 500 and code not in (408, 429) and len(urls) == 1
+            if last or final:
+                raise
+            why = str(error)
+        else:
+            if size <= LIMIT and digest.hexdigest() == sha256:
+                return size
             if size > LIMIT:
-                break
-            digest.update(chunk)
-            out.write(chunk)
-    if size > LIMIT or digest.hexdigest() != sha256:
-        target.unlink()
-        raise ValueError(f"{target.name}: sha256 differs from its pin")
-    return size
+                target.unlink()
+                raise ValueError(f"{target.name}: larger than the {LIMIT} byte limit")
+            # A busy server can answer 200 with an error page, so wrong bytes get the same retries.
+            target.unlink()
+            why = f"sha256 differs from its pin ({size} bytes received)"
+            if last:
+                raise ValueError(f"{target.name}: {why}")
+        print(f"{target.name}: {why}; retry {attempt + 1} of {ATTEMPTS - 1}", file=sys.stderr)
+        time.sleep(BACKOFF_SECONDS * 2 ** attempt)
 
 
 def main():
@@ -76,6 +123,7 @@ def main():
     parser.add_argument("--check", action="store_true", help="only resolve every pin; download nothing")
     args = parser.parse_args()
     pins = plan()
+    extra = mirrors()
     groups = sorted(set(args.group))
     if args.check:
         print(json.dumps({group: sorted(pins[group]) for group in groups}, sort_keys=True))
@@ -88,7 +136,8 @@ def main():
         directory = args.out / group
         directory.mkdir()
         for name, (url, sha256) in sorted(pins[group].items()):
-            fetched[f"{group}/{name}"] = {"sha256": sha256, "bytes": fetch(url, sha256, directory / name)}
+            urls = [url, *extra.get(name, [])]
+            fetched[f"{group}/{name}"] = {"sha256": sha256, "bytes": fetch(urls, sha256, directory / name)}
     print(json.dumps(fetched, sort_keys=True, indent=1))
     return 0
 

@@ -9,9 +9,13 @@ A VM copy of scripts/fetch_reference_build_inputs.py (#808); the two fold togeth
 """
 import argparse
 import hashlib
+import http.client
 import json
 import re
+import ssl
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -21,6 +25,12 @@ GROUPS = ("host", "ovmf", "go", "python")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~%-]{0,200}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 LIMIT = 512 << 20
+# Download attempts per file and the first wait; waits double (5, 10, 20, 40, 80 s).
+ATTEMPTS = 6
+BACKOFF_SECONDS = 5
+AGENT = "cathedral-vm-bundle-build"
+# Not OSError as a whole: a target that already exists must still fail at once.
+TRANSIENT = (urllib.error.URLError, http.client.HTTPException, ssl.SSLError, TimeoutError, ConnectionError)
 
 
 def plan():
@@ -40,20 +50,43 @@ def plan():
 
 
 def fetch(url, sha256, target):
-    request = urllib.request.Request(url, headers={"User-Agent": "cathedral-vm-bundle-build"})
-    digest = hashlib.sha256()
-    size = 0
-    with urllib.request.urlopen(request, timeout=120) as response, target.open("xb") as out:
-        while chunk := response.read(1 << 20):
-            size += len(chunk)
+    """Download one pinned file. url is one URL or a list tried in turn; the sha256 pin decides."""
+    urls = (url,) if isinstance(url, str) else tuple(url)
+    for attempt in range(ATTEMPTS):
+        last = attempt == ATTEMPTS - 1
+        request = urllib.request.Request(urls[attempt % len(urls)], headers={"User-Agent": AGENT})
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response, target.open("xb") as out:
+                while chunk := response.read(1 << 20):
+                    size += len(chunk)
+                    if size > LIMIT:
+                        break
+                    digest.update(chunk)
+                    out.write(chunk)
+        except TRANSIENT as error:
+            # A busy or reset server is not a reason to fail the build: the pin below decides
+            # what is accepted. A 4xx other than 408 or 429 will not change on a retry of one URL.
+            target.unlink(missing_ok=True)
+            code = getattr(error, "code", None)
+            final = isinstance(code, int) and code < 500 and code not in (408, 429) and len(urls) == 1
+            if last or final:
+                raise
+            why = str(error)
+        else:
+            if size <= LIMIT and digest.hexdigest() == sha256:
+                return size
             if size > LIMIT:
-                break
-            digest.update(chunk)
-            out.write(chunk)
-    if size > LIMIT or digest.hexdigest() != sha256:
-        target.unlink()
-        raise ValueError(f"{target.name}: sha256 differs from its pin")
-    return size
+                target.unlink()
+                raise ValueError(f"{target.name}: larger than the {LIMIT} byte limit")
+            # A busy server can answer 200 with an error page, so wrong bytes get the same retries.
+            target.unlink()
+            why = f"sha256 differs from its pin ({size} bytes received)"
+            if last:
+                raise ValueError(f"{target.name}: {why}")
+        print(f"{target.name}: {why}; retry {attempt + 1} of {ATTEMPTS - 1}", file=sys.stderr)
+        time.sleep(BACKOFF_SECONDS * 2 ** attempt)
 
 
 def main():
