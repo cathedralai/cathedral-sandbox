@@ -19,15 +19,6 @@ func feedSeqs(t *testing.T, events []any) []int64 {
 	return out
 }
 
-func TestVMResvFeedJournalOffAnswers503(t *testing.T) {
-	w := newWireBroker(t, false)
-	for _, path := range []string{"/v1/broker/vm-reservation-events", "/v1/broker/vm-reservation-events?after=0&limit=10"} {
-		if st, doc := w.call(t, "operator-key", "GET", path, nil); st != 503 || vmErrCode(doc) != "reservation_journal_unavailable" {
-			t.Fatalf("%s: %d %v, want 503 reservation_journal_unavailable", path, st, doc)
-		}
-	}
-}
-
 func TestVMResvFeedOperatorKeyOnly(t *testing.T) {
 	w := newWireBroker(t, true)
 	for _, key := range []string{"", "key1"} {

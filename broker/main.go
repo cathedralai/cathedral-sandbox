@@ -3520,10 +3520,6 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.handleUsageMeter(w, r) // operator key only
 		return
 	}
-	if p == "/v1/broker/vm-reservation-events" {
-		b.handleVMReservationEvents(w, r) // operator key only (vm_reservation_feed.go)
-		return
-	}
 	if p == "/v1/broker/ready-rooms" {
 		b.handleReadyRooms(w, r) // operator key only (pool_settings.go)
 		return
