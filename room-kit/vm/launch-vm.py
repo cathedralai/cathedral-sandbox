@@ -32,6 +32,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -41,6 +42,7 @@ from pathlib import Path
 # -I keeps the script's directory off sys.path; the two modules beside this file are the kit's.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import snp_qemu  # noqa: E402
+import vm_mailbox  # noqa: E402
 import vm_measure  # noqa: E402
 
 HOST_CONFIG = "/etc/cathedral/snp-vm-host.json"
@@ -132,12 +134,13 @@ def build_argv(d: str) -> list[str]:
         raise LaunchError(f"the bundle was measured for {manifest['cpu_model']}, not {snp_qemu.VM_CPU_MODEL}")
     with open(p["identity"], "rb") as f:
         identity_raw = f.read(DOC_MAX + 1)
-    identity = vm_measure.parse_identity(identity_raw)
+    identity = vm_measure.parse_identity_v1_or_v2(identity_raw)
     if (identity["base_root_verity"], identity["base_root_data_bytes"]) != \
             (manifest["base_root_verity"], manifest["base_root_data_bytes"]):
         raise LaunchError("the identity names another base root than the bundle")
     line = vm_measure.cmdline(manifest["cmdline_template"], hashlib.sha256(identity_raw).hexdigest())
-    hd = base64.b64encode(vm_measure.host_data(identity_raw)).decode()
+    hd = base64.b64encode((vm_measure.host_data_v2 if identity["version"] == 2 else vm_measure.host_data)(
+        identity_raw)).decode()
 
     def disk(drive_id: str, path: str, readonly: bool) -> list[str]:
         ro = "readonly=on," if readonly else ""
@@ -186,6 +189,33 @@ def check_argv(argv: list[str], d: str, bundle: str) -> None:
     nets = snp_qemu.values_of(argv, "-netdev")
     if len(nets) != 1 or not nets[0].startswith("tap,id=net0,ifname=cvm"):
         raise LaunchError("one tap netdev")
+
+
+def is_pool_vm(d: str) -> bool:
+    """A v2 identity: a pool VM (premade, AB 1033), whose guest acks its assignment in slot 5."""
+    with open(os.path.join(d, "vm-identity.json"), "rb") as f:
+        return vm_measure.parse_identity_v1_or_v2(f.read(DOC_MAX + 1))["version"] == 2
+
+
+def clear_ack_slot(path: str) -> None:
+    """Zero slot 5 (assign-ack) before QEMU starts a pool VM, on every launch: start, reboot and
+    Restart= (spec r5 5.2, r6 sbx-7), so an ack the host reads was written in this launch. Hygiene
+    only: the host controls the file and could put an old ack back; verify_vm's REPORT_ID check is
+    the proof. A v1 VM's mailbox is never written here."""
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size != vm_mailbox.MAILBOX_BYTES:
+            raise LaunchError("mailbox.raw is not a 1 MiB regular file")
+        zero = memoryview(bytes(vm_mailbox.SLOT_BYTES))
+        while zero:
+            n = os.pwrite(fd, zero, vm_mailbox.ACK_OFFSET + vm_mailbox.SLOT_BYTES - len(zero))
+            if n <= 0:
+                raise LaunchError("slot 5: a write made no progress")
+            zero = zero[n:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 # ---- run -------------------------------------------------------------------------------
@@ -288,6 +318,8 @@ def main(args: list[str]) -> int:
         argv = build_argv(d)
         if len(args) == 1 and os.geteuid() == 0:
             raise LaunchError("QEMU runs as the VM's own user, never as root")
+        if len(args) == 1 and is_pool_vm(d):
+            clear_ack_slot(os.path.join(d, "mailbox.raw"))
     except (LaunchError, snp_qemu.SnpArgvError, vm_measure.Refusal, OSError, ValueError, KeyError) as e:
         print(f"launch-vm: refused: {e}", file=sys.stderr)
         return EXIT_REFUSED

@@ -311,6 +311,19 @@ def parse_identity_v2(raw: bytes) -> dict:
     return doc
 
 
+def parse_identity_v1_or_v2(raw: bytes) -> dict:
+    """A v1 identity exactly as parse_identity takes it, else a v2 one, else parse_identity's own
+    refusal. Only the host's create and launcher (pool VMs, AB 1033) call it; every other caller
+    stays v1."""
+    try:
+        return parse_identity(raw)
+    except Refusal as v1_refusal:
+        try:
+            return parse_identity_v2(raw)
+        except Refusal:
+            raise v1_refusal from None
+
+
 def identity_sha256(raw: bytes) -> str:
     parse_identity(raw)
     return hashlib.sha256(raw).hexdigest()
@@ -509,15 +522,16 @@ def expected_measurement(bundle: Path, manifest: dict, line: str, vcpus: int, to
 
 
 def launch_values(bundle: Path, identity_raw: bytes, vcpus: int, cpu_family: str,
-                  tool: str | None = None) -> dict:
-    """What create computes and status returns (spec r2 6.3), the broker passes through."""
+                  tool: str | None = None, v2: bool = False) -> dict:
+    """What create computes and status returns (spec r2 6.3), the broker passes through. v2 is a
+    pool VM's identity (create --pool): the same cmdline, HOST_DATA v2."""
     manifest, raw = read_manifest(bundle)
     need(cpu_family in CPU_MODELS, "cpu_family: genoa or turin")
     need(manifest["cpu_family"] == cpu_family, "cpu_family: the bundle is built for another CPU family")
     _int(vcpus, 1, VCPUS_MAX, "vcpus")
-    identity_hex = identity_sha256(identity_raw)
+    identity_hex = (identity_sha256_v2 if v2 else identity_sha256)(identity_raw)
     line = cmdline(manifest["cmdline_template"], identity_hex)
-    hd = host_data(identity_raw)
+    hd = (host_data_v2 if v2 else host_data)(identity_raw)
     return {"bundle": hashlib.sha256(raw).hexdigest(), "identity_sha256": identity_hex, "cmdline": line,
             "host_data": hd.hex(), "host_data_b64": base64.b64encode(hd).decode(),
             "vcpus": vcpus, "cpu_family": cpu_family, "cpu_model": manifest["cpu_model"],
