@@ -327,6 +327,16 @@ type config struct {
 	// recovery is in broker/vm_reservations_recovery.go and
 	// vm_reservations_startup.go).
 	VMReservationJournal bool `json:"vm_reservation_journal,omitempty"`
+	// VMReservationOpenAttest runs the §2.2 host pass that journals
+	// open_attest and open_skip (vm_reservations_open_attest.go). Off (the
+	// default): no pass and no v2 attest lines. Needs vm_reservation_journal
+	// and vm_reservation_open_attest_reader_release (the polaris reader build
+	// that stores these kinds).
+	VMReservationOpenAttest bool `json:"vm_reservation_open_attest,omitempty"`
+	// VMReservationOpenAttestReaderRelease names the reader release that
+	// understands open_attest and open_skip. Required when open attest is on;
+	// check-config and broker start refuse an empty value.
+	VMReservationOpenAttestReaderRelease string `json:"vm_reservation_open_attest_reader_release,omitempty"`
 }
 
 func (b *broker) maxExec() int {
@@ -3720,6 +3730,9 @@ func main() {
 		go b.vms.replay(ctx) // closed runs without a receipt, pending history (vm_history.go)
 		if b.vms.resv != nil {
 			go b.vms.resvLoop(ctx) // reservation journal: settle, retry, reconcile (vm_reservations_recovery.go)
+		}
+		if b.cfg.VMReservationOpenAttest && b.vms.resv != nil {
+			go b.vms.resvOpenAttestLoop(ctx)
 		}
 	}
 	if err := b.loadCompat(); err != nil {
