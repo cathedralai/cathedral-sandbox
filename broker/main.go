@@ -2236,9 +2236,10 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		}
 	}
 	// The hotel's own desktop routes stay closed on every hotel: the broker
-	// pumps a WebSocket only for terminals (terminal_ws.go), and the
-	// availability answer names the hotel's internal address. A desktop runs
-	// over exec. This sits before the WebSocket branch below on purpose.
+	// pumps a WebSocket for terminals (terminal_ws.go) and guest port dials
+	// (guest_port_ws.go); the availability answer names the hotel's internal
+	// address. A desktop runs over exec. This sits before the WebSocket branch
+	// below on purpose.
 	if gate == "desktop" {
 		writeErr(w, 403, "desktop_disabled", "room desktop routes are disabled on every hotel; drive a desktop over exec")
 		return
@@ -2284,11 +2285,15 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		b.handleRoomReleaseProof(w, r, g, h, hid, tail)
 		return
 	}
-	// A terminal WebSocket goes to the hotel as a raw byte pump (terminal_ws.go),
-	// after the allowlist and ownership checks above. A plain GET on the same
-	// path takes the normal route below.
+	// A terminal or guest-port WebSocket goes to the hotel as a raw byte pump
+	// (terminal_ws.go, guest_port_ws.go), after the allowlist and ownership
+	// checks above. A plain GET on the same path takes the normal route below.
 	if isWebSocketUpgrade(r) && terminalWSTail(tail) {
 		b.proxyTerminalWS(w, r, h, hid, bid, tail)
+		return
+	}
+	if isWebSocketUpgrade(r) && guestPortWSTail(tail) {
+		b.proxyGuestPortWS(w, r, h, hid, bid, tail)
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 256<<20+1))

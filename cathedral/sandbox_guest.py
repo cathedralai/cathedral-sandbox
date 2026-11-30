@@ -4852,6 +4852,34 @@ class DockerGuestProvider:
             timeout_seconds=timeout_seconds,
         )
 
+    def guest_port_ws(
+        self,
+        sandbox_id: str,
+        port: int,
+        *,
+        path: str,
+        query: str = "",
+        headers: Mapping[str, str] | None = None,
+        sec_websocket_key: str,
+        timeout_seconds: float = 30.0,
+    ):
+        """WebSocket dial to 127.0.0.1:<port> inside the room's network namespace."""
+        from cathedral.guest_port_ws import dial_container_loopback_ws
+
+        guest = self._guests.get(sandbox_id)
+        if guest is None:
+            raise SandboxOpError("sandbox_not_found", 404, f"no sandbox {sandbox_id}")
+        self._inner._require_running(sandbox_id)  # noqa: SLF001 — same running fence as other mutators
+        return dial_container_loopback_ws(
+            guest.container_id,
+            port,
+            path=path,
+            query=query,
+            headers=headers,
+            sec_websocket_key=sec_websocket_key,
+            timeout_seconds=timeout_seconds,
+        )
+
     def _with_tunables(self, doc: dict[str, Any]) -> dict[str, Any]:
         """The room's own tunables on a read, so a caller can check what the room runs."""
         guest = self._guests.get(doc.get("id")) if isinstance(doc, dict) else None
