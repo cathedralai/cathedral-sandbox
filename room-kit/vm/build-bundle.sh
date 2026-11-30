@@ -138,7 +138,12 @@ pinned_root() {
   # The hook runs on the build host before mmdebstrap removes the apt lists, which hold
   # the sha256 of every .deb (packages_lock.py emit).
   ( export SOURCE_DATE_EPOCH=$SNAPSHOT_EPOCH
+    # A busy snapshot server answers 502 or 503 for single indexes and packages; apt then asks
+    # again instead of failing the build. The option lives in the root only while it is built:
+    # --aptopt would keep it there and so change the root's bytes.
     mmdebstrap --variant=minbase --aptopt='APT::Install-Recommends "false"' \
+      --setup-hook='printf "Acquire::Retries \"8\";\n" > "$1/etc/apt/apt.conf.d/00cathedral-build-retries"' \
+      --customize-hook='rm -f "$1/etc/apt/apt.conf.d/00cathedral-build-retries"' \
       --customize-hook="python3 $(printf '%q' "$LOCK_TOOL") emit \"\$1\" > $(printf '%q' "$root.packages.lock.tmp")" \
       --include="$pkgs" "$SUITE" "$root" "${sources[@]}" )
   mv "$root.packages.lock.tmp" "$OUT/$name.packages.lock"
