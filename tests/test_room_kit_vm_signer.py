@@ -797,16 +797,28 @@ def test_the_measured_room_env_is_byte_identical_with_the_signer_off(tmp_path):
     heredoc = _between(BUILD, 'cat > "$R/opt/room-kit/room.env" <<EOF', "\nEOF\n")
     assert "VM_SIGNER" not in heredoc
     writes = [line for line in BUILD.splitlines() if 'echo "ROOM_VM_SIGNER=1"' in line]
-    assert len(writes) == 1 and "room.env" in writes[0]  # the one guarded append, run below
-    append = writes[0]
-    env_file = tmp_path / "opt" / "room-kit" / "room.env"
-    env_file.parent.mkdir(parents=True)
-    today = b"ROOM_RECEIPTS=1\nROOM_GUEST_INGRESS=0\n"
-    for value, expected in (("0", today), ("1", today + b"ROOM_VM_SIGNER=1\n")):
-        env_file.write_bytes(today)
-        proc = _bash(append, {"R": str(tmp_path), "VM_SIGNER": value})
+    assert len(writes) == 1 and "room.env" in writes[0]  # the one guarded append
+    # The build steps that write the guest config, in order, as test_ab432_hotel_name_off_the_measurement runs them.
+    top = BUILD[BUILD.index('log() { echo "[sealed-build] $*"; }'):BUILD.index("B=$SEALED_DIR/build")]
+    config = BUILD[BUILD.index("ln -sfn usr/lib/systemd"):BUILD.index('cat > "$R/etc/modules-load.d/sealed.conf"')]
+    guard = BUILD[BUILD.index("DEBUG=0; [ -n"):BUILD.index('cat > "$R/etc/systemd/system/sealed-guard.service"')]
+    env = BUILD[BUILD.index('cat > "$R/opt/room-kit/room.env" <<EOF'):BUILD.index("# Units: no logins")]
+    script = top + f'source "{KIT / "sealed" / "guest-constants.sh"}"\n' + config + guard + env
+
+    def room_env(name: str, **overrides: str) -> bytes:
+        root = tmp_path / name
+        for d in ("opt/room-kit", "etc/systemd/network"):
+            (root / d).mkdir(parents=True)
+        proc = _bash(script, {"R": str(root), "SEALED_NAME": "hotel-a", "SEALED_ROOM_MAX_SLOTS": "1000",
+                              "SEALED_ROOM_NETS": "10.214.0.0/22", "SEALED_DEBUG_SSH_PUBKEY": "", "LC_ALL": "C",
+                              **overrides})
         assert proc.returncode == 0, proc.stderr
-        assert env_file.read_bytes() == expected
+        return (root / "opt" / "room-kit" / "room.env").read_bytes()
+
+    unset = room_env("unset")
+    assert b"VM_SIGNER" not in unset
+    assert room_env("off", SEALED_ROOM_VM_SIGNER="0") == unset
+    assert room_env("on", SEALED_ROOM_VM_SIGNER="1") == unset + b"ROOM_VM_SIGNER=1\n"
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
