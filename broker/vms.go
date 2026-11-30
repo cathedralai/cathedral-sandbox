@@ -104,6 +104,11 @@ type vmHostConfig struct {
 	// entry that does not state them takes no VM (AB#999, no unsealed VMs).
 	Sealed       bool `json:"sealed"`
 	SNPVMRuntime bool `json:"snp_vm_runtime"`
+	// SSHControlMaster keeps one ssh connection open to the host and sends each
+	// call down it (vm_channel.go). Off by default. SSHControlDir is where its
+	// socket lives; "" means a 0700 folder under the temp dir.
+	SSHControlMaster bool   `json:"ssh_control_master,omitempty"`
+	SSHControlDir    string `json:"ssh_control_dir,omitempty"`
 }
 
 // takesVMs is the one gate for a new VM: sealed class and an SNP VM runtime.
@@ -170,6 +175,9 @@ func validateVMConfig(c config) error {
 		}
 		if !filepath.IsAbs(h.SSHKeyFile) || !filepath.IsAbs(h.KnownHostsFile) {
 			return fmt.Errorf("%s: ssh_key_file and known_hosts_file must be absolute paths", where)
+		}
+		if h.SSHControlDir != "" && (!filepath.IsAbs(h.SSHControlDir) || len(h.SSHControlDir) > vmChannelDirMax) {
+			return fmt.Errorf("%s: ssh_control_dir must be an absolute path of at most %d bytes", where, vmChannelDirMax)
 		}
 		if net.ParseIP(h.PublicIP) == nil {
 			return fmt.Errorf("%s: public_ip must be an IP address", where)
@@ -282,6 +290,7 @@ func (b *broker) loadVMs() error {
 		s.hosts[h.ID] = h
 		s.order = append(s.order, h.ID)
 	}
+	warmVMChannels(b.cfg.VMHosts) // only hosts with ssh_control_master; in the background
 	raw, err := os.ReadFile(filepath.Join(s.dir, vmsFile))
 	switch {
 	case os.IsNotExist(err):
@@ -547,20 +556,15 @@ func (sshVMExecutor) Run(ctx context.Context, h vmHostConfig, stdin []byte, args
 			return nil, 0, fmt.Errorf("refused arg %q", a)
 		}
 	}
-	argv := []string{
-		"-F", "/dev/null", // no user ssh config
-		"-i", h.SSHKeyFile,
-		"-o", "IdentitiesOnly=yes",
-		"-o", "BatchMode=yes",
-		"-o", "StrictHostKeyChecking=yes",
-		"-o", "UserKnownHostsFile=" + h.KnownHostsFile,
-		"-o", "GlobalKnownHostsFile=/dev/null",
-		"-o", "ConnectTimeout=10",
-		"-o", "ServerAliveInterval=10",
-		"-o", "ClearAllForwardings=yes",
-		"-T",
-		"--", h.SSHTarget,
+	argv, mux := vmSSHBase(h)
+	if mux {
+		release, err := vmChannelAcquire(ctx, h)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer release()
 	}
+	argv = append(argv, "-T", "--", h.SSHTarget)
 	argv = append(argv, args...)
 	cmd := exec.CommandContext(ctx, "ssh", argv...)
 	cmd.Stdin = bytes.NewReader(stdin)
@@ -579,6 +583,9 @@ func (sshVMExecutor) Run(ctx context.Context, h vmHostConfig, stdin []byte, args
 		if code := ee.ExitCode(); code != 255 { // 255: ssh itself failed
 			return stdout.Bytes(), code, nil
 		}
+	}
+	if mux {
+		vmChannelReset(h) // a master that failed a call may be dead: the next call opens a fresh one
 	}
 	if ctx.Err() != nil {
 		return nil, 0, ctx.Err()
