@@ -229,6 +229,17 @@ class SandboxApplication:
     def __init__(self, provider: SandboxProvider | None = None, *, require_auth: bool = True) -> None:
         self.provider = provider or InMemorySandboxProvider()
         self.require_auth = require_auth
+        # Open guest port sockets (cathedral/guest_port_ws.py): caps and the
+        # live-socket bounds. Attributes, so a test can shrink them.
+        from cathedral.guest_port_ws import (
+            PORT_WS_MAX_SESSION_SECONDS,
+            PORT_WS_RECHECK_SECONDS,
+            PortSocketLimiter,
+        )
+
+        self.port_sockets = PortSocketLimiter()
+        self.port_ws_max_session_seconds = PORT_WS_MAX_SESSION_SECONDS
+        self.port_ws_recheck_seconds = PORT_WS_RECHECK_SECONDS
         self._routes: list[tuple[str, re.Pattern[str], Callable[..., Response]]] = []
         self._register()
         self._reaper: threading.Thread | None = None
@@ -1307,13 +1318,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _ws_guest_port(self, sandbox_id: str, port: str, key: str) -> None:
         """GET /v1/sandboxes/{id}/ports/{port}/ws — dial guest localhost WebSocket (AB#605)."""
-        from cathedral.guest_port_ws import pump_ws
-
         # Same Bearer gate as the REST routes, before any provider call (and so
         # before docker inspect / nsenter). The broker dials this route with the
         # hotel key as Bearer, so its path is unchanged.
         try:
-            self.app._authenticate(dict(self.headers))  # noqa: SLF001
+            api_key = self.app._authenticate(dict(self.headers))  # noqa: SLF001
         except SandboxOpError as exc:
             self._ws_fail(exc.http_status, exc.code, str(exc))
             return
@@ -1322,6 +1331,30 @@ class _Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             self._ws_fail(400, "invalid_port", "port must be an integer")
             return
+        # The cap is taken before any docker or nsenter call and given back on
+        # every exit path, including a dial that raised and a client that vanished.
+        limiter = self.app.port_sockets
+        refused = limiter.acquire(sandbox_id)
+        if refused:
+            self._ws_fail(429, refused, "too many open port sockets for this room or hotel")
+            return
+        self._ws_101_sent = False
+        try:
+            self._ws_guest_port_serve(sandbox_id, port_num, key, api_key)
+        except Exception:  # noqa: BLE001
+            # Typed and bounded: never the exception text, a guest answer or a
+            # traceback (the default handler would print one to stderr).
+            if not self._ws_101_sent:
+                try:
+                    self._ws_fail(502, "port_unreachable", "the hotel could not open the port socket")
+                except OSError:
+                    pass
+        finally:
+            limiter.release(sandbox_id)
+
+    def _ws_guest_port_serve(self, sandbox_id: str, port_num: int, key: str, api_key: str | None) -> None:
+        from cathedral.guest_port_ws import pump_ws
+
         target = self.headers.get("X-Guest-Target") or self.headers.get("x-guest-target") or "/"
         if "?" in target:
             path, _, query = target.partition("?")
@@ -1374,11 +1407,42 @@ class _Handler(BaseHTTPRequestHandler):
         if proto:
             lines.append(f"Sec-WebSocket-Protocol: {proto}")
         lines.extend(["", ""])
-        self.wfile.write("\r\n".join(lines).encode("ascii"))
-        self.wfile.flush()
-        # Raw bytes after the 101: read from the TCP socket, not rfile (the
-        # buffered request reader stops at the handshake headers).
-        pump_ws(self.connection, self.connection, dial)
+        self._ws_101_sent = True  # from here the socket is not HTTP: no error body can be sent
+        try:
+            self.wfile.write("\r\n".join(lines).encode("ascii"))
+            self.wfile.flush()
+            # Raw bytes after the 101: read from the TCP socket, not rfile (the
+            # buffered request reader stops at the handshake headers).
+            pump_ws(
+                self.connection,
+                self.connection,
+                dial,
+                max_session_seconds=self.app.port_ws_max_session_seconds,
+                recheck_seconds=self.app.port_ws_recheck_seconds,
+                still_valid=lambda: self._port_socket_still_valid(sandbox_id, api_key),
+            )
+        finally:
+            # A dial that never reached the pump (101 write failed) must not leak.
+            try:
+                dial.sock.close()
+            except OSError:
+                pass
+
+    def _port_socket_still_valid(self, sandbox_id: str, api_key: str | None) -> bool:
+        """The checks the HTTP port route makes per request, asked again for a live socket.
+
+        The key must still authorize (not revoked) and the room must still run
+        (not deleted, stopped, frozen or expired). Runs on the handler thread,
+        the same one that authorized.
+        """
+        provider = self.app.provider
+        try:
+            if api_key is not None:
+                provider.authorize(api_key)
+            serves = getattr(provider, "room_serves_port_ws", None)
+            return bool(serves(sandbox_id)) if serves is not None else True
+        except SandboxOpError:
+            return False
 
     def _ws_terminal(self, sandbox_id: str, terminal_id: str, ticket: str | None, key: str, ws) -> None:
         if not ticket:

@@ -433,10 +433,14 @@ type hotel struct {
 	// healthRuntime: the room runtime the hotel last reported in /room/health
 	// ("runsc"...), or "" when it reported none. Atomic because isolationDoc
 	// reads it with or without b.mu held.
-	healthRuntime   atomic.Value // string
-	kernelIsolation *bool        // kernel_isolation of the last good /room/health; nil when absent
-	listOK          bool         // last room list answered
-	apiStartedAt    string       // the hotel API's start time from its list (AB#864); "": not sent
+	healthRuntime atomic.Value // string
+	// guestPortWS: the guest_port_ws version of the last good /room/health.
+	// 0 is unsupported: absent, unknown, or a hotel not yet heard from, so the
+	// port WebSocket route fails closed (guest_port_ws.go).
+	guestPortWS     atomic.Int32
+	kernelIsolation *bool  // kernel_isolation of the last good /room/health; nil when absent
+	listOK          bool   // last room list answered
+	apiStartedAt    string // the hotel API's start time from its list (AB#864); "": not sent
 	lastErr         string
 	caps            map[string]any // capability probe results (probe.go)
 	cpuPct          float64
@@ -556,6 +560,8 @@ type broker struct {
 	freshEnforcement freshGuestGuarantees            // AB#683 guarantees this broker enforces, set at start from cfg (fresh_guest.go)
 	escSlots         map[string]*escapeSlotState     // AB#683 fresh slot launches and destroys by hotel (escape_destroy.go); guarded by mu
 	escDestroyWait   time.Duration                   // escape-destroy wait for the host's stop; 0: defaultEscapeDestroyWait
+	portWSRecheck    time.Duration                   // room re-check period of a live port socket; 0: guestPortWSRecheck
+	portWSMaxSession time.Duration                   // session bound of a guest port socket; 0: guestPortWSMaxSession (guest_port_ws.go)
 	terminalWSIdle   time.Duration                   // idle close of a terminal socket; 0: defaultTerminalWSIdle (terminal_ws.go)
 	mu               sync.Mutex
 	hset             atomic.Pointer[hotelSet] // hotels; replaced as a whole when one joins or leaves (hotels.go)
@@ -2919,7 +2925,7 @@ func (b *broker) handleStats(w http.ResponseWriter, r *http.Request, g *guestSta
 		hotels = append(hotels, map[string]any{
 			"id": h.cfg.ID, "ok": h.ok, "drain": h.drain(), "sealed": h.cfg.Sealed, "slots": h.slots, "broker_running": running, "queued": h.queued, "creating": h.creating,
 			"api_running": h.apiRunning, "api_deleting": h.apiDeleting, "containers": h.containers,
-			"runtime": h.hotelRuntime(), "kernel_isolation": h.kernelIsolation,
+			"runtime": h.hotelRuntime(), "kernel_isolation": h.kernelIsolation, "guest_port_ws": h.guestPortWS.Load(),
 			"cpu_pct": h.cpuPct, "mem_pct": h.memPct, "mem_gib": h.memGiB, "load1": h.load1, "mem_full": b.memFull(h), "mem_full_pct": b.memFullLimit(h),
 			"created": h.created, "failed": h.failed, "rejected_429": h.rejected,
 			"hotel_ms": pct(h.lat.hotel), "queue_ms": pct(h.lat.queue), "overhead_ms": pct(h.lat.overhead),
@@ -2936,6 +2942,7 @@ type healthDoc struct {
 	SandboxesRunning *int   `json:"sandboxes_running"`
 	Runtime          string `json:"runtime"`
 	KernelIsolation  *bool  `json:"kernel_isolation"`
+	GuestPortWS      *int   `json:"guest_port_ws"` // version of private-port WebSocket forwarding; absent: none
 	Live             struct {
 		CPU    *float64 `json:"host_cpu_pct"`
 		MemPct float64  `json:"host_mem_used_pct"`
@@ -3086,6 +3093,9 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		// hotel may have rebooted into a kit that does not report it).
 		h.healthRuntime.Store(hd.Runtime)
 		h.kernelIsolation = hd.KernelIsolation
+		// A good answer without the field clears it: a hotel that rebooted into
+		// a kit without the route must stop being offered the socket.
+		h.guestPortWS.Store(guestPortWSVersion(hd.GuestPortWS))
 	}
 	if qerr == nil {
 		h.apiRunning = int(quota.Usage["running_sandboxes"] + quota.Usage["frozen_sandboxes"])

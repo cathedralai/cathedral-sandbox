@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import socket
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from cathedral import agent_websocket as ws
-from cathedral.guest_port_ws import GuestWsDial, dial_loopback_ws, pump_ws
+from cathedral.guest_port_ws import GuestWsDial, PortSocketLimiter, dial_loopback_ws, pump_ws
 from cathedral.sandbox_provider import SandboxOpError
 from cathedral.sandbox_api import ApiKey
 from cathedral.sandbox_provider import InMemorySandboxProvider
@@ -393,3 +394,370 @@ def test_pump_ws_traffic_resets_the_idle_clock():
     client_end.close()
     t.join(3)
     assert not t.is_alive()
+
+
+# ----------------------------------------------- capability fence, session bound, caps, no leaks
+
+
+def _open_socket(api_port: int, sid: str, port: int) -> socket.socket:
+    client = _ws_get(api_port, sid, port, ["Authorization: Bearer k1"])
+    got, _headers, _rest = _read_head(client)
+    assert got == 101
+    return client
+
+
+def _wait_closed(client: socket.socket, within: float = 4.0) -> bool:
+    """True when the hotel closed the socket (EOF or reset) within *within* seconds."""
+    client.settimeout(within)
+    try:
+        while True:
+            if client.recv(1024) == b"":
+                return True
+    except ConnectionResetError:
+        return True
+    except (TimeoutError, socket.timeout):
+        return False
+
+
+def _wait_for(predicate, within: float = 4.0) -> bool:
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def test_live_socket_is_cut_when_the_room_is_deleted(served, custom_backend):
+    app, _provider, api_port = served
+    port, _state = custom_backend
+    app.port_ws_recheck_seconds = 0.1
+    sid = _create(app)
+    client = _open_socket(api_port, sid, port)
+    assert app.dispatch("DELETE", f"/v1/sandboxes/{sid}", AUTH, b"").status in (200, 202, 204)
+    assert _wait_closed(client), "the socket outlived its room"
+    client.close()
+    assert _wait_for(lambda: app.port_sockets.counts() == (0, 0))
+
+
+def test_live_socket_is_cut_when_the_room_is_frozen(served, custom_backend):
+    app, provider, api_port = served
+    port, _state = custom_backend
+    app.port_ws_recheck_seconds = 0.1
+    sid = _create(app)
+    client = _open_socket(api_port, sid, port)
+    provider.freeze(sid)
+    assert _wait_closed(client), "the socket outlived a freeze"
+    client.close()
+
+
+def test_live_socket_is_cut_when_the_key_is_revoked(served, custom_backend):
+    app, provider, api_port = served
+    port, _state = custom_backend
+    app.port_ws_recheck_seconds = 0.1
+    sid = _create(app)
+    client = _open_socket(api_port, sid, port)
+    provider._keys["k1"] = ApiKey(key="k1", project="p", revoked=True)  # noqa: SLF001
+    assert _wait_closed(client), "the socket outlived its key"
+    client.close()
+
+
+def test_live_socket_is_cut_at_the_session_bound(served, custom_backend):
+    app, _provider, api_port = served
+    port, state = custom_backend
+    app.port_ws_max_session_seconds = 0.5  # injected: the real bound is two hours
+    sid = _create(app)
+    client = _open_socket(api_port, sid, port)
+    started = time.monotonic()
+    assert _wait_closed(client), "the socket outlived the session bound"
+    assert time.monotonic() - started < 3
+    assert state["closed"].wait(3)  # the room side was closed too
+    client.close()
+
+
+def test_session_bound_default_is_two_hours():
+    from cathedral import guest_port_ws as mod
+
+    assert mod.PORT_WS_MAX_SESSION_SECONDS == 2 * 60 * 60
+    assert mod.PORT_WS_RECHECK_SECONDS <= 5.0
+
+
+def test_pump_ws_reports_why_it_ended():
+    guest, client_end = _pair()
+    upstream, _room_end = _pair()
+    results: list[str] = []
+    t = threading.Thread(
+        target=lambda: results.append(
+            pump_ws(guest, guest, GuestWsDial(sock=upstream, rest=b""), max_session_seconds=0.3)
+        ),
+        daemon=True,
+    )
+    t.start()
+    t.join(3)
+    assert results == ["session_bound"]
+    client_end.close()
+
+    guest, client_end = _pair()
+    upstream, _room_end = _pair()
+    verdicts = iter([True, True, False])
+    out: list[str] = []
+    t = threading.Thread(
+        target=lambda: out.append(
+            pump_ws(guest, guest, GuestWsDial(sock=upstream, rest=b""),
+                    still_valid=lambda: next(verdicts), recheck_seconds=0.05)
+        ),
+        daemon=True,
+    )
+    t.start()
+    t.join(3)
+    assert out == ["revoked"]
+    client_end.close()
+
+    # A check that raises ends the socket too.
+    guest, client_end = _pair()
+    upstream, _room_end = _pair()
+    out = []
+
+    def boom() -> bool:
+        raise RuntimeError("check failed")
+
+    t = threading.Thread(
+        target=lambda: out.append(
+            pump_ws(guest, guest, GuestWsDial(sock=upstream, rest=b""), still_valid=boom, recheck_seconds=0.05)
+        ),
+        daemon=True,
+    )
+    t.start()
+    t.join(3)
+    assert out == ["revoked"]
+    client_end.close()
+
+
+def test_limiter_counts_per_room_and_per_hotel():
+    lim = PortSocketLimiter(per_room=2, per_hotel=3)
+    assert lim.acquire("a") is None and lim.acquire("a") is None
+    assert lim.acquire("a") == "port_sockets_room_limit"
+    assert lim.acquire("b") is None
+    assert lim.acquire("c") == "port_sockets_hotel_limit"
+    lim.release("a")
+    assert lim.acquire("c") is None
+    for room in ("a", "b", "c"):
+        lim.release(room)
+    lim.release("zzz")  # a double release never goes negative
+    assert lim.counts() == (0, 0)
+
+
+def test_cap_refuses_the_next_socket_before_any_dial_and_frees_on_close(served, custom_backend):
+    app, provider, api_port = served
+    port, _state = custom_backend
+    app.port_sockets = PortSocketLimiter(per_room=2, per_hotel=10)
+    sid = _create(app)
+    first = _open_socket(api_port, sid, port)
+    second = _open_socket(api_port, sid, port)
+    assert provider.ws_calls == 2
+    third = _ws_get(api_port, sid, port, ["Authorization: Bearer k1"])
+    status, _headers, rest = _read_head(third)
+    third.close()
+    assert status == 429
+    assert provider.ws_calls == 2  # refused before the provider (docker inspect / nsenter) was touched
+    first.close()  # a normal close frees the slot
+    assert _wait_for(lambda: app.port_sockets.counts()[0] == 1)
+    fourth = _open_socket(api_port, sid, port)
+    assert provider.ws_calls == 3
+    # An abnormal close (TCP reset, no FIN handshake) frees its slot as well.
+    second.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    second.close()
+    assert _wait_for(lambda: app.port_sockets.counts()[0] == 1)
+    fourth.close()
+    assert _wait_for(lambda: app.port_sockets.counts() == (0, 0))
+
+
+def test_hotel_cap_counts_across_rooms(served, custom_backend):
+    app, provider, api_port = served
+    port, _state = custom_backend
+    app.port_sockets = PortSocketLimiter(per_room=5, per_hotel=2)
+    one, two, three = _create(app), _create(app), _create(app)
+    a = _open_socket(api_port, one, port)
+    b = _open_socket(api_port, two, port)
+    c = _ws_get(api_port, three, port, ["Authorization: Bearer k1"])
+    status, _headers, _rest = _read_head(c)
+    c.close()
+    assert status == 429
+    assert provider.ws_calls == 2
+    a.close()
+    b.close()
+    assert _wait_for(lambda: app.port_sockets.counts() == (0, 0))
+
+
+def test_slot_is_freed_when_the_dial_fails(served):
+    app, provider, api_port = served
+    app.port_sockets = PortSocketLimiter(per_room=1, per_hotel=1)
+    sid = _create(app)
+    for _ in range(3):  # a leaked slot would turn the second try into a 429
+        client = _ws_get(api_port, sid, 1, ["Authorization: Bearer k1"])  # nothing listens on port 1
+        status, _headers, _rest = _read_head(client)
+        client.close()
+        assert status == 502
+    assert app.port_sockets.counts() == (0, 0)
+
+
+def test_slot_is_freed_when_the_provider_raises(served, monkeypatch):
+    app, provider, api_port = served
+    app.port_sockets = PortSocketLimiter(per_room=1, per_hotel=1)
+    sid = _create(app)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("SECRET-EXCEPTION-TEXT /host/path")
+
+    monkeypatch.setattr(provider, "guest_port_ws", boom)
+    client = _ws_get(api_port, sid, 9, ["Authorization: Bearer k1"])
+    status, _headers, _rest = _read_head(client)
+    client.close()
+    assert status == 502
+    assert app.port_sockets.counts() == (0, 0)
+
+
+# ---- no guest body, guest header or exception text reaches the client or the logs
+
+
+SECRETS = (b"SECRET-GUEST-BODY", b"SECRET-GUEST-HEADER", b"SECRET-EXCEPTION-TEXT", b"/host/path")
+
+
+def _read_everything(client: socket.socket) -> bytes:
+    client.settimeout(3)
+    out = b""
+    try:
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+    except (TimeoutError, socket.timeout, ConnectionResetError):
+        pass
+    return out
+
+
+@pytest.fixture
+def raw_backend():
+    """A room service that answers the handshake with whatever bytes the test sets."""
+    state = {"reply": b""}
+
+    class Conn(socket.socket):
+        pass
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    stop = threading.Event()
+
+    def loop():
+        listener.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                continue
+            try:
+                conn.settimeout(2)
+                conn.recv(4096)
+                conn.sendall(state["reply"])
+                time.sleep(0.2)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    threading.Thread(target=loop, daemon=True).start()
+    yield listener.getsockname()[1], state
+    stop.set()
+    listener.close()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        b"HTTP/1.1 401 Unauthorized\r\nX-Secret: SECRET-GUEST-HEADER\r\nContent-Length: 17\r\n\r\nSECRET-GUEST-BODY",
+        b"HTTP/1.1 302 Found\r\nLocation: http://SECRET-GUEST-HEADER/\r\n\r\nSECRET-GUEST-BODY",
+        b"SECRET-GUEST-BODY\r\n\r\n",  # not HTTP: the status line has no space
+        b"HTTP/1.1 SECRET-GUEST-BODY\r\n\r\n",  # a status that is not a number
+        b"HTTP/1.1 101 Switching\r\nSec-WebSocket-Protocol: SECRET-GUEST-HEADER\r\n\r\n",  # not offered
+        b"HTTP/1.1 101 Switching\r\nSec-WebSocket-Extensions: SECRET-GUEST-HEADER\r\n\r\n",  # not offered
+    ],
+)
+def test_no_guest_content_reaches_the_client_or_the_log(served, raw_backend, capfd, reply):
+    app, _provider, api_port = served
+    port, state = raw_backend
+    state["reply"] = reply
+    sid = _create(app)
+    capfd.readouterr()
+    client = _ws_get(api_port, sid, port, ["Authorization: Bearer k1", "Sec-WebSocket-Protocol: chat"])
+    seen = _read_everything(client)
+    client.close()
+    status = int(seen.split(b" ", 2)[1])
+    assert status in (400, 429, 502), seen  # a typed hotel error, never the guest's status
+    assert b"SECRET" not in seen
+    assert b"error" in seen and b'"code"' in seen
+    time.sleep(0.3)
+    captured = capfd.readouterr()
+    assert "SECRET" not in captured.err + captured.out
+    assert "Traceback" not in captured.err
+    assert app.port_sockets.counts() == (0, 0)
+
+
+def test_provider_exception_text_never_reaches_the_client_or_the_log(served, monkeypatch, capfd):
+    app, provider, api_port = served
+    sid = _create(app)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("SECRET-EXCEPTION-TEXT /host/path")
+
+    monkeypatch.setattr(provider, "guest_port_ws", boom)
+    capfd.readouterr()
+    client = _ws_get(api_port, sid, 9, ["Authorization: Bearer k1"])
+    seen = _read_everything(client)
+    client.close()
+    assert seen.startswith(b"HTTP/1.0 502") or seen.startswith(b"HTTP/1.1 502")
+    for secret in SECRETS:
+        assert secret not in seen
+    time.sleep(0.2)
+    captured = capfd.readouterr()
+    assert "SECRET" not in captured.err + captured.out
+    assert "Traceback" not in captured.err
+
+
+def test_docker_dial_errors_name_no_host_path_or_container(monkeypatch):
+    import subprocess
+
+    from cathedral import guest_port_ws as mod
+
+    def fake_run(argv, **_kw):
+        class R:
+            returncode = 0
+            stdout = "/var/run/docker/netns/SECRET-NETNS true runc"
+
+        return R()
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    with pytest.raises(SandboxOpError) as err:
+        mod.dial_container_loopback_ws("container-SECRET-ID", 80, path="/", sec_websocket_key=WS_KEY)
+    assert "SECRET" not in str(err.value)
+
+    def gone(argv, **_kw):
+        class R:
+            returncode = 1
+            stdout = ""
+
+        return R()
+
+    monkeypatch.setattr(mod.subprocess, "run", gone)
+    with pytest.raises(SandboxOpError) as err:
+        mod.dial_container_loopback_ws("container-SECRET-ID", 80, path="/", sec_websocket_key=WS_KEY)
+    assert "SECRET" not in str(err.value)
+
+    def timeout(argv, **_kw):
+        raise subprocess.TimeoutExpired(argv, 15)
+
+    monkeypatch.setattr(mod.subprocess, "run", timeout)
+    with pytest.raises(SandboxOpError) as err:
+        mod.dial_container_loopback_ws("container-SECRET-ID", 80, path="/", sec_websocket_key=WS_KEY)
+    assert err.value.http_status == 502 and "SECRET" not in str(err.value)
