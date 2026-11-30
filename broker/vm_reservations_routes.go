@@ -336,9 +336,17 @@ func (s *vmStore) resvResolvedAnswer(w http.ResponseWriter, st resvIssueState, p
 		})
 		return
 	}
+	// Seqs are gapless and published lines are never rewritten, so this is the
+	// closing line; check it anyway rather than answer with another one.
 	lines, _, err := s.resv.Page(st.ClosedSeq-1, 1)
-	if err == nil && len(lines) != 1 {
-		err = errors.New("stored resolution not found")
+	if err == nil {
+		var head struct {
+			Event   string `json:"event"`
+			IssueID string `json:"issue_id"`
+		}
+		if len(lines) != 1 || json.Unmarshal(lines[0].Raw, &head) != nil || head.Event != "resolved" || head.IssueID != p.IssueID {
+			err = fmt.Errorf("line %d is not the resolution of %s", st.ClosedSeq, p.IssueID)
+		}
 	}
 	if err != nil {
 		resvUnavailable(w, "resolve: stored line", err)

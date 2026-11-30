@@ -214,6 +214,37 @@ func TestVMResvRoutesOffAnswerLikeAPathTheBrokerDoesNotHave(t *testing.T) {
 	}
 }
 
+// With the setting on, only the two exact routes are taken: a trailing slash
+// on the feed still answers like a path the broker does not have.
+func TestVMResvRoutesOnLeaveTheFeedWithASlashUnrouted(t *testing.T) {
+	w := newWireBroker(t, true)
+	const other = "/v1/broker/vm-reservation-nothing-here"
+	for _, key := range []string{"operator-key", "key1", ""} {
+		st, body := w.rawCall(t, key, "GET", resvEventsPath+"/?after=0", "")
+		wst, wbody := w.rawCall(t, key, "GET", other, "")
+		if st != wst || body != strings.ReplaceAll(wbody, other, resvEventsPath+"/") {
+			t.Fatalf("key %q: %d %q, an unknown path answers %d %q", key, st, body, wst, wbody)
+		}
+	}
+}
+
+// Setting on, journal unreadable at start: the routes are still taken and
+// answer 503, never the unrouted 404.
+func TestVMResvRoutesAnswer503WhenTheJournalDidNotOpen(t *testing.T) {
+	w := newWireBroker(t, true)
+	resvWrite(t, w.dir, []byte("{broken}\n"))
+	w = w.reload(t, true)
+	if w.b.vms.resv == nil {
+		t.Fatal("no journal attached")
+	}
+	if st, doc := w.feed(t, "?after=0"); st != 503 || vmErrCode(doc) != "reservation_journal_unavailable" {
+		t.Fatalf("feed: %d %v", st, doc)
+	}
+	if st, doc := w.resolve(t, strings.Repeat("a", 32), notBilled("x")); st != 503 || vmErrCode(doc) != "reservation_journal_unavailable" {
+		t.Fatalf("resolve: %d %v", st, doc)
+	}
+}
+
 func TestVMResvRoutesTakeTheOperatorKeyOnly(t *testing.T) {
 	w := newWireBroker(t, true)
 	w.cfg.OperatorReadKeySHA256 = sha("read-key")
@@ -475,7 +506,8 @@ func TestVMResvResolveRaceWritesOneLine(t *testing.T) {
 	for name, tc := range map[string]struct {
 		note   string
 		status int
-	}{"same decision": {"x", 200}, "other note": {"y", 409}} {
+		code   string
+	}{"same decision": {"x", 200, ""}, "other note": {"y", 409, "vm_reservation_issue_resolved"}} {
 		t.Run(name, func(t *testing.T) {
 			w, _, iss := deletedBirthless(t)
 			st0, _, _ := w.b.vms.resv.Issue(iss)
@@ -486,7 +518,7 @@ func TestVMResvResolveRaceWritesOneLine(t *testing.T) {
 			}
 			n := w.lineCount(t)
 			st, doc := w.resolve(t, iss, notBilled("x"))
-			if st != tc.status || w.lineCount(t) != n+1 {
+			if st != tc.status || vmErrCode(doc) != tc.code || w.lineCount(t) != n+1 {
 				t.Fatalf("resolve: %d %v, %d new line(s)", st, doc, w.lineCount(t)-n)
 			}
 			if st == 200 && doc["existed"] != true {
@@ -686,6 +718,24 @@ func TestVMResvFeedAnswers503UntilReady(t *testing.T) {
 	w.b.vms.mu.Unlock()
 	if st, doc := w.feed(t, "?after=0"); st != 200 {
 		t.Fatalf("ready: %d %v", st, doc)
+	}
+}
+
+// The replay answer reads the closing line back and checks it is that issue's
+// resolution before serving it.
+func TestVMResvResolveReplayChecksTheStoredLine(t *testing.T) {
+	w, _, iss := deletedBirthless(t)
+	if st, doc := w.resolve(t, iss, notBilled("x")); st != 200 {
+		t.Fatalf("resolve: %d %v", st, doc)
+	}
+	captureLog(t)
+	w.b.vms.resv.read = func(f *os.File, buf []byte, off int64) (int, error) {
+		n, err := f.ReadAt(buf, off)
+		copy(buf, bytes.ReplaceAll(buf, []byte(iss), bytes.Repeat([]byte("f"), len(iss))))
+		return n, err
+	}
+	if st, doc := w.resolve(t, iss, notBilled("x")); st != 503 {
+		t.Fatalf("replay of a line that is not the issue's: %d %v", st, doc)
 	}
 }
 
