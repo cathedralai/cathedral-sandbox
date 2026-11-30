@@ -110,7 +110,14 @@ RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
 # it read-only at /run/cathedral on dedicated hotels, AB#1001), #761 and #763. cathedral/ changed only in
 # sandbox_guest.py since 286d643 (#757, #758, #760). Same make-dist.sh; 286d643 rebuilds to its pinned 50df5aea...
 # with the same tool, and 79c0cc0 builds to the same sha twice.
-CATHEDRAL_COMMIT=79c0cc0
-CATHEDRAL_TARBALL=dist/cathedral-79c0cc0.tar.gz
-CATHEDRAL_TARBALL_SHA256=9d3a181e020d0549ae205dccf3c2ef9cc868e935e4a8d114cc25ea24043aa4d4
+# Pinned 2026-11-30 to 98dac64: main after #872 (guest port WebSocket dial: cathedral/guest_port_ws.py and the
+# /v1/sandboxes/{id}/ports/{port}/ws route in sandbox_server.py), #874 (live-socket fence, session bound and socket
+# caps in cathedral/; the guest_port_ws field of /room/health is room-kit code) and #875 (the receipts front pumps the
+# port socket over the guest-TLS line; room-kit code). Both room-kit parts ride with the kit commit, not this tarball.
+# Since 79c0cc0 cathedral/ also carries #835 (a comment); pyproject.toml carries #776 and #820 (a dependency floor and
+# build extras; the kit installs dependencies from files/requirements.lock, not pyproject). Same make-dist.sh;
+# 79c0cc0 rebuilds to its pinned 9d3a181e... with the same tool, and 98dac64 builds to the same sha twice.
+CATHEDRAL_COMMIT=98dac64
+CATHEDRAL_TARBALL=dist/cathedral-98dac64.tar.gz
+CATHEDRAL_TARBALL_SHA256=ab863841d752f0b72ee2207d3686862d81cfb44330c86a2485daccac15034dde
 PROBE_IMAGE=alpine:3.20
