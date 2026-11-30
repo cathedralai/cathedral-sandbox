@@ -639,6 +639,21 @@ func TestVMResvFeedAnswers503UntilReady(t *testing.T) {
 	}
 }
 
+// A journal error after the gate is logged before the 503 (from PR 858).
+func TestVMResvRoutesLogJournalErrors(t *testing.T) {
+	w, _, iss := deletedBirthless(t)
+	logs := captureLog(t)
+	w.b.vms.resv.read = func(*os.File, []byte, int64) (int, error) { return 0, errors.New("injected read failure") }
+	if st, doc := w.feed(t, "?after=0"); st != 503 || !strings.Contains(logs.String(), "vms: reservation feed: page: injected read failure") {
+		t.Fatalf("feed: %d %v, log %q", st, doc, logs.String())
+	}
+	w.b.vms.resv.read = (*os.File).ReadAt
+	w.b.vms.resv.write = func(*os.File, []byte) (int, error) { return 0, errors.New("injected write failure") }
+	if st, doc := w.resolve(t, iss, notBilled("x")); st != 503 || !strings.Contains(logs.String(), "vms: reservation resolve: append: injected write failure") {
+		t.Fatalf("resolve: %d %v, log %q", st, doc, logs.String())
+	}
+}
+
 func TestVMResvFeedRefusesBadQueries(t *testing.T) {
 	w, _ := feedLife(t)
 	for q, code := range map[string]string{

@@ -28,6 +28,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -88,7 +89,12 @@ func (s *vmStore) resvReady(feed bool) bool {
 	return s.rl.recovered && (!feed || len(s.rl.pend) == 0)
 }
 
-func resvUnavailable(w http.ResponseWriter) {
+// resvUnavailable answers 503. A journal error is logged first: a journal that
+// is not ready yet is expected state, an error from a ready one is not.
+func resvUnavailable(w http.ResponseWriter, what string, err error) {
+	if err != nil {
+		log.Printf("vms: reservation %s: %v", what, err)
+	}
 	writeErr(w, 503, "reservation_journal_unavailable", "the reservation journal is not settled; retry")
 }
 
@@ -126,13 +132,13 @@ func (s *vmStore) resvFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.resvReady(true) {
-		resvUnavailable(w)
+		resvUnavailable(w, "feed", nil)
 		return
 	}
 	// high_water is the page's own snapshot, so next_after never passes it.
 	lines, next, hw, err := s.resv.PageHW(after, limit)
 	if err != nil {
-		resvUnavailable(w)
+		resvUnavailable(w, "feed: page", err)
 		return
 	}
 	if after > hw {
@@ -141,7 +147,7 @@ func (s *vmStore) resvFeed(w http.ResponseWriter, r *http.Request) {
 	}
 	keep, err := s.resvFilter(lines, account)
 	if err != nil {
-		resvUnavailable(w)
+		resvUnavailable(w, "feed: filter", err)
 		return
 	}
 	page := resvFeedPage{Events: []json.RawMessage{}, NextAfter: next, HighWater: hw}
@@ -250,12 +256,12 @@ func (s *vmStore) resvResolve(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 	if !s.resvReady(false) {
-		resvUnavailable(w)
+		resvUnavailable(w, "resolve", nil)
 		return
 	}
 	st, ok, err := s.resv.Issue(id)
 	if err != nil {
-		resvUnavailable(w)
+		resvUnavailable(w, "resolve: issue", err)
 		return
 	}
 	if !ok || st.OpenSeq == 0 {
@@ -273,7 +279,7 @@ func (s *vmStore) resvResolve(w http.ResponseWriter, r *http.Request, id string)
 	}
 	issues, err := s.resv.VMIssues(st.VM)
 	if err != nil {
-		resvUnavailable(w)
+		resvUnavailable(w, "resolve: vm issues", err)
 		return
 	}
 	for other, o := range issues {
@@ -295,14 +301,14 @@ func (s *vmStore) resvResolve(w http.ResponseWriter, r *http.Request, id string)
 			s.resvResolvedAnswer(w, st, p)
 			return
 		}
-		resvUnavailable(w)
+		resvUnavailable(w, "resolve: append", err)
 		return
 	case errors.Is(err, errResvBadEvent), errors.Is(err, errResvLineTooLong):
 		writeErr(w, 400, "invalid_resolution", err.Error())
 		return
 	case err != nil:
 		s.resvKick() // the loop settles and recovers; a retry then succeeds
-		resvUnavailable(w)
+		resvUnavailable(w, "resolve: append", err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"existed": existed, "event": json.RawMessage(line.Raw)})
@@ -319,8 +325,11 @@ func (s *vmStore) resvResolvedAnswer(w http.ResponseWriter, st resvIssueState, p
 		return
 	}
 	lines, _, err := s.resv.Page(st.ClosedSeq-1, 1)
-	if err != nil || len(lines) != 1 {
-		resvUnavailable(w)
+	if err == nil && len(lines) != 1 {
+		err = errors.New("stored resolution not found")
+	}
+	if err != nil {
+		resvUnavailable(w, "resolve: stored line", err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"existed": true, "event": json.RawMessage(lines[0].Raw)})
