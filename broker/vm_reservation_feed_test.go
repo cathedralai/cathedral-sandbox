@@ -44,7 +44,7 @@ func TestVMResvFeedQueryValidation(t *testing.T) {
 		"/v1/broker/vm-reservation-events?after=-1",
 		"/v1/broker/vm-reservation-events?limit=0",
 		"/v1/broker/vm-reservation-events?limit=501",
-		"/v1/broker/vm-reservation-events?account=bad space",
+		"/v1/broker/vm-reservation-events?account=bad%20space",
 	} {
 		if st, _ := w.call(t, "operator-key", "GET", path, nil); st != 400 {
 			t.Fatalf("%s: status %d, want 400", path, st)
