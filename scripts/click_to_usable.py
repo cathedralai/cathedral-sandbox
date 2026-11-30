@@ -214,6 +214,8 @@ def remove(api: Api, mode: str, run: Run) -> None:
             if status_of(exc) == 404:
                 return  # a deleted VM answers 404
             raise
+        if state == "deleted":
+            return
         if state in ("starting", "running"):
             took(api, "POST", f"{path}/stop")
         elif state != "stopping":

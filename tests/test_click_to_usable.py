@@ -35,7 +35,8 @@ class Fake:
         self.vms: dict[str, list] = {}  # id -> [phase, GETs seen in it]: created, started, stopping, deleted
         self.creating_gets, self.stop_hangs, self.sold_out, self.echo = 1, False, 0, ""
         self.out_of_credit: set[str] = set()  # started VMs whose run is still active past its paid cutoff
-        self.list_fails, self.vm_calls = False, []
+        self.list_fails, self.vm_calls, self.delete_keys = False, [], []
+        self.get_shows_deleted, self.vm_delete_status = False, None  # a GET of a deleted VM answers 200; DELETE refused
         self.listed_sandboxes: dict[str, str] = {}
         self.delete_sticks: set[str] = set()  # sandboxes a DELETE leaves listed as deleting
         self.gets: dict[str, int] = {}
@@ -84,6 +85,8 @@ class Fake:
         kind, vid, tail = (path.split("/") + ["", ""])[2:5]
         if kind == "vms":
             self.vm_calls.append(f"{method} {tail or vid}")
+            if self.vms.get(vid, [""])[0] == "deleted" and method == "GET" and self.get_shows_deleted:
+                return 200, {"vm": {"id": vid, "state": "deleted", "ssh": None, "ssh_ready": None}}
             if vid not in self.vms or (self.vms[vid][0] == "deleted" and method != "DELETE"):
                 return 404, {"error": "not_found"}
             if self.vms[vid][0] == "deleted":
@@ -105,6 +108,8 @@ class Fake:
                     self.vms[vid] = ["stopping", 0]
                 return 202, {"vm": {"id": vid, "state": self.vm_state(vid)}}
             if method == "DELETE":
+                if self.vm_delete_status:
+                    return self.vm_delete_status, {"error": "forbidden"}
                 if state != "stopped":
                     self.conflicts.append(f"DELETE {vid} {state}")
                     return 409, {"error": "vm_state_conflict",
@@ -115,6 +120,7 @@ class Fake:
         if kind == "sandboxes" and method == "DELETE":
             if not idem:
                 return 422, {"detail": [{"loc": ["header", "Idempotency-Key"], "msg": "Field required"}]}
+            self.delete_keys.append(idem)
             self.deletes.append(vid)
             if vid in self.delete_sticks:
                 self.listed_sandboxes[vid] = "deleting"
@@ -242,7 +248,9 @@ def test_a_vm_out_of_credit_with_a_live_run_is_stopped_when_its_delete_is_refuse
     assert api.conflicts == ["DELETE vm1 out_of_credit"] and api.deletes == ["vm1"]
 
 
-def test_a_delete_whose_answer_was_lost_is_not_sent_twice(api, monkeypatch):
+@pytest.mark.parametrize("get_shows_deleted", [False, True])  # pc answers 404; a GET showing "deleted" is done too
+def test_a_delete_whose_answer_was_lost_is_not_sent_twice(api, monkeypatch, get_shows_deleted):
+    api.get_shows_deleted = get_shows_deleted
     client, run, real_call = ctu.Api(os.environ["CATHEDRAL_API_URL"], SENTINEL), ctu.Run(1), ctu.Api.call
     ctu.send_create(client, run, "/v1/vms", {"size": "vm-small"})
 
@@ -255,7 +263,30 @@ def test_a_delete_whose_answer_was_lost_is_not_sent_twice(api, monkeypatch):
 
     monkeypatch.setattr(ctu.Api, "call", call)
     assert ctu.delete(client, "vm", run) is True and api.deletes == ["vm1"]
-    assert api.vm_calls[-2:] == ["DELETE vm1", "GET vm1"]  # the retry saw the 404 and sent no second DELETE
+    assert api.vm_calls[-2:] == ["DELETE vm1", "GET vm1"]  # the retry saw it gone and sent no second DELETE
+
+
+def test_a_sandbox_delete_retry_reuses_its_key(api, monkeypatch):
+    client, run, real_call = ctu.Api(os.environ["CATHEDRAL_API_URL"], SENTINEL), ctu.Run(1), ctu.Api.call
+    ctu.send_create(client, run, "/v1/sandboxes", {"template": "sealed-1x2"})
+
+    def call(self, method, path, *a, **k):
+        doc = real_call(self, method, path, *a, **k)
+        if method == "DELETE" and len(api.delete_keys) == 1:
+            raise KeyboardInterrupt  # the first answer never reached the tool
+        return doc
+
+    monkeypatch.setattr(ctu.Api, "call", call)
+    assert ctu.delete(client, "sandbox", run) is True
+    assert api.delete_keys == [f"ctu-delete-{run.create[2]}"] * 2  # the retry is the same delete
+
+
+def test_a_delete_refused_for_another_reason_is_tried_twice_then_named(api, capsys):
+    api.vm_delete_status = 403  # only a 409 means "not yet"; anything else ends the try
+    client, run = ctu.Api(os.environ["CATHEDRAL_API_URL"], SENTINEL), ctu.Run(1)
+    ctu.send_create(client, run, "/v1/vms", {"size": "vm-small"})
+    assert ctu.delete(client, "vm", run) is False and api.vm_calls.count("DELETE vm1") == 2
+    assert "DELETE FAILED for run 1: vm vm1" in capsys.readouterr().err
 
 
 def test_an_unreadable_list_stops_the_run(api, tmp_path, capsys):
