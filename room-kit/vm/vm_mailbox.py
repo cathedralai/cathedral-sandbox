@@ -286,6 +286,38 @@ def parse_assignment(raw: bytes) -> dict:
     return {**doc, "authorized_keys": keys}
 
 
+ASSIGNMENT_DOMAIN = b"cathedral.vm.assignment/v1\0"  # vmassign.AssignmentDomain
+
+
+def assignment_document(identity_raw: bytes, assignment_id: str, keys_raw: bytes) -> bytes:
+    """The canonical assignment of these login keys to this v2 identity (vmassign.AssignmentDocument).
+
+    It refuses what the guest's vmassign.VerifyAssignment would refuse for a good signature: an
+    identity that is not v2, a key file that is not canonical, and a key line that holds the
+    identity's assignment key (one key, one role). The front signs once per slot key, so an
+    assignment the guest refuses would spend the slot for nothing."""
+    try:
+        identity = vm_measure.parse_identity_v2(identity_raw)
+    except vm_measure.Refusal as exc:
+        raise Refusal(str(exc)) from None
+    _match(vm_measure.HEX32_RE, assignment_id, "assignment_id")
+    lines = check_authorized_keys(keys_raw)
+    public = bytes.fromhex(identity["assignment_public_key"])
+    for line in lines:
+        need(public not in base64.b64decode(line.split(" ")[1]), "assignment: the assignment key is in authorized_keys")
+    raw = vm_measure.canonical({"assignment_id": assignment_id,
+                                "authorized_keys_b64": base64.b64encode(keys_raw).decode("ascii"),
+                                "identity_sha256": hashlib.sha256(identity_raw).hexdigest(),
+                                "schema": ASSIGNMENT_SCHEMA, "vm_id": identity["vm_id"]})
+    parse_assignment(raw)
+    return raw
+
+
+def assignment_message(assignment_raw: bytes) -> bytes:
+    """The bytes the identity's assignment key signs (vmassign.AssignmentMessage)."""
+    return ASSIGNMENT_DOMAIN + assignment_raw
+
+
 def parse_assign_body(body: bytes) -> tuple[bytes, bytes, dict]:
     """(assignment bytes, signature, parsed assignment) of an assign body. Shape only: the guest
     checks the signature with its identity's assignment key."""
