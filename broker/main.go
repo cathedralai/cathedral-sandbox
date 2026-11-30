@@ -320,6 +320,16 @@ type config struct {
 	// change to it or to vm_hosts needs a restart.
 	VMsEnabled bool           `json:"vms_enabled,omitempty"`
 	VMHosts    []vmHostConfig `json:"vm_hosts,omitempty"`
+	// VMPool is the premade VM pool (vm_pool_state.go, vm_pool_keeper.go, AB
+	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
+	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
+	// keeper runs and nothing changes. count 0 retires that entry's pool VMs.
+	// Needs vms_enabled and vm_pool_front; refused while vm_reservation_journal
+	// is on. A change needs a restart.
+	VMPool []vmPoolTarget `json:"vm_pool,omitempty"`
+	// VMPoolFront is the id of the hotel whose front makes the pool's slot keys
+	// (POST /room/vm-slot-key; ROOM_VM_SIGNER on there).
+	VMPoolFront string `json:"vm_pool_front,omitempty"`
 	// VMReservationJournal makes VM create and delete write reservation
 	// events to state_dir/vm-reservation-events.jsonl (vm_reservations.go).
 	// Off (the default): the journal is never opened and nothing changes.
@@ -3739,6 +3749,9 @@ func main() {
 	b.loopsCtx.Store(&ctx) // hotels added by a live reload stop with the rest at SIGTERM
 	if b.vms != nil {
 		go b.vms.replay(ctx) // closed runs without a receipt, pending history (vm_history.go)
+		if b.vms.poolOn() {
+			go b.runVMPoolKeeper(ctx) // premade pool: prep, renew, retire (vm_pool_keeper.go)
+		}
 		if b.vms.resv != nil {
 			go b.vms.resvLoop(ctx) // reservation journal: settle, retry, reconcile (vm_reservations_recovery.go)
 		}

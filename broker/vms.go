@@ -181,7 +181,7 @@ func validateVMConfig(c config) error {
 			return fmt.Errorf("%s: max_vcpus, max_mem_gib and max_disk_gib must be positive and sane", where)
 		}
 	}
-	return nil
+	return validateVMPoolConfig(c)
 }
 
 // vmRecord is one VM in vms.json. Times are unix seconds.
@@ -249,6 +249,19 @@ type vmStore struct {
 	pool     map[string]vmPoolVM // vm-pool.jsonl (vm_pool_history.go): pool VMs only
 	poolErr  error               // vm-pool.jsonl did not read: pool writes and run answers refused
 	alert    func(text string)   // an OPS-ALERT (log and ops chat); nil in a bare store
+	// Premade pool (vm_pool_state.go, vm_pool_keeper.go): poolRecs is
+	// vm-pool-state.json; poolRecsErr: it did not read at start. poolActive: a
+	// prep, renew or retire of this VM runs now; poolFilling: a prep for this
+	// vm_pool entry runs now (both memory only). Guarded by mu.
+	poolRecs     map[string]*vmPoolRec
+	poolRecsErr  error
+	poolTargets  []vmPoolTarget // vm_pool, read at start
+	poolFront    string         // vm_pool_front, read at start
+	poolActive   map[string]bool
+	poolFilling  map[int]bool
+	poolPoll     time.Duration // between ready checks; tests shorten it
+	poolPolls    int           // ready checks before a prep gives up
+	poolSaveHook func() error  // tests: fail a vm-pool-state.json save before it writes
 	// Intents of vm-runs.jsonl: a close is open until its receipt exists, an
 	// authorize until its answer (authRes: accepted) or a receipt.
 	closeIntents map[vmRunKey]vmRunLine
@@ -319,6 +332,10 @@ func (b *broker) loadVMs() error {
 	if err := s.loadRuns(); err != nil {
 		return err // never start with run history forgotten
 	}
+	// The premade pool: a change to vm_pool needs a restart, like vm_hosts.
+	s.poolTargets, s.poolFront = append([]vmPoolTarget(nil), b.cfg.VMPool...), b.cfg.VMPoolFront
+	s.poolPoll, s.poolPolls = 5*time.Second, 60
+	s.loadPoolStateAtStart() // never stops the start (vm_pool_state.go)
 	if b.cfg.VMReservationJournal {
 		// An unreadable journal does not stop the broker: creates answer 503
 		// until it is readable again, deletes keep working (vm_reservations_wiring.go).
@@ -414,6 +431,17 @@ func (b *broker) handleVMs(w http.ResponseWriter, r *http.Request, rest string) 
 	if strings.Contains(action, "/") {
 		writeErr(w, 404, "vm_not_found", "no such VM")
 		return
+	}
+	// Pool VMs change only through the keeper and the claim (r5 4.0), which call
+	// the handlers in process and never pass here. Reads stay open.
+	if r.Method != "GET" {
+		b.vms.mu.Lock()
+		fenced := b.vms.poolFencedLocked(id)
+		b.vms.mu.Unlock()
+		if fenced {
+			writeErr(w, 409, "vm_in_pool", "a pool VM leaves the pool only by a claim or a retire; the operator routes do not change it")
+			return
+		}
 	}
 	switch {
 	case action == "" && r.Method == "GET":
