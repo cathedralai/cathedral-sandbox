@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import signal
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -24,6 +26,7 @@ class Fake:
         self.sandbox_script = sandbox_script or {}  # run number -> states its GETs answer
         self.pooled = pooled or {}
         self.drop_first_create = drop_first_create
+        self.fail_replays, self.replays, self.no_id = 0, 0, False
         self.creates, self.deletes, self.auth, self.by_key = [], [], set(), {}
         self.gets: dict[str, int] = {}
         self.exec_status: dict[str, int] = {}
@@ -39,8 +42,14 @@ class Fake:
                 self.creates.append(path)
                 self.by_key[idem] = f"{'vm' if path == '/v1/vms' else 'sb'}{len(self.creates)}"
             vid = self.by_key[idem]
+            self.replays += replay
             if self.drop_first_create and len(self.creates) == 1 and not replay:
                 return 502, {"error": "bad_gateway"}
+            if replay and self.fail_replays:
+                self.fail_replays -= 1
+                return 503, {"error": "overloaded"}
+            if self.no_id:
+                return 201, {"vm": {"state": "creating"}}
             return (201, {"vm": {"id": vid, "state": "creating"}}) if vid.startswith("vm") else (202, {"id": vid, "state": "pending"})
         kind, vid, *rest = path.split("/")[2:5] + [""]
         tail = rest[0]
@@ -104,6 +113,7 @@ def api(monkeypatch):
     monkeypatch.setenv("CATHEDRAL_API_KEY", SENTINEL)
     monkeypatch.setattr(ctu, "POLL_S", 0)
     monkeypatch.setattr(ctu, "STEP_TIMEOUT_S", 2)
+    monkeypatch.setattr(ctu, "REPLAY_WAITS_S", (0, 0, 0, 0))
     monkeypatch.setattr(ctu, "new_key", lambda tmp: (f"{tmp}/k", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest test"))
     monkeypatch.setattr(ctu, "port_open", lambda host, port: True)
     monkeypatch.setattr(ctu, "ssh_login", lambda key, host, port, user: True)
@@ -157,6 +167,85 @@ def test_a_lost_create_answer_is_replayed_and_deleted(api, tmp_path):
     assert api.creates == ["/v1/sandboxes"] and api.deletes == ["sb1"] and report["runs"][0]["deleted"] is True
 
 
+@pytest.mark.parametrize("fail_replays", [2, 99])
+def test_a_lost_create_is_replayed_with_backoff_then_named_by_its_key(api, tmp_path, capsys, fail_replays):
+    api.drop_first_create, api.fail_replays = True, fail_replays
+    code, report = run(tmp_path, "sandbox", "--runs", "1")
+    err, (idem,) = capsys.readouterr().err, api.by_key
+    assert code == 1 and api.creates == ["/v1/sandboxes"]  # one key, one sandbox, however many replays
+    if fail_replays == 2:  # the third replay answers
+        assert api.replays == 3 and api.deletes == ["sb1"] and report["runs"][0]["deleted"] is True
+        assert "DELETE FAILED" not in err
+    else:
+        assert api.replays == len(ctu.REPLAY_WAITS_S) == 4 and api.deletes == [] and report["runs"][0]["deleted"] is False
+        assert f"DELETE FAILED for run 1: sandbox (id unknown), created by POST /v1/sandboxes with Idempotency-Key {idem}" in err
+
+
+def test_a_create_answered_without_an_id_failed_after_create_answered(api, tmp_path, capsys):
+    api.no_id = True
+    code, report = run(tmp_path, "vm", "--runs", "1")
+    failed = report["runs"][0]
+    assert code == 1 and failed["failed_after"] == "create answered" and "without an id" in failed["error"]
+    assert failed["deleted"] is False and f"Idempotency-Key {next(iter(api.by_key))}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_a_signal_mid_run_deletes_the_create_and_stops(api, tmp_path, monkeypatch, sig):
+    def port_open(host, port):
+        os.kill(os.getpid(), sig)
+        return True
+
+    monkeypatch.setattr(ctu, "port_open", port_open)
+    ignore = lambda signum, frame: None  # noqa: E731  without the tool's handler the signal is ignored, not fatal
+    before = signal.signal(sig, ignore)
+    try:
+        code, report = run(tmp_path, "vm", "--runs", "3")
+        assert signal.getsignal(sig) is ignore  # the tool put the old handler back
+    finally:
+        signal.signal(sig, before)
+    stopped = report["runs"][0]
+    assert code == 1 and len(report["runs"]) == 1 and api.creates == ["/v1/vms"] and api.deletes == ["vm1"]
+    assert stopped["error"] == f"interrupted {sig.name}" and stopped["failed_after"] == "ssh ready"
+
+
+def test_the_cleanup_survives_an_interrupt_during_the_delete_or_the_replay(capsys, monkeypatch):
+    class Interrupted:
+        def __init__(self, interrupts):
+            self.interrupts, self.calls = interrupts, []
+
+        def call(self, method, path, body=None, idem=None):
+            self.calls.append(f"{method} {path}")
+            if len(self.calls) <= self.interrupts:
+                raise KeyboardInterrupt
+            return {"id": "sb1"} if method == "POST" else {}
+
+    monkeypatch.setattr(ctu, "REPLAY_WAITS_S", (0, 0))
+    run, lost = ctu.Run(1), ctu.Run(2)
+    run.id, run.create = "vm1", ("/v1/vms", {"size": "vm-small"}, "idem-1")
+    lost.create = ("/v1/sandboxes", {"template": "sealed-1x2"}, "idem-2")  # its create answer never came
+    once, twice, replayed = Interrupted(1), Interrupted(2), Interrupted(1)
+    try:
+        assert ctu.delete(once, "vm", run) is True and once.calls == ["DELETE /v1/vms/vm1"] * 2
+        assert ctu.delete(twice, "vm", run) is False and len(twice.calls) == 2
+        assert ctu.delete(replayed, "sandbox", lost) is True
+        assert replayed.calls == ["POST /v1/sandboxes"] * 2 + ["DELETE /v1/sandboxes/sb1"]
+    except KeyboardInterrupt:
+        pytest.fail("an interrupt escaped the cleanup")
+    err = capsys.readouterr().err
+    assert err.count("DELETE FAILED") == 1
+    assert "DELETE FAILED for run 1: vm vm1, created by POST /v1/vms with Idempotency-Key idem-1: delete it by hand" in err
+
+
+@pytest.mark.parametrize("gap", ["-1", "nan", "inf"])
+def test_a_bad_gap_is_a_usage_error(monkeypatch, capsys, gap):
+    monkeypatch.setenv("CATHEDRAL_API_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("CATHEDRAL_API_KEY", SENTINEL)
+    monkeypatch.setattr(ctu, "Api", lambda *a: pytest.fail("no call may be made"))
+    with pytest.raises(SystemExit) as exc:
+        ctu.main(["vm", f"--gap={gap}"])
+    assert exc.value.code == 2 and "argument --gap: must be 0 or more seconds" in capsys.readouterr().err
+
+
 def test_the_key_never_appears_in_output(api, tmp_path, capsys, monkeypatch):
     # Failing runs too: vm2 meets an exception that names the key, sb4 a refused state, sb5 an HTTP error.
     api.sandbox_script = {"sb4": ["failed"]}  # ids count every create: vm1, vm2, then sb3, sb4, sb5
@@ -205,6 +294,7 @@ def test_production_flag_and_staging_pass_the_guard(monkeypatch, capsys):
 
     monkeypatch.setattr(ctu, "Api", NoApi)
     monkeypatch.setattr(ctu, "POLL_S", 0)
+    monkeypatch.setattr(ctu, "REPLAY_WAITS_S", (0,))
     monkeypatch.setenv("CATHEDRAL_API_KEY", SENTINEL)
     for url, extra in (("https://api-staging.cathedral.computer", []), ("https://api.cathedral.computer", ["--production"])):
         monkeypatch.setenv("CATHEDRAL_API_URL", url)

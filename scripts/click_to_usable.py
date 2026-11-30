@@ -27,8 +27,10 @@ statistics. Run 1 is reported apart; with --after-restart it is "first after bro
 the broker first: this tool cannot). The key and URL come from the environment; the key goes into the
 Authorization header and nowhere else, and is scrubbed from any error text. A host not in NOT_PRODUCTION
 counts as production and needs --production, which needs words from Toby or Fred.
-A VM run has no lifetime cap: a tool killed with SIGKILL leaves a VM that must be deleted by hand, so
-each create's id is printed as soon as it is known. Exit: 0 every run usable, 1 a run failed, 2 usage.
+A VM run has no lifetime cap. Ctrl-C, SIGTERM and SIGHUP stop the tool after the run's create is deleted
+(the cleanup retries once, also after a second Ctrl-C); SIGKILL cannot be caught, so each create's id is
+printed as soon as it is known. A create that cannot be deleted gets a DELETE FAILED line with its id,
+path and Idempotency-Key: delete it by hand. Exit: 0 every run usable, 1 a run failed or was stopped, 2 usage.
 """
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ import argparse
 import json
 import math
 import os
+import signal
 import socket
 import statistics
 import subprocess
@@ -53,6 +56,7 @@ sealed_bench.USER_AGENT = "cathedral-click-to-usable/1"
 STEPS = {"vm": ["create answered", "created", "start answered", "running", "ssh ready", "ssh port open", "ssh login"],
          "sandbox": ["create answered", "running", "first exec"]}
 POLL_S, STEP_TIMEOUT_S = 0.2, 600
+REPLAY_WAITS_S = (0, 1, 2, 4)  # backoff between replays of a create whose answer was lost
 VM_BAD, SANDBOX_BAD = {"failed", "sold_out", "out_of_credit", "deleted"}, {"failed", "deleted"}
 NOT_PRODUCTION = {"localhost", "127.0.0.1", "api-staging.cathedral.computer"}  # exact hosts only
 MODE_NAMES = {"vm": "VM, on-demand path",
@@ -106,14 +110,20 @@ def new_key(tmp: str) -> tuple[str, str]:
         return path, f.read().strip()
 
 
-def send_create(api: Api, run: Run, path: str, body: dict) -> dict:
+def created_id(doc: dict) -> str:
+    vid = (doc.get("vm") or doc).get("id")
+    if not vid:
+        raise BenchError("the create answered without an id")
+    return vid
+
+
+def send_create(api: Api, run: Run, path: str, body: dict) -> None:
     run.create = (path, body, str(uuid.uuid4()))
     run.t0 = time.perf_counter()
     doc = api.call("POST", path, body, idem=run.create[2])
-    run.id = (doc.get("vm") or doc)["id"]
-    run.mark("create answered")
+    run.mark("create answered")  # before the id is read: an answer without one still answered
+    run.id = created_id(doc)
     print(f"run {run.n}: created {run.id}", flush=True)  # the operator's handle if this tool dies
-    return doc
 
 
 def vm_run(api: Api, run: Run, size: str) -> None:
@@ -157,16 +167,53 @@ def sandbox_run(api: Api, run: Run, size: str) -> None:
 
 
 def delete(api: Api, mode: str, run: Run) -> bool | None:
-    try:
-        if run.id is None and run.create:  # the create's answer was lost: its key replays the stored one
-            doc = api.call("POST", run.create[0], run.create[1], idem=run.create[2])
-            run.id = (doc.get("vm") or doc)["id"]
-        if run.id is None:
-            return None
-        api.call("DELETE", f"/v1/{'vms' if mode == 'vm' else 'sandboxes'}/{run.id}")
-        return True
-    except Exception:
-        return False
+    """True deleted, None nothing was sent, False not deleted and the DELETE FAILED line printed.
+
+    Catches BaseException: a Ctrl-C or signal during the cleanup must not skip the DELETE or the line."""
+    if run.create is None:
+        return None
+    path, body, idem = run.create
+    for wait in REPLAY_WAITS_S if run.id is None else ():
+        try:  # the create's answer was lost: the same key answers the stored create, never makes a second
+            time.sleep(wait)
+            run.id = created_id(api.call("POST", path, body, idem=idem))
+            break
+        except BaseException:
+            pass
+    for _ in range(2) if run.id else ():  # one retry
+        try:
+            api.call("DELETE", f"{path}/{run.id}")
+            return True
+        except BaseException:
+            pass
+    print(f"DELETE FAILED for run {run.n}: {mode} {run.id or '(id unknown)'}, created by POST {path} with "
+          f"Idempotency-Key {idem}: delete it by hand", file=sys.stderr, flush=True)
+    return False
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt(signal.Signals(signum).name)  # so the run's finally deletes its create
+
+
+def measure(api: Api, a: argparse.Namespace, size: str, key: str) -> list[Run]:
+    runs = []
+    for i in range(1, a.runs + 1):
+        run, stop = Run(i), False
+        try:
+            if i > 1:
+                time.sleep(a.gap if a.gap is not None else (60 if a.mode == "sandbox" else 5))
+            (vm_run if a.mode == "vm" else sandbox_run)(api, run, size)
+        except Exception as exc:  # any failure is a failed run; its create is still deleted
+            run.error = (str(exc).replace(key, "[key]")[:200]) or type(exc).__name__
+        except BaseException as exc:  # Ctrl-C, SIGTERM or SIGHUP: delete this run's create, then stop
+            run.error, stop = f"interrupted {exc}".strip(), True
+        finally:
+            run.deleted = delete(api, a.mode, run)
+        runs.append(run)
+        print(json.dumps(view(run, a.mode)), flush=True)
+        if stop:
+            break
+    return runs
 
 
 def stats(values: list[float]) -> dict:
@@ -195,12 +242,19 @@ def view(run: Run, mode: str) -> dict:
     return out
 
 
+def seconds(text: str) -> float:
+    value = float(text)
+    if not (math.isfinite(value) and value >= 0):
+        raise argparse.ArgumentTypeError("must be 0 or more seconds")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Click to usable, measured from the client (AB 1033).")
     ap.add_argument("mode", choices=sorted(STEPS))
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--size", help="default: the smallest VM size in the quote, or sealed-1x2")
-    ap.add_argument("--gap", type=float, help="seconds between runs (sandbox default 60: one pre-made room refills)")
+    ap.add_argument("--gap", type=seconds, help="seconds between runs (sandbox default 60: one pre-made room refills)")
     ap.add_argument("--after-restart", action="store_true", help="run 1 follows a broker restart")
     ap.add_argument("--production", action="store_true", help="only with words from Toby or Fred")
     ap.add_argument("--out", help="also write the report as JSON here")
@@ -224,27 +278,18 @@ def main(argv: list[str] | None = None) -> int:
     report = {"measured": True, "mode": MODE_NAMES[a.mode], "size": size, "host": host, "runs_planned": a.runs,
               "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "poll_s": POLL_S,
               "run_1": "first after broker restart" if a.after_restart else "first run of this session"}
-    print(f"plan: {a.runs} creates of {a.mode} size {size} on {host}, each deleted after its run", flush=True)
-    runs = []
-    for i in range(1, a.runs + 1):
-        if i > 1:
-            time.sleep(a.gap if a.gap is not None else (60 if a.mode == "sandbox" else 5))
-        run = Run(i)
-        try:
-            (vm_run if a.mode == "vm" else sandbox_run)(api, run, size)
-        except Exception as exc:  # any failure is a failed run; its create is still deleted
-            run.error = (str(exc).replace(key, "[key]")[:200]) or type(exc).__name__
-        finally:
-            run.deleted = delete(api, a.mode, run)
-        runs.append(run)
-        print(json.dumps(view(run, a.mode)), flush=True)
-        if run.deleted is False:
-            print(f"DELETE FAILED for run {i} ({a.mode} {run.id}): delete it by hand", file=sys.stderr)
+    old = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        print(f"plan: {a.runs} creates of {a.mode} size {size} on {host}, each deleted after its run", flush=True)
+        runs = measure(api, a, size, key)
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
     failed = sum(r.error is not None for r in runs)
     report.update(runs=[view(r, a.mode) for r in runs], failed=failed, run_1_view=view(runs[0], a.mode),
                   summary_runs_2_to_n=summarize(runs, a.mode))
-    print(f"measured: {report['mode']}, size {size}, host {host}, {report['utc']}, n={a.runs}, "
-          f"{failed} failed and left out; run 1 ({report['run_1']}) apart")
+    print(f"measured: {report['mode']}, size {size}, host {host}, {report['utc']}, n={len(runs)} of {a.runs}, "
+          f"{failed} failed or stopped and left out; run 1 ({report['run_1']}) apart")
     print(f"  run 1: {json.dumps(report['run_1_view'])}")
     for group, steps in report["summary_runs_2_to_n"].items():
         print(f"  {group}: " + "; ".join(f"{s} n={v['n']} median {v['median_ms']} ms p95 {v['p95_ms']} ms"
