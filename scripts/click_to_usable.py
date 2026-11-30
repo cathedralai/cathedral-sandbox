@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Click to usable for a customer VM or a sealed sandbox, measured from the client (AB 1033, premade piece 12).
+
+    CATHEDRAL_API_URL=https://api-staging.cathedral.computer CATHEDRAL_API_KEY=... \\
+        python3 scripts/click_to_usable.py vm|sandbox [--runs 5] [--size SIZE] [--gap SECONDS] \\
+        [--after-restart] [--production] [--out report.json]
+
+Steps, in ms from the click (the moment before the create is sent). The names are stable so reports
+compare across dates; the premade claim path will add "claim answered" and "assignment verified".
+
+| step            | vm | sandbox | reached when                                                     |
+|-----------------|----|---------|------------------------------------------------------------------|
+| create answered | x  | x       | POST /v1/vms or POST /v1/sandboxes answers                       |
+| created         | x  |         | the VM leaves "creating"                                         |
+| start answered  | x  |         | POST /v1/vms/{id}/start answers                                  |
+| running         | x  | x       | GET shows state "running"                                        |
+| ssh ready       | x  |         | GET shows ssh_ready true (left out when the host reports none)   |
+| ssh port open   | x  |         | a TCP connect to the VM's SSH port succeeds                      |
+| ssh login       | x  |         | `ssh ... true` with this run's own key exits 0: usable           |
+| first exec      |    | x       | POST /v1/sandboxes/{id}/exec of `true` answers exit 0: usable    |
+
+A GET step is the first poll (every 0.2 s) that saw it, so it can be one interval plus one GET late.
+A plain sandbox create takes a pre-made room when one is ready; after the timed path, the `pooled`
+check of GET .../receipts/verify?claim=1 marks the run pooled or cold. Every create is deleted, also
+when its run fails; a failed run is reported with the last step it reached and left out of the
+statistics. Run 1 is reported apart; with --after-restart it is "first after broker restart" (restart
+the broker first: this tool cannot). The key and URL come from the environment; the key goes into the
+Authorization header and nowhere else. A host not named staging or local counts as production and needs
+--production, which needs words from Toby or Fred. Exit: 0 every run usable, 1 a run failed, 2 usage.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import uuid
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))  # appended: shadows nothing in a shared test run
+import sealed_bench  # noqa: E402  its Api never follows a redirect with the key and sends the edge's User-Agent
+from sealed_bench import Api, BenchError  # noqa: E402
+
+sealed_bench.USER_AGENT = "cathedral-click-to-usable/1"
+STEPS = {"vm": ["create answered", "created", "start answered", "running", "ssh ready", "ssh port open", "ssh login"],
+         "sandbox": ["create answered", "running", "first exec"]}
+POLL_S, STEP_TIMEOUT_S = 0.2, 600
+VM_BAD, SANDBOX_BAD = {"failed", "sold_out", "out_of_credit", "deleted"}, {"failed", "deleted"}
+MODE_NAMES = {"vm": "VM, on-demand path",
+              "sandbox": "sealed sandbox, plain create (a pre-made room when one is ready)"}
+
+
+class Run:
+    def __init__(self, n: int):
+        self.n, self.id, self.create, self.t0, self.ms = n, None, None, 0.0, {}
+        self.error, self.pooled, self.deleted = None, None, None
+
+    def mark(self, step: str) -> None:
+        self.ms[step] = round((time.perf_counter() - self.t0) * 1000, 1)
+
+
+def poll(get, done, bad=frozenset()):
+    end = time.monotonic() + STEP_TIMEOUT_S
+    while True:
+        got = get()
+        if isinstance(got, dict) and got.get("state") in bad:
+            raise BenchError(f"state {got['state']}")
+        if done(got):
+            return got
+        if time.monotonic() > end:
+            raise BenchError("timed out")
+        time.sleep(POLL_S)
+
+
+def port_open(host: str, port: int) -> bool:
+    try:
+        socket.create_connection((host, port), timeout=2).close()
+        return True
+    except OSError:
+        return False
+
+
+def ssh_login(key: str, host: str, port: int, user: str) -> bool:
+    cmd = ["ssh", "-i", key, "-p", str(port), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+           "-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={os.devnull}", "-o", "ConnectTimeout=5",
+           f"{user}@{host}", "true"]
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=30).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def new_key(tmp: str) -> tuple[str, str]:
+    path = os.path.join(tmp, "id_ed25519")
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "click-to-usable", "-f", path], check=True)
+    with open(path + ".pub") as f:
+        return path, f.read().strip()
+
+
+def send_create(api: Api, run: Run, path: str, body: dict) -> dict:
+    run.create = (path, body, str(uuid.uuid4()))
+    run.t0 = time.perf_counter()
+    doc = api.call("POST", path, body, idem=run.create[2])
+    run.id = (doc.get("vm") or doc)["id"]
+    run.mark("create answered")
+    return doc
+
+
+def vm_run(api: Api, run: Run, size: str) -> None:
+    def get():
+        return api.call("GET", f"/v1/vms/{run.id}")["vm"]
+    with tempfile.TemporaryDirectory() as tmp:
+        key, pub = new_key(tmp)
+        send_create(api, run, "/v1/vms", {"size": size, "ssh_public_key": pub})
+        poll(get, lambda v: v["state"] != "creating", VM_BAD)
+        run.mark("created")
+        api.call("POST", f"/v1/vms/{run.id}/start")
+        run.mark("start answered")
+        poll(get, lambda v: v["state"] == "running", VM_BAD)
+        run.mark("running")
+        vm = poll(get, lambda v: v.get("ssh_ready") is not False and v.get("ssh"), VM_BAD)
+        if vm.get("ssh_ready") is True:
+            run.mark("ssh ready")
+        ssh = vm["ssh"]
+        poll(lambda: port_open(ssh["host"], ssh["port"]), bool)
+        run.mark("ssh port open")
+        poll(lambda: ssh_login(key, ssh["host"], ssh["port"], ssh["user"]), bool)
+        run.mark("ssh login")
+
+
+def sandbox_run(api: Api, run: Run, size: str) -> None:
+    def get():
+        return api.call("GET", f"/v1/sandboxes/{run.id}")
+    send_create(api, run, "/v1/sandboxes", {"template": size, "network": "deny_all", "lifetime_seconds": 600,
+                                        "max_spend_usd": "0.05"})
+    poll(get, lambda s: s["state"] == "running", SANDBOX_BAD)
+    run.mark("running")
+    if api.call("POST", f"/v1/sandboxes/{run.id}/exec", {"command": ["true"], "timeout_seconds": 30}).get("exit_code") != 0:
+        raise BenchError("the first exec did not exit 0")
+    run.mark("first exec")
+    try:
+        doc = api.call("GET", f"/v1/sandboxes/{run.id}/receipts/verify?claim=1")
+        checks = (doc.get("room_receipt") or {}).get("checks") or []
+        run.pooled = any(c.get("check") == "pooled" and c.get("result") == "ok" for c in checks)
+    except BenchError:
+        pass  # pooled stays unknown; the timing stands
+
+
+def delete(api: Api, mode: str, run: Run) -> bool | None:
+    try:
+        if run.id is None and run.create:  # the create's answer was lost: its key replays the stored one
+            doc = api.call("POST", run.create[0], run.create[1], idem=run.create[2])
+            run.id = (doc.get("vm") or doc)["id"]
+        if run.id is None:
+            return None
+        api.call("DELETE", f"/v1/{'vms' if mode == 'vm' else 'sandboxes'}/{run.id}")
+        return True
+    except Exception:
+        return False
+
+
+def stats(values: list[float]) -> dict:
+    s = sorted(values)  # p95 by nearest rank: with n < 20 it is the max
+    return {"n": len(s), "median_ms": round(statistics.median(s), 1), "p95_ms": s[math.ceil(0.95 * len(s)) - 1],
+            "p95_is_max": len(s) < 20}
+
+
+def summarize(runs: list[Run], mode: str) -> dict:
+    groups: dict[str, list[Run]] = {}
+    for r in runs:
+        if r.error is None and r.n > 1:
+            name = {True: "pooled", False: "cold"}.get(r.pooled, "on demand" if mode == "vm" else "pooled unknown")
+            groups.setdefault(name, []).append(r)
+    return {name: {s: stats([r.ms[s] for r in rs if s in r.ms]) for s in STEPS[mode] if any(s in r.ms for r in rs)}
+            for name, rs in groups.items()}
+
+
+def view(run: Run, mode: str) -> dict:
+    out = {"run": run.n, "usable": run.error is None, "ms": run.ms, "deleted": run.deleted}
+    if mode == "sandbox":
+        out["pooled"] = run.pooled
+    if run.error is not None:
+        out["failed_after"] = next((s for s in reversed(STEPS[mode]) if s in run.ms), "before create answered")
+        out["error"] = run.error
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Click to usable, measured from the client (AB 1033).")
+    ap.add_argument("mode", choices=sorted(STEPS))
+    ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--size", help="default: the smallest VM size in the quote, or sealed-1x2")
+    ap.add_argument("--gap", type=float, help="seconds between runs (sandbox default 60: one pre-made room refills)")
+    ap.add_argument("--after-restart", action="store_true", help="run 1 follows a broker restart")
+    ap.add_argument("--production", action="store_true", help="only with words from Toby or Fred")
+    ap.add_argument("--out", help="also write the report as JSON here")
+    a = ap.parse_args(argv)
+    base, key = os.environ.get("CATHEDRAL_API_URL", "").strip(), os.environ.get("CATHEDRAL_API_KEY", "").strip()
+    host = urllib.parse.urlsplit(base).hostname or ""
+    if not base or not key or a.runs < 1:
+        print("set CATHEDRAL_API_URL and CATHEDRAL_API_KEY; --runs is 1 or more", file=sys.stderr)
+        return 2
+    if not (a.production or host in ("localhost", "127.0.0.1") or "staging" in host.split(".")[0]):
+        print(f"{host} counts as production: pass --production, and only with words from Toby or Fred", file=sys.stderr)
+        return 2
+    api = Api(base, key)
+    try:
+        size = a.size or ("sealed-1x2" if a.mode == "sandbox" else min(
+            (s for s in api.call("GET", "/v1/vms/quote")["sizes"] if s.get("available") is not False),
+            key=lambda s: (s["memory_gib"], s["vcpu"], s["disk_gib"]))["size"])
+    except (BenchError, KeyError, ValueError) as exc:
+        print(f"no size: {exc}", file=sys.stderr)
+        return 1
+    report = {"measured": True, "mode": MODE_NAMES[a.mode], "size": size, "host": host, "runs_planned": a.runs,
+              "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "poll_s": POLL_S,
+              "run_1": "first after broker restart" if a.after_restart else "first run of this session"}
+    print(f"plan: {a.runs} creates of {a.mode} size {size} on {host}, each deleted after its run", flush=True)
+    runs = []
+    for i in range(1, a.runs + 1):
+        if i > 1:
+            time.sleep(a.gap if a.gap is not None else (60 if a.mode == "sandbox" else 5))
+        run = Run(i)
+        try:
+            (vm_run if a.mode == "vm" else sandbox_run)(api, run, size)
+        except Exception as exc:  # any failure is a failed run; its create is still deleted
+            run.error = str(exc)[:200] or type(exc).__name__
+        finally:
+            run.deleted = delete(api, a.mode, run)
+        runs.append(run)
+        print(json.dumps(view(run, a.mode)), flush=True)
+        if run.deleted is False:
+            print(f"DELETE FAILED for run {i} ({a.mode} {run.id}): delete it by hand", file=sys.stderr)
+    failed = sum(r.error is not None for r in runs)
+    report.update(runs=[view(r, a.mode) for r in runs], failed=failed, run_1_view=view(runs[0], a.mode),
+                  summary_runs_2_to_n=summarize(runs, a.mode))
+    print(f"measured: {report['mode']}, size {size}, host {host}, {report['utc']}, n={a.runs}, "
+          f"{failed} failed and left out; run 1 ({report['run_1']}) apart")
+    print(f"  run 1: {json.dumps(report['run_1_view'])}")
+    for group, steps in report["summary_runs_2_to_n"].items():
+        print(f"  {group}: " + "; ".join(f"{s} n={v['n']} median {v['median_ms']} ms p95 {v['p95_ms']} ms"
+                                         + (" (max, n<20)" if v["p95_is_max"] else "") for s, v in steps.items()))
+    if a.out:
+        with open(a.out, "w") as f:
+            json.dump(report, f, indent=2)
+    return 1 if failed or any(r.deleted is False for r in runs) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
