@@ -341,16 +341,17 @@ def check_ack_installed(body: bytes, assignment_sha256: str, host_key_blob: byte
 
 def write_assign_record(fd: int, body: bytes) -> bool:
     """Write the assign record into slot 4 of an open mailbox (spec r6 R2). True when written; False
-    when slot 4 already holds this record, so a replay writes nothing. Another valid record is
-    refused. An empty or torn slot is written body first: the body and its zero padding, fsync,
-    then the 45-byte header, fsync. A guest that reads between the two, or after a crash between
-    them, finds the header still zero: an empty slot, so it keeps polling."""
+    when slot 4 already holds this record, so a replay writes nothing. Any other well-framed record
+    is refused, even one whose body this parser refuses, since a guest parser may differ. An empty
+    slot, or one whose frame is torn, is written body first: the body and its zero padding, fsync,
+    then the 45-byte header, fsync. Read between the two, by a guest or after a crash, the slot
+    still has its old header: an empty one reads empty, and a torn one reads torn (or as this
+    record, if that header was already this record's). The guest ignores empty and torn alike and
+    keeps polling. It assumes one writer per mailbox; vm-ctl's lock, a later piece, holds that."""
     slot = encode_record(KIND_ASSIGN, body)
     try:
         present = decode_record(os.pread(fd, SLOT_BYTES, ASSIGN_OFFSET), KIND_ASSIGN)
-        if present is not None:
-            parse_assign_body(present)
-    except Refusal:  # Torn included: a record no guest takes, so it may be written over
+    except Torn:  # a frame no guest takes (R2), so it may be written over
         present = None
     if present == body:
         return False
@@ -359,6 +360,8 @@ def write_assign_record(fd: int, body: bytes) -> bool:
     for offset, part in ((ASSIGN_OFFSET + HEADER.size, body_part), (ASSIGN_OFFSET, header_part)):
         view = memoryview(part)
         while view:
-            view = view[os.pwrite(fd, view, offset + len(part) - len(view)):]
+            written = os.pwrite(fd, view, offset + len(part) - len(view))
+            need(written > 0, "slot 4: a write made no progress", OSError)
+            view = view[written:]
         os.fsync(fd)
     return True

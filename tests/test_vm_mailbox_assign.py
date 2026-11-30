@@ -2,6 +2,7 @@
 shared vectors that internal/vmassign reads too (tests/fixtures/vm_identity_v2.json)."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -34,6 +35,14 @@ def vector_slot(header_hex: str, body: str) -> bytes:
 
 
 GOOD_SLOT = vector_slot(GOOD["assign_record_header_hex"], GOOD["assign_body_utf8"])
+OTHER = V["assignments"]["b-three-keys"]
+OTHER_SLOT = vector_slot(OTHER["assign_record_header_hex"], OTHER["assign_body_utf8"])
+
+
+def flipped(slot: bytes, i: int) -> bytes:
+    changed = bytearray(slot)
+    changed[i] ^= 1
+    return bytes(changed)
 
 
 def test_constants_equal_the_vectors():
@@ -112,10 +121,8 @@ def test_refused_ack_checks(case):
 
 def test_torn_and_oversize_records():
     for i in range(M.HEADER.size + len(GOOD_BODY)):
-        changed = bytearray(GOOD_SLOT)
-        changed[i] ^= 1
         with pytest.raises(M.Torn):
-            M.decode_record(bytes(changed), M.KIND_ASSIGN)
+            M.decode_record(flipped(GOOD_SLOT, i), M.KIND_ASSIGN)
     # A header cut short by a crash mid-write: its first n bytes, the rest still zero.
     for n in range(1, M.HEADER.size):
         partial = GOOD_SLOT[:n] + bytes(M.HEADER.size - n) + GOOD_SLOT[M.HEADER.size:]
@@ -169,14 +176,26 @@ def test_write_assign_record_body_first_header_last(tmp_path, monkeypatch):
     # A replay writes nothing; another valid assignment is refused and changes nothing.
     calls.clear()
     assert M.write_assign_record(fd, GOOD_BODY) is False and calls == []
-    other = V["assignments"]["b-three-keys"]["assign_body_utf8"].encode("ascii")
-    with pytest.raises(M.Refusal):
-        M.write_assign_record(fd, other)
+    with pytest.raises(M.Refusal, match="another assignment"):
+        M.write_assign_record(fd, OTHER["assign_body_utf8"].encode("ascii"))
     assert _slot4(fd) == GOOD_SLOT
 
 
-def test_a_crash_between_the_fsyncs_leaves_an_empty_slot_then_resumes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", V["refused"]["assign_bodies"], ids=lambda c: c["name"])
+def test_a_well_framed_record_this_parser_refuses_is_never_written_over(case, tmp_path):
+    raw = case["assign_body_utf8"].encode("utf-8")
+    framed = M.HEADER.pack(M.MAGIC, M.KIND_ASSIGN, len(raw), hashlib.sha256(raw).digest()) + raw
+    framed += bytes(M.SLOT_BYTES - len(framed))
+    assert M.decode_record(framed, M.KIND_ASSIGN) == raw
     fd = _mailbox(tmp_path)
+    os.pwrite(fd, framed, M.ASSIGN_OFFSET)
+    with pytest.raises(M.Refusal, match="another assignment"):
+        M.write_assign_record(fd, GOOD_BODY)
+    assert _slot4(fd) == framed
+
+
+def _write_crashing_before_the_header(fd: int, monkeypatch) -> bytes:
+    """write_assign_record(GOOD_BODY) with the host dying after the body fsync: slot 4 as left."""
     pwrite = os.pwrite
 
     def crash_before_the_header(f, data, off):
@@ -184,21 +203,60 @@ def test_a_crash_between_the_fsyncs_leaves_an_empty_slot_then_resumes(tmp_path, 
             raise OSError("the host died after the body fsync")
         return pwrite(f, data, off)
 
-    monkeypatch.setattr(M.os, "pwrite", crash_before_the_header)
-    with pytest.raises(OSError):
-        M.write_assign_record(fd, GOOD_BODY)
-    left = _slot4(fd)
+    with monkeypatch.context() as patch:
+        patch.setattr(M.os, "pwrite", crash_before_the_header)
+        with pytest.raises(OSError):
+            M.write_assign_record(fd, GOOD_BODY)
+    return _slot4(fd)
+
+
+def test_a_crash_between_the_fsyncs_leaves_an_empty_slot_then_resumes(tmp_path, monkeypatch):
+    fd = _mailbox(tmp_path)
+    left = _write_crashing_before_the_header(fd, monkeypatch)
     # Exactly what TestRecordBodyWithoutHeaderIsEmptyNotTorn decodes as empty, not torn.
     assert left == bytes(M.HEADER.size) + GOOD_SLOT[M.HEADER.size:]
     assert M.decode_record(left, M.KIND_ASSIGN) is None
-    monkeypatch.undo()
     assert M.write_assign_record(fd, GOOD_BODY) is True and _slot4(fd) == GOOD_SLOT
 
 
-def test_a_torn_slot_is_written_over(tmp_path):
+TORN = {  # slot 4 before the write, and what a guest reads after the body write, before the header
+    "a cut header": (GOOD_SLOT[:20] + bytes(M.SLOT_BYTES - 20), M.Torn),
+    "another record, a body byte flipped": (flipped(OTHER_SLOT, M.HEADER.size), M.Torn),
+    "this record, a body byte flipped": (flipped(GOOD_SLOT, M.HEADER.size), GOOD_BODY),
+}
+
+
+@pytest.mark.parametrize("name", sorted(TORN))
+def test_a_torn_frame_is_written_over_and_never_reads_as_another_record(name, tmp_path,
+                                                                        monkeypatch):
+    before, after_body = TORN[name]
+    with pytest.raises(M.Torn):
+        M.decode_record(before, M.KIND_ASSIGN)
     fd = _mailbox(tmp_path)
-    os.pwrite(fd, GOOD_SLOT[:20], M.ASSIGN_OFFSET)
-    assert M.write_assign_record(fd, GOOD_BODY) is True and _slot4(fd) == GOOD_SLOT
+    os.pwrite(fd, before, M.ASSIGN_OFFSET)
+    left = _write_crashing_before_the_header(fd, monkeypatch)
+    if after_body is M.Torn:
+        with pytest.raises(M.Torn):
+            M.decode_record(left, M.KIND_ASSIGN)
+    else:
+        assert M.decode_record(left, M.KIND_ASSIGN) == after_body
+    assert M.write_assign_record(fd, GOOD_BODY) is (after_body is M.Torn)
+    assert _slot4(fd) == GOOD_SLOT
+
+
+def test_a_write_that_makes_no_progress_raises(tmp_path, monkeypatch):
+    fd = _mailbox(tmp_path)
+    calls = []
+
+    def stuck(f, data, off):
+        calls.append(off)
+        assert len(calls) < 3, "write_assign_record spun on a zero-byte pwrite"
+        return 0
+
+    monkeypatch.setattr(M.os, "pwrite", stuck)
+    with pytest.raises(OSError, match="no progress"):
+        M.write_assign_record(fd, GOOD_BODY)
+    assert calls == [M.ASSIGN_OFFSET + M.HEADER.size]
 
 
 def test_kinds_1_to_3_are_unchanged_and_refuse_4_and_5():
