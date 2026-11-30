@@ -1,0 +1,316 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeSSH puts a stand-in `ssh` first on PATH. It logs one JSON argv per call
+// to log, answers per FAKE_SSH_MODE ("ok", "255", "slow"), and keeps a count
+// of calls in flight in FAKE_SSH_LOG.live (the high mark is read back).
+func fakeSSH(t *testing.T) (log string) {
+	t.Helper()
+	dir := t.TempDir()
+	log = filepath.Join(dir, "calls.jsonl")
+	script := `#!/usr/bin/env python3
+import fcntl, json, os, sys, time
+log = os.environ["FAKE_SSH_LOG"]
+def locked(fn):
+    with open(log + ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        fn()
+args = sys.argv[1:]
+locked(lambda: open(log, "a").write(json.dumps(args) + "\n"))
+if "-O" in args:
+    op = args[args.index("-O") + 1]
+    sys.exit(int(os.environ.get("FAKE_SSH_CHECK_EXIT", "0")) if op == "check" else 0)
+if "-N" in args:
+    sys.exit(int(os.environ.get("FAKE_SSH_OPEN_EXIT", "0")))
+def bump(d):
+    def f():
+        p = log + ".live"
+        cur = int(open(p).read() or 0) if os.path.exists(p) else 0
+        cur += d
+        open(p, "w").write(str(cur))
+        hp = log + ".high"
+        hi = int(open(hp).read() or 0) if os.path.exists(hp) else 0
+        if cur > hi:
+            open(hp, "w").write(str(cur))
+    locked(f)
+bump(1)
+mode = os.environ.get("FAKE_SSH_MODE", "ok")
+if mode == "slow":
+    time.sleep(0.25)
+bump(-1)
+if mode == "255":
+    sys.stderr.write("Connection closed\n")
+    sys.exit(255)
+print('{"ok":true}')
+`
+	bin := filepath.Join(dir, "ssh")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_SSH_LOG", log)
+	return log
+}
+
+func fakeCalls(t *testing.T, log string) [][]string {
+	t.Helper()
+	raw, _ := os.ReadFile(log)
+	var out [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var a []string
+		if err := json.Unmarshal([]byte(line), &a); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func channelHost(t *testing.T, on bool) vmHostConfig {
+	t.Helper()
+	d, err := os.MkdirTemp("/tmp", "vc")
+	if err != nil {
+		d = t.TempDir()
+	}
+	t.Cleanup(func() { os.RemoveAll(d) })
+	return vmHostConfig{ID: "h1", SSHTarget: "root@192.0.2.1", SSHKeyFile: "/k/id", KnownHostsFile: "/k/kh",
+		SSHControlMaster: on, SSHControlDir: filepath.Join(d, "c")}
+}
+
+func has(argv []string, want string) bool {
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == "-o" && argv[i+1] == want {
+			return true
+		}
+	}
+	return false
+}
+
+// With the setting off the ssh argv is what it was before this piece.
+func TestVMChannelOffKeepsTheOldArgv(t *testing.T) {
+	h := channelHost(t, false)
+	got, err := vmSSHBase(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-F", "/dev/null", "-i", "/k/id", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+		"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=/k/kh", "-o", "GlobalKnownHostsFile=/dev/null",
+		"-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ClearAllForwardings=yes"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("argv changed with the channel off:\n got %v\nwant %v", got, want)
+	}
+	if _, err := os.Stat(h.SSHControlDir); err == nil {
+		t.Fatal("the control dir was made with the channel off")
+	}
+}
+
+func TestVMChannelOnAddsTheMasterOptions(t *testing.T) {
+	h := channelHost(t, true)
+	got, err := vmSSHBase(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !has(got, "ControlMaster=auto") || !has(got, "ControlPersist=600") || !has(got, "ServerAliveInterval=5") || !has(got, "ServerAliveCountMax=2") {
+		t.Fatalf("missing master options: %v", got)
+	}
+	var path string
+	for _, a := range got {
+		if strings.HasPrefix(a, "ControlPath=") {
+			path = strings.TrimPrefix(a, "ControlPath=")
+		}
+	}
+	if filepath.Dir(path) != h.SSHControlDir || len(path) > 100 {
+		t.Fatalf("control path %q", path)
+	}
+	if fi, err := os.Stat(h.SSHControlDir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("control dir: %v %v", fi, err)
+	}
+	// The host's own security options stay.
+	for _, o := range []string{"StrictHostKeyChecking=yes", "IdentitiesOnly=yes", "BatchMode=yes", "ClearAllForwardings=yes"} {
+		if !has(got, o) {
+			t.Fatalf("lost %s", o)
+		}
+	}
+	// A changed key means a new socket, never the old master.
+	h2 := h
+	h2.SSHKeyFile = "/k/rotated"
+	other, _ := vmSSHBase(h2)
+	if reflect.DeepEqual(got, other) {
+		t.Fatal("a rotated key reused the same control path")
+	}
+}
+
+func TestVMChannelRefusesAnUnsafeControlDir(t *testing.T) {
+	short := func() string { // short enough for the socket path limit, so the check under test is the one that fires
+		d, err := os.MkdirTemp("/tmp", "vc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(d) })
+		return d
+	}
+	loose := filepath.Join(short(), "loose")
+	if err := os.Mkdir(loose, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(loose, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := channelHost(t, true)
+	h.SSHControlDir = loose
+	if _, err := vmSSHBase(h); err == nil {
+		t.Fatal("a group and world readable control dir was accepted")
+	}
+	real := filepath.Join(short(), "real")
+	_ = os.Mkdir(real, 0o700)
+	link := filepath.Join(short(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	h.SSHControlDir = link
+	if _, err := vmSSHBase(h); err == nil {
+		t.Fatal("a symlinked control dir was accepted")
+	}
+	h.SSHControlDir = "/tmp/" + strings.Repeat("x", 90)
+	if _, err := vmSSHBase(h); err == nil {
+		t.Fatal("a control path too long for a unix socket was accepted")
+	}
+}
+
+func TestVMChannelConfigValidatesTheDir(t *testing.T) {
+	cfg := config{VMHosts: []vmHostConfig{{ID: "h1", SSHTarget: "root@192.0.2.1", SSHKeyFile: "/k", KnownHostsFile: "/kh",
+		PublicIP: "192.0.2.1", PortMin: 20000, PortMax: 20100, MaxVCPUs: 4, MaxMemGiB: 8, MaxDiskGiB: 100, SSHControlDir: "relative"}}}
+	if err := validateVMConfig(cfg); err == nil || !strings.Contains(err.Error(), "ssh_control_dir") {
+		t.Fatalf("relative dir: %v", err)
+	}
+}
+
+func TestVMChannelCallRunsThroughSSHAndKeepsTheArgCheck(t *testing.T) {
+	log := fakeSSH(t)
+	h := channelHost(t, true)
+	out, code, err := sshVMExecutor{}.Run(context.Background(), h, nil, "status", "vm-abc")
+	if err != nil || code != 0 || !strings.Contains(string(out), `"ok"`) {
+		t.Fatalf("run: %q %d %v", out, code, err)
+	}
+	calls := fakeCalls(t, log)
+	if len(calls) != 1 || calls[0][len(calls[0])-1] != "vm-abc" || !has(calls[0], "ControlMaster=auto") {
+		t.Fatalf("calls %v", calls)
+	}
+	// The remote command line is checked exactly as before.
+	if _, _, err := (sshVMExecutor{}).Run(context.Background(), h, nil, "status", "a;rm -rf /"); err == nil {
+		t.Fatal("an unvalidated arg reached ssh")
+	}
+	if n := len(fakeCalls(t, log)); n != 1 {
+		t.Fatalf("ssh ran for a refused arg (%d calls)", n)
+	}
+}
+
+func TestVMChannelQueuesPastTheSessionCap(t *testing.T) {
+	log := fakeSSH(t)
+	t.Setenv("FAKE_SSH_MODE", "slow")
+	h := channelHost(t, true)
+	h.ID = "cap-host"
+	var wg sync.WaitGroup
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if _, code, err := (sshVMExecutor{}).Run(ctx, h, nil, "status", "vm-abc"); err != nil || code != 0 {
+				t.Errorf("run: %d %v", code, err)
+			}
+		}()
+	}
+	wg.Wait()
+	raw, _ := os.ReadFile(log + ".high")
+	if strings.TrimSpace(string(raw)) == "" {
+		t.Fatal("no high mark")
+	}
+	hi, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if hi < 2 || hi > vmChannelMaxSessions {
+		t.Fatalf("%d calls in flight at once; want 2 to %d (sshd refuses sessions past 10)", hi, vmChannelMaxSessions)
+	}
+}
+
+func TestVMChannelOffDoesNotQueueOrReset(t *testing.T) {
+	log := fakeSSH(t)
+	t.Setenv("FAKE_SSH_MODE", "255")
+	h := channelHost(t, false)
+	if _, _, err := (sshVMExecutor{}).Run(context.Background(), h, nil, "status", "vm-abc"); err == nil {
+		t.Fatal("exit 255 was not an error")
+	}
+	for _, c := range fakeCalls(t, log) {
+		if has(c, "ControlMaster=auto") || containsArg(c, "-O") {
+			t.Fatalf("channel option or reset with the setting off: %v", c)
+		}
+	}
+}
+
+func containsArg(argv []string, want string) bool {
+	for _, a := range argv {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+// A failed call (ssh itself exits 255: dead master, rebooted host) stops that
+// master, so the next call opens a new one instead of riding the dead one.
+func TestVMChannelResetsAMasterThatFailedACall(t *testing.T) {
+	log := fakeSSH(t)
+	t.Setenv("FAKE_SSH_MODE", "255")
+	h := channelHost(t, true)
+	if _, _, err := (sshVMExecutor{}).Run(context.Background(), h, nil, "status", "vm-abc"); err == nil {
+		t.Fatal("exit 255 was not an error")
+	}
+	calls := fakeCalls(t, log)
+	if len(calls) != 2 || !containsArg(calls[1], "-O") || !containsArg(calls[1], "stop") {
+		t.Fatalf("no master stop after a failed call: %v", calls)
+	}
+}
+
+func TestVMChannelWarmOpensOnlyWhenNeeded(t *testing.T) {
+	log := fakeSSH(t)
+	off := channelHost(t, false)
+	if err := warmVMChannel(context.Background(), off); err != nil || len(fakeCalls(t, log)) != 0 {
+		t.Fatalf("warm touched a host with the channel off: %v", fakeCalls(t, log))
+	}
+	on := channelHost(t, true)
+	t.Setenv("FAKE_SSH_CHECK_EXIT", "0") // a master already answers
+	if err := warmVMChannel(context.Background(), on); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(fakeCalls(t, log)); n != 1 {
+		t.Fatalf("a live master was opened again: %d calls", n)
+	}
+	t.Setenv("FAKE_SSH_CHECK_EXIT", "255") // none answers
+	if err := warmVMChannel(context.Background(), on); err != nil {
+		t.Fatal(err)
+	}
+	calls := fakeCalls(t, log)
+	last := calls[len(calls)-1]
+	if !has(last, "ControlMaster=yes") || !containsArg(last, "-N") || !containsArg(last, "-f") {
+		t.Fatalf("no master opened: %v", last)
+	}
+	t.Setenv("FAKE_SSH_OPEN_EXIT", "255")
+	if err := warmVMChannel(context.Background(), on); err == nil {
+		t.Fatal("a failed open was not reported")
+	}
+}
