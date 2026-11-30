@@ -70,7 +70,9 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 		writeErr(w, 501, "websocket_unsupported", "the port WebSocket is served on the native API only")
 		return
 	}
-	if h.cfg.MinerHotkey != "" && (h.tlsPinErr != nil || !strings.HasPrefix(h.cfg.API, "https://")) {
+	// A guest TLS hotel (miner, or "guest_tls": true) gets the hotel key only over
+	// its verified TLS pin; keyedCallErr is the rule every keyed call uses.
+	if h.keyedCallErr(h.cfg.API) != nil {
 		writeErr(w, 502, "hotel_unreachable", "hotel "+h.cfg.ID+" did not answer")
 		return
 	}
