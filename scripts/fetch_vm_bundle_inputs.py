@@ -28,6 +28,7 @@ LIMIT = 512 << 20
 # Download attempts per file and the first wait; waits double (5, 10, 20, 40, 80 s).
 ATTEMPTS = 6
 BACKOFF_SECONDS = 5
+AGENT = "cathedral-vm-bundle-build"
 # Not OSError as a whole: a target that already exists must still fail at once.
 TRANSIENT = (urllib.error.URLError, http.client.HTTPException, ssl.SSLError, TimeoutError, ConnectionError)
 
@@ -49,8 +50,11 @@ def plan():
 
 
 def fetch(url, sha256, target):
-    request = urllib.request.Request(url, headers={"User-Agent": "cathedral-vm-bundle-build"})
+    """Download one pinned file. url is one URL or a list tried in turn; the sha256 pin decides."""
+    urls = (url,) if isinstance(url, str) else tuple(url)
     for attempt in range(ATTEMPTS):
+        last = attempt == ATTEMPTS - 1
+        request = urllib.request.Request(urls[attempt % len(urls)], headers={"User-Agent": AGENT})
         digest = hashlib.sha256()
         size = 0
         try:
@@ -61,20 +65,25 @@ def fetch(url, sha256, target):
                         break
                     digest.update(chunk)
                     out.write(chunk)
-            break
         except TRANSIENT as error:
-            # A busy or reset archive is not a reason to fail the build: the pin below decides
-            # what is accepted. A 4xx other than 429 will not change on a retry, so it fails now.
+            # A busy or reset server is not a reason to fail the build: the pin below decides
+            # what is accepted. A 4xx other than 429 will not change on a retry of one URL.
             target.unlink(missing_ok=True)
             code = getattr(error, "code", None)
-            if attempt == ATTEMPTS - 1 or (isinstance(code, int) and code < 500 and code != 429):
+            final = isinstance(code, int) and code < 500 and code != 429 and len(urls) == 1
+            if last or final:
                 raise
-            print(f"{target.name}: {error}; retry {attempt + 1} of {ATTEMPTS - 1}", file=sys.stderr)
-            time.sleep(BACKOFF_SECONDS * 2 ** attempt)
-    if size > LIMIT or digest.hexdigest() != sha256:
-        target.unlink()
-        raise ValueError(f"{target.name}: sha256 differs from its pin")
-    return size
+            why = str(error)
+        else:
+            if size <= LIMIT and digest.hexdigest() == sha256:
+                return size
+            # A busy server can answer 200 with an error page, so wrong bytes get the same retries.
+            target.unlink()
+            why = f"sha256 differs from its pin ({size} bytes received)"
+            if last:
+                raise ValueError(f"{target.name}: {why}")
+        print(f"{target.name}: {why}; retry {attempt + 1} of {ATTEMPTS - 1}", file=sys.stderr)
+        time.sleep(BACKOFF_SECONDS * 2 ** attempt)
 
 
 def main():

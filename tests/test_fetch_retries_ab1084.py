@@ -90,11 +90,35 @@ def test_it_gives_up_after_the_last_attempt_and_leaves_no_file(mod, monkeypatch,
     assert not (tmp_path / "x.deb").exists()
 
 
-def test_wrong_bytes_are_not_retried(mod, monkeypatch, tmp_path):
-    calls = serve(mod, monkeypatch, [Answer([b"other bytes"]), Answer([BODY])])
-    with pytest.raises(ValueError, match="sha256 differs"):
-        mod.fetch(URL, PIN, tmp_path / "x.deb")
-    assert len(calls) == 1 and not (tmp_path / "x.deb").exists()
+def test_wrong_bytes_are_retried_then_refused(mod, monkeypatch, tmp_path):
+    """A busy server can answer 200 with an error page: the pin refuses it and the file is asked for again."""
+    calls = serve(mod, monkeypatch, [Answer([b"<html>busy</html>"]), Answer([BODY])])
+    assert mod.fetch(URL, PIN, tmp_path / "x.deb") == len(BODY)
+    assert len(calls) == 2 and (tmp_path / "x.deb").read_bytes() == BODY
+    calls = serve(mod, monkeypatch, [Answer([b"other bytes"]) for _ in range(mod.ATTEMPTS)])
+    with pytest.raises(ValueError, match=r"sha256 differs from its pin \(11 bytes received\)"):
+        mod.fetch(URL, PIN, tmp_path / "y.deb")
+    assert len(calls) == mod.ATTEMPTS and not (tmp_path / "y.deb").exists()
+
+
+def test_a_second_source_is_tried_in_turn(mod, monkeypatch, tmp_path):
+    asked = []
+
+    def urlopen(request, timeout):
+        asked.append(request.full_url)
+        if "first" in request.full_url:
+            raise busy(404 if len(asked) == 1 else 503)
+        return Answer([BODY])
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", urlopen)
+    assert mod.fetch(["https://first.invalid/x.deb", "http://second.invalid/x.deb"], PIN, tmp_path / "x.deb") == len(BODY)
+    assert asked == ["https://first.invalid/x.deb", "http://second.invalid/x.deb"]  # a 404 on one source moves on
+
+
+def test_the_kernel_source_pin_names_a_second_source():
+    extra = fetch_reference_build_inputs.mirrors()
+    name = next(n for n in fetch_reference_build_inputs.plan()["kernel"] if n.startswith("linux-source"))
+    assert extra[name] and all(name in url for url in extra[name])
 
 
 def test_an_existing_target_fails_at_once_and_is_kept(mod, monkeypatch, tmp_path):
