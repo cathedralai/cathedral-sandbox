@@ -213,6 +213,22 @@ def test_production_flag_and_staging_pass_the_guard(monkeypatch, capsys):
     assert "counts as production" not in capsys.readouterr().err
 
 
+def test_a_quote_failure_names_no_key(monkeypatch, capsys):
+    class KeyEcho:
+        def __init__(self, base, key):
+            self.key = key
+
+        def call(self, *a, **k):
+            raise ctu.BenchError(f"quote failed for {self.key}")
+
+    monkeypatch.setattr(ctu, "Api", KeyEcho)
+    monkeypatch.setenv("CATHEDRAL_API_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("CATHEDRAL_API_KEY", SENTINEL)
+    assert ctu.main(["vm", "--runs", "1"]) == 1
+    err = capsys.readouterr().err
+    assert "quote failed for [key]" in err and SENTINEL not in err
+
+
 def test_stats_use_nearest_rank_and_say_when_p95_is_the_max():
     assert ctu.stats([float(v) for v in range(1, 21)]) == {"n": 20, "median_ms": 10.5, "p95_ms": 19.0, "p95_is_max": False}
     assert ctu.stats([5.0, 1.0, 3.0]) == {"n": 3, "median_ms": 3.0, "p95_ms": 5.0, "p95_is_max": True}

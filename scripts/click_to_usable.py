@@ -219,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
             (s for s in api.call("GET", "/v1/vms/quote")["sizes"] if s.get("available") is not False),
             key=lambda s: (s["memory_gib"], s["vcpu"], s["disk_gib"]))["size"])
     except (BenchError, KeyError, ValueError) as exc:
-        print(f"no size: {exc}", file=sys.stderr)
+        print(f"no size: {str(exc).replace(key, '[key]')}", file=sys.stderr)
         return 1
     report = {"measured": True, "mode": MODE_NAMES[a.mode], "size": size, "host": host, "runs_planned": a.runs,
               "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "poll_s": POLL_S,
