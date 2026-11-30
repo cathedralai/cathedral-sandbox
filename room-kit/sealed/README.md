@@ -710,6 +710,29 @@ the key the binding names, the expose receipt verified); WebSocket and
 streamed answers on Preview URLs; the broker's `acme_dns` config and the DNS
 records on the live zone.
 
+## Premade VM slot signer (AB 1033)
+
+`SEALED_ROOM_VM_SIGNER=1` turns on two bearer routes on the front, for shared,
+non-miner hotels only (`build-guest.sh` refuses the others):
+
+- `POST /room/vm-slot-key {"slot_id": "slot-<12 hex>"}` makes an Ed25519 slot
+  key in memory and answers it with a `cathedral.vm.slot-key/v1` statement
+  signed by the receipt key. The same slot id gets the same bytes.
+- `POST /room/vm-assign` with `slot_id`, `identity_b64`, `assignment_id` and
+  `authorized_keys_b64`: the slot key signs its one assignment, the slot drops
+  its reference to the key, and the answer is `{proof_b64, proof_sha256}`, a
+  `cathedral.vm.slot-proof/v1` that `scripts/vm_slot_proof_ref.py` verifies
+  offline. The same four inputs get the same bytes; others get `409
+  already_assigned`.
+
+Slots live in the front's memory only: after a restart every slot is `404
+slot_unknown`. At start the front checks its own launch with the verifier's
+rule (`verify_receipts.sealed_policy_problem`) and refuses to sign (`403
+vm_signer_refused` with a `reason`) on a debug or migration policy, a debug
+build, a miner, a dedicated hotel, or a binding the proof cannot carry. Rooms
+still serve. Off adds nothing to the measured room.env; on appends the one line
+`ROOM_VM_SIGNER=1`, so it changes the measurement at that build.
+
 ## Remove
 
 ```

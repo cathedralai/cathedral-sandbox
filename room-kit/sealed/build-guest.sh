@@ -99,6 +99,15 @@ if [ "$GUEST_INGRESS" = 1 ] && [ -n "${SEALED_INGRESS_ZONE:-}" ]; then
   fi
 fi
 # <<< guest ingress
+
+# Premade VM slot signer (AB 1033): SEALED_ROOM_VM_SIGNER=1 turns on the front's POST /room/vm-slot-key
+# and /room/vm-assign. Shared, non-miner hotels only: the front refuses to sign anywhere else. It adds
+# one line to the measured room.env, only when on: unset or 0 leaves room.env byte for byte as before.
+VM_SIGNER=${SEALED_ROOM_VM_SIGNER:-0}
+case "$VM_SIGNER" in 0|1) ;; *) echo "SEALED_ROOM_VM_SIGNER must be 0 or 1" >&2; exit 1 ;; esac
+if [ "$VM_SIGNER" = 1 ] && { [ "$TENANCY" != shared ] || [ "$MINER" != 0 ]; }; then
+  echo "SEALED_ROOM_VM_SIGNER=1 needs a shared, non-miner hotel" >&2; exit 1
+fi
 # Hotel vCPU quota (AB#857): "pool" (the overcommitted CPU pool, default), "slots"
 # (one vCPU per slot) or a whole number, never below one vCPU per slot (size.py).
 # A number lets every slot hold a 2 vCPU room where the pool is smaller than 2 x slots.
@@ -458,6 +467,8 @@ EOF
 # AB#1001: the in-room report call is on for dedicated images only. It sits outside the
 # measured dedicated TUN block above, whose output is pinned by its own tests.
 [ "$TENANCY" != dedicated ] || echo "ROOM_IN_ROOM_ATTEST=1" >> "$R/opt/room-kit/room.env"
+# AB 1033: appended, never in the heredoc above, so a build with the signer off measures as before.
+[ "$VM_SIGNER" != 1 ] || echo "ROOM_VM_SIGNER=1" >> "$R/opt/room-kit/room.env"
 if [ -n "$VOLUME_ENV" ]; then
   { echo "# Synced volumes (AB#789): install.sh fetches the pinned restic and the receipts front runs the"
     echo "# guest volume agent against this registry and gateway, trusting only these registry keys."
