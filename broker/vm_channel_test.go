@@ -104,9 +104,9 @@ func has(argv []string, want string) bool {
 // With the setting off the ssh argv is what it was before this piece.
 func TestVMChannelOffKeepsTheOldArgv(t *testing.T) {
 	h := channelHost(t, false)
-	got, err := vmSSHBase(h)
-	if err != nil {
-		t.Fatal(err)
+	got, mux := vmSSHBase(h)
+	if mux {
+		t.Fatal("channel reported on with the setting off")
 	}
 	want := []string{"-F", "/dev/null", "-i", "/k/id", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=/k/kh", "-o", "GlobalKnownHostsFile=/dev/null",
@@ -121,9 +121,9 @@ func TestVMChannelOffKeepsTheOldArgv(t *testing.T) {
 
 func TestVMChannelOnAddsTheMasterOptions(t *testing.T) {
 	h := channelHost(t, true)
-	got, err := vmSSHBase(h)
-	if err != nil {
-		t.Fatal(err)
+	got, mux := vmSSHBase(h)
+	if !mux {
+		t.Fatal("channel not on")
 	}
 	if !has(got, "ControlMaster=auto") || !has(got, "ControlPersist=600") || !has(got, "ServerAliveInterval=5") || !has(got, "ServerAliveCountMax=2") {
 		t.Fatalf("missing master options: %v", got)
@@ -134,7 +134,7 @@ func TestVMChannelOnAddsTheMasterOptions(t *testing.T) {
 			path = strings.TrimPrefix(a, "ControlPath=")
 		}
 	}
-	if filepath.Dir(path) != h.SSHControlDir || len(path) > 100 {
+	if filepath.Dir(path) != h.SSHControlDir || len(path) > vmChannelPathMax {
 		t.Fatalf("control path %q", path)
 	}
 	if fi, err := os.Stat(h.SSHControlDir); err != nil || fi.Mode().Perm() != 0o700 {
@@ -155,7 +155,7 @@ func TestVMChannelOnAddsTheMasterOptions(t *testing.T) {
 	}
 }
 
-func TestVMChannelRefusesAnUnsafeControlDir(t *testing.T) {
+func TestVMChannelFallsBackToOneSSHPerCallOnAnUnsafeControlDir(t *testing.T) {
 	short := func() string { // short enough for the socket path limit, so the check under test is the one that fires
 		d, err := os.MkdirTemp("/tmp", "vc")
 		if err != nil {
@@ -164,6 +164,7 @@ func TestVMChannelRefusesAnUnsafeControlDir(t *testing.T) {
 		t.Cleanup(func() { os.RemoveAll(d) })
 		return d
 	}
+	off, _ := vmSSHBase(channelHost(t, false))
 	loose := filepath.Join(short(), "loose")
 	if err := os.Mkdir(loose, 0o755); err != nil {
 		t.Fatal(err)
@@ -171,24 +172,77 @@ func TestVMChannelRefusesAnUnsafeControlDir(t *testing.T) {
 	if err := os.Chmod(loose, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	h := channelHost(t, true)
-	h.SSHControlDir = loose
-	if _, err := vmSSHBase(h); err == nil {
-		t.Fatal("a group and world readable control dir was accepted")
-	}
 	real := filepath.Join(short(), "real")
 	_ = os.Mkdir(real, 0o700)
 	link := filepath.Join(short(), "link")
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
 	}
-	h.SSHControlDir = link
-	if _, err := vmSSHBase(h); err == nil {
-		t.Fatal("a symlinked control dir was accepted")
+	cases := map[string]string{
+		"group and world readable": loose,
+		"symlink":                  link,
+		"path too long":            "/tmp/" + strings.Repeat("x", 90),
+		// 77 + "/" + 12 + ssh's "." and 16 random characters is 107: past the 104 byte socket limit on macOS.
+		"path past the socket limit": "/tmp/" + strings.Repeat("y", 72),
 	}
-	h.SSHControlDir = "/tmp/" + strings.Repeat("x", 90)
-	if _, err := vmSSHBase(h); err == nil {
-		t.Fatal("a control path too long for a unix socket was accepted")
+	for name, dir := range cases {
+		h := channelHost(t, true)
+		h.ID = "fallback-" + strings.ReplaceAll(name, " ", "-")
+		h.SSHControlDir = dir
+		got, mux := vmSSHBase(h)
+		if mux {
+			t.Fatalf("%s: channel stayed on", name)
+		}
+		if !reflect.DeepEqual(got, off) {
+			t.Fatalf("%s: fallback argv is not today's one-ssh-per-call argv: %v", name, got)
+		}
+	}
+	// The loose dir was not tightened or used.
+	if fi, _ := os.Stat(loose); fi.Mode().Perm() != 0o755 {
+		t.Fatalf("the unsafe dir was changed to %v", fi.Mode().Perm())
+	}
+}
+
+// A call on a host whose control dir is unsafe still runs, one ssh per call, with no mux option and no session queue.
+func TestVMChannelUnsafeDirStillRunsTheCall(t *testing.T) {
+	log := fakeSSH(t)
+	h := channelHost(t, true)
+	h.SSHControlDir = "/tmp/" + strings.Repeat("z", 90)
+	if _, code, err := (sshVMExecutor{}).Run(context.Background(), h, nil, "status", "vm-abc"); err != nil || code != 0 {
+		t.Fatalf("run: %d %v", code, err)
+	}
+	calls := fakeCalls(t, log)
+	if len(calls) != 1 || has(calls[0], "ControlMaster=auto") || containsArg(calls[0], "-O") {
+		t.Fatalf("calls %v", calls)
+	}
+}
+
+// The master stop and the warm-up carry the same host key and identity settings as a normal call.
+func TestVMChannelStopAndWarmUseTheSameHostKeySettings(t *testing.T) {
+	log := fakeSSH(t)
+	t.Setenv("FAKE_SSH_MODE", "255")
+	t.Setenv("FAKE_SSH_CHECK_EXIT", "255")
+	h := channelHost(t, true)
+	_, _, _ = (sshVMExecutor{}).Run(context.Background(), h, nil, "status", "vm-abc")
+	_ = warmVMChannel(context.Background(), h)
+	calls := fakeCalls(t, log)
+	if len(calls) < 4 {
+		t.Fatalf("calls %v", calls)
+	}
+	for _, c := range calls {
+		for _, o := range []string{"StrictHostKeyChecking=yes", "UserKnownHostsFile=/k/kh", "GlobalKnownHostsFile=/dev/null", "IdentitiesOnly=yes", "BatchMode=yes", "ClearAllForwardings=yes"} {
+			if !has(c, o) {
+				t.Fatalf("%s missing from %v", o, c)
+			}
+		}
+		if !containsArg(c, "-i") || !containsArg(c, "/k/id") || c[len(c)-1] != "root@192.0.2.1" && !containsArg(c, "vm-abc") {
+			t.Fatalf("identity or target missing: %v", c)
+		}
+		for _, bad := range []string{"StrictHostKeyChecking=no", "StrictHostKeyChecking=accept-new"} {
+			if has(c, bad) {
+				t.Fatalf("%s in %v", bad, c)
+			}
+		}
 	}
 }
 

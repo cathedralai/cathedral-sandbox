@@ -556,11 +556,8 @@ func (sshVMExecutor) Run(ctx context.Context, h vmHostConfig, stdin []byte, args
 			return nil, 0, fmt.Errorf("refused arg %q", a)
 		}
 	}
-	argv, err := vmSSHBase(h)
-	if err != nil {
-		return nil, 0, fmt.Errorf("ssh channel: %w", err)
-	}
-	if h.SSHControlMaster {
+	argv, mux := vmSSHBase(h)
+	if mux {
 		release, err := vmChannelAcquire(ctx, h)
 		if err != nil {
 			return nil, 0, err
@@ -575,7 +572,7 @@ func (sshVMExecutor) Run(ctx context.Context, h vmHostConfig, stdin []byte, args
 	stdout.max, stderr.max = vmHostAnswerMax, 4<<10
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = 5 * time.Second
-	err = cmd.Run()
+	err := cmd.Run()
 	// A host answer that arrived wins over a deadline that passed afterwards:
 	// a known refusal (exit 3, 4) must roll back, not read as "unknown".
 	if err == nil {
@@ -587,7 +584,7 @@ func (sshVMExecutor) Run(ctx context.Context, h vmHostConfig, stdin []byte, args
 			return stdout.Bytes(), code, nil
 		}
 	}
-	if h.SSHControlMaster {
+	if mux {
 		vmChannelReset(h) // a master that failed a call may be dead: the next call opens a fresh one
 	}
 	if ctx.Err() != nil {

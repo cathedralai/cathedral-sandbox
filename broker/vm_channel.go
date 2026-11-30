@@ -32,8 +32,14 @@ const (
 	// session past MaxSessions (default 10) and ssh reports that as exit 255,
 	// which would read as "host unreachable", so the broker queues instead.
 	vmChannelMaxSessions = 8
-	// vmChannelDirMax keeps <dir>/<name> under the 104 byte unix socket limit.
-	vmChannelDirMax = 70
+	// vmChannelPathMax bounds the whole ControlPath. A unix socket path holds
+	// 104 bytes (macOS) to 108 (Linux), and ssh adds ".", 16 random characters
+	// while it connects, so 80 leaves a margin.
+	vmChannelPathMax = 80
+	// vmChannelNameLen is the hex length of the socket file name.
+	vmChannelNameLen = 12
+	// vmChannelDirMax is the longest control dir that still fits a name.
+	vmChannelDirMax = vmChannelPathMax - vmChannelNameLen - 1
 )
 
 var vmChannelSems sync.Map // host id -> chan struct{}
@@ -56,7 +62,7 @@ func vmChannelDir(h vmHostConfig) string {
 // ours, or is open to group or others (a pre-made /tmp dir of another user).
 func ensureVMChannelDir(dir string) error {
 	if len(dir) > vmChannelDirMax {
-		return fmt.Errorf("control dir path is too long for a unix socket")
+		return fmt.Errorf("control dir %s is too long for a unix socket path (max %d bytes)", dir, vmChannelDirMax)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -81,24 +87,33 @@ func vmChannelPath(h vmHostConfig) (string, error) {
 		return "", err
 	}
 	sum := sha256.Sum256([]byte(strings.Join([]string{h.ID, h.SSHTarget, h.SSHKeyFile, h.KnownHostsFile}, "\x00")))
-	return filepath.Join(dir, hex.EncodeToString(sum[:8])+".sock"), nil
+	return filepath.Join(dir, hex.EncodeToString(sum[:])[:vmChannelNameLen]), nil
 }
 
+var vmChannelWarned sync.Map // host id -> true once its fallback was logged
+
 // vmSSHBase is the ssh option list up to the "--", the same for a call, a
-// check and a warm-up. With the channel off it is the list the executor always
-// used. With it on, a dead master is noticed in 10 s (5 s x 2) instead of 30.
-func vmSSHBase(h vmHostConfig) ([]string, error) {
+// check, a stop and a warm-up: the host key checks never differ. With the
+// channel off it is the list the executor always used. With it on, a dead
+// master is noticed in 10 s (5 s x 2) instead of 30. mux says whether the
+// channel is in use: when its control dir is unsafe or too long for a socket
+// path, the host falls back to one ssh per call (never a looser dir) and the
+// reason is logged once.
+func vmSSHBase(h vmHostConfig) (argv []string, mux bool) {
 	alive := []string{"-o", "ServerAliveInterval=10"}
-	var mux []string
+	var muxOpts []string
 	if h.SSHControlMaster {
-		path, err := vmChannelPath(h)
-		if err != nil {
-			return nil, err
+		if path, err := vmChannelPath(h); err != nil {
+			if _, seen := vmChannelWarned.LoadOrStore(h.ID, true); !seen {
+				log.Printf("vms: host %s: ssh channel off, one ssh per call: %v", h.ID, err)
+			}
+		} else {
+			mux = true
+			alive = []string{"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"}
+			muxOpts = []string{"-o", "ControlMaster=auto", "-o", "ControlPath=" + path, "-o", fmt.Sprintf("ControlPersist=%d", vmChannelPersist)}
 		}
-		alive = []string{"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"}
-		mux = []string{"-o", "ControlMaster=auto", "-o", "ControlPath=" + path, "-o", fmt.Sprintf("ControlPersist=%d", vmChannelPersist)}
 	}
-	argv := []string{
+	argv = []string{
 		"-F", "/dev/null", // no user ssh config
 		"-i", h.SSHKeyFile,
 		"-o", "IdentitiesOnly=yes",
@@ -110,7 +125,7 @@ func vmSSHBase(h vmHostConfig) ([]string, error) {
 	}
 	argv = append(argv, alive...)
 	argv = append(argv, "-o", "ClearAllForwardings=yes")
-	return append(argv, mux...), nil
+	return append(argv, muxOpts...), mux
 }
 
 // vmChannelAcquire takes one of the host's session slots, or gives up with ctx.
@@ -128,8 +143,8 @@ func vmChannelAcquire(ctx context.Context, h vmHostConfig) (release func(), err 
 // the next call opens a fresh one (a rebooted host leaves a master that only
 // ServerAlive notices). Calls already in flight finish. Best effort.
 func vmChannelReset(h vmHostConfig) {
-	base, err := vmSSHBase(h)
-	if err != nil {
+	base, mux := vmSSHBase(h)
+	if !mux {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -144,9 +159,9 @@ func warmVMChannel(ctx context.Context, h vmHostConfig) error {
 	if !h.SSHControlMaster {
 		return nil
 	}
-	base, err := vmSSHBase(h)
-	if err != nil {
-		return err
+	base, mux := vmSSHBase(h)
+	if !mux {
+		return nil // unsafe or too long a control dir: one ssh per call
 	}
 	if exec.CommandContext(ctx, "ssh", append(append([]string{}, base...), "-O", "check", "--", h.SSHTarget)...).Run() == nil {
 		return nil
