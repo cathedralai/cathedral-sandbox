@@ -135,17 +135,38 @@ pinned_root() {
   done
   rm -rf "${root:?}" "$root.packages.lock.tmp"
   log "mmdebstrap $SUITE $name from snapshot $SNAPSHOT ($SUITE, $SUITE-updates, $SUITE-security)"
-  # The hook runs on the build host before mmdebstrap removes the apt lists, which hold
+  # Network options and the .deb cache live in the root only while it is built: --aptopt would keep
+  # an option there and so change the root's bytes. A busy snapshot server answers 502 or 503, so
+  # apt asks again (Retries) and gives up on a hung connection after 30 s (Timeout) instead of
+  # holding the job to its time limit.
+  local net=/etc/apt/apt.conf.d/00cathedral-build-network cache=${VM_BUNDLE_APT_CACHE:+$VM_BUNDLE_APT_CACHE/$name}
+  local from_cache=0 hooks=(--setup-hook="printf 'Acquire::Retries \"8\";\nAcquire::http::Timeout \"30\";\nAcquire::https::Timeout \"30\";\n' > \"\$1$net\"")
+  local after=(--customize-hook="rm -f \"\$1$net\"")
+  if [ -n "$cache" ] && [ "$LOCK_UPDATE" != 1 ]; then
+    # Outside the chroot, between runs: the .debs apt downloaded, as in mmdebstrap(1) EXAMPLES.
+    # apt does not re-hash an archive it finds in its cache directory, so nothing is trusted on
+    # its word: every file whose sha256 is not one the committed lock names is deleted first. The
+    # lock's sha256 is the signed index's, and this build must end on exactly that lock.
+    # sync-in extracts as the cache's owner, so the directory the image keeps is made root's again.
+    mkdir -p "$cache"
+    python3 "$LOCK_TOOL" prune-cache "$want" "$cache"
+    from_cache=$(find "$cache" -maxdepth 1 -name '*.deb' | wc -l)
+    hooks+=(--skip=essential/unlink
+      --setup-hook='mkdir -p "$1/var/cache/apt/archives"'
+      --setup-hook="sync-in $(printf '%q' "$cache") /var/cache/apt/archives")
+    after=(--customize-hook="sync-out /var/cache/apt/archives $(printf '%q' "$cache")" "${after[@]}"
+      --customize-hook='chown 0:0 "$1/var/cache/apt/archives" && chmod 0755 "$1/var/cache/apt/archives"')
+  fi
+  # The emit hook runs on the build host before mmdebstrap removes the apt lists, which hold
   # the sha256 of every .deb (packages_lock.py emit).
   ( export SOURCE_DATE_EPOCH=$SNAPSHOT_EPOCH
-    # A busy snapshot server answers 502 or 503 for single indexes and packages; apt then asks
-    # again instead of failing the build. The option lives in the root only while it is built:
-    # --aptopt would keep it there and so change the root's bytes.
     mmdebstrap --variant=minbase --aptopt='APT::Install-Recommends "false"' \
-      --setup-hook='printf "Acquire::Retries \"8\";\n" > "$1/etc/apt/apt.conf.d/00cathedral-build-retries"' \
-      --customize-hook='rm -f "$1/etc/apt/apt.conf.d/00cathedral-build-retries"' \
+      "${hooks[@]}" "${after[@]}" \
       --customize-hook="python3 $(printf '%q' "$LOCK_TOOL") emit \"\$1\" > $(printf '%q' "$root.packages.lock.tmp")" \
       --include="$pkgs" "$SUITE" "$root" "${sources[@]}" )
+  if [ -n "$cache" ] && [ "$LOCK_UPDATE" != 1 ]; then
+    log "$name: $from_cache .debs taken from the cache, $(( $(find "$cache" -maxdepth 1 -name '*.deb' | wc -l) - from_cache )) downloaded"
+  fi
   mv "$root.packages.lock.tmp" "$OUT/$name.packages.lock"
   python3 "$LOCK_TOOL" check "$root" "$OUT/$name.packages.lock" || die "$name does not match its packages.lock"
   if [ "$LOCK_UPDATE" = 1 ]; then

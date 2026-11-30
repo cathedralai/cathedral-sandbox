@@ -601,3 +601,76 @@ def test_workflow_takes_the_epoch_from_the_pin_and_the_commit_time_only_when_unp
     assert "SOURCE_DATE_EPOCH=$epoch" in step
     # The summary checks against the committed pin, never one a step names.
     assert "vm_bundle_build_summary.py compare --lanes" in text and "--pin" not in text
+
+
+# ---- the apt .deb cache of the Bundle lanes ------------------------------------------------
+
+BUILD_BUNDLE = REPO / "room-kit" / "vm" / "build-bundle.sh"
+LOCK_TOOL = REPO / "room-kit" / "sealed" / "packages_lock.py"
+
+
+def _lock_tool(*args):
+    return subprocess.run([sys.executable, "-I", str(LOCK_TOOL), *args], capture_output=True, text=True)
+
+
+def test_prune_cache_keeps_only_debs_whose_sha256_the_lock_names(tmp_path):
+    good, bad = b"a deb the lock names", b"a deb with other bytes"
+    lock = tmp_path / "x.packages.lock"
+    lock.write_text(f"curl 8.5 amd64 {hashlib.sha256(good).hexdigest()}\n")
+    cache = tmp_path / "cache"
+    (cache / "partial").mkdir(parents=True)
+    (cache / "partial" / "half.deb").write_bytes(good)
+    (cache / "curl_8.5_amd64.deb").write_bytes(good)
+    (cache / "renamed_1_all.deb").write_bytes(good)  # the name is not trusted, the bytes are
+    (cache / "bad_1_all.deb").write_bytes(bad)
+    (cache / "lock").write_bytes(b"")
+    (cache / "link.deb").symlink_to(cache / "curl_8.5_amd64.deb")
+    done = _lock_tool("prune-cache", str(lock), str(cache))
+    assert done.returncode == 0, done.stderr
+    assert sorted(p.name for p in cache.iterdir()) == ["curl_8.5_amd64.deb", "renamed_1_all.deb"]
+    assert "kept 2" in done.stderr and "deleted 4" in done.stderr
+    # A damaged lock is an error, not an empty allow list.
+    lock.write_text("not a lock line\n")
+    assert _lock_tool("prune-cache", str(lock), str(cache)).returncode != 0
+
+
+def _pinned_root_text():
+    text = BUILD_BUNDLE.read_text()
+    return text[text.index("pinned_root() {"):].split("\n}\n", 1)[0]
+
+
+def test_build_hooks_set_retries_and_timeouts_and_remove_them_before_the_image_is_sealed():
+    body = _pinned_root_text()
+    for option in ('Acquire::Retries \\"8\\"', 'Acquire::http::Timeout \\"30\\"', 'Acquire::https::Timeout \\"30\\"'):
+        assert option in body, option
+    assert "--setup-hook=" in body and 'rm -f \\"\\$1$net\\"' in body
+    assert "--aptopt='APT::Install-Recommends" in body and body.count("--aptopt=") == 1  # no option stays in the root
+
+
+def test_apt_cache_lives_outside_the_chroot_and_is_pruned_before_it_is_used():
+    body = _pinned_root_text()
+    # mmdebstrap(1) EXAMPLES: sync-in before the download, sync-out once the install is done.
+    assert 'sync-in $(printf \'%q\' "$cache") /var/cache/apt/archives' in body
+    assert 'sync-out /var/cache/apt/archives $(printf \'%q\' "$cache")' in body
+    assert "--skip=essential/unlink" in body  # the essential .debs must still be there to sync out
+    assert body.index('prune-cache "$want" "$cache"') < body.index("mmdebstrap --variant=minbase")
+    # The cache is off when there is no committed lock to prune against.
+    assert '[ "$LOCK_UPDATE" != 1 ]' in body
+    # The directory the image keeps is root's again.
+    assert 'chown 0:0 "$1/var/cache/apt/archives"' in body
+
+
+def test_workflow_caches_the_debs_per_stage_by_snapshot_suite_and_lock():
+    text = WORKFLOW.read_text()
+    assert "VM_BUNDLE_APT_CACHE=$RUNNER_TEMP/apt-cache" in text
+    for stage in ("base-root", "kernel"):
+        assert text.count(f"steps.apt-{stage}.outputs.cache-hit") == 2
+        key = (f"vm-bundle-apt-v1-${{{{ env.VM_BUNDLE_SUITE }}}}-{stage}-${{{{ env.VM_BUNDLE_SNAPSHOT }}}}"
+               f"-${{{{ hashFiles('room-kit/vm/locks/{stage}.packages.lock') }}}}")
+        assert text.count(f"key: {key}") == 2  # restore and save use one key
+        assert f"path: ${{{{ runner.temp }}}}/apt-cache/{stage}" in text
+    # Lanes share a cache: nothing in a key or path names the lane.
+    assert "matrix.lane" not in "".join(l for l in text.splitlines() if "apt-cache" in l or "vm-bundle-apt-v1" in l)
+    # The save runs only after the stage's build step succeeded, and the stage's order is build, then save.
+    assert text.index("- name: Base root (mmdebstrap") < text.index("- name: Save the apt cache (base root)")
+    assert text.index("- name: Kernel and module tree") < text.index("- name: Save the apt cache (kernel)")
