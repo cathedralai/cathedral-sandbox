@@ -1072,8 +1072,24 @@ hand-over is never refused by it.
 The allowed set is unreadable, expired or empty: every claim answers 409
 `pool_empty` and no ready VM is retired; create is not touched.
 
-Source today: the config list `"vm_pool_bundles": ["<64 hex>"]`, a stand-in
-until the signed list carries VM bundles.
+Source, one of two:
+
+- `"vm_pool_bundles_file": "/path/vm-bundles.signed.json"`: the signed VM
+  bundle list (`vm_pool_bundles_signed.go`, schema `cathedral_vm_bundles_v1`),
+  a second signed file beside the sealed hotels list, signed with the same
+  owner key (`sealed-hotels-local-1`, the signer config's `sealed_hotels`
+  entry; there is no separate VM bundle key) and checked against the same pins
+  (`signed_measurements_pins`, or the built-in owner pin). The broker reads and verifies the local file on
+  every claim, with no cache: a new file counts at the next claim and needs no
+  restart. Refused, so every claim answers `pool_empty`: no file, not the
+  signer's exact canonical bytes, a key that is not pinned, a bad signature,
+  not yet valid, at or past `valid_until`, a lifetime over 14 days, no bundle
+  ids, a release below one accepted since the broker started, or the same
+  release with other bytes. Sign it with
+  `scripts/cathedral_vm_bundles_publish.py` (`--dry-run` shows the exact bytes
+  and signs nothing).
+- `"vm_pool_bundles": ["<64 hex>"]`: an unsigned config list, read only when
+  no file is set. A stand-in for tests and rehearsals.
 
 Limit: the bundle id is the host's word. The check stops an old-bundle pool VM
 after a bundle change; it does not stop a lying host. The customer's

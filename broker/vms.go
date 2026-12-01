@@ -372,6 +372,9 @@ func (b *broker) loadVMs() error {
 	s.poolEvict, s.poolEvictWait = b.cfg.VMPoolEvict, vmPoolEvictWait // read by the load just below
 	s.poolClaimBirth = b.cfg.VMPoolClaimBirth
 	s.poolBundleCheck, s.poolBundles = b.cfg.VMPoolBundleCheck, vmPoolConfigBundles(b.cfg.VMPoolBundles)
+	if b.cfg.VMPoolBundlesFile != "" {
+		s.poolBundles = s.vmPoolSignedBundles(b.cfg.VMPoolBundlesFile, pinsFor(&b.cfg))
+	}
 	s.poolPoll, s.poolPolls = 5*time.Second, 60
 	s.loadPoolStateAtStart() // never stops the start (vm_pool_state.go)
 	if b.cfg.VMReservationJournal {

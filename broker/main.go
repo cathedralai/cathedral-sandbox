@@ -360,6 +360,13 @@ type config struct {
 	// vm_pool_bundle_check. Empty or malformed with the check on: every claim
 	// answers pool_empty (create still works). A change needs a restart.
 	VMPoolBundles []string `json:"vm_pool_bundles,omitempty"`
+	// VMPoolBundlesFile is the signed VM bundle list (vm_pool_bundles_signed.go,
+	// schema cathedral_vm_bundles_v1): a local file path, verified against the
+	// signed_measurements_pins keys on every claim. Set: it is the allowed set's
+	// only source and vm_pool_bundles is not read. Missing, expired, badly signed
+	// or empty: every claim answers pool_empty (create still works). Read only
+	// with vm_pool_bundle_check. A change needs a restart; a new file does not.
+	VMPoolBundlesFile string `json:"vm_pool_bundles_file,omitempty"`
 	// VMReservationJournal makes VM create and delete write reservation
 	// events to state_dir/vm-reservation-events.jsonl (vm_reservations.go).
 	// Off (the default): the journal is never opened and nothing changes.
