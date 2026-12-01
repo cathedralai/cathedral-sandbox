@@ -1100,6 +1100,29 @@ operator: never two owners. With claims on, the keeper finishes a hand-over
 whose claim line is on record and retires a claim with no worker after 60 s
 (`claim_abandoned`).
 
+**Front breaker.** When the front fails a signature (no answer, an error, or
+a bad proof), claims pick no VM for 60 s and answer 409 `pool_empty` (the
+caller creates the VM). Then one claim at a time tries. Each failure in a row
+doubles the wait, up to 1 h; any answer of the front for a slot closes it. So
+a front outage retires at most one ready VM per wait: about 7 in its first
+hour, then 1 an hour. A claim resumed on its own VM is not held back. Memory
+only: a restart closes it.
+
+**Switching claims off: drain first.** Off, the keeper leaves `claiming` and
+`signed` records exactly as they are. They keep counting toward their pool
+entry (the pool does not refill those slots), and a VM whose hand-over
+reached `vms.json` stays fenced, so its customer cannot stop or delete it.
+So never switch `vm_pool_claims` off with claims in flight:
+
+1. Stop the API from sending claims.
+2. Wait until no record in `vm-pool-state.json` is `claiming` or `signed`.
+   Each finishes, or the keeper retires it after 60 s with no worker
+   (`claim_abandoned`) or finishes its hand-over.
+3. Set `vm_pool_claims` off and restart.
+
+A record found frozen after a switch-off: switch claims back on, let the
+keeper finish or retire it, then drain as above.
+
 ## Live config reload (AB#946)
 
 New customer keys, new hotels and new measurements need no restart.

@@ -273,6 +273,14 @@ type vmStore struct {
 	poolPoll      time.Duration // between ready checks; tests shorten it
 	poolPolls     int           // ready checks before a prep gives up
 	poolSaveHook  func() error  // tests: fail a vm-pool-state.json save before it writes
+	// Front breaker (vm_pool_claim_route.go): after the front fails a
+	// signature, no claim picks a VM before poolFrontOpenUntil; then one claim
+	// at a time is the trial (poolFrontTrial). poolFrontCool: the last
+	// cool-down in seconds, 0 when closed. Memory only: a restart closes it.
+	// Guarded by mu.
+	poolFrontOpenUntil int64
+	poolFrontCool      int64
+	poolFrontTrial     bool
 	// Intents of vm-runs.jsonl: a close is open until its receipt exists, an
 	// authorize until its answer (authRes: accepted) or a receipt.
 	closeIntents map[vmRunKey]vmRunLine
