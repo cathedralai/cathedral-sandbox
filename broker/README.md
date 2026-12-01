@@ -1013,6 +1013,42 @@ admission ledger, room-kit/vm/README.md) is 409 `no_vm_capacity`, naming the
 resource when it is a known one. A refused create leaves no record; a refused
 first start stays stopped.
 
+### Premade VM pool (AB 1033, piece 14; off by default)
+
+With `vm_pool` set, a keeper (`vm_pool_keeper.go`, `vm_pool_prep.go`) keeps
+running pool VMs waiting for a claim (the claim is piece 15). Empty: no keeper
+runs, no pool file is read or written beyond one read at start, and nothing
+changes. Refused while `vm_reservation_journal` is on. A change needs a
+restart.
+
+```json
+"vm_pool": [{"host": "vmh-1", "vcpus": 2, "mem_gib": 4, "disk_gib": 20, "count": 2}],
+"vm_pool_front": "<hotel id whose front runs ROOM_VM_SIGNER>"
+```
+
+- Prep, every step durable before the next call: pool record `prepping` in
+  `state_dir/vm-pool-state.json`, the VM in `vms.json` under account
+  `pool:<host>`, a `pool_create` line in `vm-pool.jsonl`; then the front's slot
+  key (`POST /room/vm-slot-key`), host `create --pool --assignment-key K` (no
+  SSH key), authorize and start of generation 1 through the operator handlers.
+  Ready: host status shows generation 1 running, a live SSH banner with its
+  launch id, and the guest in `waiting`. The VM is not stopped.
+- Renew: `paid_through` is raised on the same generation 300 s before it ends
+  (600 s windows). A pool VM whose window ran out is retired.
+- Retire (`retiring` is the durable fence): a `pool_retire` line, then the
+  normal delete. Reasons: `prep_interrupted` (a prep cut by a restart is never
+  resumed), `lapsed`, `over_target` (count lowered, oldest first),
+  `no_target`, and the prep failures `slot_key_refused`, `create_failed`,
+  `authorize_refused`, `start_refused`, `not_ready`, `history_unavailable`,
+  `state_not_saved`. After a failed prep its entry waits 300 s before the
+  next, so a front or host that keeps refusing does not churn records.
+  A retiring VM counts toward its entry's count until it is gone, so a host
+  that refuses deletes never lets the pool grow past its size.
+- Operator routes other than GET answer 409 `vm_in_pool` for a pool VM. If
+  `vm-pool-state.json` does not read at start, the broker still starts (an
+  OPS-ALERT), the keeper does nothing, the file is never overwritten, and
+  every VM under a `pool:` account is held the same way.
+
 ## Live config reload (AB#946)
 
 New customer keys, new hotels and new measurements need no restart.
