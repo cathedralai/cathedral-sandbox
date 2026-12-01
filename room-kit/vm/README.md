@@ -245,7 +245,7 @@ command="/opt/cathedral/room-kit/vm/vm-ctl.sh --from-broker",restrict ssh-ed2551
 it is split on spaces, never passed to a shell, and only the public
 subcommands are allowed. `create` takes the customer key on stdin (no
 `--ssh-key-file`) and the host's default bundle unless `--bundle` names another
-enabled one.
+enabled one. `capacity` is allowed with no arguments (the broker's pool eviction reads the ledger with it); the broker's maxima flags are for operators.
 
 ## Sealed VM bundle and launch values (AB#999, PR VM1a)
 

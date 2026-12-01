@@ -1152,10 +1152,10 @@ VMs. Never for a `pool:` account, never without a request id.
   (`vm-ctl capacity`, read once per eviction): the stricter number. A ledger
   that does not answer, has no `enforced` key, lacks a field, or lists
   unaccounted items or a custom guest host evicts nothing. No full cover:
-  nothing is evicted and the create answers 409 `no_vm_capacity`. Today
-  `capacity` is not among vm-ctl's broker commands (`room-kit/vm/vm_ctl.py`
-  `COMMANDS`), so a real host refuses the read and nothing is evicted until
-  that host-side change ships.
+  nothing is evicted and the create answers 409 `no_vm_capacity`. `capacity`
+  is among vm-ctl's broker commands (`room-kit/vm/vm_ctl.py` `COMMANDS`); a
+  host whose kit predates that change refuses the read and nothing is evicted
+  there until its kit is updated.
 - W1: the hold (`request_id`, `request_hash`, `account`, `host`, size,
   `victims`, `created_at`, `expires_at` = +300 s) and every victim's `ready ->
   retiring` (reason `evicted`) in one save of `vm-pool-state.json`, before any
