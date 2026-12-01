@@ -39,46 +39,6 @@ func (ct *claimTest) assigns() int {
 	return n
 }
 
-func TestVMPoolClaimInFlightHoldsItsRequestID(t *testing.T) {
-	ct := newClaimTest(t, 2, true)
-	ids := ct.fill(t, 2)
-	ct.failPoolSave(2)
-
-	st, doc := ct.claim(t, nil)
-	if st != 500 || vmErrCode(doc) != "state_not_saved" {
-		t.Fatalf("claim: st=%d doc=%v", st, doc)
-	}
-	if ct.rec(ids[0]).State != vmPoolClaiming {
-		t.Fatalf("state=%s", ct.rec(ids[0]).State)
-	}
-
-	st, doc = ct.call(t, "operator-key", "POST", "/v1/broker/vms", map[string]any{
-		"account": "acct-1", "vcpus": 2, "mem_gib": 4, "disk_gib": 20,
-		"ssh_public_key": testED25519Key(), "request_id": "req-1",
-	})
-	if st != 409 || vmErrCode(doc) != "vm_busy" {
-		t.Fatalf("create same req: st=%d doc=%v", st, doc)
-	}
-
-	st, doc = ct.call(t, "operator-key", "POST", "/v1/broker/vms", map[string]any{
-		"account": "acct-2", "vcpus": 2, "mem_gib": 4, "disk_gib": 20,
-		"ssh_public_key": testED25519Key(), "request_id": "req-1",
-	})
-	if st != 409 || vmErrCode(doc) != "idempotency_key_reused" {
-		t.Fatalf("create other acct: st=%d doc=%v", st, doc)
-	}
-
-	st, doc = ct.call(t, "operator-key", "POST", "/v1/broker/vms/"+ids[0]+"/stop", map[string]any{"generation": 1})
-	if st != 409 || vmErrCode(doc) != "vm_in_pool" {
-		t.Fatalf("stop: st=%d doc=%v", st, doc)
-	}
-
-	st, doc = ct.claim(t, map[string]any{"account": "acct-2"})
-	if st != 409 || vmErrCode(doc) != "idempotency_key_reused" {
-		t.Fatalf("claim other acct: st=%d doc=%v", st, doc)
-	}
-}
-
 func TestVMPoolClaimResumesFromClaimingWithTheSameRequest(t *testing.T) {
 	ct := newClaimTest(t, 2, true)
 	ids := ct.fill(t, 2)

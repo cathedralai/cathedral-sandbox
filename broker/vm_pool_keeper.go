@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sort"
 	"sync"
@@ -79,8 +80,9 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 			retire(pr, "prep_interrupted")
 		} else if pr.State == vmPoolReady && (rec.DesiredState != vmStateRunning || rec.PaidThrough <= now) {
 			retire(pr, "lapsed")
-		} else if (pr.State == vmPoolClaiming || pr.State == vmPoolSigned) && s.pool[id].claim == nil &&
+		} else if s.poolClaims && (pr.State == vmPoolClaiming || pr.State == vmPoolSigned) && s.pool[id].claim == nil &&
 			now-pr.Claim.StartedAt >= vmPoolClaimStale {
+			// Only with vm_pool_claims on: off, no claim code runs and claim records stay as they are.
 			// No worker and no hand-over on record: nobody waits for it any more.
 			// A repeat of the claim gets a fresh VM.
 			retire(pr, "claim_abandoned")
@@ -164,10 +166,14 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 				defer wg.Done()
 				b.vmPoolRenew(ctx, id)
 			}()
-		} else if pr.State == vmPoolSigned && s.pool[id].claim != nil {
+		} else if s.poolClaims && pr.State == vmPoolSigned && s.pool[id].claim != nil {
 			// The claim line is on record, so the ack and the authorize were done:
 			// only the saves are left, and they make no call.
-			if err := s.poolClaimCommitLocked(id); err != nil {
+			if err := s.poolClaimCommitLocked(id); errors.Is(err, errPoolRequestTaken) {
+				// Claimed on record but another VM holds the request id: neither handed
+				// over nor deleted (a claimed VM never returns to the pool). An operator decides.
+				log.Printf("[OPS-ALERT] vms: claim of %s: another VM holds request id %s; left fenced", id, pr.Claim.RequestID)
+			} else if err != nil {
 				log.Printf("vms: claim of %s: hand-over not finished: %v", id, err)
 			}
 		}

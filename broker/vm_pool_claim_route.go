@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// vmPoolClaimTaken ends a claim whose request id another VM holds; a repeat answers that VM.
+var vmPoolClaimTaken = vmPoolClaimEnd{status: 409, code: "request_id_in_use", msg: "another VM already holds this request id; repeat the request to get it"}
 
 // vmPoolClaimEnd is how one VM's claim ended.
 type vmPoolClaimEnd struct {
@@ -172,7 +176,12 @@ func (b *broker) vmPoolClaimRun(ctx context.Context, id, slot string) vmPoolClai
 	if s.poolCASLocked(id, slot, vmPoolSigned) == nil {
 		return next
 	}
-	if err := s.poolClaimCommitLocked(id); err != nil {
+	if err := s.poolClaimCommitLocked(id); errors.Is(err, errPoolRequestTaken) {
+		if s.pool[id].claim == nil {
+			s.poolClaimRetireLocked(id, slot, vmPoolSigned, "request_taken")
+		}
+		return vmPoolClaimTaken
+	} else if err != nil {
 		log.Printf("vms: claim of %s: not handed over: %v", id, err)
 		return vmPoolClaimEnd{status: 500, code: "state_not_saved", msg: "the claim could not be recorded; repeat it with the same request_id"}
 	}
@@ -235,6 +244,35 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		id, slot := "", ""
+		// A VM this request id already has: a finished claim, or a create's VM (one mapping, r5 4.2).
+		// It wins over a stale claim record of the same request id.
+		for _, old := range s.recs {
+			if old.RequestID != req.RequestID {
+				continue
+			}
+			pr := s.poolRecs[old.ID]
+			if pr != nil && (pr.State == vmPoolClaiming || pr.State == vmPoolSigned) {
+				continue // a hand-over cut short after vms.json: resumed below
+			}
+			var v map[string]any
+			switch {
+			case old.RequestHash != reqHash:
+				s.mu.Unlock()
+				writeErr(w, 409, "idempotency_key_reused", "this request id was used for a different claim")
+				return
+			case pr != nil && pr.State == vmPoolClaimed && pr.Claim != nil:
+				v = s.claimViewLocked(old, pr)
+			case old.DesiredState == vmStateCreating && s.busy[old.ID]:
+				s.mu.Unlock()
+				writeErr(w, 409, "vm_busy", "the create for this request id is still in flight")
+				return
+			default:
+				v = s.view(old)
+			}
+			s.mu.Unlock()
+			writeJSON(w, 200, v)
+			return
+		}
 		// An in-flight claim with this request id (R4: retiring records are skipped).
 		for vid, pr := range s.poolRecs {
 			if pr.Claim == nil || pr.Claim.RequestID != req.RequestID || (pr.State != vmPoolClaiming && pr.State != vmPoolSigned) {
@@ -252,33 +290,6 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 			}
 			// A repeat of a claim that stopped: the same VM and the same stored request.
 			id, slot = vid, pr.SlotID
-		}
-		if id == "" {
-			// A VM this request id already has: a finished claim, or a create's VM (one mapping, r5 4.2).
-			for _, old := range s.recs {
-				if old.RequestID != req.RequestID {
-					continue
-				}
-				var v map[string]any
-				pr := s.poolRecs[old.ID]
-				switch {
-				case old.RequestHash != reqHash:
-					s.mu.Unlock()
-					writeErr(w, 409, "idempotency_key_reused", "this request id was used for a different claim")
-					return
-				case pr != nil && pr.State == vmPoolClaimed && pr.Claim != nil:
-					v = s.claimViewLocked(old, pr)
-				case old.DesiredState == vmStateCreating && s.busy[old.ID]:
-					s.mu.Unlock()
-					writeErr(w, 409, "vm_busy", "the create for this request id is still in flight")
-					return
-				default:
-					v = s.view(old)
-				}
-				s.mu.Unlock()
-				writeJSON(w, 200, v)
-				return
-			}
 		}
 		if id != "" {
 			s.poolActive[id] = true
