@@ -273,6 +273,17 @@ type vmStore struct {
 	poolPoll      time.Duration // between ready checks; tests shorten it
 	poolPolls     int           // ready checks before a prep gives up
 	poolSaveHook  func() error  // tests: fail a vm-pool-state.json save before it writes
+	// Holds and eviction (vm_pool_evict.go, piece 15b). poolEvict: vm_pool_evict,
+	// read at start. poolHolds: the open holds of vm-pool-state.json by request
+	// id, empty while poolEvict is off. poolHoldWait: a create waits on this
+	// hold now. poolEvictPause: no eviction on this host before this unix time.
+	// poolEvictWait: how long a create waits for its victims; tests shorten it.
+	// The last three are memory only. Guarded by mu.
+	poolEvict      bool
+	poolHolds      map[string]*vmPoolHold
+	poolHoldWait   map[string]bool
+	poolEvictPause map[string]int64
+	poolEvictWait  time.Duration
 	// Intents of vm-runs.jsonl: a close is open until its receipt exists, an
 	// authorize until its answer (authRes: accepted) or a receipt.
 	closeIntents map[vmRunKey]vmRunLine
@@ -347,6 +358,7 @@ func (b *broker) loadVMs() error {
 	// The premade pool: a change to vm_pool needs a restart, like vm_hosts.
 	s.poolTargets, s.poolFront = append([]vmPoolTarget(nil), b.cfg.VMPool...), b.cfg.VMPoolFront
 	s.poolClaims = b.cfg.VMPoolClaims
+	s.poolEvict, s.poolEvictWait = b.cfg.VMPoolEvict, vmPoolEvictWait // read by the load just below
 	s.poolPoll, s.poolPolls = 5*time.Second, 60
 	s.loadPoolStateAtStart() // never stops the start (vm_pool_state.go)
 	if b.cfg.VMReservationJournal {
@@ -1006,6 +1018,25 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	h, port, ok := s.placeLocked(req.Host, req.VCPUs, req.MemGiB, req.DiskGiB)
+	held := false // placed under this request's hold (vm_pool_evict.go)
+	if !ok && s.poolEvict && reqID != "" && !strings.HasPrefix(req.Account, "pool:") {
+		// Evict ready pool VMs for room; never for a pool: account. It may release
+		// s.mu meanwhile; then a create with this request id may have been
+		// recorded, and that is the answer.
+		var unlocked bool
+		var refuse *vmCallErr
+		h, port, held, unlocked, refuse = b.vmPoolPlaceUnderHoldLocked(r.Context(), reqID, reqHash, req.Account, req.Host, req.VCPUs, req.MemGiB, req.DiskGiB)
+		if unlocked && replay() {
+			s.mu.Unlock()
+			return
+		}
+		if refuse != nil {
+			s.mu.Unlock()
+			refuse.write(w)
+			return
+		}
+		ok = held
+	}
 	if !ok {
 		s.mu.Unlock()
 		writeErr(w, 409, "no_vm_capacity", "no VM host has the capacity and a free SSH port")
@@ -1027,6 +1058,15 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 		log.Printf("vms: %s not saved: %v", vmsFile, err)
 		writeErr(w, 500, "state_not_saved", "the VM could not be recorded; nothing was sent to the host")
 		return
+	}
+	if s.poolEvict && reqID != "" && s.poolHolds[reqID] != nil {
+		// The record holds the room now, so the hold goes. A save that fails
+		// leaves it on disk, where the next start drops it (a record holds its
+		// request id) and the keeper's next save writes it out.
+		delete(s.poolHolds, reqID)
+		if err := s.savePoolStateLocked(); err != nil {
+			log.Printf("vms: %s not saved after create %s took its hold: %v", vmPoolStateFile, id, err)
+		}
 	}
 	s.busy[id] = true
 	createdAt := rec.CreatedAt
@@ -1078,6 +1118,14 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.busy, id)
+	if held && cerr != nil && cerr.code == "no_vm_capacity" {
+		// The host ledger refused room the broker placed under the hold: there the
+		// ledger is the stricter number. The create is refused below and its hold
+		// was released at the record; no eviction on this host for a while, so
+		// no second round of victims.
+		s.poolEvictPause[h.ID] = s.now().Unix() + vmPoolEvictPause
+		s.opsAlert(fmt.Sprintf("vms: the host ledger of %s refused create %s (request %s) that the broker placed under its hold; no eviction on %s for %d s", h.ID, id, reqID, h.ID, vmPoolEvictPause))
+	}
 	if queue != nil {
 		s.rl.pend[id] = queue
 	}
@@ -1137,6 +1185,13 @@ func (b *broker) vmAdmission(w http.ResponseWriter, r *http.Request) {
 	s := b.vms
 	s.mu.Lock()
 	_, _, ok := s.placeLocked("", vcpus, mem, disk)
+	if !ok && s.poolEvict {
+		// Room that evicting ready pool VMs would make (vm_pool_evict.go), by the
+		// broker's count; advisory like the rest of this answer: the create also
+		// reads the host ledger.
+		host, _, _ := s.poolEvictPickLocked("", vcpus, mem, disk, "", nil)
+		ok = host != ""
+	}
 	now := s.now().Unix()
 	s.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"vcpus": vcpus, "mem_gib": mem, "disk_gib": disk,
@@ -1195,6 +1250,15 @@ func (s *vmStore) hostUseLocked(host, except string) (vcpus, mem, disk int, port
 // same lock (startVM). Caller holds s.mu.
 
 func (s *vmStore) placeLocked(want string, vcpus, mem, disk int) (vmHostConfig, int, bool) {
+	return s.placeForLocked(want, vcpus, mem, disk, "")
+}
+
+// placeForLocked is placeLocked for the create that owns the hold of request
+// id holder ("" for every other admission). With vm_pool_evict on, each open
+// hold counts on its host like a VM that holds compute (vm_pool_evict.go),
+// and one free SSH port per hold stays back; the holder's own hold is the
+// room it may take. Off: no hold is read, as before 15b. Caller holds s.mu.
+func (s *vmStore) placeForLocked(want string, vcpus, mem, disk int, holder string) (vmHostConfig, int, bool) {
 	for _, id := range s.order {
 		if want != "" && id != want {
 			continue
@@ -1204,11 +1268,20 @@ func (s *vmStore) placeLocked(want string, vcpus, mem, disk int) (vmHostConfig, 
 			continue
 		}
 		usedC, usedM, usedD, ports := s.hostUseLocked(id, "")
+		keep := 0 // free SSH ports kept back for the open holds of other creates
+		if s.poolEvict {
+			heldC, heldM, heldD, n := s.poolHeldLocked(id, holder)
+			usedC, usedM, usedD, keep = usedC+heldC, usedM+heldM, usedD+heldD, n
+		}
 		if usedC+vcpus > h.MaxVCPUs || usedM+mem > h.MaxMemGiB || usedD+disk > h.MaxDiskGiB {
 			continue
 		}
 		for p := h.PortMin; p <= h.PortMax; p++ {
 			if !ports[p] {
+				if keep > 0 {
+					keep--
+					continue
+				}
 				return h, p, true
 			}
 		}

@@ -335,6 +335,12 @@ type config struct {
 	// Needs vm_pool. A change needs a restart. Keep it off until every item of
 	// the activation gate in README.md ("Claim") holds: 15a alone is not a usable claim.
 	VMPoolClaims bool `json:"vm_pool_claims,omitempty"`
+	// VMPoolEvict lets a cold create with a request id that finds no room
+	// evict ready pool VMs (vm_pool_evict.go, piece 15b): their room is held
+	// for that create in vm-pool-state.json until its own record holds it.
+	// Off (the default): no hold is read, counted or written, and holds read
+	// at start are dropped. Needs vm_pool. A change needs a restart.
+	VMPoolEvict bool `json:"vm_pool_evict,omitempty"`
 	// VMReservationJournal makes VM create and delete write reservation
 	// events to state_dir/vm-reservation-events.jsonl (vm_reservations.go).
 	// Off (the default): the journal is never opened and nothing changes.

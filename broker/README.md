@@ -1100,6 +1100,63 @@ operator: never two owners. With claims on, the keeper finishes a hand-over
 whose claim line is on record and retires a claim with no worker after 60 s
 (`claim_abandoned`).
 
+#### Holds and eviction (AB 1033, piece 15b; `vm_pool_evict`, off by default)
+
+Off (the default): no hold is read, counted or written. Holds found in
+`vm-pool-state.json` at start are dropped and the file is saved once in the
+older shape. Create, placement and admission answer exactly as before.
+`vm_pool_evict` without `vm_pool` refuses to load. A change needs a restart.
+
+On: a cold create with a request id that finds no room may evict ready pool
+VMs. Never for a `pool:` account, never without a request id.
+
+- Victims: a `ready` pool record on the host with no worker on it, whose
+  `vms.json` record is the pool's own (account `pool:<host>`, no request id,
+  running generation 1) and whose `pool_create` line is on record. Nothing
+  else is ever evicted. A ready pool record whose `vms.json` record or line
+  disagrees raises an OPS-ALERT.
+- Choice: the first host (or the requested one) where at most 4 of them,
+  oldest first, cover all the create lacks, by the broker's count (records,
+  the other open holds, one SSH port per hold) and by the host's own ledger
+  (`vm-ctl capacity`, read once per eviction): the stricter number. A ledger
+  that does not answer, has no `enforced` key, lacks a field, or lists
+  unaccounted items or a custom guest host evicts nothing. No full cover:
+  nothing is evicted and the create answers 409 `no_vm_capacity`. Today
+  `capacity` is not among vm-ctl's broker commands (`room-kit/vm/vm_ctl.py`
+  `COMMANDS`), so a real host refuses the read and nothing is evicted until
+  that host-side change ships.
+- W1: the hold (`request_id`, `request_hash`, `account`, `host`, size,
+  `victims`, `created_at`, `expires_at` = +300 s) and every victim's `ready ->
+  retiring` (reason `evicted`) in one save of `vm-pool-state.json`, before any
+  call. A failed save evicts nothing (500 `state_not_saved`).
+- Each victim then takes the retire path: `pool_retire`, the operator delete
+  (the stop with its receipt, then the host delete), out of `vms.json`, out of
+  the pool state. Its compute is free only after the receipt, its disk and
+  port only after it left `vms.json`. The create waits at most 15 s for its
+  victims, then places under its hold or answers 409. A repeat with the same
+  request id places under the same hold until it expires; a repeat with
+  another body answers 409 `idempotency_key_reused`.
+- While open, a hold counts on its host for every other admission (create,
+  pool prep, admission) and keeps one free SSH port back. It is released when
+  the create's record is saved, at `expires_at` (keeper), or at a start that
+  finds a record holding its request id.
+- A host that refuses the create placed under a hold (exit 5,
+  `host_capacity`) gets no eviction for 600 s, with an OPS-ALERT.
+- A host that refuses a victim's stop or delete leaves it `retiring` and
+  counted (its compute until the stop receipt, its disk and port until it
+  leaves `vms.json`, and toward its pool entry); the keeper retries it.
+- `startVM` ignores holds: a customer's Start may take freed room, and the
+  holder then refuses. Nothing is over-admitted.
+- Admission (`GET /v1/broker/vms/admission`) also answers true when evicting
+  ready pool VMs would make room, by the broker's count. It writes nothing.
+
+Holds live in `vm-pool-state.json` (`holds`, absent when none is open), never
+in `vms.json`. An older broker (piece 14 or 15a) that reads the file while a
+hold is open refuses it (strict decode): an OPS-ALERT, the keeper idles, every
+`pool:` VM is fenced, the file is never overwritten, and customer VMs and
+sandboxes are unaffected. Rollback: set `vm_pool_evict` off and restart (holds
+are dropped and the file is saved in the older shape), then roll back.
+
 ## Live config reload (AB#946)
 
 New customer keys, new hotels and new measurements need no restart.
