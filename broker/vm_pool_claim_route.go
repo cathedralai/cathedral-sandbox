@@ -1,0 +1,304 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// vmPoolClaimEnd is how one VM's claim ended.
+type vmPoolClaimEnd struct {
+	next      bool // this VM is out of the claim (retired or taken): try the next ready VM
+	status    int  // otherwise the answer: 201 with view, or an error
+	code, msg string
+	view      map[string]any
+}
+
+// vmPoolClaimRetire is poolClaimRetireLocked under s.mu.
+func (b *broker) vmPoolClaimRetire(id, slot, from, reason string) {
+	s := b.vms
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.poolClaimRetireLocked(id, slot, from, reason)
+}
+
+// poolClaimPickLocked: the oldest ready VM of this shape (r6 2.2 step 7) moves to claiming with the complete signing request,
+// saved before any call (r5 4.2 step 1); its worker owns it (poolActive). "" when none fits or the save failed. Caller holds s.mu.
+func (s *vmStore) poolClaimPickLocked(c vmPoolClaim, vcpus, mem, disk int) (id, slot string) {
+	if err := s.poolReadyLocked(); err != nil {
+		log.Printf("vms: claim not started: %v", err)
+		return "", ""
+	}
+	now := s.now().Unix()
+	var best *vmPoolRec
+	for vid, pr := range s.poolRecs {
+		rec := s.recs[vid]
+		if _, ok := s.hosts[pr.Host]; !ok || !(pr.State == vmPoolReady && !s.poolActive[vid] && !s.busy[vid] && rec != nil) {
+			continue
+		}
+		if !(rec.VCPUs == vcpus && rec.MemGiB == mem && rec.DiskGiB == disk) {
+			continue
+		}
+		if !(rec.Account == vmPoolAccount(pr.Host) && rec.DesiredState == vmStateRunning && rec.Generation == 1 && rec.AuthorizedGeneration == 1) {
+			continue
+		}
+		if !(rec.PaidThrough > now+vmPoolClaimMinPaid) {
+			continue
+		}
+		p := s.pool[vid]
+		if !(p.create != nil && p.claim == nil && p.retire == nil) {
+			continue
+		}
+		if best == nil || pr.CreatedAt < best.CreatedAt || (pr.CreatedAt == best.CreatedAt && pr.VM < best.VM) {
+			best = pr
+		}
+	}
+	if best == nil {
+		return "", ""
+	}
+	prev := *best
+	cl := c
+	cl.AssignmentID, cl.StartedAt, cl.ProofB64, cl.AssignmentSHA = newVMAssignmentID(), now, "", ""
+	best.State, best.Claim = vmPoolClaiming, &cl
+	if err := s.savePoolStateLocked(); err != nil {
+		*best = prev
+		log.Printf("vms: claim of %s not started: %v", best.VM, err)
+		return "", ""
+	}
+	s.poolActive[best.VM] = true
+	return best.VM, best.SlotID
+}
+
+// vmPoolClaimRun drives one VM's claim from where its record stands: claiming (live status, then the front signs) and signed
+// (host assign, the customer's authorize, then the hand-over). The caller set poolActive[id]; this ends it.
+func (b *broker) vmPoolClaimRun(ctx context.Context, id, slot string) vmPoolClaimEnd {
+	s := b.vms
+	defer s.poolRelease(id)
+	next := vmPoolClaimEnd{next: true}
+	s.mu.Lock()
+	pr, rec := s.poolRecs[id], s.recs[id]
+	if pr == nil || pr.SlotID != slot || pr.Claim == nil || rec == nil || (pr.State != vmPoolClaiming && pr.State != vmPoolSigned) {
+		s.mu.Unlock()
+		return next
+	}
+	h, c, state, launchID := s.hosts[pr.Host], *pr.Claim, pr.State, pr.LaunchID
+	s.mu.Unlock()
+
+	if state == vmPoolClaiming {
+		// R3: the guest's live status right before the front signs. Not waiting: retire, no signature spent.
+		doc, cerr := s.call(ctx, h, 10*time.Second, nil, "status", id)
+		launch, waiting := vmPoolReadyLaunch(doc, id)
+		identity, _ := doc["identity_document"].(string)
+		if cerr != nil || !waiting || launch != launchID || identity == "" || doc["identity_sha256"] != sha(identity) {
+			b.vmPoolClaimRetire(id, slot, vmPoolClaiming, "not_waiting")
+			return next
+		}
+		proof, assignmentSHA, code := b.vmPoolAssignSign(ctx, id, slot, []byte(identity), c)
+		switch code {
+		case "":
+		case "slot_unknown", "already_assigned": // this slot is lost (front restarted, or other inputs): the next VM may do
+			b.vmPoolClaimRetire(id, slot, vmPoolClaiming, code)
+			return next
+		default: // the front itself failed: every VM needs it, so stop here
+			b.vmPoolClaimRetire(id, slot, vmPoolClaiming, code)
+			return vmPoolClaimEnd{status: 409, code: "pool_empty", msg: "the front did not sign; create the VM instead"}
+		}
+		s.mu.Lock()
+		cur := s.poolCASLocked(id, slot, vmPoolClaiming)
+		if cur == nil {
+			s.mu.Unlock()
+			return next
+		}
+		prev := *cur
+		cl := *cur.Claim
+		cl.ProofB64, cl.AssignmentSHA = base64.StdEncoding.EncodeToString(proof), assignmentSHA
+		cur.State, cur.Claim = vmPoolSigned, &cl
+		if err := s.savePoolStateLocked(); err != nil {
+			*cur = prev // still claiming: a repeat gets the same proof from the front
+			s.mu.Unlock()
+			log.Printf("vms: claim of %s: proof not saved: %v", id, err)
+			return vmPoolClaimEnd{status: 500, code: "state_not_saved", msg: "the claim could not be recorded; repeat it with the same request_id"}
+		}
+		c = cl
+		s.mu.Unlock()
+	}
+
+	// From signed on the front is never asked again. A claim line on record means the
+	// host ack and the authorize are done: only the hand-over is left.
+	s.mu.Lock()
+	lined := s.pool[id].claim != nil
+	s.mu.Unlock()
+	if !lined {
+		raw, _ := base64.StdEncoding.DecodeString(c.ProofB64)
+		p, err := parseVMPoolProof(raw)
+		if err != nil {
+			b.vmPoolClaimRetire(id, slot, vmPoolSigned, "bad_proof")
+			return next
+		}
+		body := vmPoolAssignBody(p)
+		ack, code := s.vmPoolHostAssign(ctx, h, id, body)
+		if code == "ack_timeout" || code == "unknown" {
+			ack, code = s.vmPoolHostAssign(ctx, h, id, body) // R9: the same VM once more, the same bytes
+		}
+		if code != "" || ack != c.AssignmentSHA {
+			reason := "assign_refused"
+			if code == "ack_timeout" || code == "unknown" {
+				reason = "ack_timeout"
+			}
+			b.vmPoolClaimRetire(id, slot, vmPoolSigned, reason) // the slot is spent: never offered again
+			return next
+		}
+		// R1: the customer's window on the running generation, before the answer.
+		s.mu.Lock()
+		var paid int64
+		if r := s.recs[id]; r != nil {
+			paid = r.PaidThrough
+		}
+		s.mu.Unlock()
+		if c.PaidThrough > paid {
+			if st, doc := b.vmPoolCall(ctx, b.authorizeVM, "POST", id, map[string]any{"paid_through": c.PaidThrough, "generation": 1}); st != 200 {
+				log.Printf("vms: claim of %s: authorize refused: %d %s", id, st, vmPoolErrCode(doc))
+				b.vmPoolClaimRetire(id, slot, vmPoolSigned, "authorize_refused")
+				return next
+			}
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.poolCASLocked(id, slot, vmPoolSigned) == nil {
+		return next
+	}
+	if err := s.poolClaimCommitLocked(id); err != nil {
+		log.Printf("vms: claim of %s: not handed over: %v", id, err)
+		return vmPoolClaimEnd{status: 500, code: "state_not_saved", msg: "the claim could not be recorded; repeat it with the same request_id"}
+	}
+	return vmPoolClaimEnd{status: 201, view: s.claimViewLocked(s.recs[id], s.poolRecs[id])}
+}
+
+// claimVM: POST /v1/broker/vms/claim {account, vcpus, mem_gib, disk_gib, ssh_public_key, request_id, paid_through}:
+// hand a running pool VM to a customer (r6 2.2). request_id is required; one request id maps to one VM across claim and create (r5 4.2).
+// 201 with the view and the proof; a replay 200 with the same; 409 pool_empty when no VM could be handed out (the caller then creates one).
+func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Account      string `json:"account"`
+		VCPUs        int    `json:"vcpus"`
+		MemGiB       int    `json:"mem_gib"`
+		DiskGiB      int    `json:"disk_gib"`
+		SSHPublicKey string `json:"ssh_public_key"`
+		RequestID    string `json:"request_id"`
+		PaidThrough  int64  `json:"paid_through"`
+	}
+	if !readVMBody(w, r, &req, false) {
+		return
+	}
+	if !vmRequestIDRE.MatchString(req.RequestID) {
+		writeErr(w, 400, "invalid_request_id", "a claim needs request_id: 1 to 128 of letters, digits and _.:-")
+		return
+	}
+	if !vmAccountRE.MatchString(req.Account) || strings.HasPrefix(req.Account, "pool:") {
+		writeErr(w, 400, "invalid_account", "account must be 1 to 128 of letters, digits and _.:- and not a pool account")
+		return
+	}
+	if req.VCPUs < 1 || req.VCPUs > vmMaxVCPUs || req.MemGiB < 1 || req.MemGiB > vmMaxMemGiB || req.DiskGiB < vmMinDiskGiB || req.DiskGiB > vmMaxDiskGiB {
+		writeErr(w, 400, "invalid_size", "need a size create takes")
+		return
+	}
+	key, err := normalizeSSHKey(req.SSHPublicKey)
+	if err != nil {
+		writeErr(w, 400, "invalid_ssh_public_key", err.Error())
+		return
+	}
+	keys, err := vmAuthorizedKeysFile(key)
+	if err != nil {
+		writeErr(w, 400, "invalid_ssh_public_key", err.Error())
+		return
+	}
+	s := b.vms
+	now := s.now().Unix()
+	if req.PaidThrough <= now+vmPoolClaimMinPaid || req.PaidThrough > now+366*24*3600 {
+		writeErr(w, 400, "invalid_paid_through", "paid_through must be unix seconds at least two minutes ahead and within a year")
+		return
+	}
+	reqHash := vmRequestHash(req.Account, req.VCPUs, req.MemGiB, req.DiskGiB, key, "")
+	ctx := context.WithoutCancel(r.Context()) // a claim that started finishes even if the caller goes away; its replay answers
+
+	claim := vmPoolClaim{Account: req.Account, RequestID: req.RequestID, RequestHash: reqHash, PaidThrough: req.PaidThrough, AuthorizedKeys: keys}
+	for tries := 0; tries < vmPoolClaimTries; tries++ {
+		s.mu.Lock()
+		if s.poolRecsErr != nil {
+			s.mu.Unlock()
+			writeErr(w, 409, "pool_empty", "the pool state did not read at start; create the VM instead")
+			return
+		}
+		id, slot := "", ""
+		// An in-flight claim with this request id (R4: retiring records are skipped).
+		for vid, pr := range s.poolRecs {
+			if pr.Claim == nil || pr.Claim.RequestID != req.RequestID || (pr.State != vmPoolClaiming && pr.State != vmPoolSigned) {
+				continue
+			}
+			if pr.Claim.RequestHash != reqHash {
+				s.mu.Unlock()
+				writeErr(w, 409, "idempotency_key_reused", "this request id was used for a different claim")
+				return
+			}
+			if s.poolActive[vid] {
+				s.mu.Unlock()
+				writeErr(w, 409, "vm_busy", "the claim for this request id is in flight")
+				return
+			}
+			// A repeat of a claim that stopped: the same VM and the same stored request.
+			id, slot = vid, pr.SlotID
+		}
+		if id == "" {
+			// A VM this request id already has: a finished claim, or a create's VM (one mapping, r5 4.2).
+			for _, old := range s.recs {
+				if old.RequestID != req.RequestID {
+					continue
+				}
+				var v map[string]any
+				pr := s.poolRecs[old.ID]
+				switch {
+				case old.RequestHash != reqHash:
+					s.mu.Unlock()
+					writeErr(w, 409, "idempotency_key_reused", "this request id was used for a different claim")
+					return
+				case pr != nil && pr.State == vmPoolClaimed && pr.Claim != nil:
+					v = s.claimViewLocked(old, pr)
+				case old.DesiredState == vmStateCreating && s.busy[old.ID]:
+					s.mu.Unlock()
+					writeErr(w, 409, "vm_busy", "the create for this request id is still in flight")
+					return
+				default:
+					v = s.view(old)
+				}
+				s.mu.Unlock()
+				writeJSON(w, 200, v)
+				return
+			}
+		}
+		if id != "" {
+			s.poolActive[id] = true
+		} else {
+			id, slot = s.poolClaimPickLocked(claim, req.VCPUs, req.MemGiB, req.DiskGiB)
+		}
+		s.mu.Unlock()
+		if id == "" {
+			break
+		}
+		end := b.vmPoolClaimRun(ctx, id, slot)
+		if end.next {
+			continue
+		}
+		if end.status == 201 {
+			writeJSON(w, 201, end.view)
+		} else {
+			writeErr(w, end.status, end.code, end.msg)
+		}
+		return
+	}
+	writeErr(w, 409, "pool_empty", "no pool VM of this shape could be handed out; create the VM instead")
+}

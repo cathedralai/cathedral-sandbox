@@ -79,13 +79,18 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 			retire(pr, "prep_interrupted")
 		} else if pr.State == vmPoolReady && (rec.DesiredState != vmStateRunning || rec.PaidThrough <= now) {
 			retire(pr, "lapsed")
+		} else if (pr.State == vmPoolClaiming || pr.State == vmPoolSigned) && s.pool[id].claim == nil &&
+			now-pr.Claim.StartedAt >= vmPoolClaimStale {
+			// No worker and no hand-over on record: nobody waits for it any more.
+			// A repeat of the claim gets a fresh VM.
+			retire(pr, "claim_abandoned")
 		}
 	}
 	// Step 2: per vm_pool entry.
 	members := make([][]*vmPoolRec, len(s.poolTargets))
 	for id, pr := range s.poolRecs {
-		if pr.State == vmPoolRetiring {
-			continue
+		if pr.State != vmPoolPrepping && pr.State != vmPoolReady {
+			continue // retiring, or leaving the pool by a claim
 		}
 		i := s.poolTargetOfLocked(id)
 		if i < 0 {
@@ -119,7 +124,10 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 	// retiring ones too: a host that refuses deletes must not let the pool grow
 	// past its size.
 	held := make([]int, len(s.poolTargets))
-	for id := range s.poolRecs {
+	for id, pr := range s.poolRecs {
+		if pr.State == vmPoolClaimed {
+			continue // the customer's VM: the pool refills
+		}
 		if i := s.poolTargetOfLocked(id); i >= 0 {
 			held[i]++
 		}
@@ -156,6 +164,12 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 				defer wg.Done()
 				b.vmPoolRenew(ctx, id)
 			}()
+		} else if pr.State == vmPoolSigned && s.pool[id].claim != nil {
+			// The claim line is on record, so the ack and the authorize were done:
+			// only the saves are left, and they make no call.
+			if err := s.poolClaimCommitLocked(id); err != nil {
+				log.Printf("vms: claim of %s: hand-over not finished: %v", id, err)
+			}
 		}
 	}
 	for i, t := range s.poolTargets {

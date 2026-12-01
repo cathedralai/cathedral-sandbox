@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -25,6 +26,12 @@ const (
 	vmPoolPrepping  = "prepping"
 	vmPoolReady     = "ready"
 	vmPoolRetiring  = "retiring" // the durable delete fence: never claimable, resumed after a restart
+	// Claim states (piece 15, vm_pool_claim.go). claiming: the signing request is
+	// saved, the front has not answered. signed: the proof is saved. claimed: the
+	// VM is the customer's; the record keeps the proof until the VM is deleted.
+	vmPoolClaiming = "claiming"
+	vmPoolSigned   = "signed"
+	vmPoolClaimed  = "claimed"
 )
 
 // vmSlotIDRE is the front's VM_SLOT_ID_RE (room-kit/room_receipts.py).
@@ -49,6 +56,47 @@ type vmPoolRec struct {
 	ReadyAt   int64  `json:"ready_at,omitempty"`
 	LaunchID  string `json:"launch_id,omitempty"` // the launch the ready check saw (sbx-6 probe)
 	Reason    string `json:"reason,omitempty"`    // why it is retiring (vm-pool.jsonl pool_retire reason)
+	// Claim is the immutable signing request of a claim (r5 4.2 step 1), set
+	// at ready -> claiming; the proof is added at signed.
+	Claim *vmPoolClaim `json:"claim,omitempty"`
+}
+
+// vmPoolClaim is one claim's request, saved before the front is asked.
+type vmPoolClaim struct {
+	Account        string `json:"account"`
+	RequestID      string `json:"request_id"`
+	RequestHash    string `json:"request_hash"`    // vmRequestHash of the claim body (shared with create)
+	PaidThrough    int64  `json:"paid_through"`    // the customer's window, authorized before the answer (R1)
+	AssignmentID   string `json:"assignment_id"`   // 32 hex, made once
+	AuthorizedKeys string `json:"authorized_keys"` // the canonical key file the guest installs
+	StartedAt      int64  `json:"started_at"`
+	ProofB64       string `json:"proof_b64,omitempty"`         // the front's slot proof, from signed on
+	AssignmentSHA  string `json:"assignment_sha256,omitempty"` // sha256 of the signed assignment, from signed on
+}
+
+var vmAssignmentIDRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// check validates a saved claim; signed: the proof must be there.
+func (c *vmPoolClaim) check(signed bool) error {
+	if !vmAccountRE.MatchString(c.Account) || strings.HasPrefix(c.Account, "pool:") {
+		return fmt.Errorf("claim: bad account")
+	}
+	if !vmRequestIDRE.MatchString(c.RequestID) || !vmSHA256HexRE.MatchString(c.RequestHash) {
+		return fmt.Errorf("claim: bad request id or hash")
+	}
+	if c.PaidThrough <= 0 || c.StartedAt <= 0 || !vmAssignmentIDRE.MatchString(c.AssignmentID) {
+		return fmt.Errorf("claim: bad paid_through, started_at or assignment_id")
+	}
+	if len(c.AuthorizedKeys) == 0 || len(c.AuthorizedKeys) > 8192 || !strings.HasSuffix(c.AuthorizedKeys, "\n") {
+		return fmt.Errorf("claim: bad authorized_keys")
+	}
+	if signed || c.ProofB64 != "" || c.AssignmentSHA != "" {
+		proof, err := base64.StdEncoding.DecodeString(c.ProofB64)
+		if err != nil || len(proof) == 0 || len(proof) > vmPoolProofMax || !vmSHA256HexRE.MatchString(c.AssignmentSHA) {
+			return fmt.Errorf("claim: bad proof or assignment_sha256")
+		}
+	}
+	return nil
 }
 
 type vmPoolStateDoc struct {
@@ -58,6 +106,9 @@ type vmPoolStateDoc struct {
 
 // validateVMPoolConfig checks vm_pool. Empty: nothing to check, nothing runs.
 func validateVMPoolConfig(c config) error {
+	if c.VMPoolClaims && len(c.VMPool) == 0 {
+		return fmt.Errorf("config: vm_pool_claims needs vm_pool")
+	}
 	if len(c.VMPool) == 0 {
 		return nil
 	}
@@ -104,7 +155,28 @@ func (r vmPoolRec) check() error {
 	if !vmHostIDRE.MatchString(r.Host) {
 		return fmt.Errorf("vm %q: bad host id", r.VM)
 	}
-	if r.State != vmPoolPrepping && r.State != vmPoolReady && r.State != vmPoolRetiring {
+	switch r.State {
+	case vmPoolPrepping, vmPoolReady:
+		if r.Claim != nil {
+			return fmt.Errorf("vm %q: %s has no claim", r.VM, r.State)
+		}
+	case vmPoolClaiming, vmPoolSigned, vmPoolClaimed:
+		if r.Claim == nil {
+			return fmt.Errorf("vm %q: %s needs its claim", r.VM, r.State)
+		}
+		if err := r.Claim.check(r.State != vmPoolClaiming); err != nil {
+			return fmt.Errorf("vm %q: %w", r.VM, err)
+		}
+		if r.ReadyAt <= 0 || r.LaunchID == "" || len(r.LaunchID) > 128 {
+			return fmt.Errorf("vm %q: a claimed pool VM was ready first", r.VM)
+		}
+	case vmPoolRetiring:
+		if r.Claim != nil {
+			if err := r.Claim.check(false); err != nil {
+				return fmt.Errorf("vm %q: %w", r.VM, err)
+			}
+		}
+	default:
 		return fmt.Errorf("vm %q: bad state", r.VM)
 	}
 	if !vmSlotIDRE.MatchString(r.SlotID) {
@@ -224,8 +296,8 @@ func (s *vmStore) poolCASLocked(id, slot, state string) *vmPoolRec {
 // vm-pool-state.json is unreadable every VM under a pool: account is held.
 // Caller holds s.mu.
 func (s *vmStore) poolFencedLocked(id string) bool {
-	if s.poolRecs[id] != nil {
-		return true
+	if pr := s.poolRecs[id]; pr != nil {
+		return pr.State != vmPoolClaimed // a claimed VM is the customer's
 	}
 	rec := s.recs[id]
 	return s.poolRecsErr != nil && rec != nil && strings.HasPrefix(rec.Account, "pool:")
