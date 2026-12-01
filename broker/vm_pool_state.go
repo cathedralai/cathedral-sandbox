@@ -55,7 +55,10 @@ type vmPoolRec struct {
 	CreatedAt int64  `json:"created_at"`
 	ReadyAt   int64  `json:"ready_at,omitempty"`
 	LaunchID  string `json:"launch_id,omitempty"` // the launch the ready check saw (sbx-6 probe)
-	Reason    string `json:"reason,omitempty"`    // why it is retiring (vm-pool.jsonl pool_retire reason)
+	// Bundle is the bundle id host status named at ready. Written only with
+	// vm_pool_bundle_check on, so with it off the file is as an older broker wrote it.
+	Bundle string `json:"bundle,omitempty"`
+	Reason string `json:"reason,omitempty"` // why it is retiring (vm-pool.jsonl pool_retire reason)
 	// Claim is the immutable signing request of a claim (r5 4.2 step 1), set
 	// at ready -> claiming; the proof is added at signed.
 	Claim *vmPoolClaim `json:"claim,omitempty"`
@@ -108,6 +111,9 @@ type vmPoolStateDoc struct {
 func validateVMPoolConfig(c config) error {
 	if c.VMPoolClaims && len(c.VMPool) == 0 {
 		return fmt.Errorf("config: vm_pool_claims needs vm_pool")
+	}
+	if c.VMPoolBundleCheck && !c.VMPoolClaims {
+		return fmt.Errorf("config: vm_pool_bundle_check needs vm_pool_claims")
 	}
 	if len(c.VMPool) == 0 {
 		return nil
@@ -181,6 +187,9 @@ func (r vmPoolRec) check() error {
 	}
 	if !vmSlotIDRE.MatchString(r.SlotID) {
 		return fmt.Errorf("vm %q: bad slot id", r.VM)
+	}
+	if r.Bundle != "" && !vmBundleIDRE.MatchString(r.Bundle) {
+		return fmt.Errorf("vm %q: bad bundle", r.VM)
 	}
 	if r.CreatedAt <= 0 {
 		return fmt.Errorf("vm %q: bad created_at", r.VM)
