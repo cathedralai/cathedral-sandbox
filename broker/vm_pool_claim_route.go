@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -12,6 +13,53 @@ import (
 
 // vmPoolClaimTaken ends a claim whose request id another VM holds; a repeat answers that VM.
 var vmPoolClaimTaken = vmPoolClaimEnd{status: 409, code: "request_id_in_use", msg: "another VM already holds this request id; repeat the request to get it"}
+
+const (
+	vmPoolFrontCoolMin int64 = 60   // seconds without a pick after the front fails a signature
+	vmPoolFrontCoolMax int64 = 3600 // each failure in a row doubles it, up to this
+)
+
+// poolFrontGateLocked: may this claim pick a fresh VM now? Closed: yes.
+// Open: no until the cool-down ends; then one claim at a time is the trial
+// (trial true; held: the caller already holds it). Caller holds s.mu.
+func (s *vmStore) poolFrontGateLocked(held bool) (ok, trial bool) {
+	if s.poolFrontCool == 0 {
+		return true, false
+	}
+	if s.now().Unix() < s.poolFrontOpenUntil || (s.poolFrontTrial && !held) {
+		return false, false
+	}
+	s.poolFrontTrial = true
+	return true, true
+}
+
+// poolFrontResult records how the front answered a signature: up (it
+// answered for this slot, signed or not) closes the breaker; down opens it
+// for the next cool-down.
+func (s *vmStore) poolFrontResult(up bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if up {
+		s.poolFrontCool, s.poolFrontOpenUntil = 0, 0
+		return
+	}
+	first := s.poolFrontCool == 0
+	if first {
+		s.poolFrontCool = vmPoolFrontCoolMin
+	} else if s.poolFrontCool < vmPoolFrontCoolMax {
+		s.poolFrontCool *= 2
+		if s.poolFrontCool > vmPoolFrontCoolMax {
+			s.poolFrontCool = vmPoolFrontCoolMax
+		}
+	}
+	s.poolFrontOpenUntil = s.now().Unix() + s.poolFrontCool
+	msg := fmt.Sprintf("vms: the pool front %s failed a claim signature; claims pick no VM for %d s", s.poolFront, s.poolFrontCool)
+	if first && s.alert != nil {
+		s.alert(msg)
+	} else {
+		log.Printf("%s", msg)
+	}
+}
 
 // vmPoolClaimEnd is how one VM's claim ended.
 type vmPoolClaimEnd struct {
@@ -103,10 +151,13 @@ func (b *broker) vmPoolClaimRun(ctx context.Context, id, slot string) vmPoolClai
 		proof, assignmentSHA, code := b.vmPoolAssignSign(ctx, id, slot, []byte(identity), c)
 		switch code {
 		case "":
+			s.poolFrontResult(true)
 		case "slot_unknown", "already_assigned": // this slot is lost (front restarted, or other inputs): the next VM may do
+			s.poolFrontResult(true)
 			b.vmPoolClaimRetire(id, slot, vmPoolClaiming, code)
 			return next
 		default: // the front itself failed: every VM needs it, so stop here
+			s.poolFrontResult(false)
 			b.vmPoolClaimRetire(id, slot, vmPoolClaiming, code)
 			return vmPoolClaimEnd{status: 409, code: "pool_empty", msg: "the front did not sign; create the VM instead"}
 		}
@@ -236,6 +287,14 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 	ctx := context.WithoutCancel(r.Context()) // a claim that started finishes even if the caller goes away; its replay answers
 
 	claim := vmPoolClaim{Account: req.Account, RequestID: req.RequestID, RequestHash: reqHash, PaidThrough: req.PaidThrough, AuthorizedKeys: keys}
+	trial := false // this claim holds the breaker's one trial (poolFrontGateLocked)
+	defer func() {
+		if trial {
+			s.mu.Lock()
+			s.poolFrontTrial = false
+			s.mu.Unlock()
+		}
+	}()
 	for tries := 0; tries < vmPoolClaimTries; tries++ {
 		s.mu.Lock()
 		if s.poolRecsErr != nil {
@@ -293,7 +352,9 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 		}
 		if id != "" {
 			s.poolActive[id] = true
-		} else {
+		} else if pass, isTrial := s.poolFrontGateLocked(trial); pass {
+			// A resume above is not gated: its VM is this claim's already.
+			trial = trial || isTrial
 			id, slot = s.poolClaimPickLocked(claim, req.VCPUs, req.MemGiB, req.DiskGiB)
 		}
 		s.mu.Unlock()
