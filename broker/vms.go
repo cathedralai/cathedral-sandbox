@@ -350,6 +350,9 @@ func (b *broker) loadVMs() error {
 	s.poolTargets, s.poolFront = append([]vmPoolTarget(nil), b.cfg.VMPool...), b.cfg.VMPoolFront
 	s.poolClaims = b.cfg.VMPoolClaims
 	s.poolBundleCheck, s.poolBundles = b.cfg.VMPoolBundleCheck, vmPoolConfigBundles(b.cfg.VMPoolBundles)
+	if b.cfg.VMPoolBundlesFile != "" {
+		s.poolBundles = s.vmPoolSignedBundles(b.cfg.VMPoolBundlesFile, pinsFor(&b.cfg))
+	}
 	s.poolPoll, s.poolPolls = 5*time.Second, 60
 	s.loadPoolStateAtStart() // never stops the start (vm_pool_state.go)
 	if b.cfg.VMReservationJournal {
