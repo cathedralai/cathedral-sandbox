@@ -1016,7 +1016,7 @@ first start stays stopped.
 ### Premade VM pool (AB 1033, piece 14; off by default)
 
 With `vm_pool` set, a keeper (`vm_pool_keeper.go`, `vm_pool_prep.go`) keeps
-running pool VMs waiting for a claim (the claim is piece 15). Empty: no keeper
+running pool VMs waiting for a claim (the claim is below). Empty: no keeper
 runs, no pool file is read or written beyond one read at start, and nothing
 changes. Refused while `vm_reservation_journal` is on. A change needs a
 restart.
@@ -1048,6 +1048,57 @@ restart.
   `vm-pool-state.json` does not read at start, the broker still starts (an
   OPS-ALERT), the keeper does nothing, the file is never overwritten, and
   every VM under a `pool:` account is held the same way.
+
+#### Claim (AB 1033, piece 15a; `vm_pool_claims`, off by default)
+
+**Activation gate. 15a alone is not a usable claim.** `vm_pool_claims` stays
+off in every deployment until ALL of these are true:
+
+1. API PR 2417 is merged and live (the API reads the claim's source in all
+   three readers).
+2. Piece 13 part 2 (the journal's pool exemption) is merged.
+3. The R6 measurement-list check exists.
+4. Piece 15b (holds and eviction) is merged.
+5. A claim has passed against a real host (`vm-ctl assign` on a sealed host,
+   not the fake).
+
+Off (the default): `POST /v1/broker/vms/claim` answers 404 `vm_not_found` as
+today, no claim code runs, no file is written for it, and the keeper leaves
+`claiming` and `signed` records exactly as they are. `vm_pool_claims` without
+`vm_pool` refuses to load. A change needs a restart. The create route is not
+changed by 15a.
+
+On: `POST /v1/broker/vms/claim` (operator key) `{account, vcpus, mem_gib,
+disk_gib, ssh_public_key, request_id, paid_through}` hands over the oldest
+ready pool VM of that shape, or answers 409 `pool_empty` (the caller then
+creates one). Every step is durable before the next call:
+
+- Pick: pool record `claiming` (the request, a fresh assignment id) in
+  `vm-pool-state.json`.
+- R3: host status shows the guest `waiting` on the ready launch with the same
+  identity; otherwise the VM is retired (`not_waiting`) before any signature.
+- Sign: the front's `POST /room/vm-assign`; the proof must name this VM, this
+  identity and these keys. Then `signed` with the proof.
+- Assign: host `vm-ctl assign` with the signed record; an ack timeout retries
+  the same VM once (R9); a refusal retires it (`assign_refused`) before the
+  next VM is picked.
+- R1: authorize the customer's `paid_through` on generation 1 before the
+  answer; a refusal retires the VM.
+- Hand-over: a `claim` line in `vm-pool.jsonl`, then the owner in `vms.json`,
+  then `claimed`. One claim tries at most two VMs.
+
+The proof and the claim live in `vm-pool-state.json`, never in `vms.json`: a
+rollback to an older broker reads `vms.json` unchanged.
+
+One request id maps to one VM across claim and create (r5 4.2): a repeat
+answers the same VM (200, the same proof); a cut-short claim resumes on the
+same VM with the stored proof; a VM that already holds the request id wins
+over a claim in flight. A claim that finds another VM holding its request id
+before its claim line refuses with 409 `request_id_in_use` and retires its VM.
+After its claim line, the keeper leaves it fenced with an OPS-ALERT for an
+operator: never two owners. With claims on, the keeper finishes a hand-over
+whose claim line is on record and retires a claim with no worker after 60 s
+(`claim_abandoned`).
 
 ## Live config reload (AB#946)
 
