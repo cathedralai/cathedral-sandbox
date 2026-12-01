@@ -73,6 +73,9 @@ func (s *vmStore) resvRecover() {
 
 	migrated, readable := true, true
 	for _, id := range order {
+		if s.resvPoolSkip(id) {
+			continue // a pool VM has no birth by design (vm_pool_journal.go)
+		}
 		sn, ok := snaps[id]
 		if !ok && s.resvHasRecOrTomb(id) {
 			skipped = append(skipped, id)
@@ -86,6 +89,8 @@ func (s *vmStore) resvRecover() {
 		sn.facts.Seen, sn.facts.View = seen, v
 		row := classifyResv(sn.facts)
 		switch {
+		case row == "D" && s.resvPoolClaimed(id):
+			row = "D2" // claimed from the pool: created_at predates the customer, so held, never a migration birth
 		case row == "D" && before.MigrationDone:
 			row = "D2" // after the marker a birthless record is held, never given a birth
 		case row == "G" && !seen && (!before.MigrationDone || sn.tombAt <= before.MigrationDoneAt):

@@ -249,7 +249,6 @@ func TestVMPoolConfigValidation(t *testing.T) {
 		want string
 	}{
 		{"vms disabled", func(c *config) { c.VMsEnabled = false }, "vm_pool needs vms_enabled"},
-		{"reservation journal", func(c *config) { c.VMReservationJournal = true }, "refused while vm_reservation_journal is on"},
 		{"no front", func(c *config) { c.VMPoolFront = "" }, "vm_pool needs vm_pool_front"},
 		{"bad front", func(c *config) { c.VMPoolFront = "a.b" }, "vm_pool needs vm_pool_front"},
 		{"bad host", func(c *config) { c.VMPool[0].Host = "vmh-x" }, "is not a sealed VM host"},
