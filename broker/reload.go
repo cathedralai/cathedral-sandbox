@@ -17,7 +17,9 @@
 //     policy, own_hosts_only, pin_max_gib);
 //   - sealed_measurements, sealed_host_data, miner_hotkey_caps and
 //     miner_max_hotels;
-//   - a new hotel; drain of a config file hotel.
+//   - a new hotel; drain and disk_admit_used_pct of a config file hotel
+//     (disk_admit_used_pct may be set, changed or removed: the hotel then
+//     admits by the disk_extra_gib rule again).
 //
 // A guest or hotel removed from the file, and every other field, needs a
 // restart: they have start-time state (allowances, the usage meter, the pool,
@@ -96,20 +98,21 @@ var guestLimitFields = map[string]bool{"key_sha256": true, "next_key_sha256": tr
 
 // reloadSummary is the reload answer: ids and counts only.
 type reloadSummary struct {
-	SHA256             string   `json:"sha256"`
-	GuestsAdded        []string `json:"guests_added"`
-	GuestKeysChanged   []string `json:"guest_keys_changed"`
-	GuestLimitsChanged []string `json:"guest_limits_changed"`
-	MeasurementsAdded  int      `json:"sealed_measurements_added"`
-	MeasurementsGone   int      `json:"sealed_measurements_removed"`
-	HostDataChanged    bool     `json:"sealed_host_data_changed"`
-	MinerCapsChanged   bool     `json:"miner_caps_changed"`
-	HotelsAdded        []string `json:"hotels_added"`
-	HotelsDrainChanged []string `json:"hotels_drain_changed"`
+	SHA256                string   `json:"sha256"`
+	GuestsAdded           []string `json:"guests_added"`
+	GuestKeysChanged      []string `json:"guest_keys_changed"`
+	GuestLimitsChanged    []string `json:"guest_limits_changed"`
+	MeasurementsAdded     int      `json:"sealed_measurements_added"`
+	MeasurementsGone      int      `json:"sealed_measurements_removed"`
+	HostDataChanged       bool     `json:"sealed_host_data_changed"`
+	MinerCapsChanged      bool     `json:"miner_caps_changed"`
+	HotelsAdded           []string `json:"hotels_added"`
+	HotelsDrainChanged    []string `json:"hotels_drain_changed"`
+	HotelsDiskLineChanged []string `json:"hotels_disk_admit_changed"`
 }
 
 func (s reloadSummary) empty() bool {
-	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
+	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
 		!s.HostDataChanged && !s.MinerCapsChanged
 }
 
@@ -263,7 +266,7 @@ func changedFields(a, b any, skip map[string]bool) []string {
 func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	// Lists are [] when empty, never null: readers index them.
 	sum := reloadSummary{GuestsAdded: []string{}, GuestKeysChanged: []string{}, GuestLimitsChanged: []string{},
-		HotelsAdded: []string{}, HotelsDrainChanged: []string{}}
+		HotelsAdded: []string{}, HotelsDrainChanged: []string{}, HotelsDiskLineChanged: []string{}}
 	if raw, err := hex.DecodeString(wantSHA); err != nil || len(raw) != sha256.Size {
 		return sum, &reloadErr{400, "invalid_sha256", "sha256 must be the hex SHA-256 of the config file"}
 	}
@@ -303,7 +306,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	for _, hc := range nc.Hotels {
 		newHotelCfg[hc.ID] = true
 		if o, ok := oldHotels[hc.ID]; ok {
-			for _, f := range changedFields(o, hc, map[string]bool{"drain": true}) {
+			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
 		}
@@ -449,6 +452,25 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 			log.Printf("config reload: drains not saved: %v; a restart reads the file's drain", err)
 		}
 	}
+
+	// disk_admit_used_pct: swap the pointer, never write through it. Readers
+	// (diskFits, the capacity docs, prefetchDiskFull) hold b.mu, which this
+	// block holds; the h.cfg copies in hotels.go read under h.cfgMu, so the
+	// write takes it too (the same pair lend.go and the reservation writers take).
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || diskLineEqual(o.DiskAdmitUsedPct, hc.DiskAdmitUsedPct) {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.DiskAdmitUsedPct = copyDiskLine(hc.DiskAdmitUsedPct)
+		h.cfgMu.Unlock()
+		sum.HotelsDiskLineChanged = append(sum.HotelsDiskLineChanged, hc.ID)
+	}
 	reservationsChanged := false
 	for _, h := range added {
 		h.roomsUnchecked = true // a reserved hotel waits for its first room list (lend.go)
@@ -480,15 +502,15 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		sum.HotelsAdded = append(sum.HotelsAdded, h.cfg.ID)
 	}
 	b.fileCfg.Store(&nc)
-	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged} {
+	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged} {
 		sort.Strings(l)
 	}
 	if sum.empty() {
 		log.Printf("config reload %s: no change", wantSHA[:12])
 	} else {
-		log.Printf("config reload %s: guests added %v, keys changed %v, limits changed %v, measurements +%d -%d, host data changed %v, miner caps changed %v, hotels added %v, drains changed %v",
+		log.Printf("config reload %s: guests added %v, keys changed %v, limits changed %v, measurements +%d -%d, host data changed %v, miner caps changed %v, hotels added %v, drains changed %v, disk lines changed %v",
 			wantSHA[:12], sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.MeasurementsAdded, sum.MeasurementsGone,
-			sum.HostDataChanged, sum.MinerCapsChanged, sum.HotelsAdded, sum.HotelsDrainChanged)
+			sum.HostDataChanged, sum.MinerCapsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged)
 	}
 	return sum, nil
 }
@@ -527,6 +549,24 @@ func applyGuestLimits(g *guestState, was, now guestLimits) bool {
 		g.limits.PinMaxGiB, changed = now.PinMaxGiB, true
 	}
 	return changed
+}
+
+// diskLineEqual compares two disk_admit_used_pct values; nil is "not set".
+func diskLineEqual(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// copyDiskLine gives the hotel its own pointer, so nothing it reads is shared
+// with the parsed config.
+func copyDiskLine(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // admissionListsChangedLocked makes every gated hotel check again now, and
