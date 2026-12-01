@@ -115,8 +115,8 @@ func validateVMPoolConfig(c config) error {
 	if !c.VMsEnabled {
 		return fmt.Errorf("config: vm_pool needs vms_enabled")
 	}
-	if c.VMReservationJournal {
-		return fmt.Errorf("config: vm_pool is refused while vm_reservation_journal is on: pool VMs write no birth and the journal does not know them yet (piece 13)")
+	if c.VMPoolClaims && c.VMReservationJournal {
+		return fmt.Errorf("config: vm_pool_claims is refused while vm_reservation_journal is on: a claim does not write its journal birth yet (piece 15c)")
 	}
 	if c.VMPoolFront == "" || strings.Contains(c.VMPoolFront, ".") {
 		return fmt.Errorf("config: vm_pool needs vm_pool_front, the id of the hotel whose front makes slot keys")

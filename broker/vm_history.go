@@ -974,6 +974,8 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 		return &vmCallErr{404, "vm_not_found", "no such VM", false}
 	}
 	account, host := rec.Account, rec.Host
+	// A pool VM has no birth, so its delete writes no journal line (vm_pool_journal.go).
+	poolVM := s.resv != nil && s.poolRecExemptLocked(id)
 	// 1. The outstanding set: the run, the authorized run, and any unresolved
 	// start intent (state starting is the run in Generation).
 	set := map[uint64]bool{}
@@ -1095,7 +1097,9 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 		return cerr
 	}
 	// The host answered: the end of the reservation is observed now, before the tombstone.
-	s.resvObserveDelete(id, account, delDoc["existed"] != false, s.now().Unix())
+	if !poolVM {
+		s.resvObserveDelete(id, account, delDoc["existed"] != false, s.now().Unix())
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1111,7 +1115,7 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 		}
 		s.tombs[id] = l
 	}
-	if s.resv != nil {
+	if s.resv != nil && !poolVM {
 		// The release follows the tombstone. Journal I/O never runs under s.mu;
 		// the caller's busy mark keeps every other operation on this VM out.
 		deletedAt := s.tombs[id].DeletedAt
