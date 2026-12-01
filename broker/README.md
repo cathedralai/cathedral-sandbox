@@ -1018,8 +1018,9 @@ first start stays stopped.
 With `vm_pool` set, a keeper (`vm_pool_keeper.go`, `vm_pool_prep.go`) keeps
 running pool VMs waiting for a claim (the claim is below). Empty: no keeper
 runs, no pool file is read or written beyond one read at start, and nothing
-changes. Refused while `vm_reservation_journal` is on. A change needs a
-restart.
+changes. With `vm_reservation_journal` on, pool VMs write no journal line and
+are exempt from its birth checks until claimed (`vm_pool_journal.go`);
+`vm_pool_claims` is refused while the journal is on. A change needs a restart.
 
 ```json
 "vm_pool": [{"host": "vmh-1", "vcpus": 2, "mem_gib": 4, "disk_gib": 20, "count": 2}],
@@ -1063,7 +1064,10 @@ picks only a VM whose bundle is in the allowed set; a ready VM of that shape
 that is not (or has none recorded) moves to `retiring` (`bundle_not_listed`)
 and the claim takes the next, or answers 409 `pool_empty`. The set is read
 again under the lock right before the claim line: a bundle dropped meanwhile is
-retired, not handed over.
+retired, not handed over. With `vm_pool_claim_birth` on the order is: that
+re-read, the claim line, the journal birth, then `vms.json`. Once the claim
+line is on record the set is not read again, so a repeat that finishes a
+hand-over is never refused by it.
 
 The allowed set is unreadable, expired or empty: every claim answers 409
 `pool_empty` and no ready VM is retired; create is not touched.
@@ -1090,7 +1094,14 @@ off in every deployment until ALL of these are true:
 
 1. API PR 2417 is merged and live (the API reads the claim's source in all
    three readers).
-2. Piece 13 part 2 (the journal's pool exemption) is merged.
+2. Piece 13 part 2 (the journal's pool exemption) is merged, and where
+   `vm_reservation_journal` is on, `vm_pool_claim_birth` is on too (piece
+   15c: the claim writes the customer's journal birth, source `claim`, after
+   the claim line and before `vms.json`). `vm_pool_claim_birth` is off by
+   default, needs `vm_pool_claims` and the journal, and must stay off until
+   item 1 holds. Before a rollback to a broker without it: stop claims, wait
+   until no pool record is `claiming` or `signed`, and remove the key (an
+   older broker refuses a config key it does not know).
 3. The R6 measurement-list check exists.
 4. Piece 15b (holds and eviction) is merged.
 5. A claim has passed against a real host (`vm-ctl assign` on a sealed host,
@@ -1134,6 +1145,86 @@ operator: never two owners. With claims on, the keeper finishes a hand-over
 whose claim line is on record and retires a claim with no worker after 60 s
 (`claim_abandoned`).
 
+**Front breaker.** When the front fails a signature (no answer, an error, or
+a bad proof), claims pick no VM for 60 s and answer 409 `pool_empty` (the
+caller creates the VM). Then one claim at a time tries. Each failure in a row
+doubles the wait, up to 1 h; any answer of the front for a slot closes it. So
+a front outage retires at most one ready VM per wait: about 7 in its first
+hour, then 1 an hour. A claim resumed on its own VM is not held back. Memory
+only: a restart closes it.
+
+**Switching claims off: drain first.** Off, the keeper leaves `claiming` and
+`signed` records exactly as they are. They keep counting toward their pool
+entry (the pool does not refill those slots), and a VM whose hand-over
+reached `vms.json` stays fenced, so its customer cannot stop or delete it.
+So never switch `vm_pool_claims` off with claims in flight:
+
+1. Stop the API from sending claims.
+2. Wait until no record in `vm-pool-state.json` is `claiming` or `signed`.
+   Each finishes, or the keeper retires it after 60 s with no worker
+   (`claim_abandoned`) or finishes its hand-over.
+3. Set `vm_pool_claims` off and restart.
+
+A record found frozen after a switch-off: switch claims back on, let the
+keeper finish or retire it, then drain as above.
+
+#### Holds and eviction (AB 1033, piece 15b; `vm_pool_evict`, off by default)
+
+Off (the default): no hold is read, counted or written. Holds found in
+`vm-pool-state.json` at start are dropped and the file is saved once in the
+older shape. Create, placement and admission answer exactly as before.
+`vm_pool_evict` without `vm_pool` refuses to load. A change needs a restart.
+
+On: a cold create with a request id that finds no room may evict ready pool
+VMs. Never for a `pool:` account, never without a request id.
+
+- Victims: a `ready` pool record on the host with no worker on it, whose
+  `vms.json` record is the pool's own (account `pool:<host>`, no request id,
+  running generation 1) and whose `pool_create` line is on record. Nothing
+  else is ever evicted. A ready pool record whose `vms.json` record or line
+  disagrees raises an OPS-ALERT.
+- Choice: the first host (or the requested one) where at most 4 of them,
+  oldest first, cover all the create lacks, by the broker's count (records,
+  the other open holds, one SSH port per hold) and by the host's own ledger
+  (`vm-ctl capacity`, read once per eviction): the stricter number. A ledger
+  that does not answer, has no `enforced` key, lacks a field, or lists
+  unaccounted items or a custom guest host evicts nothing. No full cover:
+  nothing is evicted and the create answers 409 `no_vm_capacity`. `capacity`
+  is among vm-ctl's broker commands (`room-kit/vm/vm_ctl.py` `COMMANDS`); a
+  host whose kit predates that change refuses the read and nothing is evicted
+  there until its kit is updated.
+- W1: the hold (`request_id`, `request_hash`, `account`, `host`, size,
+  `victims`, `created_at`, `expires_at` = +300 s) and every victim's `ready ->
+  retiring` (reason `evicted`) in one save of `vm-pool-state.json`, before any
+  call. A failed save evicts nothing (500 `state_not_saved`).
+- Each victim then takes the retire path: `pool_retire`, the operator delete
+  (the stop with its receipt, then the host delete), out of `vms.json`, out of
+  the pool state. Its compute is free only after the receipt, its disk and
+  port only after it left `vms.json`. The create waits at most 15 s for its
+  victims, then places under its hold or answers 409. A repeat with the same
+  request id places under the same hold until it expires; a repeat with
+  another body answers 409 `idempotency_key_reused`.
+- While open, a hold counts on its host for every other admission (create,
+  pool prep, admission) and keeps one free SSH port back. It is released when
+  the create's record is saved, at `expires_at` (keeper), or at a start that
+  finds a record holding its request id.
+- A host that refuses the create placed under a hold (exit 5,
+  `host_capacity`) gets no eviction for 600 s, with an OPS-ALERT.
+- A host that refuses a victim's stop or delete leaves it `retiring` and
+  counted (its compute until the stop receipt, its disk and port until it
+  leaves `vms.json`, and toward its pool entry); the keeper retries it.
+- `startVM` ignores holds: a customer's Start may take freed room, and the
+  holder then refuses. Nothing is over-admitted.
+- Admission (`GET /v1/broker/vms/admission`) also answers true when evicting
+  ready pool VMs would make room, by the broker's count. It writes nothing.
+
+Holds live in `vm-pool-state.json` (`holds`, absent when none is open), never
+in `vms.json`. An older broker (piece 14 or 15a) that reads the file while a
+hold is open refuses it (strict decode): an OPS-ALERT, the keeper idles, every
+`pool:` VM is fenced, the file is never overwritten, and customer VMs and
+sandboxes are unaffected. Rollback: set `vm_pool_evict` off and restart (holds
+are dropped and the file is saved in the older shape), then roll back.
+
 ## Live config reload (AB#946)
 
 New customer keys, new hotels and new measurements need no restart.
@@ -1144,7 +1235,7 @@ POST /v1/broker/config/reload   operator key   {"sha256": "<sha256 of the config
 
 - The broker reads its config file again and runs the start's config checks on it. `thin-broker -check-config -config <file>` runs the same checks with no side effect (exit 0 or 1). Not covered (checked only at start; a reload cannot change them anyway): `listen`, `uncertain_create_hold_seconds`, `usage_meter_every_seconds`, `ready_rooms`.
 - The file is compared with the last file applied, not with live state, so a runtime PATCH stays unless the file changed that field.
-- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain`.
+- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain` and `disk_admit_used_pct` (set, changed, or removed back to the `disk_extra_gib` rule; the same 1 to 99 check as a start; the answer lists the hotel ids in `hotels_disk_admit_changed`).
 - Anything else (a removed guest or hotel, any other field) answers 409 `needs_restart` naming each field, and nothing changes. A wrong sha256 answers 409 `config_changed`; a file that would not start answers 400 `invalid_config`.
 - A measurement that leaves the list refuses its hotels at once; every gated hotel is checked again under the new lists. A removed `sealed_host_data` entry applies at the hotel's next successful check.
 - The answer lists ids and counts only, never a key or hash.

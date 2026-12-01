@@ -1150,9 +1150,17 @@ def test_capacity_read_reports_the_ledger_and_checks_the_broker_maxima(host):
     assert code == 1 and bad["broker_check"]["over"] == ["max_disk_gib"], bad
 
 
-def test_capacity_is_not_a_broker_command(host):
+def test_capacity_is_a_broker_command(host):
+    """Pool eviction (broker/vm_pool_evict.go) sends exactly `capacity`, no arguments."""
     code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "capacity"})
+    assert code in (0, 1) and "error" not in out and "host" in out, out
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "vm-ctl.sh capacity"})
+    assert code in (0, 1) and "error" not in out, out
+    # Shell metacharacters and unknown flags stay refused.
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "capacity; id"})
     assert code == 2 and out["error"] == "invalid_command"
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "capacity --nope"})
+    assert code != 0 and "error" in out
 
 
 def test_the_credit_cutoff_never_loads_the_ledger(host):

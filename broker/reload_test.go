@@ -479,6 +479,220 @@ func TestReloadRacesKeyLookupsAndSignIn(t *testing.T) {
 
 func rlJSON(v any) []byte { raw, _ := json.Marshal(v); return raw }
 
+// diskFitsNow reports h1's admission of a 40 GiB room with the scratch at pct used.
+func diskFitsNow(b *broker, id string, pct float64) bool {
+	return diskFitsGiBNow(b, id, pct, 40)
+}
+
+func diskFitsGiBNow(b *broker, id string, pct float64, gib int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.hotelByID(id)
+	h.roomsUnchecked = false
+	h.roomDataPct = &pct
+	return b.diskFits(h, gib)
+}
+
+// reloadLine returns h1's live disk_admit_used_pct (nil when unset).
+func reloadLine(b *broker, id string) *float64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.hotelByID(id).cfg.DiskAdmitUsedPct
+}
+
+func TestReloadRaisesTheDiskAdmitLine(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].DiskAdmitUsedPct = pctp(70)
+	rg := newReloadRig(t, c)
+	if diskFitsNow(rg.b, "h1", 75) {
+		t.Fatal("expected 75 pct to not fit at line 70")
+	}
+	c.Hotels[0].DiskAdmitUsedPct = pctp(80)
+	code, doc := rg.reload(c, "operator-key")
+	if code != 200 {
+		t.Fatalf("reload code = %d, want 200", code)
+	}
+	got := doc["hotels_disk_admit_changed"]
+	want := []any{"h1"}
+	if len(got.([]any)) != 1 || got.([]any)[0] != want[0] {
+		t.Fatalf("hotels_disk_admit_changed = %v, want %v", got, want)
+	}
+	if !diskFitsNow(rg.b, "h1", 75) {
+		t.Fatal("expected 75 pct to fit at line 80")
+	}
+	if diskFitsNow(rg.b, "h1", 85) {
+		t.Fatal("expected 85 pct to not fit at line 80")
+	}
+}
+
+func TestReloadLowersTheDiskAdmitLine(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].DiskAdmitUsedPct = pctp(70)
+	rg := newReloadRig(t, c)
+	if !diskFitsNow(rg.b, "h1", 65) {
+		t.Fatal("expected 65 pct to fit at line 70")
+	}
+	c.Hotels[0].DiskAdmitUsedPct = pctp(60)
+	code, _ := rg.reload(c, "operator-key")
+	if code != 200 {
+		t.Fatalf("reload code = %d, want 200", code)
+	}
+	if diskFitsNow(rg.b, "h1", 65) {
+		t.Fatal("expected 65 pct to not fit at line 60")
+	}
+}
+
+func TestReloadRemovesTheDiskAdmitLineBackToTheExtraRule(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].DiskAdmitUsedPct = pctp(70)
+	c.Hotels[0].DiskExtraGiB = intp(100)
+	rg := newReloadRig(t, c)
+	if diskFitsGiBNow(rg.b, "h1", 75, 80) {
+		t.Fatal("expected 75 pct to not fit at line 70")
+	}
+	c.Hotels[0].DiskAdmitUsedPct = nil
+	code, _ := rg.reload(c, "operator-key")
+	if code != 200 {
+		t.Fatalf("reload code = %d, want 200", code)
+	}
+	if reloadLine(rg.b, "h1") != nil {
+		t.Fatal("expected disk_admit_used_pct to be nil after removal")
+	}
+	if !diskFitsGiBNow(rg.b, "h1", 75, 80) {
+		t.Fatal("expected 75 pct to fit with extra rule after removal")
+	}
+}
+
+func TestReloadRefusesAnInvalidDiskAdmitLineAndChangesNothing(t *testing.T) {
+	for _, bad := range []float64{0, 100, -5, 0.5} {
+		c := reloadBase(t, t.TempDir())
+		c.Hotels[0].DiskAdmitUsedPct = pctp(70)
+		rg := newReloadRig(t, c)
+		c2 := c // same state_dir: a different one would need a restart
+		c2.Hotels = []hotelConfig{c.Hotels[0]}
+		c2.Hotels[0].DiskAdmitUsedPct = pctp(bad)
+		c2.Guests = append(append([]guestConfig(nil), c.Guests...), guestConfig{ID: "g2", KeySHA256: sha("key-2")})
+		code, doc := rg.reload(c2, "operator-key")
+		if code != 400 {
+			t.Fatalf("reload code = %d, want 400", code)
+		}
+		if rlCode(doc) != "invalid_config" {
+			t.Fatalf("rlCode = %q, want invalid_config", rlCode(doc))
+		}
+		if got := reloadLine(rg.b, "h1"); got == nil || *got != 70 {
+			t.Fatalf("reloadLine = %v, want 70", got)
+		}
+		if rg.b.guestByID("g2") != nil {
+			t.Fatal("g2 should not have been added")
+		}
+	}
+}
+
+func TestReloadDiskAdmitLineWithAnotherHotelFieldNeedsRestart(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].DiskAdmitUsedPct = pctp(70)
+	rg := newReloadRig(t, c)
+	c2 := c // same state_dir: a different one would need a restart
+	c2.Hotels = []hotelConfig{c.Hotels[0]}
+	c2.Hotels[0].DiskAdmitUsedPct = pctp(80)
+	c2.Hotels[0].Labels = map[string]string{"x": "y"}
+	code, doc := rg.reload(c2, "operator-key")
+	if code != 409 {
+		t.Fatalf("reload code = %d, want 409", code)
+	}
+	if rlCode(doc) != "needs_restart" {
+		t.Fatalf("rlCode = %q, want needs_restart", rlCode(doc))
+	}
+	if !strings.Contains(rlMsg(doc), "hotels[h1].labels") {
+		t.Fatalf("rlMsg = %q, want it to contain hotels[h1].labels", rlMsg(doc))
+	}
+	if strings.Contains(rlMsg(doc), "disk_admit_used_pct") {
+		t.Fatalf("rlMsg = %q, want it to not contain disk_admit_used_pct", rlMsg(doc))
+	}
+	if got := reloadLine(rg.b, "h1"); got == nil || *got != 70 {
+		t.Fatalf("reloadLine = %v, want 70", got)
+	}
+}
+
+func TestReloadDiskAdmitLineIsComparedWithTheLastFile(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].DiskAdmitUsedPct = pctp(70)
+	rg := newReloadRig(t, c)
+	c.Hotels[0].DiskAdmitUsedPct = pctp(80)
+	code, _ := rg.reload(c, "operator-key")
+	if code != 200 {
+		t.Fatalf("first reload code = %d, want 200", code)
+	}
+	code, doc := rg.reload(c, "operator-key")
+	if code != 200 {
+		t.Fatalf("second reload code = %d, want 200", code)
+	}
+	got := doc["hotels_disk_admit_changed"].([]any)
+	if len(got) != 0 {
+		t.Fatalf("hotels_disk_admit_changed = %v, want empty", got)
+	}
+	c2 := c // same state_dir: a different one would need a restart
+	c2.Hotels = []hotelConfig{c.Hotels[0]}
+	c2.Guests = append(append([]guestConfig(nil), c.Guests...), guestConfig{ID: "g2", KeySHA256: sha("key-2")})
+	code, _ = rg.reload(c2, "operator-key")
+	if code != 200 {
+		t.Fatalf("guest-only reload code = %d, want 200", code)
+	}
+	if got := reloadLine(rg.b, "h1"); got == nil || *got != 80 {
+		t.Fatalf("reloadLine = %v, want 80", got)
+	}
+}
+
+func TestReloadDiskAdmitLineRacesAdmissionReaders(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].DiskAdmitUsedPct = pctp(70)
+	rg := newReloadRig(t, c)
+	rg.b.mu.Lock()
+	h := rg.b.hotelByID("h1")
+	h.roomDataPct = pctp(50)
+	h.roomsUnchecked = false
+	rg.b.mu.Unlock()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				rg.b.mu.Lock()
+				h := rg.b.hotelByID("h1")
+				_ = rg.b.diskFits(h, 40)
+				_ = rg.b.prefetchDiskFull(h)
+				d := map[string]any{}
+				diskDoc(h, d)
+				guestDiskDoc(h, d)
+				rg.b.mu.Unlock()
+				h.cfgMu.RLock()
+				_ = h.cfg.DiskAdmitUsedPct
+				h.cfgMu.RUnlock()
+			}
+		}()
+	}
+	for i := 0; i < 30; i++ {
+		if i%2 == 0 {
+			c.Hotels[0].DiskAdmitUsedPct = pctp(60 + float64(i))
+		} else {
+			c.Hotels[0].DiskAdmitUsedPct = nil
+		}
+		code, _ := rg.reload(c, "operator-key")
+		if code != 200 {
+			t.Fatalf("reload %d code = %d, want 200", i, code)
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
 // A reload and -check-config refuse the allowance rules a start refuses, so a
 // reload cannot install a guest the next restart would stop on (#685 review).
 func TestReloadRefusesAGuestAStartWouldRefuse(t *testing.T) {
@@ -549,5 +763,15 @@ func TestCorruptDrainsFileIsKeptAside(t *testing.T) {
 	patchDrain(t, b2, "h1", true)
 	if raw, _ := os.ReadFile(aside[0]); string(raw) != "{not json" {
 		t.Fatal("a PATCH overwrote the kept copy")
+	}
+}
+
+// A reload that only changed a disk line is not "no change" in the log.
+func TestReloadSummaryCountsADiskLineChange(t *testing.T) {
+	if (reloadSummary{}).empty() != true {
+		t.Fatal("a zero summary must be empty")
+	}
+	if (reloadSummary{HotelsDiskLineChanged: []string{"h1"}}).empty() {
+		t.Fatal("a summary with a changed disk line must not be empty")
 	}
 }

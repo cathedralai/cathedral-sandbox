@@ -62,6 +62,10 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 	for id, pr := range s.poolRecs {
 		prev[id] = *pr
 	}
+	prevHolds := map[string]vmPoolHold{} // and of every hold (vm_pool_evict.go)
+	for rid, h := range s.poolHolds {
+		prevHolds[rid] = *h
+	}
 	changed := false
 	retire := func(pr *vmPoolRec, reason string) {
 		pr.State, pr.Reason = vmPoolRetiring, reason
@@ -86,6 +90,15 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 			// No worker and no hand-over on record: nobody waits for it any more.
 			// A repeat of the claim gets a fresh VM.
 			retire(pr, "claim_abandoned")
+		}
+	}
+	// Holds (vm_pool_evict.go; none while vm_pool_evict is off): released at
+	// expires_at, or once a vms.json record holds the request id. Never while
+	// its create waits on it.
+	for rid, h := range s.poolHolds {
+		if !s.poolHoldWait[rid] && (h.ExpiresAt <= now || s.requestHeldLocked(rid)) {
+			delete(s.poolHolds, rid)
+			changed = true
 		}
 	}
 	// Step 2: per vm_pool entry.
@@ -142,6 +155,11 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 				r := r
 				s.poolRecs[id] = &r
 			}
+			s.poolHolds = map[string]*vmPoolHold{}
+			for rid, h := range prevHolds {
+				h := h
+				s.poolHolds[rid] = &h
+			}
 			log.Printf("vms: pool pass not saved, nothing started: %v", err)
 			return &wg
 		}
@@ -169,7 +187,10 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 		} else if s.poolClaims && pr.State == vmPoolSigned && s.pool[id].claim != nil {
 			// The claim line is on record, so the ack and the authorize were done:
 			// only the saves are left, and they make no call.
-			if err := s.poolClaimCommitLocked(id); errors.Is(err, errPoolRequestTaken) {
+			s.poolActive[id] = true // the commit may release s.mu for the journal birth
+			err := s.poolClaimCommitLocked(id)
+			delete(s.poolActive, id)
+			if errors.Is(err, errPoolRequestTaken) {
 				// Claimed on record but another VM holds the request id: neither handed
 				// over nor deleted (a claimed VM never returns to the pool). An operator decides.
 				log.Printf("[OPS-ALERT] vms: claim of %s: another VM holds request id %s; left fenced", id, pr.Claim.RequestID)

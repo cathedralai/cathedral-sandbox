@@ -16,12 +16,16 @@ type bundleTest struct {
 	bundles  map[string]string
 }
 
-func newBundleTest(t *testing.T, count int, check bool, allowed []string) *bundleTest {
+// newBundleTest: more, if any, change the config before the load.
+func newBundleTest(t *testing.T, count int, check bool, allowed []string, more ...func(*config)) *bundleTest {
 	dir := t.TempDir()
 	c := poolConfig(t, dir, count)
 	c.VMPoolClaims = true
 	c.VMPoolBundleCheck = check
 	c.VMPoolBundles = allowed
+	for _, f := range more {
+		f(&c)
+	}
 	ct := loadClaimTest(t, writeConfig(t, c), dir)
 	bt := &bundleTest{
 		claimTest: ct,
