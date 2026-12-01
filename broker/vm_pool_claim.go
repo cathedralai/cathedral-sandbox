@@ -12,12 +12,15 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -33,6 +36,30 @@ const (
 )
 
 var vmHostErrRE = regexp.MustCompile(`^[a-z][a-z_]{0,63}$`)
+
+// errPoolRequestTaken: another VM record holds the claim's request id (a
+// create made it meanwhile). The claim refuses: one request id, one owner.
+var errPoolRequestTaken = errors.New("another VM holds this request id")
+
+// vmRequestHash is createVM's request hash recipe (vms.go), with host "" for
+// a claim, so one request id maps to one VM across both routes (r5 4.2). It
+// must stay equal to createVM's; TestVMPoolClaimReplaysOneVM pins it.
+func vmRequestHash(account string, vcpus, mem, disk int, key, host string) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{account, strconv.Itoa(vcpus), strconv.Itoa(mem),
+		strconv.Itoa(disk), key, host}, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
+// poolClaimTakenLocked reports whether a VM other than id holds reqID.
+// Caller holds s.mu.
+func (s *vmStore) poolClaimTakenLocked(id, reqID string) bool {
+	for _, r := range s.recs {
+		if r.ID != id && r.RequestID == reqID {
+			return true
+		}
+	}
+	return false
+}
 
 // vmAuthorizedKeysFile is the one key file the guest takes for this key
 // (vm_mailbox.check_authorized_keys): "type base64", no comment, newline
@@ -234,6 +261,9 @@ func (s *vmStore) poolClaimCommitLocked(id string) error {
 		return fmt.Errorf("%s is not a signed claim", id)
 	}
 	c := pr.Claim
+	if s.poolClaimTakenLocked(id, c.RequestID) {
+		return errPoolRequestTaken // before the claim line: this VM can still be retired
+	}
 	if _, err := s.appendPoolLineLocked(vmPoolLine{Event: "claim", VM: id, Host: pr.Host, Account: c.Account,
 		From: vmPoolAccount(pr.Host), Generation: 1, AssignmentSHA256: c.AssignmentSHA}); err != nil {
 		return fmt.Errorf("claim line: %w", err)
@@ -260,20 +290,4 @@ func (s *vmStore) claimViewLocked(rec *vmRecord, pr *vmPoolRec) map[string]any {
 	proof, _ := base64.StdEncoding.DecodeString(pr.Claim.ProofB64)
 	v["proof_b64"], v["proof_sha256"], v["assignment_sha256"] = pr.Claim.ProofB64, sha(string(proof)), pr.Claim.AssignmentSHA
 	return v
-}
-
-// poolClaimInFlightLocked: a claim with this request id is in flight (claiming
-// or signed): a create must not make a second VM for it (one request mapping,
-// r5 4.2). Records that are retiring are skipped (R4). Caller holds s.mu.
-func (s *vmStore) poolClaimInFlightLocked(reqID, reqHash string) (code, msg string) {
-	for _, pr := range s.poolRecs {
-		if pr.Claim == nil || pr.Claim.RequestID != reqID || (pr.State != vmPoolClaiming && pr.State != vmPoolSigned) {
-			continue
-		}
-		if pr.Claim.RequestHash != reqHash {
-			return "idempotency_key_reused", "this request id was used for a different claim"
-		}
-		return "vm_busy", "a claim for this request id is in flight; repeat the claim"
-	}
-	return "", ""
 }

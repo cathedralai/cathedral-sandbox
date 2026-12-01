@@ -880,14 +880,6 @@ func (s *vmStore) reconcileStarting(id string, doc map[string]any) bool {
 
 // ---------------------------------------------------------------- create
 
-// vmRequestHash is the request hash of a create or claim body: one recipe, so
-// one request id maps to one VM across both routes (r5 4.2).
-func vmRequestHash(account string, vcpus, mem, disk int, key, host string) string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{account, strconv.Itoa(vcpus), strconv.Itoa(mem),
-		strconv.Itoa(disk), key, host}, "\x00")))
-	return hex.EncodeToString(sum[:])
-}
-
 func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Account      string `json:"account"`
@@ -952,7 +944,9 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 
 	reqHash := ""
 	if reqID != "" {
-		reqHash = vmRequestHash(req.Account, req.VCPUs, req.MemGiB, req.DiskGiB, key, req.Host)
+		sum := sha256.Sum256([]byte(strings.Join([]string{req.Account, strconv.Itoa(req.VCPUs), strconv.Itoa(req.MemGiB),
+			strconv.Itoa(req.DiskGiB), key, req.Host}, "\x00")))
+		reqHash = hex.EncodeToString(sum[:])
 	}
 
 	// replay answers a create whose request id was used before and reports
@@ -960,10 +954,6 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 	replay := func() bool {
 		if reqID == "" {
 			return false
-		}
-		if code, msg := s.poolClaimInFlightLocked(reqID, reqHash); code != "" {
-			writeErr(w, 409, code, msg)
-			return true
 		}
 		for _, old := range s.recs {
 			if old.RequestID != reqID {
