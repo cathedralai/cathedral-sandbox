@@ -539,3 +539,37 @@ func TestVMPoolClaimBirthLockReleasedAndRechecked(t *testing.T) {
 		}
 	})
 }
+
+// PR 885 L1 (gate C8): the claim's birth is written, the vms.json save fails, and the same
+// request id then comes as a create. The record still names the pool, so a scan of VM records
+// alone sees no owner and the create would write a second birth.
+func TestVMPoolClaimBirthThenCreateSameRequestWritesNoSecondBirth(t *testing.T) {
+	dir := t.TempDir()
+	ct := birthPool(t, dir, 2, time.Time{})
+	id := ct.fill(t, 2)[0]
+	ct.failVMSSaveAfterClaimLine()
+	if st, _ := ct.claim(t, nil); st != 500 {
+		t.Fatalf("claim status = %d, want 500", st)
+	}
+	if len(births(t, dir, id)) != 1 {
+		t.Fatalf("births = %d, want 1", len(births(t, dir, id)))
+	}
+	st, doc := ct.createSameRequest(t)
+	if st != 409 {
+		t.Fatalf("create status = %d %v, want 409: a claim holds the request id", st, doc)
+	}
+	if n := len(journalOf(t, dir, "")); n != 1 {
+		t.Fatalf("journal lines = %d, want 1 (no second birth)", n)
+	}
+	if got := ct.recsWithRequest("req-1"); got != 0 {
+		t.Fatalf("%d records hold req-1, want 0", got)
+	}
+	// The claim's repeat still finishes the hand-over with the one birth.
+	st, doc = ct.claim(t, nil)
+	if st != 201 || doc["id"] != id {
+		t.Fatalf("claim repeat = %d %v, want 201 %s", st, doc, id)
+	}
+	if len(births(t, dir, id)) != 1 || len(journalOf(t, dir, "")) != 1 {
+		t.Fatalf("births = %d, journal lines = %d, want 1 and 1", len(births(t, dir, id)), len(journalOf(t, dir, "")))
+	}
+}
