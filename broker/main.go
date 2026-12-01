@@ -343,6 +343,13 @@ type config struct {
 	// Off (the default): no hold is read, counted or written, and holds read
 	// at start are dropped. Needs vm_pool. A change needs a restart.
 	VMPoolEvict bool `json:"vm_pool_evict,omitempty"`
+	// VMPoolClaimBirth makes a claim write the customer's reservation journal
+	// birth, source "claim", after the claim line and before vms.json names the
+	// customer (vm_pool_claim.go, piece 15c). Off (the default): no claim writes
+	// a journal line. Needs vm_pool_claims and vm_reservation_journal; with the
+	// journal on, vm_pool_claims needs it. Keep it off until the API accepts
+	// source "claim" in production (API PR 2417). A change needs a restart.
+	VMPoolClaimBirth bool `json:"vm_pool_claim_birth,omitempty"`
 	// VMReservationJournal makes VM create and delete write reservation
 	// events to state_dir/vm-reservation-events.jsonl (vm_reservations.go).
 	// Off (the default): the journal is never opened and nothing changes.

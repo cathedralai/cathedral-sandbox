@@ -161,14 +161,20 @@ func validateVMPoolConfig(c config) error {
 	if c.VMPoolEvict && len(c.VMPool) == 0 {
 		return fmt.Errorf("config: vm_pool_evict needs vm_pool")
 	}
+	if c.VMPoolClaimBirth && !c.VMPoolClaims {
+		return fmt.Errorf("config: vm_pool_claim_birth needs vm_pool_claims")
+	}
+	if c.VMPoolClaimBirth && !c.VMReservationJournal {
+		return fmt.Errorf("config: vm_pool_claim_birth needs vm_reservation_journal")
+	}
 	if len(c.VMPool) == 0 {
 		return nil
 	}
 	if !c.VMsEnabled {
 		return fmt.Errorf("config: vm_pool needs vms_enabled")
 	}
-	if c.VMPoolClaims && c.VMReservationJournal {
-		return fmt.Errorf("config: vm_pool_claims is refused while vm_reservation_journal is on: a claim does not write its journal birth yet (piece 15c)")
+	if c.VMPoolClaims && c.VMReservationJournal && !c.VMPoolClaimBirth {
+		return fmt.Errorf("config: vm_pool_claims with vm_reservation_journal on needs vm_pool_claim_birth: a claimed VM must get its journal birth (piece 15c)")
 	}
 	if c.VMPoolFront == "" || strings.Contains(c.VMPoolFront, ".") {
 		return fmt.Errorf("config: vm_pool needs vm_pool_front, the id of the hotel whose front makes slot keys")

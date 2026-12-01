@@ -261,13 +261,14 @@ type vmStore struct {
 	// vm-pool-state.json; poolRecsErr: it did not read at start. poolActive: a
 	// prep, renew or retire of this VM runs now; poolFilling: a prep for this
 	// vm_pool entry runs now (both memory only). Guarded by mu.
-	poolRecs    map[string]*vmPoolRec
-	poolRecsErr error
-	poolTargets []vmPoolTarget // vm_pool, read at start
-	poolFront   string         // vm_pool_front, read at start
-	poolClaims  bool           // vm_pool_claims, read at start: the claim route exists
-	poolActive  map[string]bool
-	poolFilling map[int]bool
+	poolRecs       map[string]*vmPoolRec
+	poolRecsErr    error
+	poolTargets    []vmPoolTarget // vm_pool, read at start
+	poolFront      string         // vm_pool_front, read at start
+	poolClaims     bool           // vm_pool_claims, read at start: the claim route exists
+	poolClaimBirth bool           // vm_pool_claim_birth, read at start: a claim writes its journal birth
+	poolActive     map[string]bool
+	poolFilling    map[int]bool
 	// poolPrepAfter: no prep for this vm_pool entry before this unix time (after a failed one).
 	poolPrepAfter map[int]int64
 	poolPoll      time.Duration // between ready checks; tests shorten it
@@ -367,6 +368,7 @@ func (b *broker) loadVMs() error {
 	s.poolTargets, s.poolFront = append([]vmPoolTarget(nil), b.cfg.VMPool...), b.cfg.VMPoolFront
 	s.poolClaims = b.cfg.VMPoolClaims
 	s.poolEvict, s.poolEvictWait = b.cfg.VMPoolEvict, vmPoolEvictWait // read by the load just below
+	s.poolClaimBirth = b.cfg.VMPoolClaimBirth
 	s.poolPoll, s.poolPolls = 5*time.Second, 60
 	s.loadPoolStateAtStart() // never stops the start (vm_pool_state.go)
 	if b.cfg.VMReservationJournal {

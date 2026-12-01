@@ -15,6 +15,13 @@
 // There is no marker on the VM record. A VM that fails any part is an ordinary
 // VM to the journal. An exempt VM that the journal already has a line for is
 // not skipped either (resvPoolSkip): the normal table then decides.
+//
+// With vm_pool_claim_birth (piece 15c) a claim writes the customer's birth
+// after the claim line and before vms.json names the customer. Between those
+// two writes the record is still the pool's while the journal may hold the
+// customer's birth; resvPoolSkip leaves that hand-over to the claim. The live
+// sweep is not changed: it writes nothing for such a VM and logs it once as
+// held (row A) until the hand-over finishes.
 package main
 
 // poolRecExemptLocked: the vms.json record of id is a pool VM by the whole key. Caller holds s.mu.
@@ -90,16 +97,56 @@ func (s *vmStore) resvPoolExemptLocked(id string) bool {
 	return true
 }
 
-// resvPoolSkip: startup recovery leaves id alone: a pool VM by the key that the journal has no line for. Journal I/O outside s.mu.
+// resvPoolSkip: startup recovery leaves id alone. Either a pool VM by the key
+// that the journal has no line for, or (vm_pool_claim_birth) a hand-over in
+// flight: the claim line is on record and the journal has nothing for the VM
+// or exactly this claim's birth. The claim or the keeper finishes a hand-over.
+// Journal I/O outside s.mu.
 func (s *vmStore) resvPoolSkip(id string) bool {
 	s.mu.Lock()
 	exempt := s.resvPoolExemptLocked(id)
+	pending, c := s.poolHandOverPendingLocked(id)
 	s.mu.Unlock()
-	if !exempt {
+	if !exempt && !pending {
 		return false
 	}
-	_, seen, err := s.resv.VM(id)
-	return err == nil && !seen
+	v, seen, err := s.resv.VM(id)
+	if err != nil {
+		return false
+	}
+	if !seen {
+		return true
+	}
+	b := v.Reserved
+	return pending && b != nil && !v.ReservedConflict && v.Released == nil && b.Source == "claim" &&
+		b.Account == c.Account && b.RequestIDSHA256 == resvSHA(c.RequestID)
+}
+
+// poolHandOverPendingLocked: with vm_pool_claim_birth, id is a signed pool VM
+// whose claim line is on record and whose vms.json record is still the pool's:
+// the hand-over stopped between the claim line and the owner save. The key:
+// the pool record is signed with its claim, on the record's host; the record's
+// account is that host's pool account and it has no tombstone; vm-pool.jsonl
+// has the pool_create line on that host and this claim's line (same account,
+// same assignment). Answers a copy of the saved claim. Caller holds s.mu.
+func (s *vmStore) poolHandOverPendingLocked(id string) (bool, vmPoolClaim) {
+	rec, pr, p := s.recs[id], s.poolRecs[id], s.pool[id]
+	if !s.poolClaimBirth || rec == nil || pr == nil || pr.State != vmPoolSigned || pr.Claim == nil {
+		return false, vmPoolClaim{}
+	}
+	if _, tomb := s.tombs[id]; tomb {
+		return false, vmPoolClaim{}
+	}
+	if pr.Host != rec.Host || rec.Account != vmPoolAccount(pr.Host) {
+		return false, vmPoolClaim{}
+	}
+	if p.create == nil || p.create.Host != rec.Host || p.claim == nil {
+		return false, vmPoolClaim{}
+	}
+	if p.claim.Account != pr.Claim.Account || p.claim.AssignmentSHA256 != pr.Claim.AssignmentSHA {
+		return false, vmPoolClaim{}
+	}
+	return true, *pr.Claim
 }
 
 // resvPoolClaimedLocked: vm-pool.jsonl has a claim line for id. Such a VM is a customer's from that line on; its record's created_at is the pool's, so it never gets a migration birth. Caller holds s.mu.

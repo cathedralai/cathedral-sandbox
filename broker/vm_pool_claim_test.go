@@ -246,7 +246,7 @@ func TestVMPoolClaimConfig(t *testing.T) {
 	c = poolConfig(t, t.TempDir(), 1)
 	c.VMPoolClaims = true
 	c.VMReservationJournal = true
-	mustNotLoad(t, c, "vm_reservation_journal")
+	mustNotLoad(t, c, "needs vm_pool_claim_birth")
 
 	c = poolConfig(t, t.TempDir(), 1)
 	c.VMPoolClaims = true
