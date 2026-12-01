@@ -102,12 +102,64 @@ func (c *vmPoolClaim) check(signed bool) error {
 type vmPoolStateDoc struct {
 	Version int         `json:"version"`
 	VMs     []vmPoolRec `json:"vms"`
+	// Holds (piece 15b). omitempty: with no hold open the file is the older
+	// shape, byte for byte, so an older broker reads it.
+	Holds []vmPoolHold `json:"holds,omitempty"`
+}
+
+// vmPoolHold is the room a cold create evicted ready pool VMs for
+// (vm_pool_evict.go). While open it counts on its host for every other
+// admission. Times are unix seconds.
+type vmPoolHold struct {
+	RequestID   string   `json:"request_id"`
+	RequestHash string   `json:"request_hash"` // the create's request hash (createVM)
+	Account     string   `json:"account"`
+	Host        string   `json:"host"`
+	VCPUs       int      `json:"vcpus"`
+	MemGiB      int      `json:"mem_gib"`
+	DiskGiB     int      `json:"disk_gib"`
+	Victims     []string `json:"victims"` // the pool VMs moved ready -> retiring for it, in the same save
+	CreatedAt   int64    `json:"created_at"`
+	ExpiresAt   int64    `json:"expires_at"`
+}
+
+// check validates a saved hold.
+func (h vmPoolHold) check() error {
+	if !vmRequestIDRE.MatchString(h.RequestID) || !vmSHA256HexRE.MatchString(h.RequestHash) {
+		return fmt.Errorf("hold: bad request id or hash")
+	}
+	if !vmAccountRE.MatchString(h.Account) || strings.HasPrefix(h.Account, "pool:") {
+		return fmt.Errorf("hold %q: bad account", h.RequestID)
+	}
+	if !vmHostIDRE.MatchString(h.Host) {
+		return fmt.Errorf("hold %q: bad host id", h.RequestID)
+	}
+	if h.VCPUs < 1 || h.VCPUs > vmMaxVCPUs || h.MemGiB < 1 || h.MemGiB > vmMaxMemGiB || h.DiskGiB < vmMinDiskGiB || h.DiskGiB > vmMaxDiskGiB {
+		return fmt.Errorf("hold %q: bad size", h.RequestID)
+	}
+	if len(h.Victims) < 1 || len(h.Victims) > vmPoolEvictMax {
+		return fmt.Errorf("hold %q: needs 1 to %d victims", h.RequestID, vmPoolEvictMax)
+	}
+	seen := map[string]bool{}
+	for _, v := range h.Victims {
+		if !vmIDRE.MatchString(v) || seen[v] {
+			return fmt.Errorf("hold %q: bad or repeated victim", h.RequestID)
+		}
+		seen[v] = true
+	}
+	if h.CreatedAt <= 0 || h.ExpiresAt <= h.CreatedAt {
+		return fmt.Errorf("hold %q: bad created_at or expires_at", h.RequestID)
+	}
+	return nil
 }
 
 // validateVMPoolConfig checks vm_pool. Empty: nothing to check, nothing runs.
 func validateVMPoolConfig(c config) error {
 	if c.VMPoolClaims && len(c.VMPool) == 0 {
 		return fmt.Errorf("config: vm_pool_claims needs vm_pool")
+	}
+	if c.VMPoolEvict && len(c.VMPool) == 0 {
+		return fmt.Errorf("config: vm_pool_evict needs vm_pool")
 	}
 	if c.VMPoolClaimBirth && !c.VMPoolClaims {
 		return fmt.Errorf("config: vm_pool_claim_birth needs vm_pool_claims")
@@ -203,38 +255,64 @@ func (r vmPoolRec) check() error {
 	return nil
 }
 
+// readPoolStateFile is readPoolStateDoc without the holds.
 func readPoolStateFile(path string) (map[string]*vmPoolRec, error) {
+	recs, _, err := readPoolStateDoc(path)
+	return recs, err
+}
+
+// readPoolStateDoc reads vm-pool-state.json: the pool records by VM id and the
+// open holds by request id (piece 15b). A missing file is empty.
+func readPoolStateDoc(path string) (map[string]*vmPoolRec, map[string]*vmPoolHold, error) {
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return map[string]*vmPoolRec{}, nil
+		return map[string]*vmPoolRec{}, map[string]*vmPoolHold{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var doc vmPoolStateDoc
 	if err := dec.Decode(&doc); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if dec.More() {
-		return nil, fmt.Errorf("trailing data")
+		return nil, nil, fmt.Errorf("trailing data")
 	}
 	if doc.Version != 1 {
-		return nil, fmt.Errorf("bad version")
+		return nil, nil, fmt.Errorf("bad version")
 	}
 	recs := map[string]*vmPoolRec{}
 	for _, r := range doc.VMs {
 		rec := r
 		if err := rec.check(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if _, dup := recs[rec.VM]; dup {
-			return nil, fmt.Errorf("vm %q: duplicate", rec.VM)
+			return nil, nil, fmt.Errorf("vm %q: duplicate", rec.VM)
 		}
 		recs[rec.VM] = &rec
 	}
-	return recs, nil
+	holds := map[string]*vmPoolHold{}
+	victims := map[string]bool{}
+	for _, h := range doc.Holds {
+		hold := h
+		if err := hold.check(); err != nil {
+			return nil, nil, err
+		}
+		if _, dup := holds[hold.RequestID]; dup {
+			return nil, nil, fmt.Errorf("hold %q: duplicate", hold.RequestID)
+		}
+		for _, v := range hold.Victims {
+			if victims[v] {
+				return nil, nil, fmt.Errorf("hold %q: victim %q is in another hold", hold.RequestID, v)
+			}
+			victims[v] = true
+		}
+		holds[hold.RequestID] = &hold
+	}
+	return recs, holds, nil
 }
 
 // loadPoolStateAtStart reads vm-pool-state.json once at start. A missing file
@@ -246,7 +324,10 @@ func (s *vmStore) loadPoolStateAtStart() {
 	s.poolActive = map[string]bool{}
 	s.poolFilling = map[int]bool{}
 	s.poolPrepAfter = map[int]int64{}
-	recs, err := readPoolStateFile(filepath.Join(s.dir, vmPoolStateFile))
+	s.poolHolds = map[string]*vmPoolHold{}
+	s.poolHoldWait = map[string]bool{}
+	s.poolEvictPause = map[string]int64{}
+	recs, holds, err := readPoolStateDoc(filepath.Join(s.dir, vmPoolStateFile))
 	if err != nil {
 		s.poolRecsErr = err
 		msg := fmt.Sprintf("POOL STATE NOT LOADED: %s: %v; the pool keeper does nothing and every VM under a pool: account answers 409 until the file is fixed and the broker restarts. Sandboxes and other VMs are not affected.", vmPoolStateFile, err)
@@ -258,6 +339,27 @@ func (s *vmStore) loadPoolStateAtStart() {
 		return
 	}
 	s.poolRecs = recs
+	// Holds (piece 15b, vm_pool_evict.go). Off: every hold is dropped, so none
+	// counts and the file goes back to the older shape. On: a hold whose
+	// request id a vms.json record holds is dropped (its create was placed and
+	// the broker stopped before the hold was released). Saved once if any was
+	// dropped; a failed save is logged, and the dropped holds stay dropped in
+	// memory.
+	dropped := 0
+	for rid, h := range holds {
+		if !s.poolEvict || s.requestHeldLocked(rid) {
+			dropped++
+			continue
+		}
+		s.poolHolds[rid] = h
+	}
+	if dropped > 0 {
+		if err := s.savePoolStateLocked(); err != nil {
+			log.Printf("vms: %s not saved after %d hold(s) were dropped at start: %v", vmPoolStateFile, dropped, err)
+		} else {
+			log.Printf("vms: %d hold(s) dropped at start (vm_pool_evict %v)", dropped, s.poolEvict)
+		}
+	}
 }
 
 // savePoolStateLocked writes vm-pool-state.json durably. Caller holds s.mu.
@@ -277,6 +379,10 @@ func (s *vmStore) savePoolStateLocked() error {
 		doc.VMs = append(doc.VMs, *r)
 	}
 	sort.Slice(doc.VMs, func(i, j int) bool { return doc.VMs[i].VM < doc.VMs[j].VM })
+	for _, h := range s.poolHolds { // empty while vm_pool_evict is off: no "holds" key
+		doc.Holds = append(doc.Holds, *h)
+	}
+	sort.Slice(doc.Holds, func(i, j int) bool { return doc.Holds[i].RequestID < doc.Holds[j].RequestID })
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
