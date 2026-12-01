@@ -1003,6 +1003,17 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, s.view(old)) // a replay: the same VM, no second host call, no second hold
 			return true
 		}
+		// A claim cut short between its journal birth and vms.json: the record still names the
+		// pool, so the scan above finds no owner. A create here would birth a second VM for the
+		// request id (PR 885 L1). The claim's repeat finishes the hand-over.
+		for id, pr := range s.poolRecs {
+			if pr.Claim != nil && pr.Claim.RequestID == reqID {
+				if pending, _ := s.poolHandOverPendingLocked(id); pending {
+					writeErr(w, 409, "request_id_in_use", "a claim holds this request id; repeat the claim to get it")
+					return true
+				}
+			}
+		}
 		return false
 	}
 	s.mu.Lock()
