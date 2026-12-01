@@ -233,6 +233,16 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reqHash := vmRequestHash(req.Account, req.VCPUs, req.MemGiB, req.DiskGiB, key, "")
+	if s.poolClaimBirth {
+		// The claim needs the journal for its birth: refuse before any VM is spent.
+		if status, code, msg := s.resvCreateGate(); status != 0 || s.resv == nil {
+			if status == 0 {
+				status, code, msg = http.StatusServiceUnavailable, "reservation_journal_unavailable", "the VM was not claimed"
+			}
+			writeErr(w, status, code, msg)
+			return
+		}
+	}
 	ctx := context.WithoutCancel(r.Context()) // a claim that started finishes even if the caller goes away; its replay answers
 
 	claim := vmPoolClaim{Account: req.Account, RequestID: req.RequestID, RequestHash: reqHash, PaidThrough: req.PaidThrough, AuthorizedKeys: keys}

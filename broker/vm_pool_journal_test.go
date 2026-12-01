@@ -44,7 +44,7 @@ func TestVMPoolJournalConfig(t *testing.T) {
 		t.Fatalf("loadBroker with vm_reservation_journal on: %v", err)
 	}
 	c.VMPoolClaims = true
-	mustNotLoad(t, c, "vm_pool_claims is refused while vm_reservation_journal is on")
+	mustNotLoad(t, c, "needs vm_pool_claim_birth")
 }
 
 func TestVMPoolJournalLeavesPoolVMsAlone(t *testing.T) {

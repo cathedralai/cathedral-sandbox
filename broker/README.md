@@ -1057,7 +1057,14 @@ off in every deployment until ALL of these are true:
 
 1. API PR 2417 is merged and live (the API reads the claim's source in all
    three readers).
-2. Piece 13 part 2 (the journal's pool exemption) is merged.
+2. Piece 13 part 2 (the journal's pool exemption) is merged, and where
+   `vm_reservation_journal` is on, `vm_pool_claim_birth` is on too (piece
+   15c: the claim writes the customer's journal birth, source `claim`, after
+   the claim line and before `vms.json`). `vm_pool_claim_birth` is off by
+   default, needs `vm_pool_claims` and the journal, and must stay off until
+   item 1 holds. Before a rollback to a broker without it: stop claims, wait
+   until no pool record is `claiming` or `signed`, and remove the key (an
+   older broker refuses a config key it does not know).
 3. The R6 measurement-list check exists.
 4. Piece 15b (holds and eviction) is merged.
 5. A claim has passed against a real host (`vm-ctl assign` on a sealed host,

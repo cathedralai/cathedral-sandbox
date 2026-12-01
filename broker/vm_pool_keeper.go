@@ -169,7 +169,10 @@ func (b *broker) vmPoolTick(ctx context.Context) *sync.WaitGroup {
 		} else if s.poolClaims && pr.State == vmPoolSigned && s.pool[id].claim != nil {
 			// The claim line is on record, so the ack and the authorize were done:
 			// only the saves are left, and they make no call.
-			if err := s.poolClaimCommitLocked(id); errors.Is(err, errPoolRequestTaken) {
+			s.poolActive[id] = true // the commit may release s.mu for the journal birth
+			err := s.poolClaimCommitLocked(id)
+			delete(s.poolActive, id)
+			if errors.Is(err, errPoolRequestTaken) {
 				// Claimed on record but another VM holds the request id: neither handed
 				// over nor deleted (a claimed VM never returns to the pool). An operator decides.
 				log.Printf("[OPS-ALERT] vms: claim of %s: another VM holds request id %s; left fenced", id, pr.Claim.RequestID)
