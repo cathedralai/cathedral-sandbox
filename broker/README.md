@@ -1077,8 +1077,9 @@ Source, one of two:
 - `"vm_pool_bundles_file": "/path/vm-bundles.signed.json"`: the signed VM
   bundle list (`vm_pool_bundles_signed.go`, schema `cathedral_vm_bundles_v1`),
   a second signed file beside the sealed hotels list, signed with the same
-  owner key and checked against the same pins (`signed_measurements_pins`, or
-  the built-in owner pin). The broker reads and verifies the local file on
+  owner key (`sealed-hotels-local-1`, the signer config's `sealed_hotels`
+  entry; there is no separate VM bundle key) and checked against the same pins
+  (`signed_measurements_pins`, or the built-in owner pin). The broker reads and verifies the local file on
   every claim, with no cache: a new file counts at the next claim and needs no
   restart. Refused, so every claim answers `pool_empty`: no file, not the
   signer's exact canonical bytes, a key that is not pinned, a bad signature,

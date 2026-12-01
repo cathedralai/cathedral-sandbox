@@ -2,7 +2,8 @@
 """Sign one cathedral_vm_bundles_v1 release: the allowed VM bundle ids (AB 1033, r6 rule R6).
 
 A second signed file beside the sealed hotels list, signed with the same owner
-key through the same signer config (cathedral/signer.py). Runs on the machine
+key (sealed-hotels-local-1) through the same signer config entry,
+"sealed_hotels" (cathedral/signer.py). Runs on the machine
 that holds the key. It reads no network and never prints key material.
 
     # 1. see the exact bytes, sign nothing, open no key:
@@ -39,6 +40,11 @@ from cathedral.sealed_hotels import SealedHotelsError  # noqa: E402
 from cathedral.signer import SignerError, signer_from_config  # noqa: E402
 from cathedral.vm_bundles import VMBundlesError, build_unsigned, sign_envelope, verify_envelope  # noqa: E402
 
+# The VM bundle list is signed by the sealed hotels list's own signer entry
+# (key sealed-hotels-local-1) and by no other: one key for both signed files.
+# There is no flag to pick another entry.
+SIGNER_PURPOSE = "sealed_hotels"
+
 
 def _refuse(message: str) -> None:
     raise SystemExit(f"refusing: {message}")
@@ -61,7 +67,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--pins", type=Path, default=REPOSITORY_ROOT / "docs/keys/sealed-hotels-pins.json")
     parser.add_argument("--key-id", help="dry run: the key id to name (default sealed-hotels-local-1); signing run: must equal the signer's")
     parser.add_argument("--signer-config", type=Path, default=os.environ.get("VM_BUNDLES_SIGNER_CONFIG"))
-    parser.add_argument("--purpose", default="sealed_hotels")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
@@ -129,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        signer = signer_from_config(args.signer_config, args.purpose)
+        signer = signer_from_config(args.signer_config, SIGNER_PURPOSE)
     except SignerError as exc:
         _refuse(f"signer: {exc}")
     if args.key_id is not None and args.key_id != signer.key_id:

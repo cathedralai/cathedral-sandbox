@@ -354,7 +354,13 @@ def test_script_signing_run(tmp_path, capsys, monkeypatch):
     script = _load_script()
     signer = _Signer()
     pin_file = _write_pin_file(tmp_path, signer)
-    monkeypatch.setattr(script, "signer_from_config", lambda path, purpose: signer)
+    purposes = []
+
+    def _signer_from_config(path, purpose):
+        purposes.append(purpose)
+        return signer
+
+    monkeypatch.setattr(script, "signer_from_config", _signer_from_config)
     out_path = tmp_path / "vm-bundles-1.json"
     args = [
         "--bundle", A,
@@ -365,6 +371,8 @@ def test_script_signing_run(tmp_path, capsys, monkeypatch):
         "--out", str(out_path),
     ]
     assert script.main(args) == 0
+    # The hotel list's signer entry, and only it (one key for both signed files).
+    assert purposes == ["sealed_hotels"]
     out = json.loads(capsys.readouterr().out)
     envelope = out_path.read_bytes()
     result = verify_envelope(envelope, _pins(signer), now=datetime(2027, 1, 15, 8, 0, 0, tzinfo=UTC))
@@ -383,6 +391,26 @@ def test_script_signing_run(tmp_path, capsys, monkeypatch):
 
     with pytest.raises(SystemExit):
         script.main(args)
+
+
+def test_script_has_no_purpose_flag(tmp_path, monkeypatch):
+    script = _load_script()
+    signer = _Signer()
+    pin_file = _write_pin_file(tmp_path, signer)
+    monkeypatch.setattr(script, "signer_from_config", lambda path, purpose: signer)
+    with pytest.raises(SystemExit):
+        script.main(
+            [
+                "--bundle", A,
+                "--release", "1",
+                "--generated-at", "2027-01-15T07:00:00Z",
+                "--pins", str(pin_file),
+                "--signer-config", "x.json",
+                "--purpose", "vm_bundles",
+                "--out", str(tmp_path / "out.json"),
+            ]
+        )
+    assert not (tmp_path / "out.json").exists()
 
 
 def test_fixture():
