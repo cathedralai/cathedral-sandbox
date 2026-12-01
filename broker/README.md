@@ -1018,8 +1018,9 @@ first start stays stopped.
 With `vm_pool` set, a keeper (`vm_pool_keeper.go`, `vm_pool_prep.go`) keeps
 running pool VMs waiting for a claim (the claim is below). Empty: no keeper
 runs, no pool file is read or written beyond one read at start, and nothing
-changes. Refused while `vm_reservation_journal` is on. A change needs a
-restart.
+changes. With `vm_reservation_journal` on, pool VMs write no journal line and
+are exempt from its birth checks until claimed (`vm_pool_journal.go`);
+`vm_pool_claims` is refused while the journal is on. A change needs a restart.
 
 ```json
 "vm_pool": [{"host": "vmh-1", "vcpus": 2, "mem_gib": 4, "disk_gib": 20, "count": 2}],

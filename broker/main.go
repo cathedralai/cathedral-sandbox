@@ -324,15 +324,17 @@ type config struct {
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
 	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
 	// keeper runs and nothing changes. count 0 retires that entry's pool VMs.
-	// Needs vms_enabled and vm_pool_front; refused while vm_reservation_journal
-	// is on. A change needs a restart.
+	// Needs vms_enabled and vm_pool_front. With vm_reservation_journal on, pool
+	// VMs write no journal line and are exempt from its birth checks
+	// (vm_pool_journal.go). A change needs a restart.
 	VMPool []vmPoolTarget `json:"vm_pool,omitempty"`
 	// VMPoolFront is the id of the hotel whose front makes the pool's slot keys
 	// (POST /room/vm-slot-key; ROOM_VM_SIGNER on there).
 	VMPoolFront string `json:"vm_pool_front,omitempty"`
 	// VMPoolClaims turns on POST /v1/broker/vms/claim (vm_pool_claim.go, piece
 	// 15a). Off (the default): the route does not exist and no claim code runs.
-	// Needs vm_pool. A change needs a restart. Keep it off until every item of
+	// Needs vm_pool; refused while vm_reservation_journal is on (piece 15c).
+	// A change needs a restart. Keep it off until every item of
 	// the activation gate in README.md ("Claim") holds: 15a alone is not a usable claim.
 	VMPoolClaims bool `json:"vm_pool_claims,omitempty"`
 	// VMReservationJournal makes VM create and delete write reservation
