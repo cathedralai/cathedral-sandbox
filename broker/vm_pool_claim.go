@@ -267,6 +267,18 @@ func (s *vmStore) poolClaimCommitLocked(id string) error {
 	if s.poolClaimTakenLocked(id, c.RequestID) {
 		return errPoolRequestTaken // before the claim line: this VM can still be retired
 	}
+	// R6 again, under the same lock as the claim line: a bundle dropped from the allowed set after
+	// the pick is not handed over. Once the claim line is on record the hand-over only finishes,
+	// so a repeat after a failed journal birth or owner save is never stopped here.
+	if s.poolBundleCheck && s.pool[id].claim == nil {
+		allowed, err := s.poolAllowedBundlesLocked()
+		if err != nil {
+			return err
+		}
+		if !allowed[pr.Bundle] {
+			return errPoolBundleNotListed
+		}
+	}
 	line, err := s.appendPoolLineLocked(vmPoolLine{Event: "claim", VM: id, Host: pr.Host, Account: c.Account,
 		From: vmPoolAccount(pr.Host), Generation: 1, AssignmentSHA256: c.AssignmentSHA})
 	if err != nil {

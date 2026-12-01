@@ -85,7 +85,18 @@ func (s *vmStore) poolClaimPickLocked(c vmPoolClaim, vcpus, mem, disk int) (id, 
 		return "", ""
 	}
 	now := s.now().Unix()
+	// R6: with vm_pool_bundle_check on, only a VM whose bundle is on the allowed set. A set that
+	// cannot be trusted refuses the claim and retires nothing.
+	var allowed map[string]bool
+	if s.poolBundleCheck {
+		var err error
+		if allowed, err = s.poolAllowedBundlesLocked(); err != nil {
+			log.Printf("vms: claim not started: %v", err)
+			return "", ""
+		}
+	}
 	var best *vmPoolRec
+	var unlisted []*vmPoolRec
 	for vid, pr := range s.poolRecs {
 		rec := s.recs[vid]
 		if _, ok := s.hosts[pr.Host]; !ok || !(pr.State == vmPoolReady && !s.poolActive[vid] && !s.busy[vid] && rec != nil) {
@@ -104,9 +115,29 @@ func (s *vmStore) poolClaimPickLocked(c vmPoolClaim, vcpus, mem, disk int) (id, 
 		if !(p.create != nil && p.claim == nil && p.retire == nil) {
 			continue
 		}
+		if s.poolBundleCheck && !allowed[pr.Bundle] {
+			unlisted = append(unlisted, pr)
+			continue
+		}
 		if best == nil || pr.CreatedAt < best.CreatedAt || (pr.CreatedAt == best.CreatedAt && pr.VM < best.VM) {
 			best = pr
 		}
+	}
+	if len(unlisted) > 0 {
+		// Never left ready: retiring is the durable fence, the keeper deletes them.
+		prevs := make([]vmPoolRec, len(unlisted))
+		for i, pr := range unlisted {
+			prevs[i] = *pr
+			pr.State, pr.Reason = vmPoolRetiring, "bundle_not_listed"
+		}
+		if err := s.savePoolStateLocked(); err != nil {
+			for i, pr := range unlisted {
+				*pr = prevs[i]
+			}
+			log.Printf("vms: claim not started: unlisted pool VMs not marked retiring: %v", err)
+			return "", ""
+		}
+		log.Printf("vms: claim: retiring %d pool VM(s) whose bundle is not listed", len(unlisted))
 	}
 	if best == nil {
 		return "", ""
@@ -232,6 +263,13 @@ func (b *broker) vmPoolClaimRun(ctx context.Context, id, slot string) vmPoolClai
 			s.poolClaimRetireLocked(id, slot, vmPoolSigned, "request_taken")
 		}
 		return vmPoolClaimTaken
+	} else if errors.Is(err, errPoolBundleNotListed) {
+		s.poolClaimRetireLocked(id, slot, vmPoolSigned, "bundle_not_listed")
+		return next
+	} else if errors.Is(err, errPoolBundleListUnreadable) {
+		log.Printf("vms: claim of %s: not handed over: %v", id, err)
+		s.poolClaimRetireLocked(id, slot, vmPoolSigned, "bundle_list_unreadable")
+		return next
 	} else if err != nil {
 		log.Printf("vms: claim of %s: not handed over: %v", id, err)
 		return vmPoolClaimEnd{status: 500, code: "state_not_saved", msg: "the claim could not be recorded; repeat it with the same request_id"}

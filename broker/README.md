@@ -1050,6 +1050,43 @@ are exempt from its birth checks until claimed (`vm_pool_journal.go`);
   OPS-ALERT), the keeper does nothing, the file is never overwritten, and
   every VM under a `pool:` account is held the same way.
 
+#### Bundle check on claim (AB 1033, r6 rule R6; `vm_pool_bundle_check`, off by default)
+
+Every VM has its own launch measurement, so the listable unit is the bundle id
+(sha256 of the bundle's manifest.json).
+
+Off (default): the pick is as before, no bundle is recorded, vm-pool-state.json
+is as an older broker wrote it. Needs `vm_pool_claims`; a change needs a
+restart.
+
+On: at ready the pool record keeps the `bundle` host status named. A claim
+picks only a VM whose bundle is in the allowed set; a ready VM of that shape
+that is not (or has none recorded) moves to `retiring` (`bundle_not_listed`)
+and the claim takes the next, or answers 409 `pool_empty`. The set is read
+again under the lock right before the claim line: a bundle dropped meanwhile is
+retired, not handed over. With `vm_pool_claim_birth` on the order is: that
+re-read, the claim line, the journal birth, then `vms.json`. Once the claim
+line is on record the set is not read again, so a repeat that finishes a
+hand-over is never refused by it.
+
+The allowed set is unreadable, expired or empty: every claim answers 409
+`pool_empty` and no ready VM is retired; create is not touched.
+
+Source today: the config list `"vm_pool_bundles": ["<64 hex>"]`, a stand-in
+until the signed list carries VM bundles.
+
+Limit: the bundle id is the host's word. The check stops an old-bundle pool VM
+after a bundle change; it does not stop a lying host. The customer's
+`verify_vm.py` is that check.
+
+Order when the host's `default_bundle` changes: add the new id to
+`vm_pool_bundles` first, then change the host; otherwise every new pool VM is
+retired at the next claim.
+
+Rollback: a broker older than this one does not read a vm-pool-state.json that
+has a `bundle` field. Before going back, turn the check off and let the pool
+turn over (count 0) so no record carries one.
+
 #### Claim (AB 1033, piece 15a; `vm_pool_claims`, off by default)
 
 **Activation gate. 15a alone is not a usable claim.** `vm_pool_claims` stays

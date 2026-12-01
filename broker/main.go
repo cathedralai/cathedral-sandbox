@@ -350,6 +350,16 @@ type config struct {
 	// journal on, vm_pool_claims needs it. Keep it off until the API accepts
 	// source "claim" in production (API PR 2417). A change needs a restart.
 	VMPoolClaimBirth bool `json:"vm_pool_claim_birth,omitempty"`
+	// VMPoolBundleCheck (r6 rule R6, vm_pool_bundles.go): a claim hands over only
+	// a pool VM whose host-reported bundle id is in the allowed set. Off (the
+	// default): the pick is as before and no bundle is recorded. Needs
+	// vm_pool_claims. A change needs a restart.
+	VMPoolBundleCheck bool `json:"vm_pool_bundle_check,omitempty"`
+	// VMPoolBundles is the allowed set's stand-in source until the signed list
+	// carries VM bundles: bundle ids, 64 lowercase hex. Read only with
+	// vm_pool_bundle_check. Empty or malformed with the check on: every claim
+	// answers pool_empty (create still works). A change needs a restart.
+	VMPoolBundles []string `json:"vm_pool_bundles,omitempty"`
 	// VMReservationJournal makes VM create and delete write reservation
 	// events to state_dir/vm-reservation-events.jsonl (vm_reservations.go).
 	// Off (the default): the journal is never opened and nothing changes.

@@ -156,6 +156,9 @@ func (b *broker) vmPoolPrep(ctx context.Context, i int) {
 		if pr := s.poolCASLocked(id, slot, vmPoolPrepping); pr != nil {
 			prev := *pr
 			pr.State, pr.ReadyAt, pr.LaunchID = vmPoolReady, s.now().Unix(), launch
+			if s.poolBundleCheck {
+				pr.Bundle = vmPoolStatusBundle(doc) // "" when the host named none: such a VM is never handed over
+			}
 			if err := s.savePoolStateLocked(); err != nil {
 				*pr = prev // stays prepping: the next pass retires it
 				log.Printf("vms: pool VM %s ready but not saved: %v", id, err)
