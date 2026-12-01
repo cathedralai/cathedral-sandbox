@@ -110,7 +110,7 @@ KEY_TYPES = (
 NET = ipaddress.IPv4Network("10.216.0.0/16")
 SLOTS = NET.num_addresses // 4
 COMMANDS = ("create", "authorize", "start", "stop", "reboot", "delete", "status", "list", "enforce",
-            "cancel", "history", "rebundle", "rewrap", "terminal-evidence", "assign")
+            "cancel", "history", "rebundle", "rewrap", "terminal-evidence", "assign", "capacity")
 STOP_WAIT = int(os.environ.get("VM_STOP_WAIT", "60"))
 MAILBOX_BYTES = vm_mailbox.MAILBOX_BYTES
 # rewrap reads a torn offer (spec r3 7.5 Read) again this many times, this far apart, under that

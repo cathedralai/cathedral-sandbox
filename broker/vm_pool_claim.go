@@ -5,9 +5,9 @@ package main
 // route does not exist and nothing here runs. The route is
 // vm_pool_claim_route.go; these are its steps.
 //
-// Standing gate: no code here writes a reservation journal birth. vm_pool is
-// refused while vm_reservation_journal is on, and the journal's claim birth
-// waits for the pool exemption (piece 13 part 2) behind a setting of its own.
+// Standing gate: the reservation journal birth of a claim is written only with
+// vm_pool_claim_birth (piece 15c), off by default. Without it nothing here
+// writes a journal line.
 
 import (
 	"context"
@@ -251,10 +251,13 @@ func (s *vmStore) poolClaimRetireLocked(id, slot, from, reason string) bool {
 
 // poolClaimCommitLocked hands a signed pool VM to its customer, in this order,
 // each durable before the next (R5, PR 881): the claim line in vm-pool.jsonl,
-// then vms.json with the customer's account and request id, then the pool
-// record as claimed. A repeat after a failure appends nothing twice. The
-// journal birth (piece 13 part 2) will go first, behind its own setting.
-// Caller holds s.mu.
+// then with vm_pool_claim_birth the reservation journal birth, then vms.json
+// with the customer's account and request id, then the pool record as claimed.
+// A repeat after a failure appends nothing twice: the birth is built only from
+// what is already durable, so the journal takes the same bytes as a repeat.
+// Caller holds s.mu and the VM's poolActive mark. With vm_pool_claim_birth the
+// lock is released around the journal append (journal I/O never runs under
+// s.mu) and taken again before this returns.
 func (s *vmStore) poolClaimCommitLocked(id string) error {
 	pr, rec := s.poolRecs[id], s.recs[id]
 	if pr == nil || pr.State != vmPoolSigned || pr.Claim == nil || rec == nil {
@@ -265,7 +268,8 @@ func (s *vmStore) poolClaimCommitLocked(id string) error {
 		return errPoolRequestTaken // before the claim line: this VM can still be retired
 	}
 	// R6 again, under the same lock as the claim line: a bundle dropped from the allowed set after
-	// the pick is not handed over. Once the claim line is on record the hand-over only finishes.
+	// the pick is not handed over. Once the claim line is on record the hand-over only finishes,
+	// so a repeat after a failed journal birth or owner save is never stopped here.
 	if s.poolBundleCheck && s.pool[id].claim == nil {
 		allowed, err := s.poolAllowedBundlesLocked()
 		if err != nil {
@@ -275,9 +279,28 @@ func (s *vmStore) poolClaimCommitLocked(id string) error {
 			return errPoolBundleNotListed
 		}
 	}
-	if _, err := s.appendPoolLineLocked(vmPoolLine{Event: "claim", VM: id, Host: pr.Host, Account: c.Account,
-		From: vmPoolAccount(pr.Host), Generation: 1, AssignmentSHA256: c.AssignmentSHA}); err != nil {
+	line, err := s.appendPoolLineLocked(vmPoolLine{Event: "claim", VM: id, Host: pr.Host, Account: c.Account,
+		From: vmPoolAccount(pr.Host), Generation: 1, AssignmentSHA256: c.AssignmentSHA})
+	if err != nil {
 		return fmt.Errorf("claim line: %w", err)
+	}
+	if s.poolClaimBirth {
+		birth := vmPoolClaimBirth(rec, c, line.At)
+		s.mu.Unlock()
+		berr := s.resvAppendClaimBirth(birth)
+		s.mu.Lock()
+		if berr != nil {
+			return fmt.Errorf("journal birth: %w", berr)
+		}
+		if s.poolRecs[id] != pr || s.recs[id] != rec || pr.State != vmPoolSigned || pr.Claim != c {
+			return fmt.Errorf("%s changed during the journal birth", id)
+		}
+		if s.poolClaimTakenLocked(id, c.RequestID) {
+			// A create took the request id while the lock was released. The birth is
+			// on the journal, so this VM is never retired: it stays signed and fenced
+			// and the keeper raises the OPS-ALERT (PR 885 L1).
+			return errPoolRequestTaken
+		}
 	}
 	prev := *rec
 	rec.Account, rec.RequestID, rec.RequestHash = c.Account, c.RequestID, c.RequestHash
@@ -292,6 +315,28 @@ func (s *vmStore) poolClaimCommitLocked(id string) error {
 		return fmt.Errorf("%s: %w", vmPoolStateFile, err)
 	}
 	return nil
+}
+
+// vmPoolClaimBirth is the journal birth of a claim: the customer's reservation
+// starts at the claim line's time. Every field comes from durable state (the
+// record, the saved claim, the claim line), so a repeat builds the same bytes.
+// created_at stays the record's, which is the pool's create time.
+func vmPoolClaimBirth(rec *vmRecord, c *vmPoolClaim, claimAt int64) resvReserved {
+	return resvReserved{
+		resvEnvelope: resvEnvelope{VM: rec.ID, Account: c.Account, AccountSource: "reserved", EffectiveAt: claimAt},
+		Host:         rec.Host, VCPUs: rec.VCPUs, MemGiB: rec.MemGiB, DiskGiB: rec.DiskGiB, CreatedAt: rec.CreatedAt,
+		RequestIDSHA256: resvSHA(c.RequestID), Source: "claim",
+	}
+}
+
+// resvAppendClaimBirth writes a claim's birth; the same birth again appends
+// nothing. Caller does not hold s.mu.
+func (s *vmStore) resvAppendClaimBirth(birth resvReserved) error {
+	if s.resv == nil {
+		return errors.New("the reservation journal is not open")
+	}
+	_, _, err := s.resv.Append(birth)
+	return err
 }
 
 // claimViewLocked is the claim answer: the VM's view plus the proof, the same

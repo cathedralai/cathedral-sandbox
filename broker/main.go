@@ -324,17 +324,32 @@ type config struct {
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
 	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
 	// keeper runs and nothing changes. count 0 retires that entry's pool VMs.
-	// Needs vms_enabled and vm_pool_front; refused while vm_reservation_journal
-	// is on. A change needs a restart.
+	// Needs vms_enabled and vm_pool_front. With vm_reservation_journal on, pool
+	// VMs write no journal line and are exempt from its birth checks
+	// (vm_pool_journal.go). A change needs a restart.
 	VMPool []vmPoolTarget `json:"vm_pool,omitempty"`
 	// VMPoolFront is the id of the hotel whose front makes the pool's slot keys
 	// (POST /room/vm-slot-key; ROOM_VM_SIGNER on there).
 	VMPoolFront string `json:"vm_pool_front,omitempty"`
 	// VMPoolClaims turns on POST /v1/broker/vms/claim (vm_pool_claim.go, piece
 	// 15a). Off (the default): the route does not exist and no claim code runs.
-	// Needs vm_pool. A change needs a restart. Keep it off until every item of
+	// Needs vm_pool; refused while vm_reservation_journal is on (piece 15c).
+	// A change needs a restart. Keep it off until every item of
 	// the activation gate in README.md ("Claim") holds: 15a alone is not a usable claim.
 	VMPoolClaims bool `json:"vm_pool_claims,omitempty"`
+	// VMPoolEvict lets a cold create with a request id that finds no room
+	// evict ready pool VMs (vm_pool_evict.go, piece 15b): their room is held
+	// for that create in vm-pool-state.json until its own record holds it.
+	// Off (the default): no hold is read, counted or written, and holds read
+	// at start are dropped. Needs vm_pool. A change needs a restart.
+	VMPoolEvict bool `json:"vm_pool_evict,omitempty"`
+	// VMPoolClaimBirth makes a claim write the customer's reservation journal
+	// birth, source "claim", after the claim line and before vms.json names the
+	// customer (vm_pool_claim.go, piece 15c). Off (the default): no claim writes
+	// a journal line. Needs vm_pool_claims and vm_reservation_journal; with the
+	// journal on, vm_pool_claims needs it. Keep it off until the API accepts
+	// source "claim" in production (API PR 2417). A change needs a restart.
+	VMPoolClaimBirth bool `json:"vm_pool_claim_birth,omitempty"`
 	// VMPoolBundleCheck (r6 rule R6, vm_pool_bundles.go): a claim hands over only
 	// a pool VM whose host-reported bundle id is in the allowed set. Off (the
 	// default): the pick is as before and no bundle is recorded. Needs
