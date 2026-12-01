@@ -516,3 +516,34 @@ func TestVMResvStartupInTheLoopSkipsBusyAndRetries(t *testing.T) {
 	w = w.recoverTwice(t)
 	sameKinds(t, w.kinds(t), "reserved", "reserved")
 }
+
+// TestVMResvStartupPoolPendingIsExemptFromBirthMissing: piece 13 (AB#1033).
+// A pool VM is created by the keeper with a vm-pool.jsonl pool_create line and
+// no journal birth yet, because its hand-over (claim) is what writes the birth.
+// Startup recovery must not classify it as D/D2 (birth_missing) while it waits.
+func TestVMResvStartupPoolPendingIsExemptFromBirthMissing(t *testing.T) {
+	// A pool VM is created by the keeper with a vm-pool.jsonl pool_create line
+	// and no journal birth yet, because its hand-over (claim) is what writes the
+	// birth. Build that exact state before the journal-on recovery runs: create
+	// with the journal off, append the pool line, then turn the journal on.
+	w := newWireBroker(t, false) // journal off for the keeper's create
+	id := w.create(t, nil)["id"].(string)
+	s := w.b.vms
+	s.mu.Lock()
+	host := s.recs[id].Host
+	if _, err := s.appendPoolLineLocked(vmPoolLine{Event: "pool_create", VM: id, Host: host, Account: vmPoolAccount(host)}); err != nil {
+		s.mu.Unlock()
+		t.Fatalf("append pool_create: %v", err)
+	}
+	s.mu.Unlock()
+	w = w.reload(t, true) // journal on: startup recovery must not raise birth_missing
+	if w.hasRecord(id) == false {
+		t.Fatal("a pending pool VM's record was removed by startup recovery")
+	}
+	kinds := w.kinds(t)
+	for _, k := range kinds {
+		if k == "unresolved:birth_missing" {
+			t.Fatalf("birth_missing written for a pending pool VM: %v", kinds)
+		}
+	}
+}

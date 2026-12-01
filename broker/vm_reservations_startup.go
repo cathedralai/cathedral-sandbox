@@ -61,6 +61,15 @@ func (s *vmStore) resvRecover() {
 	for id := range s.tombs {
 		known[id] = true
 	}
+	// Piece 13 (AB#1033): snapshot which VMs are pool VMs waiting for their
+	// claim (a pool_create line, no claim yet). A pending pool VM legitimately
+	// has no journal birth, so rows D/D2 must not raise birth_missing for it.
+	poolPending := map[string]bool{}
+	for id, p := range s.pool {
+		if p.create != nil && p.claim == nil {
+			poolPending[id] = true
+		}
+	}
 	s.mu.Unlock()
 	for _, id := range ids {
 		known[id] = true
@@ -90,6 +99,14 @@ func (s *vmStore) resvRecover() {
 			row = "D2" // after the marker a birthless record is held, never given a birth
 		case row == "G" && !seen && (!before.MigrationDone || sn.tombAt <= before.MigrationDoneAt):
 			row = "G:pre" // spec amendment: a tombstone from before the journal
+		}
+		// Piece 13 (AB#1033): a pool VM whose vm-pool.jsonl has a pool_create but
+		// no claim yet is waiting for its hand-over, so it legitimately has no
+		// journal birth. Rows D/D2 (birth_missing) must not fire for it before
+		// the claim writes the birth. A pool VM is retired, not deleted, so G
+		// (a birthless tombstone) is not expected on this path.
+		if (row == "D" || row == "D2") && poolPending[id] {
+			row = ""
 		}
 		applied, ok := s.resvApply(id, sn, row)
 		if !applied {
