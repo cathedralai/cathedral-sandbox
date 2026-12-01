@@ -384,6 +384,13 @@ func TestVMPoolClaimBirthPendingKeyOneFieldOff(t *testing.T) {
 			s.poolRecs[id].Host = "vmh-a"
 			s.recs[id].Account = "pool:vmh-a"
 		}},
+		{"pool_create on another host", func() {
+			p := s.pool[id]
+			l := *p.create
+			l.Host = "vmh-a"
+			p.create = &l
+			s.pool[id] = p
+		}},
 		{"no pool_create line", func() {
 			p := s.pool[id]
 			p.create = nil
