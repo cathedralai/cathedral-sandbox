@@ -26,8 +26,15 @@ type evictTest struct {
 
 func loadEvictTest(t *testing.T, dir string, count int, evict bool) *evictTest {
 	t.Helper()
+	return loadEvictTestJ(t, dir, count, evict, false)
+}
+
+// loadEvictTestJ is loadEvictTest with vm_reservation_journal as given.
+func loadEvictTestJ(t *testing.T, dir string, count int, evict, journal bool) *evictTest {
+	t.Helper()
 	c := poolConfig(t, dir, count)
 	c.VMPoolEvict = evict
+	c.VMReservationJournal = journal
 	et := &evictTest{poolTest: loadPoolTest(t, writeConfig(t, c), dir)}
 	base := et.host.answer
 	et.host.answer = func(args []string) ([]byte, int, error) {
@@ -59,7 +66,13 @@ func loadEvictTest(t *testing.T, dir string, count int, evict bool) *evictTest {
 // newEvictTest is a fresh evictTest with count ready pool VMs.
 func newEvictTest(t *testing.T, count int, evict bool) *evictTest {
 	t.Helper()
-	et := loadEvictTest(t, t.TempDir(), count, evict)
+	return newEvictTestJ(t, count, evict, false)
+}
+
+// newEvictTestJ is newEvictTest with vm_reservation_journal as given.
+func newEvictTestJ(t *testing.T, count int, evict, journal bool) *evictTest {
+	t.Helper()
+	et := loadEvictTestJ(t, t.TempDir(), count, evict, journal)
 	et.fill(t, count)
 	return et
 }

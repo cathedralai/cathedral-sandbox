@@ -128,42 +128,47 @@ func TestVMPoolEvictOffPlacementIsMain(t *testing.T) {
 	}
 }
 
+// With vm_reservation_journal off and on (production runs it on).
 func TestVMPoolEvictOffFullHostRefusesAsToday(t *testing.T) {
-	et := newEvictTest(t, 8, false)
-	before := stateFiles(t, et.dir)
-	calls := et.host.count()
+	for _, journal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("journal %v", journal), func(t *testing.T) {
+			et := newEvictTestJ(t, 8, false, journal)
+			before := stateFiles(t, et.dir)
+			calls := et.host.count()
 
-	st, doc := et.createOn(t, "req-1", 2, 4)
-	if st != 409 || vmErrCode(doc) != "no_vm_capacity" {
-		t.Fatalf("createOn: st %d code %q, want 409 no_vm_capacity", st, vmErrCode(doc))
-	}
-	if et.host.count() != calls {
-		t.Fatalf("host calls changed: got %d want %d", et.host.count(), calls)
-	}
-	sameFiles(t, "after the refused create", before, stateFiles(t, et.dir))
+			st, doc := et.createOn(t, "req-1", 2, 4)
+			if st != 409 || vmErrCode(doc) != "no_vm_capacity" {
+				t.Fatalf("createOn: st %d code %q, want 409 no_vm_capacity", st, vmErrCode(doc))
+			}
+			if et.host.count() != calls {
+				t.Fatalf("host calls changed: got %d want %d", et.host.count(), calls)
+			}
+			sameFiles(t, "after the refused create", before, stateFiles(t, et.dir))
 
-	raw := poolStateRaw(t, et.dir)
-	if err := olderPoolStateDecode(raw); err != nil {
-		t.Fatalf("olderPoolStateDecode: %v", err)
-	}
-	if bytes.Contains(raw, []byte("\"holds\"")) {
-		t.Fatalf("pool state contains holds")
-	}
-	if len(et.holds()) != 0 {
-		t.Fatalf("holds: got %d want 0", len(et.holds()))
-	}
-	if len(et.ready()) != 8 {
-		t.Fatalf("ready: got %d want 8", len(et.ready()))
-	}
+			raw := poolStateRaw(t, et.dir)
+			if err := olderPoolStateDecode(raw); err != nil {
+				t.Fatalf("olderPoolStateDecode: %v", err)
+			}
+			if bytes.Contains(raw, []byte("\"holds\"")) {
+				t.Fatalf("pool state contains holds")
+			}
+			if len(et.holds()) != 0 {
+				t.Fatalf("holds: got %d want 0", len(et.holds()))
+			}
+			if len(et.ready()) != 8 {
+				t.Fatalf("ready: got %d want 8", len(et.ready()))
+			}
 
-	st, doc = et.call(t, "operator-key", "GET", "/v1/broker/vms/admission?vcpus=6&mem_gib=8&disk_gib=20", nil)
-	if st != 200 || doc["admissible"] != false {
-		t.Fatalf("admission: st %d admissible %v, want 200 false", st, doc["admissible"])
+			st, doc = et.call(t, "operator-key", "GET", "/v1/broker/vms/admission?vcpus=6&mem_gib=8&disk_gib=20", nil)
+			if st != 200 || doc["admissible"] != false {
+				t.Fatalf("admission: st %d admissible %v, want 200 false", st, doc["admissible"])
+			}
+			if et.host.count() != calls {
+				t.Fatalf("host calls changed after admission: got %d want %d", et.host.count(), calls)
+			}
+			sameFiles(t, "after admission", before, stateFiles(t, et.dir))
+		})
 	}
-	if et.host.count() != calls {
-		t.Fatalf("host calls changed after admission: got %d want %d", et.host.count(), calls)
-	}
-	sameFiles(t, "after admission", before, stateFiles(t, et.dir))
 }
 
 func TestVMPoolEvictOffDropsHoldsAtStart(t *testing.T) {
