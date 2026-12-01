@@ -18,11 +18,18 @@ type poolFront struct {
 	mu     sync.Mutex
 	slots  []string                          // slot ids asked, in order
 	answer func(slotID string) (int, []byte) // nil: a good answer
+	// POST /room/vm-assign (vm_pool_claim_test.go): requests in order, and an answer override.
+	assigns      []map[string]string
+	assignAnswer func(req map[string]string) (int, []byte)
 }
 
 func (f *poolFront) key(slotID string) string { return sha("slot key " + slotID) }
 
 func (f *poolFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "POST" && r.URL.Path == "/room/vm-assign" && r.Header.Get("Authorization") == "Bearer front-key" {
+		f.serveAssign(w, r)
+		return
+	}
 	var req struct {
 		SlotID string `json:"slot_id"`
 	}

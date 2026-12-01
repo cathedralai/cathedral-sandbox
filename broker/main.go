@@ -330,6 +330,10 @@ type config struct {
 	// VMPoolFront is the id of the hotel whose front makes the pool's slot keys
 	// (POST /room/vm-slot-key; ROOM_VM_SIGNER on there).
 	VMPoolFront string `json:"vm_pool_front,omitempty"`
+	// VMPoolClaims turns on POST /v1/broker/vms/claim (vm_pool_claim.go, piece
+	// 15). Off (the default): the route does not exist and no claim code runs.
+	// Needs vm_pool. A change needs a restart.
+	VMPoolClaims bool `json:"vm_pool_claims,omitempty"`
 	// VMReservationJournal makes VM create and delete write reservation
 	// events to state_dir/vm-reservation-events.jsonl (vm_reservations.go).
 	// Off (the default): the journal is never opened and nothing changes.
