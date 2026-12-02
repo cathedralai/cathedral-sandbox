@@ -106,16 +106,20 @@ func (s *vmStore) poolCapRefusalLocked(account string, now int64) (code, msg str
 	}
 	s.prunePoolClaimWinLocked(now)
 	its := s.poolClaimWin[account]
-	if len(its) < s.poolClaimCap {
+	// A claim that was picked and is still running holds a place under the
+	// window cap too, so a concurrent burst cannot all pass the check before
+	// a hand-over records the grant (AB#1142).
+	if len(its)+s.poolInflight[account] < s.poolClaimCap {
 		return "", ""
 	}
 	after := now + s.poolClaimWinSecs
-	if its[0] > now { // a stray future entry (a test clock), hold the window open anyway
+	if len(its) > 0 && its[0] > now { // a stray future entry (a test clock), hold the window open anyway
 		after = its[0] + s.poolClaimWinSecs
 	}
+	inFlight := s.poolInflight[account]
 	return "account_limit",
-		fmt.Sprintf("pool accounted: this account hit its pool ready-room claim cap of %d (%d rooms in the claim window); you keep the rooms you already have, request more after %s",
-			s.poolClaimCap, len(its), time.Unix(after, 0).UTC().Format(time.RFC3339))
+		fmt.Sprintf("pool accounted: this account hit its pool ready-room claim cap of %d (%d rooms in the claim window, %d still starting); you keep the rooms you already have, request more after %s",
+			s.poolClaimCap, len(its), inFlight, time.Unix(after, 0).UTC().Format(time.RFC3339))
 }
 
 // vmAuthorizedKeysFile is the one key file the guest takes for this key

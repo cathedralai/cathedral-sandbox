@@ -244,6 +244,7 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		id, slot := "", ""
+		inflight := false // this iteration reserved a window place (a genuinely new claim)
 		// A VM this request id already has: a finished claim, or a create's VM (one mapping, r5 4.2).
 		// It wins over a stale claim record of the same request id.
 		for _, old := range s.recs {
@@ -303,12 +304,23 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			id, slot = s.poolClaimPickLocked(claim, req.VCPUs, req.MemGiB, req.DiskGiB)
+			if id != "" {
+				// Reserve a place under the window cap for the in-flight
+				// claim so a concurrency burst cannot all pass the check.
+				s.poolInflight[req.Account]++
+				inflight = true
+			}
 		}
 		s.mu.Unlock()
 		if id == "" {
 			break
 		}
 		end := b.vmPoolClaimRun(ctx, id, slot)
+		if inflight {
+			s.mu.Lock()
+			s.poolInflight[req.Account]--
+			s.mu.Unlock()
+		}
 		if end.next {
 			continue
 		}

@@ -246,6 +246,7 @@ func (s *vmStore) loadPoolStateAtStart() {
 	s.poolActive = map[string]bool{}
 	s.poolFilling = map[int]bool{}
 	s.poolPrepAfter = map[int]int64{}
+	s.poolInflight = map[string]int{}
 	if s.poolClaimWin == nil {
 		s.poolClaimWin = map[string][]int64{}
 	} else {

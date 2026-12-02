@@ -7,7 +7,9 @@ package main
 // the window passes the account may claim again.
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -145,6 +147,55 @@ func TestVMPoolAccountCapOffByDefault(t *testing.T) {
 	st, doc := ct.claim(t, map[string]any{"request_id": "req-4"})
 	if st != 409 || vmErrCode(doc) != "pool_empty" {
 		t.Fatalf("fourth claim: got %d %v, want 409 pool_empty (cap off)", st, doc)
+	}
+}
+
+// TestVMPoolAccountCapConcurrentBurst proves the in-flight count holds the
+// cap: a burst of probably-parallel new claims from one account cannot all
+// pass the check before any hand-over records a grant.
+func TestVMPoolAccountCapConcurrentBurst(t *testing.T) {
+	ct := newCapClaimTest(t, 4, 1) // cap 1, pool 4
+	ct.fill(t, 4)
+	ct.setClaimWindow(30 * time.Minute) // granted claims stay in the window for the whole burst
+
+	const n = 4 // more claims than cap
+	results := make([]int, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			st, doc := ct.claim(t, map[string]any{"request_id": fmt.Sprintf("burst-%d", i)})
+			code := vmErrCode(doc)
+			// 201 granted, or 409 account_limit; never anything else, and
+			// never suggest the pool drained (cap off would empty it).
+			if st == 201 {
+				results[i] = 1
+			} else if st == 409 && code == "account_limit" {
+				results[i] = 2
+			} else {
+				results[i] = -1
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	granted, limited := 0, 0
+	for _, r := range results {
+		switch r {
+		case 1:
+			granted++
+		case 2:
+			limited++
+		default:
+			t.Fatalf("a burst claim got an unexpected status: %v", results)
+		}
+	}
+	if granted != 1 {
+		t.Fatalf("burst granted %d rooms, want exactly 1 (the cap)", granted)
+	}
+	if limited != n-1 {
+		t.Fatalf("burst refused %d, want %d (all the rest); the in-flight count held the cap", limited, n-1)
 	}
 }
 

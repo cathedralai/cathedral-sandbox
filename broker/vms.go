@@ -273,6 +273,12 @@ type vmStore struct {
 	poolClaimCap     int
 	poolClaimWinSecs int64
 	poolClaimWin     map[string][]int64
+	// poolInflight counts each account's claims that were picked and are
+	// still running (picked, not yet handed over or failed). It stops a
+	// concurrent burst from beating the cap: every in-flight claim holds a
+	// place under the window cap too. Memory only, never reloaded from disk
+	// (a restart leaves no in-flight claim behind). Guarded by mu.
+	poolInflight map[string]int
 	poolActive  map[string]bool
 	poolFilling map[int]bool
 	// poolPrepAfter: no prep for this vm_pool entry before this unix time (after a failed one).
