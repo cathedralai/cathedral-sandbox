@@ -31,6 +31,8 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 LockPersonality=yes
+# No core dumps: a crash dump would carry the key out to apport or coredumpctl.
+LimitCORE=0
 RestrictRealtime=yes
 SystemCallArchitectures=native
 UMask=0077
