@@ -37,13 +37,17 @@ package main
 // (an admission refusal, a pre-win 409 deleted_during_create, a cold
 // create's answer) goes through today's replay cache unchanged.
 //
-// The same-key order. A request on the path looks at the claim map first,
+// The same-key order. Every keyed compat create looks at the claim map first,
 // then at today's replay cache, as today. One that found neither looks at the
 // claim map again, under b.compat.mu, before it becomes the key's owner: a
 // retry that missed a claim answer just before its publication replays it
 // rather than claiming a second room. Another body for a key with a claim
 // outcome gets 422 idempotency_key_reused, which replaces nothing and is
-// kept nowhere.
+// kept nowhere. The look does not depend on the request being on the path:
+// a retry of a key that won a claim may come off it (the guest's ready_rooms
+// turned off, or a count other than 1), and it must not make a second room
+// under the key. A key with no claim outcome misses the claim map and goes on
+// exactly as before.
 //
 // The claim itself is PR 6's (b.readyClaim, nil until then). Until PR 6, no
 // request ever reaches answerClaimWin outside the tests; the claimed room's
@@ -145,13 +149,7 @@ type claimFunc func(ctx context.Context, g *guestState, req, native map[string]a
 // nil when the create is off it: the guest has no ready_rooms, the body is
 // not a JSON object, or its count is set to anything but 1.
 func (b *broker) claimRequestOf(g *guestState, key string, body []byte) *claimRequest {
-	if b.pool == nil {
-		return nil
-	}
-	b.mu.Lock()
-	on := g.limits.ReadyRooms
-	b.mu.Unlock()
-	if !on {
+	if b.pool == nil || !b.readyRoomsOn(g) {
 		return nil
 	}
 	var req map[string]any
@@ -164,8 +162,22 @@ func (b *broker) claimRequestOf(g *guestState, key string, body []byte) *claimRe
 	if key == "" {
 		key = "auto:" + newUUID() // no retry can name it
 	}
+	return &claimRequest{key: key, fingerprint: claimFingerprintOf(body)}
+}
+
+// readyRoomsOn reports whether guest g has ready_rooms on now.
+func (b *broker) readyRoomsOn(g *guestState) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return g.limits.ReadyRooms
+}
+
+// claimFingerprintOf is the fingerprint of a create body: the sha256 of its
+// bytes, hex. A claim's won keeps it, and a retry under the key is compared
+// with it whether or not the retry is on the phase 2 path.
+func claimFingerprintOf(body []byte) string {
 	sum := sha256.Sum256(body)
-	return &claimRequest{key: key, fingerprint: hex.EncodeToString(sum[:])}
+	return hex.EncodeToString(sum[:])
 }
 
 // claimOutcome is the claim outcome of replay key k, or nil. It never takes

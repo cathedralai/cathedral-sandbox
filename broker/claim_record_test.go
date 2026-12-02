@@ -616,6 +616,110 @@ func Test422DoesNotReplaceTheOutcome(t *testing.T) {
 	}
 }
 
+// A body with another count under a key whose create won a claim is off the
+// phase 2 path (no request record), yet it is still another body under a
+// claim key: 422 idempotency_key_reused and nothing runs, never a cold
+// createMany that would give the one key more rooms. That holds for a later
+// retry, for a request blocked on the key while the claim runs, and for one
+// that missed the claim map just before the claim was published.
+func TestClaimKeyWithAnotherCountIs422(t *testing.T) {
+	batch := mustMarshal(map[string]any{"template": "node-22", "lifetime_seconds": 600, "network": "deny_all", "sealed": true,
+		"labels": map[string]string{"job": "a"}, "count": 2})
+	want422 := func(t *testing.T, cr *claimRig, what string, got claimReply, creates0 int) {
+		t.Helper()
+		if got.status != 422 || got.code() != "idempotency_key_reused" {
+			t.Fatalf("%s: %d %s, want 422 idempotency_key_reused", what, got.status, got.body)
+		}
+		if n := cr.hotelCreates() - creates0; n != 0 {
+			t.Fatalf("%s reached a hotel: %d creates", what, n)
+		}
+	}
+	t.Run("later", func(t *testing.T) {
+		cr := newClaimRig(t)
+		first := cr.create(t, "key1", "K", claimCreateBody("a"))
+		if first.status != 201 {
+			t.Fatalf("claim: %d %s", first.status, first.body)
+		}
+		creates0 := cr.hotelCreates()
+		want422(t, cr, "count 2 under the claim key", cr.create(t, "key1", "K", batch), creates0)
+		// The outcome is unchanged; another key with the same batch body is
+		// a batch as today (the positive control: the body does make rooms).
+		if again := cr.create(t, "key1", "K", claimCreateBody("a")); again.status != 201 || !bytes.Equal(again.body, first.body) {
+			t.Fatalf("replay after the 422: %d %s, want %s", again.status, again.body, first.body)
+		}
+		if got := cr.create(t, "key1", "KB", batch); got.status != 201 || cr.hotelCreates()-creates0 != 2 {
+			t.Fatalf("count 2 under a new key: %d %s, %d hotel creates, want 201 and 2", got.status, got.body, cr.hotelCreates()-creates0)
+		}
+		if n := cr.claimCalls(); n != 1 {
+			t.Fatalf("claim path called %d times, want 1", n)
+		}
+	})
+	t.Run("blocked", func(t *testing.T) {
+		cr := newClaimRig(t)
+		entered, hold := make(chan struct{}), make(chan struct{})
+		cr.decide = func(n int, req map[string]any) claimResult {
+			close(entered)
+			<-hold
+			return claimResult{win: cr.win(n, req)}
+		}
+		waiting := make(chan struct{})
+		var once sync.Once
+		old := beforeIdemWait
+		beforeIdemWait = func() { once.Do(func() { close(waiting) }) }
+		defer func() { beforeIdemWait = old }()
+		creates0 := cr.hotelCreates()
+		var first, blocked claimReply
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); first = cr.create(t, "key1", "K", claimCreateBody("a")) }()
+		within(t, "the claim in the claim path", entered)
+		go func() { defer wg.Done(); blocked = cr.create(t, "key1", "K", batch) }()
+		within(t, "the count 2 body to block on the key", waiting)
+		close(hold)
+		wg.Wait()
+		if first.status != 201 {
+			t.Fatalf("claim: %d %s", first.status, first.body)
+		}
+		want422(t, cr, "count 2 blocked on the claim", blocked, creates0)
+	})
+	t.Run("raced", func(t *testing.T) {
+		cr := newClaimRig(t)
+		entered, hold := make(chan struct{}), make(chan struct{})
+		looked, resume := make(chan struct{}), make(chan struct{})
+		var holdOnce, resumeOnce sync.Once
+		release := func() { holdOnce.Do(func() { close(hold) }) }
+		goOn := func() { resumeOnce.Do(func() { close(resume) }) }
+		// A failure below must not leave a request blocked, or the test
+		// server's close would wait for it.
+		defer goOn()
+		defer release()
+		cr.decide = func(n int, req map[string]any) claimResult {
+			close(entered)
+			<-hold
+			return claimResult{win: cr.win(n, req)}
+		}
+		creates0 := cr.hotelCreates()
+		var first, raced claimReply
+		done1, done2 := make(chan struct{}), make(chan struct{})
+		go func() { first = cr.create(t, "key1", "K", claimCreateBody("a")); close(done1) }()
+		within(t, "the claim in the claim path", entered)
+		var once sync.Once
+		old := afterClaimLook
+		afterClaimLook = func() { once.Do(func() { close(looked); <-resume }) }
+		defer func() { afterClaimLook = old }()
+		go func() { raced = cr.create(t, "key1", "K", batch); close(done2) }()
+		within(t, "the count 2 body to miss the claim map", looked)
+		release() // the claim wins: published, entry removed, done closed
+		within(t, "the claim's answer", done1)
+		goOn()
+		within(t, "the count 2 body's answer", done2)
+		if first.status != 201 {
+			t.Fatalf("claim: %d %s", first.status, first.body)
+		}
+		want422(t, cr, "count 2 that missed the first look", raced, creates0)
+	})
+}
+
 // Native creates and compat creates with count above 1 stay off the phase 2
 // path even for a guest with ready_rooms on: no claim, no request record,
 // today's answers. A compat create of count 1 is the positive control.
