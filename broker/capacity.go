@@ -212,6 +212,9 @@ func (b *broker) admissibleFreeIn(h *hotel, now time.Time, mb *minerBudget) int 
 	if !h.ok || h.leaving || h.drain() || now.Before(h.backoffUntil) || !b.admitted(h, now) || b.awaitsRoomCheck(h) {
 		return 0
 	}
+	if h.listSilent {
+		return 0 // its rooms cannot be metered while its list does not answer (list_silence.go)
+	}
 	if !b.freshAttestOK(h, now) {
 		return 0 // a miner hotel without a fresh pass takes no new room (fresh_attest.go)
 	}

@@ -485,8 +485,13 @@ type hotel struct {
 	// 0 is unsupported: absent, unknown, or a hotel not yet heard from, so the
 	// port WebSocket route fails closed (guest_port_ws.go).
 	guestPortWS     atomic.Int32
-	kernelIsolation *bool  // kernel_isolation of the last good /room/health; nil when absent
-	listOK          bool   // last room list answered
+	kernelIsolation *bool // kernel_isolation of the last good /room/health; nil when absent
+	listOK          bool  // last room list answered
+	// listAnswered: the last answered room list, or, before any since start,
+	// the first list asked. listSilent: none answered for listSilentAfter, so
+	// the hotel takes no new room (list_silence.go).
+	listAnswered    time.Time
+	listSilent      bool
 	apiStartedAt    string // the hotel API's start time from its list (AB#864); "": not sent
 	lastErr         string
 	caps            map[string]any // capability probe results (probe.go)
@@ -3065,6 +3070,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.lastErr = err.Error()
 	}
 	h.listOK = lerr == nil
+	h.noteList(lerr == nil, listAsked, listedAt) // before the meter's pass, deferred above, reads it
 	hadHealth := !h.lastOK.IsZero()
 	if herr == nil {
 		h.lastOK, h.healthMs = now, healthMs
@@ -3475,7 +3481,7 @@ func (b *broker) snapshot(g *guestState) map[string]any {
 			"grid": string(grid), "cpu": h.cpuPct, "mem_pct": h.memPct, "mem_gib": h.memGiB, "load1": h.load1,
 			"containers": h.containers,
 			"queued":     h.queued, "creating": h.creating,
-			"seen_age_s": seenAge(h.lastOK, now), "down_since": downSince(h), "health_late": h.healthLate, "health_ms": h.healthMs, "list_ok": h.listOK, "caps": h.caps,
+			"seen_age_s": seenAge(h.lastOK, now), "down_since": downSince(h), "health_late": h.healthLate, "health_ms": h.healthMs, "list_ok": h.listOK, "list_silent": h.listSilent, "caps": h.caps,
 			"mine": map[string]int{"running": mine[stRunning], "creating": mine[stCreating], "deleting": mine[stDeleting], "failed": mine[stFailed]},
 		}
 		// All-guest counts only where this guest owns a room (AB#577).
