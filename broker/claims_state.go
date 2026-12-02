@@ -208,7 +208,8 @@ func (p *readyRooms) replayClaims() {
 // ended reading the meter writes nothing more (usageMeter.seenLocked), and
 // one it does not know would start a second record of a run already
 // answered, so either way the room stays the pool's, set aside by its rules,
-// and is never handed back. It reports whether it mapped rm. Caller holds
+// and is never handed back. The customer keeps the end of its run
+// (endSetAsideClaimLocked). It reports whether it mapped rm. Caller holds
 // b.mu.
 func (b *broker) adoptMappedLocked(h *hotel, rm *room) bool {
 	p := b.pool
@@ -222,6 +223,7 @@ func (b *broker) adoptMappedLocked(h *hotel, rm *room) bool {
 	delete(p.mappings, rm.id) // decided once
 	if b.guests[cm.guest] == nil || !b.usageMeter.runOpen(cm.m.run) {
 		log.Printf("ready rooms: room %s: its claim run %s is not open in the usage meter (or guest %s is gone); the room stays set aside", rm.id, cm.m.run, cm.guest)
+		b.endSetAsideClaimLocked(h, rm, cm)
 		b.poolPeriodLocked(rm, true, time.Now()) // set aside: the period sits on its own run
 		// The state file names the claim run as this room's client id (the
 		// mapping made it so). The room is the pool's again: register must
@@ -233,6 +235,44 @@ func (b *broker) adoptMappedLocked(h *hotel, rm *room) bool {
 	}
 	b.mapRoomLocked(h, rm, cm.guest, cm.m)
 	return true
+}
+
+// endSetAsideClaimLocked writes, for the customer of a claimed room set aside
+// at a restart because the meter had already ended its run (a delete answered
+// just before the restart while the hotel still listed the room), the end
+// record a delete of that room writes once the hotel lets it go: keyed the
+// same (the broker room id, the run as client id, the customer's guest), so
+// its GET answers 410 sandbox_gone and its usage view counts the run's hours
+// (addClaimedUsage). The record holds only the customer's mapping, nothing of
+// the pool's room. created_at is the win; gone_at is the meter's end of the
+// run, the end the bill holds; the reason is unknown, because the meter keeps
+// when a run ended, not why.
+//
+// No record when the guest is gone, nor when the meter holds no end of the
+// run. The meter remembers an end for usageEndedKeep, the span endedKeep
+// keeps a record, so a record for an end it has forgotten would be past its
+// keep at once; a run it never ended has no end time the broker can state,
+// and any time put in its place would show hours the bill does not hold.
+// The customer's GET then stays 404, as before. Caller holds b.mu.
+func (b *broker) endSetAsideClaimLocked(h *hotel, rm *room, cm claimMapping) {
+	if b.guests[cm.guest] == nil {
+		return
+	}
+	gone, ok := b.usageMeter.runEndedAt(cm.m.run)
+	if !ok {
+		return
+	}
+	// A record the customer already holds for this run (the room was let go
+	// and is listed again) keeps its reason, and the live stream sends no
+	// second room_gone.
+	if ge := b.ended[cm.guest]; ge != nil {
+		if old := ge.byID[rm.id]; old != nil && old.UUID == cm.m.run {
+			return
+		}
+	}
+	won := cm.m.wonAt.UTC()
+	b.addEnded(&endRecord{ID: rm.id, UUID: cm.m.run, Guest: cm.guest, Hotel: h.cfg.ID, CreatedAt: &won, GoneAt: gone.UTC(), Reason: endUnknown,
+		Claim: &endClaim{Labels: cm.m.customerLabels, VCPU: cm.m.vcpu, MemoryGiB: cm.m.memGiB}})
 }
 
 // usageClaimRun reports whether run is a claim run's id rather than a room's

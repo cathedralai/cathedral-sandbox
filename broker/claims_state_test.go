@@ -880,7 +880,9 @@ func TestReplayDropsCancelledAndRemovedRuns(t *testing.T) {
 }
 
 // A run the usage meter has already ended is never mapped back at a restart:
-// the meter would write nothing more for it, so the room stays set aside.
+// the meter would write nothing more for it, so the room stays set aside. The
+// customer's GET answers 410 sandbox_gone from the end record of its run
+// (endSetAsideClaimLocked).
 func TestEndedRunIsNotMappedAtRestart(t *testing.T) {
 	pc, _ := newMappedChain(t, 1)
 	wonAt := time.Now().Add(-time.Minute)
@@ -904,11 +906,172 @@ func TestEndedRunIsNotMappedAtRestart(t *testing.T) {
 	if guest != poolGuestID {
 		t.Fatalf("room of an ended run after the restart: guest %q, want the pool's (set aside)", guest)
 	}
-	if st, _ := pc.as("key1", "GET", "/v1/sandboxes/a.sbx-1", false); st != 404 {
-		t.Fatalf("g1 GET of the set-aside room: %d, want 404", st)
+	if st, doc := pc.as("key1", "GET", "/v1/sandboxes/a.sbx-1", false); st != 410 || errCode(doc) != "sandbox_gone" {
+		t.Fatalf("g1 GET of the set-aside room: %d %v, want 410 sandbox_gone", st, doc)
 	}
 	if after := pc.readingsOfRun(run); len(after) != len(before) || endedCount(after) != 1 {
 		t.Fatalf("readings of the ended run: before %d, after %d (%+v); want no new reading, ended once", len(before), len(after), after)
+	}
+}
+
+// setAsideAfterDelete is review finding (d) on #667: g1's claimed room, won
+// an hour ago, has its run ended by the meter (a delete answered just before
+// the restart while the hotel still lists the room); the state is saved and
+// the broker restarts, and the room is set aside. It returns the run and the
+// meter's end of it as the replay reads it (whole seconds).
+func setAsideAfterDelete(t *testing.T, pc *poolChain) (string, time.Time) {
+	t.Helper()
+	wonAt := time.Now().Add(-time.Hour)
+	run := pc.mapRoom("sbx-1", "g1", jobA, wonAt)
+	pc.writeWon("g1", "sbx-1", run, jobA, wonAt)
+	pc.sync("a")
+	end := time.Now()
+	pc.b.usageMeter.end(run, end, false)
+	if rs := pc.readingsOfRun(run); endedCount(rs) != 1 {
+		t.Fatalf("readings of the customer's run before the restart: %+v, want ended once", rs)
+	}
+	if err := pc.b.saveCompat(); err != nil {
+		t.Fatal(err)
+	}
+	pc.start()
+	pc.up("a")
+	for i := 0; i < 3; i++ {
+		pc.sync("a")
+	}
+	pc.b.mu.Lock()
+	rm := pc.b.hotelByID("a").rooms["sbx-1"]
+	setAside := rm != nil && rm.guest == poolGuestID && rm.mapping == nil && rm.uuid != run
+	pc.b.mu.Unlock()
+	if !setAside {
+		t.Fatalf("room after the restart: %+v, want the pool's, set aside, with a client id of its own", rm)
+	}
+	return run, time.Unix(end.Unix(), 0)
+}
+
+// Review finding (d) on #667: the customer of a room set aside at a restart
+// still sees its run's hours in its usage view, from the win to the meter's
+// end of the run: about 1.00 sandbox hour for a run won an hour before.
+func TestSetAsideEndedRunKeepsItsUsageHours(t *testing.T) {
+	pc, _ := newMappedChain(t, 1)
+	setAsideAfterDelete(t, pc)
+	_, doc := pc.as("key1", "GET", "/v1/usage?group_by=label.job", false)
+	hotels, _ := doc["hotels"].(map[string]any)
+	part, _ := hotels["a"].(map[string]any)
+	groups, _ := part["groups"].(map[string]any)
+	g, _ := groups["a"].(map[string]any)
+	hours, _ := g["sandbox_hours"].(float64)
+	vcpu, _ := g["vcpu_hours"].(float64)
+	gib, _ := g["gib_hours"].(float64)
+	if len(groups) != 1 || hours < 1.0-0.02 || hours > 1.0+0.02 || vcpu < 1.0-0.02 || vcpu > 1.0+0.02 || gib < 4.0-0.08 || gib > 4.0+0.08 {
+		t.Fatalf("g1 usage after the restart: group a %v sandbox hours, %v vCPU hours, %v GiB hours (groups %v); want 1.00, 1.00 and 4.00 in group a only", hours, vcpu, gib, groups)
+	}
+}
+
+// goneFields flattens a 410 answer into "object.key" -> value, failing on a
+// value that is neither a string nor an object.
+func goneFields(t *testing.T, doc map[string]any) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for k, v := range doc {
+		obj, ok := v.(map[string]any)
+		if !ok {
+			t.Fatalf("410 answer field %s is %T, want an object: %v", k, v, doc)
+		}
+		for kk, vv := range obj {
+			s, ok := vv.(string)
+			if !ok {
+				t.Fatalf("410 answer field %s.%s is %T, want a string: %v", k, kk, vv, doc)
+			}
+			out[k+"."+kk] = s
+		}
+	}
+	return out
+}
+
+// The 410 of a room set aside at a restart holds only the customer's own end
+// record: the keys and values a delete of a claimed room answers, apart from
+// the times and the reason, and nothing of the pool (its guest, its labels,
+// the room's own client id or pool run). For a claimed room the customer's
+// native id is the broker room id <hotel>.<hotel room id> (rm.id stays the
+// physical id, claims_state.go), so both answers name it as the sandbox the
+// customer asked for, and nowhere else.
+func TestSetAsideGoneAnswerIsTheCustomersOwn(t *testing.T) {
+	// A claimed room deleted by its customer and let go by the sync loop.
+	pd, _ := newMappedChain(t, 1)
+	pd.mapRoom("sbx-1", "g1", jobA, time.Now().Add(-time.Hour))
+	pd.sync("a")
+	if st, doc := pd.as("key1", "DELETE", "/v1/sandboxes/a.sbx-1", false); st != 204 {
+		t.Fatalf("delete of the claimed room: %d %v", st, doc)
+	}
+	pd.sync("a")
+	pd.letGo("a")
+	st, deleted := pd.as("key1", "GET", "/v1/sandboxes/a.sbx-1", false)
+	if st != 410 {
+		t.Fatalf("GET of the deleted claimed room: %d %v, want 410", st, deleted)
+	}
+
+	pc, _ := newMappedChain(t, 1)
+	run, end := setAsideAfterDelete(t, pc)
+	st, aside := pc.as("key1", "GET", "/v1/sandboxes/a.sbx-1", false)
+	if st != 410 {
+		t.Fatalf("GET of the set-aside room: %d %v, want 410", st, aside)
+	}
+
+	keys := []string{"error.code", "error.message", "sandbox.gone_at", "sandbox.hotel", "sandbox.id", "sandbox.reason", "sandbox.state"}
+	df, af := goneFields(t, deleted), goneFields(t, aside)
+	for name, f := range map[string]map[string]string{"delete": df, "set aside": af} {
+		if len(f) != len(keys) {
+			t.Fatalf("%s 410 fields %v, want exactly %v", name, f, keys)
+		}
+		for _, k := range keys {
+			if _, ok := f[k]; !ok {
+				t.Fatalf("%s 410 fields %v, want exactly %v", name, f, keys)
+			}
+		}
+	}
+	for _, k := range []string{"error.code", "sandbox.hotel", "sandbox.id", "sandbox.state"} {
+		if df[k] != af[k] {
+			t.Fatalf("410 field %s: delete %q, set aside %q; want the same", k, df[k], af[k])
+		}
+	}
+	want := map[string]string{"error.code": "sandbox_gone", "sandbox.hotel": "a", "sandbox.id": "a.sbx-1", "sandbox.state": "gone",
+		"sandbox.reason": endUnknown, "error.message": "sandbox a.sbx-1 is gone: " + endUnknown, "sandbox.gone_at": end.UTC().Format(time.RFC3339Nano)}
+	for k, v := range want {
+		if af[k] != v {
+			t.Fatalf("set-aside 410 field %s = %q, want %q (answer %v)", k, af[k], v, aside)
+		}
+	}
+	if df["sandbox.reason"] != endDeleted || df["error.message"] != "sandbox a.sbx-1 is gone: "+endDeleted {
+		t.Fatalf("delete 410 reason %q, message %q; want %s", df["sandbox.reason"], df["error.message"], endDeleted)
+	}
+
+	pc.b.mu.Lock()
+	rm := pc.b.hotelByID("a").rooms["sbx-1"]
+	forbidden := []string{poolGuestID, rm.uuid}
+	if rm.periodRun != "" {
+		forbidden = append(forbidden, rm.periodRun)
+	}
+	for k, v := range rm.labels {
+		forbidden = append(forbidden, k)
+		if len(v) > 1 {
+			forbidden = append(forbidden, v)
+		}
+	}
+	pc.b.mu.Unlock()
+	raw, _ := json.Marshal(aside)
+	for _, s := range forbidden {
+		if strings.Contains(string(raw), s) {
+			t.Fatalf("set-aside 410 %s holds %q, which is the pool's", raw, s)
+		}
+	}
+	if n := strings.Count(string(raw), "a.sbx-1"); n != 2 {
+		t.Fatalf("set-aside 410 %s names a.sbx-1 %d times, want 2 (sandbox.id and the message)", raw, n)
+	}
+	// The record behind it is the customer's run: its client id, the win, its
+	// labels and size.
+	rec := pc.b.endedByUUID("g1", run)
+	if rec == nil || rec.ID != "a.sbx-1" || rec.Guest != "g1" || rec.Claim == nil || !sameLabels(rec.Claim.Labels, jobA) || rec.Claim.VCPU != 1 || rec.Claim.MemoryGiB != 4 {
+		t.Fatalf("g1's end record of run %s: %+v, want a.sbx-1 with the claim's labels %v and size", run, rec, jobA)
 	}
 }
 
@@ -1088,8 +1251,9 @@ func TestLateJournalOpenResumesTheOpenRunOnce(t *testing.T) {
 }
 
 // Decision 2, rule 2: a run the meter had already ended before the late open
-// is not mapped back: the room stays set aside, the customer cannot reach it,
-// and nothing more is written under that run.
+// is not mapped back: the room stays set aside, the customer cannot reach it
+// (410 sandbox_gone from the end record of its run), and nothing more is
+// written under that run.
 func TestLateJournalOpenLeavesAnEndedRunSetAside(t *testing.T) {
 	pc, _ := newMappedChain(t, 1)
 	run, before := lateOpen(t, pc, true)
@@ -1116,8 +1280,12 @@ func TestLateJournalOpenLeavesAnEndedRunSetAside(t *testing.T) {
 		method, path string
 		compat       bool
 	}{{"GET", "/v1/sandboxes/a.sbx-1", false}, {"POST", "/v1/sandboxes/a.sbx-1/exec", false}, {"GET", "/v1/sandboxes/" + run, true}} {
-		if st, doc := pc.as("key1", c.method, c.path, c.compat); st != 404 && !(c.compat && st == 200 && doc["state"] == "deleted") {
-			t.Fatalf("%s %s (compat %v) after the late open: %d %v, want not found", c.method, c.path, c.compat, st, doc)
+		st, doc := pc.as("key1", c.method, c.path, c.compat)
+		if !c.compat && (st != 410 || errCode(doc) != "sandbox_gone") {
+			t.Fatalf("%s %s after the late open: %d %v, want 410 sandbox_gone", c.method, c.path, st, doc)
+		}
+		if c.compat && st != 404 && !(st == 200 && doc["state"] == "deleted") {
+			t.Fatalf("%s %s (compat) after the late open: %d %v, want not found", c.method, c.path, st, doc)
 		}
 	}
 	if _, doc := pc.as("key1", "GET", "/v1/sandboxes", false); listIDs(doc)["a.sbx-1"] != nil {

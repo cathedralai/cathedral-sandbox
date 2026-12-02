@@ -600,6 +600,21 @@ func (m *usageMeter) runEnded(run string) bool {
 	return m.ended[run] != nil
 }
 
+// runEndedAt is the time of run's ended reading (whole seconds once replayed
+// after a restart), while the meter remembers it (usageEndedKeep). ok is
+// false for a run the meter holds no end of.
+func (m *usageMeter) runEndedAt(run string) (at time.Time, ok bool) {
+	if m == nil {
+		return time.Time{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e := m.ended[run]; e != nil {
+		return e.at, true
+	}
+	return time.Time{}, false
+}
+
 // end writes the ended reading of a run. confirmed: the broker's own delete
 // removed the room at at, so the time since its last sighting counts, when
 // the gap is short and no answered list since that sighting left the room
