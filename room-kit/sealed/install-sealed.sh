@@ -69,6 +69,18 @@ log "free ${FREE_GIB} GiB; after a full ${SEALED_SCRATCH_GIB} GiB scratch and ${
 [ "$LEFT" -ge "$SEALED_MIN_HOST_FREE_GIB" ] || { echo "not enough disk: lower SEALED_SCRATCH_GIB or SEALED_DATA_GIB" >&2; exit 1; }
 MEM_FREE_GIB=$(( $(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 1048576 ))
 systemctl is-active -q "$UNIT" || [ "$MEM_FREE_GIB" -gt $(( SEALED_MEM_GIB + 32 )) ] || { echo "only ${MEM_FREE_GIB} GiB RAM available" >&2; exit 1; }
+# The guest guard (sweeper spec PR 6): every running SNP guest at its declared size against what the
+# host can back, the KHO scratch and zone min left out. It runs whether the unit is active or not.
+# Warn only unless /etc/cathedral/snp-guest-guard.enforce exists: then a larger kit on a full host
+# stops here, and a roll that does not grow the kit passes with a warning. Warn only, even a check
+# that fails to run never stops an install.
+if MEM_CHECK=$(python3 -I "$KIT/vm/vm_capacity.py" check-kit-memory "$ENV_FILE"); then
+  log "memory: $MEM_CHECK"
+elif [ -e "${VM_CAPACITY_ROOT:-}/etc/cathedral/snp-guest-guard.enforce" ]; then
+  exit 1
+else
+  log "memory: the guest guard check failed; warn only, the install goes on"
+fi
 # Customer VMs on this host (AB#999, VM spec r2 section 9): with the VM host switch on, the disk and
 # memory checks also count every VM and every other kit, and this kit's sizes are recorded in the
 # host ledger, under its capacity lock, before the build. Without the switch nothing here runs.
