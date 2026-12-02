@@ -202,6 +202,11 @@ type readyRooms struct {
 	// was read (complete: its mappings; incomplete: none, decision 1).
 	mappings map[string]claimMapping
 	replayed bool
+	// The claim map (claim_record.go): claim outcomes by replay key. Guarded
+	// by outMu, which is taken after b.compat.mu and never with b.mu held.
+	outMu    sync.Mutex
+	outcomes map[string]*claimAnswer
+	outSwept time.Time // the last sweep of outcomes older than stateKeep
 	settings readyRoomsSettings
 	hotels   map[string]*poolHotel
 	// The open retry's lifetime (retryJournal). Guarded by retryMu.
@@ -1082,12 +1087,7 @@ func (b *broker) poolDelete(ctx context.Context, h *hotel, hid string) {
 	}
 	if err == nil && (status == 204 || status == 200 || status == 404) {
 		if rm := h.rooms[hid]; rm != nil {
-			live := rm.state == stRunning
-			if live {
-				rm.state, rm.vanished = stDeleting, now
-			}
-			rm.deleteSent = true
-			b.usageMeter.end(rm.id, now, status == 204 && live) // the run's ended reading, never billable
+			b.poolRoomDeletedLocked(rm, status, now)
 		}
 		delete(ph.rooms, hid)
 		return
@@ -1095,6 +1095,18 @@ func (b *broker) poolDelete(ctx context.Context, h *hotel, hid string) {
 	pr.tries++
 	pr.retryAt = time.Now().Add(poolRetry(pr.tries))
 	log.Printf("ready rooms: hotel %s: delete of stale pool room %s: status %d err %v; tried again later", h.cfg.ID, hid, status, err)
+}
+
+// poolRoomDeletedLocked records that the hotel accepted the delete of pool
+// room rm (status 204, 200 or 404) at now: the room is deleting and its run
+// has its ended reading, never billable. Caller holds b.mu.
+func (b *broker) poolRoomDeletedLocked(rm *room, status int, now time.Time) {
+	live := rm.state == stRunning
+	if live {
+		rm.state, rm.vanished = stDeleting, now
+	}
+	rm.deleteSent = true
+	b.usageMeter.end(rm.id, now, status == 204 && live) // the run's ended reading, never billable
 }
 
 // poolCreateBody is a pool create, exactly the five keys the front accepts.
