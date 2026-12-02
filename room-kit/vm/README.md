@@ -213,9 +213,10 @@ and `install-sealed.sh` behaves as before).
   `unit` is a plain `.service` name (lowercase letters, digits, `.`, `_`, `-`), listed once, and
   not a `room-sealed-` or `cathedral-vm-` unit; `mem_gib` and `vcpus` are positive integers, the
   guest's QEMU `-m` and `-smp`; an entry holds exactly these three keys. A declared guest counts
-  its memory (plus the overhead), its vCPUs and one ASID while systemd says its unit is active;
-  proven inactive it counts nothing; an unknown unit state keeps its room in the commit and owns
-  no ASID. An entry that does not parse, or a host file that is not JSON, refuses every create,
+  its memory (plus the overhead), its vCPUs and one ASID in the commit while systemd says its
+  unit is enabled or active (an enabled guest stopped for maintenance keeps its room, as a stopped
+  kit does); only a unit proven disabled and inactive counts nothing; an unknown unit state keeps
+  its room. It owns an ASID in the live check only while its unit is active. An entry that does not parse, or a host file that is not JSON, refuses every create,
   start and kit install (`kit_unaccounted`). A guest the file does not declare is never guessed:
   its ASID still refuses every start (`asid_unaccounted`). The other VM tools ignore the key.
 - **create** (commit), exit 5 on the first resource that does not fit:

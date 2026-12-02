@@ -34,9 +34,11 @@ What it counts:
   never frees what it cannot prove. A start takes the room again under the capacity lock.
 - Extra SNP guests: an SNP guest that is neither a kit nor a VM (the SN94 miner guest,
   cathedral-sn94-miner-guest.service) counts only when the operator declares it in the host file
-  (extra_snp_guests, below). A declared guest counts its memory, its vCPUs and one ASID while
-  systemd says its unit is active. Proven inactive, it counts nothing. Unknown unit state keeps
-  its room in the commit and owns no ASID. A guest that is not declared is never guessed: its
+  (extra_snp_guests, below). A declared guest counts its memory, its vCPUs and one ASID in the
+  commit while systemd says its unit is enabled or active: an enabled guest that is stopped for
+  maintenance comes back, so it keeps its room, as a stopped kit does. Only a unit proven both
+  disabled and inactive counts nothing. Unknown unit state keeps its room. It owns an ASID (the
+  live check) only while its unit is active. A guest that is not declared is never guessed: its
   ASID stays asid_unaccounted.
 - A kit unit, env file or record that cannot be read refuses every VM create and start
   (resource kit_unaccounted): the ledger never guesses a size. So does an extra_snp_guests entry
@@ -451,7 +453,7 @@ class ExtraGuest:
     vcpus: int
     mem_gib: int
     active: bool = False  # systemd says the unit is active: its QEMU can own an ASID
-    # Counted in the commit. True until snapshot(states=True) proves the unit inactive, the safe side.
+    # Counted in the commit. True until snapshot(states=True) proves the unit disabled and inactive.
     holds: bool = True
 
 
@@ -1090,7 +1092,7 @@ class Ledger:
         return [v for v in self.vms if v.holds and v.name != skip]
 
     def held_extras(self) -> list[ExtraGuest]:
-        """The declared extra SNP guests that are not proven inactive."""
+        """The declared extra SNP guests that are not proven disabled and inactive."""
         return [e for e in self.extras if e.holds]
 
     def mem_commit_kib(self, skip: str | None = None) -> int:
@@ -1157,10 +1159,10 @@ def snapshot(states: bool = False) -> Ledger:
             st = unit_state(k.unit) if k.unit else None
             k.active = bool(st and st[0])
         for e in led.extras:
-            # Only proven inactive frees its room; only proven active owns an ASID.
+            # Only proven disabled and inactive frees its room; only proven active owns an ASID.
             st = unit_state(e.unit)
             e.active = bool(st and st[0])
-            e.holds = st is None or st[0]
+            e.holds = st is None or st[0] or st[1]
         for v in led.vms:
             # Unknown counts as live for the others: it may hold memory and an ASID.
             st = unit_state(f"cathedral-vm-{v.name}.service")

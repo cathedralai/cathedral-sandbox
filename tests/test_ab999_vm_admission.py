@@ -1482,23 +1482,32 @@ def test_frankfurt_a_declared_miner_guest_owns_its_asid_and_the_start_goes_throu
     assert cap.asid_owners(cap.snapshot(states=True), "vm1") == 6
 
 
-def test_a_declared_extra_guest_counts_only_while_its_unit_is_active(host, cap):
-    host.facts(asids=2, current=0)
+def test_a_declared_extra_guest_holds_its_room_while_enabled_or_active(host, cap):
     host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
     host.vm("vm1", proven_stopped=True)
-    host.set_unit(MINER, active=False, enabled=True)  # enabled but inactive: counts nothing
-    led = cap.snapshot(states=True)
-    assert (led.asid_commit(), led.cpu_commit()) == (0, 0)
     host.facts(asids=1, current=0)
+    # Disabled and inactive: counts nothing.
+    host.set_unit(MINER, active=False, enabled=False)
+    led = cap.snapshot(states=True)
+    assert (led.asid_commit(), led.cpu_commit(), led.held_extras()) == (0, 0, [])
     cap.check_start("vm1")  # only this VM's ASID
-    host.set_unit(MINER, active=True)
-    host.facts(asids=1, current=1)
+    # Enabled but stopped (a maintenance stop): it keeps its room, as a stopped kit does.
+    host.set_unit(MINER, active=False, enabled=True)
+    led = cap.snapshot(states=True)
+    assert (led.asid_commit(), led.cpu_commit(), led.mem_commit_kib()) == (1, 4, (32 + 8 + 1) * (1 << 20))
     assert refused(cap, cap.check_start, "vm1") == "asid"  # the miner + this VM = 2 of 1
-    host.facts(asids=2, current=1)
+    host.facts(asids=2, current=0)
     cap.check_start("vm1")
-    # Inactive, yet an ASID is still in use: an inactive guest owns none, so it stays unaccounted.
-    host.set_unit(MINER, active=False)
+    # It owns no ASID while stopped: one still in use stays unaccounted.
+    host.facts(asids=2, current=1)
     assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+    # Active, enabled or not: it holds its room and owns its ASID.
+    for enabled in (True, False):
+        host.set_unit(MINER, active=True, enabled=enabled)
+        host.facts(asids=1, current=1)
+        assert refused(cap, cap.check_start, "vm1") == "asid"
+        host.facts(asids=2, current=1)
+        cap.check_start("vm1")
 
 
 def test_a_declared_guest_in_an_unknown_state_keeps_its_room_and_owns_no_asid(host, cap):
@@ -1589,7 +1598,7 @@ def test_memory_and_vcpus_include_a_declared_extra_guest_while_it_runs(host, cap
     assert out["commit"] == {"mem_mib": (32 + 9) * 1024, "vcpus": 4, "asids": 1}
     # VM share: 10 - 4 - 4 vCPUs; 46 - 32 - 9 GiB; 16 - 1 ASIDs.
     assert (out["vm_share"]["vcpus"], out["vm_share"]["mem_gib"], out["vm_share"]["asids"]) == (2, 5, 15)
-    host.set_unit(MINER, active=False)  # stopped: its memory and vCPUs are free
+    host.set_unit(MINER, active=False, enabled=False)  # stopped and disabled: its memory and vCPUs are free
     cap.check_create(6, 13, 4, host.vms / "vm1")
     assert cap.report()["commit"] == {"mem_mib": 32 * 1024, "vcpus": 0, "asids": 0}
 
