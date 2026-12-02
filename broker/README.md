@@ -496,13 +496,18 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   data volume is; null: no reading yet) and `disk_admit_used_pct` (the fill
   at which it takes no more rooms; null: not set) and `disk_full` (true: the
   disk admission refuses even a base 10 GiB room now; false: it takes one; null:
-  no reading yet, so unknown). `free_rooms` does not count disk. The disk
-  budget fields stay operator only.
+  no reading yet, so unknown). `free_rooms` is 0 where `disk_full` is true
+  (see below). The disk budget fields stay operator only.
 
 `free_rooms` comes from the function the placer uses (`admissibleFree`: 0
 when the hotel is down, draining, resting after a failure, at
-`mem_full_pct` or not admitted, else its free slots). A hotel listed with
-free rooms takes the create. `source` is `broker` for a config hotel and
+`mem_full_pct` or not admitted, else its free slots). It is also 0 when the
+hotel has a `room_data_used_pct` reading and its disk admission refuses even
+a base 10 GiB room (at or over `disk_admit_used_pct`); a hotel with a
+`disk_extra_gib` budget, even 0, and a hotel with no reading keep their free
+slots (AB#1150). A hotel listed with free rooms takes a create of the base
+disk; a bigger room still needs the disk budget (`disk_sold_out`).
+`source` is `broker` for a config hotel and
 `join` for a hotel that joined at runtime.
 
 When nothing fits, the error carries `reason` with the count of matching
