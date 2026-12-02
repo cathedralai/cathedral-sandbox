@@ -4,16 +4,17 @@ Toby, 2 Dec 2026: "please switch on now". This page is the exact switch-on for t
 
 Scope of the first step:
 - One key, `node-22` (1 vCPU, 4 GiB, 10 GiB disk, digest-pinned; broker/catalog.go). This is the 1x4 size. The `room-1x4` template cannot be a key: its image `alpine:3.20` is not pinned by digest (broker/pool_settings.go, loadReadyRooms), and a config naming it makes the broker exit at start.
-- 2 ready rooms per eligible hotel, and one eligible hotel (see step 1c).
-- One guest: the benchmark guest. Only compat creates (ComputeSDK, ctcli, Harbor) of the node-22 shape with count 1 from a guest with `ready_rooms` claim. Self-serve `acct-*` guests never claim (broker/self_serve.go, newSelfServeGuest sets no ReadyRooms), and creates through the Polaris API never claim. Every other create takes today's cold path unchanged.
+- `per_hotel` node-22: 2. From the live config (read 2 Dec): expect nc-sealed-2 and nc-sealed-3 eligible (nc-sealed is reserved for a guest, nc-sealed-4 is drained); confirm with the GET before the PUT. That is 4 ready rooms, about 140 MiB idle in all.
+- One guest, which production does not have yet (see "The guest"). Only compat creates (ComputeSDK, ctcli, Harbor) of the node-22 shape with count 1 from a guest with `ready_rooms` claim. Self-serve `acct-*` guests never claim (broker/self_serve.go, newSelfServeGuest sets no ReadyRooms), and creates through the Polaris API never claim. Every other create takes today's cold path unchanged.
 
 ## Before (all must be true)
 
 - [ ] #932 merged (client `auto:` keys refused on the claim path; the claim slot wait bounded by the create deadline). Both were "before switch-on" items in Reviewbot's PASS on #897 and #898.
 - [ ] The broker binary being rolled is main at or after #932's merge.
-- [ ] M1 (work order: 25 simultaneous claim-then-first-command pairs on a non-customer sealed guest) has been run, or Toby has waived it in words for this first step.
+- [ ] M1: run after switch-on; gates #903/#904 only. (It is the speed measurement for the score: 25 simultaneous claim-then-first-command pairs on a non-customer sealed guest. It is not a safety check.)
+- [ ] The guest exists in the config file and its client uses its key (see "The guest"). Until then "on" changes nothing for anyone.
 - [ ] Hotels carry the receipts front with the claim route (room-kit, #553, merged 16 Nov). Settle it per hotel from the attested `binding.software.room_kit` before the roll. No kit roll is expected; if a hotel's kit predates #553 it gets no pool rooms (no verified receipt key), it does not break.
-- [ ] Memory read on the chosen hotel: guest headroom (`nr_free - nr_free_cma`) comfortably above what the pool adds. An idle pool room is about 35 MiB (broker/pool.go `poolIdleRoomMiB`, measured 11 Nov: 3,100 idle rooms in about 108 GiB), so 2 ready rooms pin about 70 MiB. A claimed room is the customer's and may grow to its 4 GiB limit, as a cold node-22 room may. The pool also caps itself per hotel at the smaller of 20% of slots and 5% of memory at 35 MiB a room.
+- [ ] Memory: not a gate at this size. An idle pool room is about 35 MiB (broker/pool.go `poolIdleRoomMiB`, measured 11 Nov: 3,100 idle rooms in about 108 GiB), so 2 ready rooms pin about 70 MiB per hotel. A claimed room is the customer's and may grow to its 4 GiB limit, as a cold node-22 room may. The pool also caps itself per hotel at the smaller of 20% of slots and 5% of memory at 35 MiB a room.
 - [ ] Known open items accepted for this step (see "Known limits").
 - [ ] P1 from #898 (no admission re-check after the claim slot wait) noted: a claim queues only when a hotel already has 40 claims in flight, which cannot happen while every hotel's target is 40 or less. Re-read before raising any target above 40.
 
@@ -31,15 +32,13 @@ a) The pool block, with `state_dir` already set (targets and the claim journal l
 
 The guest id must be exactly `cathedral-pool`, and no configured guest may use that id.
 
-b) The benchmark guest's entry gains `"ready_rooms": true`. A live `PATCH /v1/broker/guests/<id>` with `{"ready_rooms": true}` also works but is memory only (broker/guests.go): a later restart would turn claiming off while the pool keeps making rooms. Keep the config file and the runtime state the same.
+b) The guest's entry (see "The guest") gains `"ready_rooms": true`. A live `PATCH /v1/broker/guests/<id>` with `{"ready_rooms": true}` also works but is memory only (broker/guests.go): a later restart would turn claiming off while the pool keeps making rooms. Keep the config file and the runtime state the same.
 
-c) Image warmth. The pool makes rooms only on hotels where node-22's image is warm (broker/pool.go, poolNeedsLocked callers), and only the catalog prewarm marks an image warm (broker/prewarm.go, prewarmHotel; started only when `prewarm_catalog` covers the hotel). So:
-- `"prewarm_catalog": true` must be on.
-- To keep the first step to ONE hotel: `"prewarm_catalog_hotels": ["<hotel id>"]`. There is no per-hotel target (`per_hotel` is one number per key for every eligible hotel). Side effect: the other hotels stop the catalog prewarm, so their first cold create of each image pulls it.
+c) Image warmth: no change. The pool makes rooms only on hotels where node-22's image is warm (broker/pool.go, poolNeedsLocked callers), and only the catalog prewarm marks an image warm (broker/prewarm.go, prewarmHotel; started only when `prewarm_catalog` covers the hotel). Live (2 Dec): `prewarm_catalog` is true and `prewarm_catalog_hotels` is nc-sealed, nc-sealed-2, nc-sealed-3 and nc-sealed-4, so no hotel outside that list gets pool rooms. There is no per-hotel target (`per_hotel` is one number per key for every eligible hotel); narrowing `prewarm_catalog_hotels` is the only way to confine pool rooms, and it is not used for this step.
 
 ### 2. Roll (restart) the broker
 
-Spock's roll 2. After it, read `GET /v1/broker/ready-rooms` (operator key) with targets still 0: the journal state must be `complete`, and per hotel it shows `pool_creates`, `bound`, `bound_by_memory`, `free_slots` and `cold_keys`. Exactly the chosen hotel should be eligible with node-22 warm.
+Spock's roll 2. After it, read `GET /v1/broker/ready-rooms` (operator key) with targets still 0: the journal state must be `complete`, and per hotel it shows `pool_creates`, `bound`, `bound_by_memory`, `free_slots` and `cold_keys`. Expect nc-sealed-2 and nc-sealed-3 eligible with node-22 warm; nc-sealed refused as reserved for a guest; nc-sealed-4 taking no room. Stop if any other hotel shows `pool_creates: true`.
 
 ### 3. Targets (live, no restart)
 
@@ -52,20 +51,34 @@ Written to `state_dir/ready-rooms.json` before it applies, so it survives restar
 
 ### 4. Check
 
-- `GET /v1/broker/ready-rooms`: `ready` reaches 2 on the chosen hotel and 0 elsewhere.
-- One compat create of the node-22 shape from the benchmark guest: 201, and the room is a claimed pool room (claims on the hotel go up by one, ready refills to 2).
-- One create from another guest, and one `room-1x4` create from the benchmark guest: both cold, as today.
+- `GET /v1/broker/ready-rooms`: `ready` reaches 2 on nc-sealed-2 and on nc-sealed-3, and 0 elsewhere.
+- One compat create of the node-22 shape from the guest: 201, and the room is a claimed pool room (claims on the hotel go up by one, ready refills to 2).
+- One create from another guest, and one `room-1x4` create from the guest: both cold, as today.
 - The usage meter: the claimed room's run bills from the claim, with no pool time.
 
 ## Rollback (live, no restart)
 
-1. `PATCH /v1/broker/guests/<benchmark guest>` `{"ready_rooms": false}`: new creates go cold at once. Rooms already claimed stay the customer's.
+1. `PATCH /v1/broker/guests/<guest>` `{"ready_rooms": false}`: new creates go cold at once. Rooms already claimed stay the customer's.
 2. `PUT /v1/broker/ready-rooms` with `{"per_hotel": {"node-22": 0}, ...}`: the manager deletes every ready room it proved unclaimed; quarantined or unverified rooms wait out their 4 h lifetime.
 3. Then, at the next planned restart, set the guest's config `ready_rooms` back to false. The `ready_rooms` block may stay. Do not use the status route's `mapped` to decide whether the block can go: it always reads 0.
+
+## The guest
+
+The work order turns ready rooms on for "the benchmark guest" (metered, default_sealed, cap 150). No production guest is that guest (live config, 2 Dec): the config guests with default_sealed or metered are const (a customer's, not ours to change), fred-agents-sealed (max_rooms 2) and meter-test (metered, max_rooms 1).
+
+Where a ComputeSDK client lands today:
+- A customer's direct broker key is a self-serve guest `acct-<id>`, minted by the Polaris API (broker/self_serve.go). A self-serve guest can never take ready rooms: its limits are forced and carry no `ready_rooms` (newSelfServeGuest), and `PATCH /v1/broker/guests/<id>` refuses it with 409 `self_serve_guest` (broker/guests.go).
+- A limited (agent) key cannot get a direct key at all today (the Polaris API answers 403).
+
+So switch-on needs a config file guest whose client sends compat creates with that guest's broker key. Either:
+- A. An existing internal config guest, such as fred-agents-sealed. Its own clients (ctcli or ComputeSDK with its key, pointed at the broker) then claim. No new key.
+- B. A new benchmark guest in the config file, as the design says. Minting its key needs Fred's or Toby's explicit yes; its limits (metered or not, max_rooms) are Toby's call.
+
+Until one of these is in place and its client sends creates, "on" changes nothing for any customer.
 
 ## Known limits (accepted for this step, each with an owner)
 
 - The ops drop alert counts pool rooms as customer load (broker/alerts.go `customerLoad`: pool rooms have the guest `cathedral-pool`). A hotel that drops while holding only pool rooms sends the customer-drop alert. Noise, not harm. Follow-up PR (one line, leave the pool guest out).
 - Pool rooms block a lent hotel's reclaim and any re-seal that needs 0 rooms, for up to about 3 h 40 min. Before a reclaim or a re-seal window (AB#1115), set the targets to 0 first.
 - A claimed room keeps `deny_all` for life: network changes and expose answer 409 `ready_room_network_fixed`.
-- This step serves the benchmark guest only. Instant rooms for every customer need self-serve guests and the Polaris API path to reach the claim path; that is later work.
+- This step serves one config file guest only. Instant rooms for every customer need self-serve guests (`acct-*`) to reach the claim path; that is later work.
