@@ -58,9 +58,9 @@ Written to `state_dir/ready-rooms.json` before it applies, so it survives restar
 
 ## Rollback (live, no restart)
 
-1. `PATCH /v1/broker/guests/<guest>` `{"ready_rooms": false}`: new creates go cold at once. Rooms already claimed stay the customer's.
+1. `PATCH /v1/broker/guests/fred-agents-sealed` `{"ready_rooms": false}`: new creates go cold at once. Rooms already claimed stay the customer's.
 2. `PUT /v1/broker/ready-rooms` with `{"per_hotel": {"node-22": 0}, ...}`: the manager deletes every ready room it proved unclaimed; quarantined or unverified rooms wait out their 4 h lifetime.
-3. Then, at the next planned restart, set the guest's config `ready_rooms` back to false. The `ready_rooms` block may stay. Do not use the status route's `mapped` to decide whether the block can go: it always reads 0.
+3. Then, at the next planned restart, set the guest's config `ready_rooms` back to false (and `max_rooms` back to 2 if M1 is done). The `ready_rooms` block may stay. Do not use the status route's `mapped` to decide whether the block can go: it always reads 0.
 
 ## The guest
 
@@ -70,11 +70,33 @@ Where a ComputeSDK client lands today:
 - A customer's direct broker key is a self-serve guest `acct-<id>`, minted by the Polaris API (broker/self_serve.go). A self-serve guest can never take ready rooms: its limits are forced and carry no `ready_rooms` (newSelfServeGuest), and `PATCH /v1/broker/guests/<id>` refuses it with 409 `self_serve_guest` (broker/guests.go).
 - A limited (agent) key cannot get a direct key at all today (the Polaris API answers 403).
 
-So switch-on needs a config file guest whose client sends compat creates with that guest's broker key. Either:
-- A. An existing internal config guest, such as fred-agents-sealed. Its own clients (ctcli or ComputeSDK with its key, pointed at the broker) then claim. No new key.
-- B. A new benchmark guest in the config file, as the design says. Minting its key needs Fred's or Toby's explicit yes; its limits (metered or not, max_rooms) are Toby's call.
+So switch-on needs a config file guest whose client sends compat creates with that guest's broker key. Toby, 2 Dec (Core): "A", an existing internal config guest, no new keys.
 
-Until one of these is in place and its client sends creates, "on" changes nothing for any customer.
+**The guest: `fred-agents-sealed`.**
+- Key held by the operator in the credentials folder as `broker-guest-key-fred-agents-sealed` (the file name only; the key is never printed or committed).
+- Not a customer's: it is Fred's internal agents' guest. Its keeper (heartbeats only, never creates) last logged 0 rooms on 13 Nov 11:02Z. Check the broker log for its use in the last 24 h before the roll; if it is busy, say so before switching on.
+- Not metered, so no ledger allowance is needed; the claim path does not depend on metering.
+- Only its compat creates of exactly the node-22 shape claim (broker/ready_rooms.go `readyKeyOf`: sealed, network `deny_all` with no allow list, node-22's image and resources, only the listed fields). Any other create it sends goes cold as today, so a create that needs egress is never handed a deny_all room.
+
+**Config change at the roll-2 restart** (its guest entry):
+- `"ready_rooms": true`
+- `"max_rooms": 30`, up from 2. M1 needs 25 simultaneous claims plus the 2 refills. `max_rooms` is reloadable and can be PATCHed live, so it can go back to 2 after M1 without a restart.
+- Read its `max_creates_per_minute`: M1 sends 25 creates at once, so it must be at least 25.
+
+**The client** (what makes a claim happen): a compat create, which the broker recognises by a User-Agent starting with `ctcli/`, `computesdk-cathedral/` or `cathedral-harbor/` (broker/compat.go `compatAgents`), sent to the broker with the guest's key:
+
+```
+POST https://live.cathedral.computer/v1/sandboxes
+Authorization: Bearer <fred-agents-sealed key, read from its file>
+User-Agent: computesdk-cathedral/1.0
+Content-Type: application/json
+
+{"template": "node-22", "lifetime_seconds": 600, "network": "deny_all", "sealed": true}
+```
+
+A small script (curl with the key in a 0600 header file, as the agent room keeper does) is the most exact client for the first check and for M1. ctcli or the ComputeSDK provider pointed at the broker with this key work too, as long as their create body stays within the listed fields.
+
+Until this guest's config is in place and its client sends creates, "on" changes nothing for any customer.
 
 ## Known limits (accepted for this step, each with an owner)
 
