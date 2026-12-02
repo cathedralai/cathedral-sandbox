@@ -452,7 +452,25 @@ def test_memory_commit_counts_kits_vms_overhead_and_the_reserve(host, cap):
     assert refused(cap, cap.check_create, 1, 9, 4, host.vms / "vm3") == "memory"
 
 
-def test_memory_live_start_uses_usable_memory_not_mem_available(host, cap):
+def test_memory_live_start_uses_mem_available(host, cap):
+    host.vm("vm1", mem=8)
+    host.facts(mem_total_gib=512, mem_avail_gib=8 + 1 + 32)
+    cap.check_start("vm1")
+    host.facts(mem_total_gib=512, mem_avail_gib=8 + 1 + 31)
+    assert refused(cap, cap.check_start, "vm1") == "memory"
+
+
+def test_memory_live_start_warn_only_ignores_usable_memory(host, cap):
+    # The guest guard is warn only by default: a low usable reading does not refuse a start.
+    host.vm("vm1", mem=8)
+    host.facts(mem_total_gib=512, mem_avail_gib=512, usable_gib=8)
+    cap.check_start("vm1")
+
+
+def test_memory_live_start_enforced_uses_usable_memory_not_mem_available(host, cap):
+    enforce = host.root / "etc" / "cathedral" / "snp-guest-guard.enforce"
+    enforce.parent.mkdir(parents=True, exist_ok=True)
+    enforce.write_text("")
     host.vm("vm1", mem=8)
     host.facts(mem_total_gib=512, usable_gib=8 + 1 + 32)
     cap.check_start("vm1")
@@ -881,8 +899,8 @@ def run_assess_slice(host: Host, env_file: Path, tail: str = ""):
 def test_install_sealed_runs_the_ledger_after_its_own_checks_and_before_the_build():
     text = (SEALED / "install-sealed.sh").read_text()
     block = text.index("# Customer VMs on this host")
+    assert text.index("only ${MEM_FREE_GIB} GiB RAM available") < block
     assert text.index('check-kit-memory "$ENV_FILE") || exit 1') < block
-    assert "is-active -q \"$UNIT\" || [ \"$MEM_FREE_GIB\"" not in text  # the memory check never skips a running kit
     assert block < text.index("# ---------------------------------------------------------------- 2. host packages")
     assert block < text.index('"$KIT/sealed/build-guest.sh" "$ENV_FILE"')
     block = _assess_block()

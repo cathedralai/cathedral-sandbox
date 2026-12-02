@@ -84,11 +84,43 @@ def test_ledger_size_wins_over_a_smaller_running_qemu(frankfurt):
     assert big - small == 16 * GIB
 
 
-def test_a_stopped_ledger_kit_counts_and_a_running_one_counts_once(frankfurt):
+def test_a_stopped_kit_does_not_count_and_a_running_one_counts_once(frankfurt):
+    # A stopped kit (nc-miner-test after 03:31Z) has touched nothing and starts only through
+    # install-sealed.sh, which checks it then: counting it would block VMs for no reason.
     _host, mod = frankfurt
     model = mod.guest_model()
     led = ledger(mod, kits=[kit(mod, "nc-sealed", 384), kit(mod, "nc-cold", 32)])
-    assert mod.guest_declared(led, model) == 748 * GIB
+    assert mod.guest_declared(led, model) == 716 * GIB
+
+
+def _enforce(host_root):
+    f = host_root / "etc" / "cathedral" / "snp-guest-guard.enforce"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("")
+
+
+def test_guard_warns_by_default_and_refuses_only_when_enforced(frankfurt, capsys):
+    host, mod = frankfurt
+    model = mod.guest_model()
+    rule = lambda: mod.refuse_backable(ledger(mod), model, 1 * GIB, "VM create")  # noqa: E731
+    assert mod.guard_enforced() is False
+    assert mod.guard(rule) is None
+    assert "warn only" in capsys.readouterr().err
+    _enforce(host.root)
+    assert mod.guard_enforced() is True
+    with pytest.raises(mod.CapacityRefusal):
+        mod.guard(rule)
+
+
+def test_guard_that_cannot_run_only_warns_by_default(frankfurt, capsys):
+    host, mod = frankfurt
+    def broken():
+        raise KeyError("guests")
+    assert mod.guard(broken) is None
+    assert "did not run" in capsys.readouterr().err
+    _enforce(host.root)
+    with pytest.raises(KeyError):
+        mod.guard(broken)
 
 
 def test_the_sn94_guest_counts(tmp_path, monkeypatch):
@@ -127,3 +159,20 @@ def test_unreadable_model_refuses(tmp_path, monkeypatch):
 def test_check_kit_memory_cli_line(frankfurt):
     _host, mod = frankfurt
     assert "check-kit-memory" in mod.USAGE
+
+
+def test_check_kit_memory_cli_warns_by_default_and_stops_when_enforced(frankfurt, tmp_path, capsys):
+    # What install-sealed.sh runs: a new 64 GiB kit on a host over at full touch.
+    host, mod = frankfurt
+    sealed_dir = tmp_path / "srv" / "sealed-hotel-new"
+    sealed_dir.mkdir(parents=True)
+    env = sealed_dir / "sealed.env"
+    env.write_text(f"SEALED_NAME=nc-new\nSEALED_DIR={sealed_dir}\nSEALED_VCPUS=8\nSEALED_MEM_GIB=64\n"
+                   "SEALED_SCRATCH_GIB=100\nSEALED_MIN_HOST_FREE_GIB=0\n")
+    assert mod.main(["check-kit-memory", str(env)]) == 0
+    out = capsys.readouterr()
+    assert "WARNING" in out.err and "warn only" in out.err
+    assert '"enforced": false' in out.out
+    _enforce(host.root)
+    assert mod.main(["check-kit-memory", str(env)]) == 1
+    assert "not enough memory" in capsys.readouterr().err

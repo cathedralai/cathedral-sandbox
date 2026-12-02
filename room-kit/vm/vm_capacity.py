@@ -37,14 +37,18 @@ What it counts:
 
 Rules (spec section 9 table), on create (commit) and start (live):
 - memory: create and start, kits + the VMs that hold compute + this VM once, each plus
-  GUEST_OVERHEAD_MIB, plus the 32 GiB reserve (install-sealed.sh) <= MemTotal. An enabled VM is
+  GUEST_OVERHEAD_MIB, plus the 32 GiB reserve (install-sealed.sh) <= MemTotal. Start also needs
+  MemAvailable >= mem + overhead + reserve while the guest guard below only warns. An enabled VM is
   committed before QEMU allocates, so two starts in a row cannot both pass on memory the first has
   not taken yet.
-- memory against what the host can back (sweeper spec PR 6): every SNP guest at its declared size
-  (running QEMUs of any unit, kits, VMs that hold compute) plus the new one <= touched + available
-  (snp_model: KHO scratch and zone min left out). Start also needs available (headroom plus
-  reclaimable cache) >= mem + overhead + reserve, not MemAvailable. A kit roll that does not grow
-  the kit is never refused on this rule; it warns.
+- the guest guard, memory against what the host can back (sweeper spec PR 6): every RUNNING SNP
+  guest at its declared size (QEMUs of any unit; VMs that hold compute, a start in flight) plus the
+  new one <= touched + available (snp_model: KHO scratch and zone min left out). A stopped kit is
+  not counted: it has touched nothing and starts only through install-sealed.sh, which checks it
+  then. With the guard enforced, a start needs available (headroom plus reclaimable cache) >= mem +
+  overhead + reserve instead of MemAvailable. A kit roll that does not grow the kit is never
+  refused on this rule; it warns. WARN ONLY by default: it refuses only while
+  /etc/cathedral/snp-guest-guard.enforce exists (GUARD_ENFORCE), on Toby's word per host.
 - disk, per file system (by device): avail minus the remaining growth of every sparse file on it
   (logical size minus allocated: VM disks, kit scratch.raw and data.raw) minus the new VM's full
   size >= the reserve. Start: the same without the new VM.
@@ -106,6 +110,7 @@ RESOURCES = ("memory", "disk", "asid", "asid_unaccounted", "vcpu", "kit_unaccoun
              "custom_guest_host")
 
 SWITCH = "etc/cathedral/snp-vm-host.json"
+GUARD_ENFORCE = "etc/cathedral/snp-guest-guard.enforce"  # the guest guard refuses only while this exists
 LOCK = "run/lock/cathedral-snp-capacity.lock"
 KIT_RECORDS = "var/lib/cathedral-snp/kits"
 CUSTOM_GUEST_ALLOW = "etc/cathedral/custom-guest.allow"
@@ -1115,12 +1120,38 @@ def guest_unit(cgroup: str | None) -> tuple[str | None, str | None]:
     return None, None
 
 
+def guard_enforced() -> bool:
+    """The guest guard's switch. Without the file every guest guard rule only warns and the start
+    keeps the MemAvailable rule of before: nothing changes on a host until Toby says so."""
+    return hp(GUARD_ENFORCE).exists()
+
+
+def guard(rule):
+    """Run one guest guard rule: its refusal stands only while the guard is enforced; otherwise it
+    is printed as a warning and None is returned."""
+    try:
+        return rule()
+    except CapacityRefusal as e:
+        if guard_enforced():
+            raise
+        print(f"vm_capacity: WARNING: guest guard, warn only (/{GUARD_ENFORCE} absent): {e.detail}",
+              file=sys.stderr)
+        return None
+    except Exception as e:  # warn only: a guard that cannot run never stops what main lets through
+        if guard_enforced():
+            raise
+        print(f"vm_capacity: WARNING: guest guard did not run (warn only): {type(e).__name__}: {e}",
+              file=sys.stderr)
+        return None
+
+
 def guest_declared(led: Ledger, model: dict, skip_kit: str | None = None, skip_vm: str | None = None) -> int:
-    """Bytes every SNP guest would declare: running QEMUs at max(declared, ledger), plus kits and holding VMs with none running."""
+    """Bytes the running SNP guests declare: each QEMU at max(declared, its ledger size), plus the
+    VMs that hold compute with no QEMU yet (a start in flight). A stopped kit counts nothing: it
+    has touched nothing and starts only through install-sealed.sh, which checks it then."""
     kit_size = {k.name: k.mem_gib * GIB for k in led.kits}
     vm_size = {v.name: v.mem_gib * GIB for v in led.holding(skip_vm)}
     total = 0
-    seen_kits: set[str] = set()
     seen_vms: set[str] = set()
     for g in model["guests"]:
         kit, vm = guest_unit(g["cgroup"])
@@ -1129,16 +1160,12 @@ def guest_declared(led: Ledger, model: dict, skip_kit: str | None = None, skip_v
         if vm and vm == skip_vm:
             continue
         if kit:
-            seen_kits.add(kit)
             total += max(g["declared"], kit_size.get(kit, 0))
         elif vm:
             seen_vms.add(vm)
             total += max(g["declared"], vm_size.get(vm, 0))
         else:
             total += g["declared"]
-    for name, size in kit_size.items():
-        if name != skip_kit and name not in seen_kits:
-            total += size
     for name, size in vm_size.items():
         if name not in seen_vms:
             total += size
@@ -1169,11 +1196,20 @@ def kit_backable(led: Ledger, model: dict, name: str, mem_gib: int, held_gib: in
 
 
 def check_kit_memory(env_path: str) -> dict:
-    """Read only kit memory check for install-sealed.sh: no lock, no record."""
+    """Read only kit memory check for install-sealed.sh: no lock, no record. Warn only unless the
+    guard is enforced: a refusal then comes back as the warning."""
     new = kit_from_env(None, os.path.abspath(env_path), "record")
     led = snapshot(states=True)
     held = max((k.mem_gib for k in led.kits if k.name == new.name), default=0)
-    return kit_backable(led, guest_model(), new.name, new.mem_gib, held)
+    enforced = guard_enforced()
+    try:
+        res = kit_backable(led, guest_model(), new.name, new.mem_gib, held)
+    except CapacityRefusal as e:
+        if enforced:
+            raise
+        res = {"kit": new.name, "warning": f"warn only, not enforced (/{GUARD_ENFORCE} absent): {e.detail}"}
+    res["enforced"] = enforced
+    return res
 
 
 def check_create(vcpus: int, mem_gib: int, disk_gib: int, vm_dir: Path) -> None:
@@ -1188,7 +1224,18 @@ def check_create(vcpus: int, mem_gib: int, disk_gib: int, vm_dir: Path) -> None:
         raise CapacityRefusal("disk", f"avail {gib(avail, GIB)} less sparse growth {gib(grow, GIB)} less"
                                       f" {disk_gib} GiB is under the {gib(reserve, GIB)} reserve")
     led.refuse_compute(vcpus, mem_gib)
-    refuse_backable(led, guest_model(), mem_gib * GIB + GUEST_OVERHEAD_MIB * MIB, "VM create")
+    guard(lambda: refuse_backable(led, guest_model(), mem_gib * GIB + GUEST_OVERHEAD_MIB * MIB, "VM create"))
+
+
+def start_memory(led: Ledger, me: VM, name: str) -> None:
+    """The guest guard's start rules: the commit against what the host can back, and usable memory
+    now, not MemAvailable, which counts the KHO scratch that guest memory cannot use."""
+    model = guest_model()
+    refuse_backable(led, model, me.mem_gib * GIB + GUEST_OVERHEAD_MIB * MIB, "VM start", skip_vm=name)
+    need = me.mem_gib * GIB + GUEST_OVERHEAD_MIB * MIB + MEM_RESERVE_GIB * GIB
+    if model["available"] < need:
+        raise CapacityRefusal("memory", f"usable now {gib(model['available'], GIB)} (headroom outside the KHO scratch"
+                                        f" plus reclaimable cache) is under {gib(need, GIB)} (guest, overhead and reserve)")
 
 
 def check_start(name: str) -> None:
@@ -1202,13 +1249,17 @@ def check_start(name: str) -> None:
         return  # a repeated start of a running VM: it already holds what it needs
     led.refuse_unaccounted()
     led.refuse_compute(me.vcpus, me.mem_gib, skip=name)
-    model = guest_model()
-    refuse_backable(led, model, me.mem_gib * GIB + GUEST_OVERHEAD_MIB * MIB, "VM start", skip_vm=name)
-    # Usable now, not MemAvailable: MemAvailable counts the KHO scratch that guest memory cannot use.
-    need = me.mem_gib * GIB + GUEST_OVERHEAD_MIB * MIB + MEM_RESERVE_GIB * GIB
-    if model["available"] < need:
-        raise CapacityRefusal("memory", f"usable now {gib(model['available'], GIB)} (headroom outside the KHO scratch"
-                                        f" plus reclaimable cache) is under {gib(need, GIB)} (guest, overhead and reserve)")
+    if guard_enforced():
+        start_memory(led, me, name)
+    else:
+        guard(lambda: start_memory(led, me, name))  # warns only
+        h = led.host
+        need = me.mem_gib * KIB_PER_GIB + led.overhead_kib + MEM_RESERVE_GIB * KIB_PER_GIB
+        if h.mem_available_kib is None:
+            raise CapacityRefusal("memory", "MemAvailable unreadable")
+        if h.mem_available_kib < need:
+            raise CapacityRefusal("memory", f"MemAvailable {gib(h.mem_available_kib, KIB_PER_GIB)} is under"
+                                            f" {gib(need, KIB_PER_GIB)} (guest, overhead and reserve)")
     left, avail, grow, reserve = led.fs_left(me.disk)
     if left < 0:
         raise CapacityRefusal("disk", f"avail {gib(avail, GIB)} less sparse growth {gib(grow, GIB)} is under"
@@ -1380,7 +1431,7 @@ def assess_kit(env_path: str, data_reset: bool = False, install_id: str | None =
         if led.mem_commit_kib() > h.mem_total_kib:
             raise CapacityRefusal("memory", f"kits, VMs, overhead and reserve need {gib(led.mem_commit_kib(), KIB_PER_GIB)}"
                                             f" of MemTotal {gib(h.mem_total_kib, KIB_PER_GIB)}")
-        memory = kit_backable(led, guest_model(), new.name, check.mem_gib, held_gib)
+        memory = guard(lambda: kit_backable(led, guest_model(), new.name, check.mem_gib, held_gib))
         for d in check.dirs:
             left, avail, grow, reserve = led.fs_left(Path(d))
             if left < 0:
@@ -1398,7 +1449,7 @@ def assess_kit(env_path: str, data_reset: bool = False, install_id: str | None =
         write_atomic(record_path(new.name, install_id),
                      json.dumps(kit_record(mine, install_id), sort_keys=True) + "\n")
     return {"kit": new.name, "install_id": install_id, "recorded": True, "vms": len(led.vms), "kits": len(led.kits),
-            "memory_warning": memory["warning"]}
+            "memory_warning": memory["warning"] if memory else None}
 
 
 def open_records(name: str) -> list[Path]:
@@ -1557,7 +1608,15 @@ def main(argv: list[str]) -> int:
         except CapacityRefusal as e:
             print(f"sealed: not enough memory on this host: {e.detail}", file=sys.stderr)
             return 1
-        except (OSError, UnicodeDecodeError, ValueError) as e:
+        except Exception as e:
+            if not guard_enforced():
+                # Warn only: a check that cannot run never stops an install that main lets through.
+                print(f"sealed: WARNING: memory check did not run (warn only): {argv[1]}:"
+                      f" {type(e).__name__}: {e}", file=sys.stderr)
+                print(json.dumps({"enforced": False, "warning": "memory check did not run"}, sort_keys=True))
+                return 0
+            if not isinstance(e, (OSError, UnicodeDecodeError, ValueError)):
+                raise
             print(f"sealed: memory check: {argv[1]}: {e}", file=sys.stderr)
             return 1
         if res["warning"]:
