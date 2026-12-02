@@ -271,9 +271,11 @@ func (b *broker) recentClaimsLocked(gk string, now time.Time) []time.Time {
 
 // claimSlot waits for one of h's claim slots (design 6.6): at once when fewer
 // than claimInFlightMax are in flight and none waits, else in the hotel's
-// FIFO queue at most claimQueueWait. false: no slot (timed out, or the
-// client went away). poolClaimEnd gives the slot back.
-func (b *broker) claimSlot(ctx context.Context, h *hotel) bool {
+// FIFO queue at most claimQueueWait, and never past the create's deadline
+// (create_timeout_seconds, AB#862; zero: none). As in waitSlot, a free slot
+// wins over a deadline that has passed. false: no slot (timed out, the
+// deadline passed, or the client went away). poolClaimEnd gives the slot back.
+func (b *broker) claimSlot(ctx context.Context, h *hotel, deadline time.Time) bool {
 	b.mu.Lock()
 	ph := b.pool.hotel(h.cfg.ID)
 	if ph.claims < claimInFlightMax && len(ph.claimQueue) == 0 {
@@ -281,10 +283,18 @@ func (b *broker) claimSlot(ctx context.Context, h *hotel) bool {
 		b.mu.Unlock()
 		return true
 	}
+	wait := claimQueueWait
+	if !deadline.IsZero() {
+		wait = min(wait, time.Until(deadline))
+	}
+	if wait <= 0 {
+		b.mu.Unlock()
+		return false
+	}
 	ch := make(chan struct{})
 	ph.claimQueue = append(ph.claimQueue, ch)
 	b.mu.Unlock()
-	t := time.NewTimer(claimQueueWait)
+	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case <-ch:
@@ -459,7 +469,7 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 			break
 		}
 		tried[t.h] = true
-		if !b.claimSlot(ctx, t.h) { // queued past claimQueueWait: no claim was sent
+		if !b.claimSlot(ctx, t.h, pl.deadline) { // queued past claimQueueWait or the deadline: no claim was sent
 			b.untakeReadyRoom(t)
 			if ctx.Err() != nil {
 				own.release()

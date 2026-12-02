@@ -370,6 +370,13 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 	if create {
 		rq = b.claimRequestOf(g, key, body)
 	}
+	if rq != nil && strings.HasPrefix(key, claimAutoKeyPrefix) {
+		// The prefix marks the broker's own keys, and recovery keeps no
+		// outcome for them: after a restart a retry under such a client key
+		// would find no claim outcome and could claim a second room.
+		compatErr(w, 400, "invalid_idempotency_key", "an Idempotency-Key may not start with "+claimAutoKeyPrefix+"; send this create with another key", 0)
+		return
+	}
 	if key == "" {
 		fn(w, body, rq)
 		return

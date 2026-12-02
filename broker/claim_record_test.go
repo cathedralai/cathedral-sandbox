@@ -895,3 +895,27 @@ func TestReadyRoomsGuestFlag(t *testing.T) {
 		t.Fatalf("create with the flag on again: %d %s, claim path called %d times", got.status, got.body, cr.claimCalls())
 	}
 }
+
+// A client Idempotency-Key that starts with the broker's own auto: prefix is
+// refused on the phase 2 path (Reviewbot on #897, Codex P2 at
+// claim_recovery.go:268): recovery keeps no outcome for such a key, so after
+// a restart a retry under it could claim a second room. Nothing is claimed
+// or created. The same key without the prefix claims as before, and off the
+// path (g2, ready_rooms off) the prefixed key takes today's steps.
+func TestClientAutoKeyIsRefusedOnTheClaimPath(t *testing.T) {
+	cr := newClaimRig(t)
+	creates0 := cr.hotelCreates()
+	got := cr.create(t, "key1", claimAutoKeyPrefix+"mine", claimCreateBody("a"))
+	if got.status != 400 || got.code() != "invalid_idempotency_key" {
+		t.Fatalf("client auto: key on the path: %d %s, want 400 invalid_idempotency_key", got.status, got.body)
+	}
+	if n, c := cr.claimCalls(), cr.hotelCreates(); n != 0 || c != creates0 {
+		t.Fatalf("a refused key reached the claim path %d times and made %d cold creates", n, c-creates0)
+	}
+	if got := cr.create(t, "key1", "mine", claimCreateBody("a")); got.status != 201 || cr.claimCalls() != 1 {
+		t.Fatalf("plain key: %d %s, %d claims; want a claimed 201", got.status, got.body, cr.claimCalls())
+	}
+	if got := cr.create(t, "key2", claimAutoKeyPrefix+"mine", claimCreateBody("a")); got.status != 201 || cr.claimCalls() != 1 {
+		t.Fatalf("off the path: %d %s, %d claims; want today's cold 201", got.status, got.body, cr.claimCalls())
+	}
+}

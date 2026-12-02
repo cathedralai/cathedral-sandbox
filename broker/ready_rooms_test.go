@@ -1649,3 +1649,40 @@ func TestClaimSkipsABulkDeleteBusyFront(t *testing.T) {
 		t.Fatalf("after the skip: %d %s on %q, %d claims on a; want a claim on a", r.status, r.body, cc.hotelOf(r), cc.claimsOn("a"))
 	}
 }
+
+// A queued claim never waits for a slot past its create's deadline
+// (create_timeout_seconds; Reviewbot on #898, Codex P2 at ready_rooms.go:462):
+// with every slot taken, a deadline 150 ms away ends the wait at it, not at
+// claimQueueWait, and a deadline already passed ends it at once. Either way
+// the claim leaves the queue. A free slot still wins over a passed deadline,
+// as in waitSlot.
+func TestClaimSlotWaitEndsAtTheCreateDeadline(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	b, h := cc.b, cc.b.hotelByID("a")
+	b.mu.Lock()
+	ph := b.pool.hotel("a")
+	ph.claims = claimInFlightMax
+	b.mu.Unlock()
+	for _, c := range []struct {
+		name   string
+		in     time.Duration
+		within time.Duration
+	}{{"150 ms away", 150 * time.Millisecond, 2 * time.Second}, {"passed", -time.Second, 100 * time.Millisecond}} {
+		start := time.Now()
+		got := b.claimSlot(context.Background(), h, start.Add(c.in))
+		took := time.Since(start)
+		b.mu.Lock()
+		queued := len(ph.claimQueue)
+		b.mu.Unlock()
+		if got || took > c.within || queued != 0 {
+			t.Fatalf("deadline %s: slot %v after %s, %d still queued; want no slot within %s, none queued", c.name, got, took, queued, c.within)
+		}
+	}
+	b.mu.Lock()
+	ph.claims = 0
+	b.mu.Unlock()
+	if !b.claimSlot(context.Background(), h, time.Now().Add(-time.Second)) {
+		t.Fatal("a free slot lost to a passed deadline")
+	}
+	b.poolClaimEnd(h)
+}
