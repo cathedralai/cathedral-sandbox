@@ -1,6 +1,7 @@
 // Package vmassign is the Go reference for the premade sealed VM layouts
 // (AB 1033): the signed assignment, the mailbox assign and assign-ack bodies,
-// and the ack and live attest v2 REPORT_DATA. Identity v2 itself is in
+// and the ack and live attest v2 REPORT_DATA. It also frames the storage
+// record of mailbox slot 6 (AB#1147, storage.go). Identity v2 itself is in
 // vmidentity (ParseV2, CheckV2). It must agree byte for byte with
 // scripts/make_vm_identity_v2_vectors.py, whose docstring states each layout;
 // tests/fixtures/vm_identity_v2.json holds the shared vectors. The guest
