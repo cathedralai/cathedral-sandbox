@@ -306,7 +306,7 @@ func (h *claimHistory) ended(r claimRecord, run string) {
 
 // set makes a the effective outcome of guest's key, set by run ("" none).
 func (h *claimHistory) set(guest, key, run string, a *claimAnswer) {
-	if guest == "" || key == "" || strings.HasPrefix(key, "auto:") {
+	if guest == "" || key == "" || strings.HasPrefix(key, claimAutoKeyPrefix) {
 		return // no retry can name it
 	}
 	k := claimReplayKey(guest, key)

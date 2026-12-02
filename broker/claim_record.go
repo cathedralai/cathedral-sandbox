@@ -12,6 +12,10 @@ package main
 // the path carries a request record: its request key (the Idempotency-Key,
 // or auto:<uuid> without one) and the sha256 of its body. The record stays in
 // memory while the claim runs and reaches disk only inside the claim's won.
+// The auto: prefix is the broker's own: a client Idempotency-Key that starts
+// with it gets 400 invalid_idempotency_key on the path (compatIdemRun), since
+// recovery keeps no outcome for such a key (claim_recovery.go, set) and a
+// retry after a restart could otherwise claim a second room.
 //
 // The won (design 2.5). A claim winner's 201 is built first, in the cold
 // create's shape with the winning attempt id as the room id, and the won
@@ -143,6 +147,11 @@ type claimResult struct {
 // claimFunc is the claim path's entry (b.readyClaim).
 type claimFunc func(ctx context.Context, g *guestState, req, native map[string]any, pl placement) claimResult
 
+// claimAutoKeyPrefix starts the request key the broker makes for a create on
+// the phase 2 path sent with no Idempotency-Key. No client key may start with
+// it on the path (compatIdemRun).
+const claimAutoKeyPrefix = "auto:"
+
 // claimRequestOf is the request record of a create on the phase 2 path, or
 // nil when the create is off it: the guest has no ready_rooms, the body is
 // not a JSON object, or its count is set to anything but 1.
@@ -158,7 +167,7 @@ func (b *broker) claimRequestOf(g *guestState, key string, body []byte) *claimRe
 		return nil
 	}
 	if key == "" {
-		key = "auto:" + newUUID() // no retry can name it
+		key = claimAutoKeyPrefix + newUUID() // no retry can name it
 	}
 	return &claimRequest{key: key, fingerprint: claimFingerprintOf(body)}
 }
