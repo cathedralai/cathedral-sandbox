@@ -1703,7 +1703,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			if ra <= 0 {
 				ra = 2
 			}
-			h.backoffUntil = time.Now().Add(time.Duration(ra) * time.Second)
+			b.restHotelLocked(h, time.Duration(ra)*time.Second, g, "answered 429")
 			b.mu.Unlock()
 			last = createResult{status: 429, header: http.Header{"Retry-After": {strconv.Itoa(ra)}}, body: out}
 			continue // try another hotel
@@ -1714,8 +1714,16 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			// A 4xx usually means the request is wrong, not the hotel:
 			// resting the hotel would turn one guest's bad input into a 503
 			// for the next create of every guest. 401 and 403 are the
-			// exception: the hotel rejects the broker's own key, so it is
-			// broken for every guest and must rest.
+			// exception: the hotel rejects the broker's own key (or a proxy in
+			// front of it refuses the broker), so it is broken for every guest
+			// and must rest; a 4xx ends the create at this hotel with no
+			// failover, so without the rest the next creates would land on it
+			// too. Only a 403 the front is known to answer for this one create
+			// (perRequestRefusal) leaves the hotel unrested. A rest takes the
+			// hotel out of every guest's placement and every ready-room claim
+			// for hotelFailBackoff; on 2 Dec 2026 failed creates rested
+			// nc-sealed-2 and nc-sealed-3 together and three creates in 60 s
+			// got 503 hotels_unavailable.
 			// image_pull_failed (502) is the guest's error only when the
 			// registry says the image is missing or denied; a hotel that
 			// cannot reach the registry (DNS, network, rate limit, disk) is
@@ -1724,12 +1732,20 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			// the guest's quota, not the hotel's (AB#817).
 			guestImage := status == 502 && errCodeOf(out) == "image_pull_failed" &&
 				(guestImageFault(out) || (pl.registryAuth && registryRateLimited(out)))
-			// A dedicated machine refusing a create the owner did not sign
-			// (owner_signature_*) is the guest's error, not a broken hotel.
-			ownerRefused := status == 403 && strings.HasPrefix(errCodeOf(out), "owner_signature_")
-			if err != nil || (status >= 500 && !guestImage) || status == 401 || (status == 403 && !ownerRefused) {
+			code := ""
+			if err == nil {
+				code = errCodeOf(out)
+			}
+			if err != nil || (status >= 500 && !guestImage) || status == 401 || (status == 403 && !perRequestRefusal(code)) {
 				h.failed++
-				h.backoffUntil = time.Now().Add(hotelFailBackoff)
+				why := "got no answer: " + fmt.Sprint(err)
+				if err == nil {
+					why = "answered " + strconv.Itoa(status)
+					if code != "" {
+						why += " " + code
+					}
+				}
+				b.restHotelLocked(h, hotelFailBackoff, g, why)
 			}
 			// The hotel may hold a room it did not report: its answer was
 			// lost, or it (or a proxy in front of it, as on a miner hotel)
@@ -2030,6 +2046,36 @@ func tunablesApplied(doc map[string]any) bool {
 
 // hotelFailBackoff rests a hotel after a failed room start.
 const hotelFailBackoff = 10 * time.Second
+
+// perRequestRefusal reports a 403 code the hotel's front answers for one
+// create, not for the hotel, so the hotel is not rested for it. An allow
+// list: any other 403, coded or not, rests the hotel, because a front that
+// refused every create with a code the broker does not know would otherwise
+// take every guest's create at the first hotel, with no failover.
+//   - owner_signature_*: the owner gate of a dedicated machine
+//     (room-kit/room_receipts.py owner_gate and launch_gate; LAUNCH_MISMATCH
+//     is owner_signature_launch_mismatch). The broker never rested for these.
+//   - escape_fresh_disabled: a fresh Escape create (X-Escape-Fresh) on a
+//     hotel whose plant is closed (room_receipts.py fresh_create_check). Only
+//     such a create gets it, and it goes to its one hotel (pl.only), so no
+//     other create is turned away by not resting.
+func perRequestRefusal(code string) bool {
+	return strings.HasPrefix(code, "owner_signature_") || code == "escape_fresh_disabled"
+}
+
+// restHotelLocked rests h for d after create answer why to guest g. A resting
+// hotel takes no create and no ready-room claim from any guest, so the start
+// of a rest is logged with the hotel, the guest and the answer (before 2 Dec
+// 2026 a rest left no trace, and a 503 hotels_unavailable could not be traced
+// to the create that caused it). A rest extended while it runs is not logged
+// again. Caller holds b.mu.
+func (b *broker) restHotelLocked(h *hotel, d time.Duration, g *guestState, why string) {
+	now := time.Now()
+	if !now.Before(h.backoffUntil) {
+		log.Printf("hotel %s resting %s: a create for guest %s %s", h.cfg.ID, d, g.cfg.ID, why)
+	}
+	h.backoffUntil = now.Add(d)
+}
 
 // hotelCreateTimeout bounds one create call to a hotel. The hotel docker
 // pull itself is 600s (sandbox_guest.py). A cold LFM3 pull on a sealed

@@ -119,7 +119,19 @@ func newCompat() *compatState {
 
 // compatErr writes an error in both envelopes: the hotel one and the client one.
 func compatErr(w http.ResponseWriter, status int, code, msg string, retryAfter int) {
+	compatErrReason(w, status, code, msg, retryAfter, nil)
+}
+
+// compatErrReason is compatErr with the broker's reason counts of a create no
+// hotel took (images.go noRoomReason: matching, down, draining, resting,
+// list_silent, pending_admission, full). The native answer has always carried
+// them; without them a compat 503 says "down or draining" for hotels that
+// were only resting after a failed create (2 Dec 2026, ready-room M1).
+func compatErrReason(w http.ResponseWriter, status int, code, msg string, retryAfter int, reason map[string]int) {
 	detail := map[string]any{"error": code, "message": msg}
+	if reason != nil {
+		detail["reason"] = reason
+	}
 	if retryAfter > 0 {
 		detail["retry_after_s"] = retryAfter
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
@@ -538,7 +550,8 @@ func (b *broker) compatCreateBatch(w http.ResponseWriter, results []createResult
 		out := results[0]
 		code, msg := compatCreateErr(out)
 		ra, _ := strconv.Atoi(out.header.Get("Retry-After"))
-		compatErr(w, out.status, code, msg, ra)
+		reason, _ := out.doc["reason"].(map[string]int)
+		compatErrReason(w, out.status, code, msg, ra, reason)
 		return
 	}
 	writeJSON(w, 201, map[string]any{"sandboxes": rooms, "count": len(rooms), "errors": errs})
@@ -700,7 +713,8 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 	if out.status != 202 {
 		code, msg := compatCreateErr(out)
 		ra, _ := strconv.Atoi(out.header.Get("Retry-After"))
-		compatErr(w, out.status, code, msg, ra)
+		reason, _ := out.doc["reason"].(map[string]int)
+		compatErrReason(w, out.status, code, msg, ra, reason)
 		return
 	}
 	bid, _ := out.doc["id"].(string)
