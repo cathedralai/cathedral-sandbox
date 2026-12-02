@@ -325,6 +325,12 @@ type config struct {
 	// default) is off; else 10 to 3600. Needs vms_enabled. Read only: no
 	// admission or placement reads it.
 	HostProbeSeconds int `json:"host_probe_seconds,omitempty"`
+	// VMCapsFromLedger: a VM host's memory cap for placing and starting VMs
+	// is the smaller of its max_mem_gib and its own ledger's VM share
+	// (vm_share.mem_gib, host_probe.go) while that read is fresh; a stale or
+	// missing read keeps max_mem_gib (vm_caps.go, sweeper spec PR 11). Off by
+	// default. Needs host_probe_seconds. A change needs a restart.
+	VMCapsFromLedger bool `json:"vm_caps_from_ledger,omitempty"`
 	// VMPool is the premade VM pool (vm_pool_state.go, vm_pool_keeper.go, AB
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
 	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
