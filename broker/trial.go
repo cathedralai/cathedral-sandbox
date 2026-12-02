@@ -14,7 +14,8 @@ package main
 //   - The VM ssh runner refuses every call (trialVMExecutor); no ssh starts.
 //   - The Cloudflare ACME client refuses every call (acme_dns.go cf).
 //   - Every loop that writes is not started (trialSkips at the top of each).
-//   - The hotel key install becomes a check (trialInstallCheck).
+//   - The hotel key install runs every read-only step and sends no key
+//     (trialInstallCheck replaces the POST).
 //   - The broker serves reads only: any other method answers 503 trial_mode.
 //
 // What still runs: config load, state load and saves into the copy, the HTTP
@@ -108,7 +109,10 @@ func trialHotelCall(hotelID, method, path string) error {
 	}
 	m := strings.ToUpper(method)
 	switch {
-	case (m == "GET" || m == "HEAD") && !trialRefusedGET.MatchString(path):
+	case (m == "GET" || m == "HEAD") && !strings.Contains(path, ";") && !trialRefusedGET.MatchString(path):
+		// A raw ';' is refused: the hotel routes on urlparse(path).path, which
+		// drops a ";params" tail, so "files;x" would reach read_file. The
+		// broker's own paths never hold one (url.PathEscape encodes it).
 		return nil
 	case m == "POST" && path == "/room/attest":
 		return nil

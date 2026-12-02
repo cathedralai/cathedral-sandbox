@@ -125,6 +125,8 @@ func TestTrialHotelCallsRefuseEveryWrite(t *testing.T) {
 		{"POST", "/v1/sandboxes/r1/freeze"}, {"POST", "/v1/images/prefetch"}, {"PUT", "/v1/secrets/s1"},
 		{"DELETE", "/v1/sandboxes/r1/exec/result"}, {"POST", "/room/escape-nonce"}, {"POST", "/room/hotel-key"},
 		{"GET", "/v1/sandboxes/r1/files"}, {"GET", "/v1/sandboxes/r1/entries"}, {"GET", "/v1/sandboxes/r1/terminals/t1/output"},
+		// The hotel drops a ";params" tail before it routes (urlparse).
+		{"GET", "/v1/sandboxes/r1/files;x"}, {"GET", "/v1/sandboxes/r1/terminals/t1/output;x"}, {"HEAD", "/v1/sandboxes/r1/entries;x"},
 	}
 	for _, c := range refused {
 		if _, _, _, err := h.do(ctx, c.method, c.path, nil, []byte("{}"), 5*time.Second); !errors.Is(err, errTrialRefused) {
@@ -244,6 +246,37 @@ func TestTrialKeyInstallCheckGuestHoldsKey(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "no install sent") || strings.Contains(logs.String(), installHotelKeyValue) {
 		t.Fatalf("log: %s", logs.String())
+	}
+}
+
+// The guest holds this hotel's key, but the new config's install signer is
+// not in the guest's binding. A restart would refuse the install
+// (install_signer_not_in_binding) and leave the hotel out, so the trial must
+// too: the read-only checks run before the keyed GET.
+func TestTrialKeyInstallCheckKeepsTheInstallChecks(t *testing.T) {
+	signerFile, _, _ := installSeedFile(t, 0o600)
+	_, otherSigner, _ := installSeedFile(t, 0o600)
+	tc := newChainState(t, t.TempDir())
+	g := newInstallGuest(t, "ct", otherSigner) // the kit pins another signer
+	g.mu.Lock()
+	g.key = installHotelKeyValue
+	g.mu.Unlock()
+	h := installHotel(t, tc, signerFile, g)
+	setTrial(t)
+	ctx := context.Background()
+	tc.b.syncHotel(ctx, h)
+	tc.b.syncHotel(ctx, h)
+	g.mu.Lock()
+	posts := g.posts
+	g.mu.Unlock()
+	if posts != 0 {
+		t.Fatalf("%d install POSTs reached the guest", posts)
+	}
+	if isAdmitted(tc, h) {
+		t.Fatal("trial admitted a hotel whose install a restart would refuse")
+	}
+	if e := installErr(tc, h); e != "install_signer_not_in_binding" {
+		t.Fatalf("install error %q, want install_signer_not_in_binding", e)
 	}
 }
 
