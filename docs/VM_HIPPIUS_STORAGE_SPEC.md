@@ -67,7 +67,7 @@
 
 ### 3.2 Key custody: decided
 - **Decision** (Toby, Core 20490, "yes key"; Fred told and can still say "no key"): the `gamma_pay` hotkey lives on the broker host in a root-only 0600 file, `/etc/hippius-signer/hotkey`. Never inside a VM, never in `config.json`, never readable by `thinbroker`. Placed only when step 2 ships.
-- **What the key can do:** sign `spend_gamma` of a deposit already minted to it (router `docs/AB1034_GAMMA_LANES.md:47-49`), but not mint (coldkey, Fred; router `READS-20261129.md:40`). The signer never spends: Gamma spend stays with Fred (6). If root on the host is lost, the exposure is the Hippius balance plus any unspent deposit, normally about 0 because Fred mints and spends in one sitting.
+- **What the key can do:** sign `spend_gamma` of a deposit already minted to it (router repo `router/docs/AB1034_GAMMA_LANES.md:47-49`), but not mint (coldkey, Fred; router `READS-20261129.md:40`). The signer never spends: Gamma spend stays with Fred (6). If root on the host is lost, the exposure is the Hippius balance plus any unspent deposit, normally about 0 because Fred mints and spends in one sitting.
 - Router staging uses the same hotkey (router `STAGING_HANDOFF_SPOCK.md:37`): one Hippius balance and floor for both.
 - **"No key":** no folder can be made; the gate stays shut and disk-short VMs stay sold out, as today.
 
@@ -142,7 +142,7 @@
 | `GET balance` | | `{remaining_usd, read_at, floor_usd, daily_use_usd, days_left, signed_calls_today, cap}` |
 | `POST topup` | `{usd, by}` | a request for Fred, below |
 
-- **Top-up: prepared, Fred signs (option b). The broker never spends Gamma.** `0 < usd <= topup_max_usd` (default 20, router `service.py:25`). 409 `topup_pending` while a request is still `requested`, so Fred never gets two commands. The route appends `{at, by, usd, balance_before, state: requested}` to `state_dir/hippius-topups.jsonl` and posts to Fred's chat the command to run, `gamma_topup_plan.py hippius X --hotkey-name gamma_pay`, which re-checks the pin live and prints the mint and spend (router `scripts/gamma_topup_plan.py:1-8,44-61`).
+- **Top-up: prepared, Fred signs (option b). The broker never spends Gamma.** `0 < usd <= topup_max_usd` (default 20, router `service.py:25`). 409 `topup_pending` while a request is still `requested`, so Fred never gets two commands. The route appends `{at, by, usd, balance_before, state: requested}` to `state_dir/hippius-topups.jsonl` and posts to Fred's chat the command to run, `gamma_topup_plan.py hippius X --hotkey-name gamma_pay`, which re-checks the pin live and prints the mint and spend (router repo `router/scripts/gamma_topup_plan.py:1-8,44-61`).
 - The balance sampler closes the line `done` when the balance rises by at least X within 24 h, else `expired`. `by` is the panel user; the operator key is shared, so it is recorded, not proven.
 - **Panel:** the console admin page calls these routes through the API (polariscomputer, file [U]).
 
