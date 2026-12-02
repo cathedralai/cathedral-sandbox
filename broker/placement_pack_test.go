@@ -142,3 +142,28 @@ func TestGuestSunkReadsTheHotelsOwnGuest(t *testing.T) {
 		}
 	}
 }
+
+func TestPackSkipsACPUBusyHotel(t *testing.T) {
+	tc := newChain(t)
+	tc.b.cfg.HostProbeSeconds, tc.b.cfg.PlacementPack = 30, true
+	setHotel(tc, "a", func(h *hotel) { h.creating, h.cpuPct = 30, 95 })
+	setHotel(tc, "c", func(h *hotel) { h.ok = false })
+	// a is fuller but CPU busy: the idle, empty b takes every room.
+	if s := share(tc, 2000); s["b"] != 2000 {
+		t.Fatalf("share %v, want every room on b", s)
+	}
+}
+
+func TestPackKeepsTheNormalPickWhenEveryHotelIsBusy(t *testing.T) {
+	tc := newChain(t)
+	tc.b.cfg.HostProbeSeconds, tc.b.cfg.PlacementPack = 30, true
+	for _, id := range []string{"a", "b", "c"} {
+		setHotel(tc, id, func(h *hotel) { h.cpuPct = 90 })
+	}
+	s := share(tc, 3000)
+	for _, id := range []string{"a", "b", "c"} {
+		if s[id] < 300 {
+			t.Fatalf("share %v, want the normal spread when every hotel is busy", s)
+		}
+	}
+}

@@ -19,6 +19,10 @@ const (
 	// packNearEqual: scores at or above this share of the best score are
 	// near-equal and share the pick at random.
 	packNearEqual = 0.9
+	// packCPUBusy: a hotel at or above this CPU percent is not packed into.
+	// Headroom has a 0.05 floor, so without this line a hotel at 95% CPU with
+	// 30 rooms (score 1.55) would out-score an idle empty one (score 1).
+	packCPUBusy = 85.0
 )
 
 type packTier struct {
@@ -117,10 +121,18 @@ func (b *broker) packWeights(hotels []*hotel, weight []float64, total float64) f
 				continue
 			}
 		}
+		if h.cpuPct >= packCPUBusy {
+			continue
+		}
 		score[i] = float64(h.used()+1) * h.cpuHeadroom()
 		if score[i] > best {
 			best = score[i]
 		}
+	}
+	if best <= 0 {
+		// Every candidate of the tier is CPU busy: keep the normal weights
+		// rather than refuse a room the plain pick would place.
+		return total
 	}
 	n := 0.0
 	for i := range hotels {
