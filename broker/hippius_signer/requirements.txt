@@ -1,0 +1,10 @@
+# hippius-signer runtime (AB#1145): Linux x86_64, CPython 3.12 (Ubuntu 24.04 broker hosts).
+#   python3 -m venv /opt/hippius-signer/venv
+#   /opt/hippius-signer/venv/bin/pip install --only-binary=:all: --require-hashes -r requirements.txt
+# bittensor-wallet 4.1.1 has no runtime dependencies (every Requires-Dist is in its
+# dev extra), so this one wheel is the whole set. The digest is the PyPI sha256 of
+# bittensor_wallet-4.1.1-cp312-cp312-manylinux_2_28_x86_64.whl, checked against a
+# download. Another Python or platform fails the hash check instead of building
+# from source.
+bittensor-wallet==4.1.1 \
+    --hash=sha256:e26682e890b1ad88b5fbb4fdc6b3a91d20410c799938a86f5a1be7a8fe47d8e4

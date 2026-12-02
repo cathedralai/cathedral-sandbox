@@ -1,0 +1,36 @@
+# systemd unit for the Hippius signer (install as /etc/systemd/system/hippius-signer.service).
+# Holds the gamma_pay hotkey that thin-broker must never read (spec 3.1, 3.2)
+# and signs btauth/1 headers for it over hippius-signer.socket.
+[Unit]
+Description=Hippius btauth/1 signer for the thin broker
+Requires=hippius-signer.socket
+After=hippius-signer.socket
+[Service]
+# Started by the socket on the first request; it reads the listener from fd 3.
+ExecStart=/opt/hippius-signer/venv/bin/python -I /opt/hippius-signer/hippius_signer.py
+# Its own throwaway user, so no other service (thinbroker included) shares a
+# uid with the process that holds the key.
+DynamicUser=yes
+# systemd reads the root-only 0600 file and hands a copy to this service
+# alone, at $CREDENTIALS_DIRECTORY/hotkey. The key is never in the environment.
+LoadCredential=hotkey:/etc/hippius-signer/hotkey
+# Public values only: HIPPIUS_SIGNER_HOTKEY_SS58 (the key must derive it) and
+# optionally HIPPIUS_SIGNER_MAX_PAID_CALLS_PER_DAY. A missing file stops the start.
+EnvironmentFile=/etc/hippius-signer/signer.env
+# The daily paid-call counter (paid-calls.json) survives restarts here.
+StateDirectory=hippius-signer
+StateDirectoryMode=0700
+# The signer never talks to Hippius itself: the broker sends the request. With
+# no network, code running as the signer cannot send the key or a signature out.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+UMask=0077
