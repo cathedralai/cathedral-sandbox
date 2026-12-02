@@ -79,6 +79,15 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// On a claimed room the handshake is a call a revoke cancels, and the
+	// pump after the 101 one whose sockets it closes, as for a terminal
+	// (claims_revoke.go). Any other room: nothing is registered.
+	leaveHandshake, ok := b.registerRoomCall(bid, true, cancel)
+	defer leaveHandshake()
+	if !ok {
+		writeErr(w, 409, "sandbox_deleting", "this sandbox is being deleted")
+		return
+	}
 	tr := h.wsTransport()
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -102,6 +111,10 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 	resp, err := client.Do(req)
 	timer.Stop()
 	if err != nil {
+		if b.revokedNow(bid) { // a revoke cancelled the handshake
+			writeErr(w, 409, "sandbox_deleting", "this sandbox is being deleted")
+			return
+		}
 		writeErr(w, 502, "hotel_unreachable", "hotel "+h.cfg.ID+" did not answer")
 		return
 	}
@@ -132,6 +145,14 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 	idle := b.terminalWSIdle
 	if idle <= 0 {
 		idle = defaultTerminalWSIdle
+	}
+	leavePump, ok := b.registerRoomCall(bid, true, func() {
+		_ = conn.Close()
+		_ = upstream.Close()
+	})
+	defer leavePump()
+	if !ok {
+		return // revoked during the handshake: both sockets close here
 	}
 	maxSession := b.portWSMaxSession
 	if maxSession <= 0 {

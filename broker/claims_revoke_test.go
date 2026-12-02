@@ -337,6 +337,53 @@ func TestRevokeClosesAnOpenTerminal(t *testing.T) {
 	}
 }
 
+// The same for a guest-port WebSocket (guest_port_ws.go, merged from main
+// after #899): a revoke closes both sockets and no byte goes through after it.
+func TestRevokeClosesAnOpenPortSocket(t *testing.T) {
+	fastRevoke(t)
+	pc, mh, _ := newRevokeChain(t, 1, nil)
+	mapClaimed(pc, "sbx-1", jobA)
+	// The pool's fake hotel does not advertise the port WebSocket; set the
+	// capability the last health answer would have stored (no sync follows).
+	pc.b.hotelByID("a").guestPortWS.Store(guestPortWSVersion1)
+	upstreamDone := make(chan struct{})
+	ws := &portWSHotel{serve: func(conn net.Conn, rd *bufio.Reader) {
+		_, _ = io.Copy(conn, rd)
+		close(upstreamDone)
+	}}
+	mh.setIntercept(func(w http.ResponseWriter, r *http.Request) bool {
+		if !isWebSocketUpgrade(r) {
+			return false
+		}
+		ws.handle(w, r)
+		return true
+	})
+	conn, rd, resp := portWSDial(t, pc.srv, "/v1/sandboxes/a.sbx-1/ports/8080/ws", nil, "")
+	if resp.StatusCode != 101 {
+		t.Fatalf("handshake: %d %v", resp.StatusCode, termErrBody(t, resp))
+	}
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if got := termReadN(t, rd, 5); got != "hello" {
+		t.Fatalf("echo %q", got)
+	}
+	if del := revCall(pc, "DELETE", "/v1/sandboxes/a.sbx-1", false, nil); del.status != 204 {
+		t.Fatalf("delete: %d %s", del.status, del.body)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = conn.Write([]byte("after"))
+	buf := make([]byte, 64)
+	if n, err := rd.Read(buf); n != 0 || err == nil || isTimeout(err) {
+		t.Fatalf("the guest socket after the revoke: %d bytes %q, err %v; want it closed with no byte", n, buf[:n], err)
+	}
+	select {
+	case <-upstreamDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hotel socket stayed open after the revoke")
+	}
+}
+
 // Blocker 3 sequence: a revoke while the hotel holds the terminal handshake
 // cancels it: the guest gets 409 sandbox_deleting, never a 101, and a new
 // handshake is refused before the hotel.
