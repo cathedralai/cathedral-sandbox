@@ -275,9 +275,30 @@ func (pc *poolChain) mapRoom(hid, guest string, labels map[string]string, wonAt 
 		pc.b.mu.Unlock()
 		pc.t.Fatalf("room %s not in the broker's room map", hid)
 	}
-	pc.b.mapRoomLocked(h, rm, guest, roomMapping{run: run, customerLabels: labels, wonAt: wonAt, vcpu: 1, memGiB: 4})
+	pc.b.mapRoomLocked(h, rm, guest, testMapping(run, labels, wonAt, pc.roomExpires(hid)))
 	pc.b.mu.Unlock()
 	return run
+}
+
+// testWinLifetime is the lifetime a test claim grants (the pool's own).
+const testWinLifetime = 14400
+
+// testMapping is the mapping a won claim of run at wonAt leaves, with the
+// test claim's grant and expires as its first confirmed expiry (design 8.5).
+func testMapping(run string, labels map[string]string, wonAt, expires time.Time) roomMapping {
+	return roomMapping{run: run, customerLabels: labels, wonAt: wonAt, vcpu: 1, memGiB: 4,
+		grant: wonAt.Add(testWinLifetime * time.Second), lifetime: testWinLifetime, expires: expires}
+}
+
+// roomExpires is the expires_at hotel a lists for room hid, to the second.
+func (pc *poolChain) roomExpires(hid string) time.Time {
+	f := pc.hotels["a"]
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r := f.rooms[hid]; r != nil {
+		return r.expires.Truncate(time.Second)
+	}
+	return time.Time{}
 }
 
 // writeWon appends the mapping part of a won record (design 2.1) to the
@@ -285,8 +306,9 @@ func (pc *poolChain) mapRoom(hid, guest string, labels map[string]string, wonAt 
 func (pc *poolChain) writeWon(guest, hid, run string, labels map[string]string, wonAt time.Time) {
 	pc.t.Helper()
 	body, _ := json.Marshal(map[string]any{"request_key": "key-" + run, "guest": guest,
-		"winner":          map[string]any{"attempt_id": run, "room": "a." + hid},
-		"run":             map[string]any{"run_id": run, "started_at": wonAt.UnixMilli(), "vcpu": 1, "memory_gib": 4},
+		"winner": map[string]any{"attempt_id": run, "room": "a." + hid},
+		"run": map[string]any{"run_id": run, "started_at": wonAt.UnixMilli(), "vcpu": 1, "memory_gib": 4,
+			"lifetime_seconds": testWinLifetime, "expires_at": pc.roomExpires(hid).UTC().Format(time.RFC3339)},
 		"customer_labels": labels})
 	if err := <-pc.b.pool.journal.append(claimRecord{Kind: "won", Body: body}); err != nil {
 		pc.t.Fatal(err)

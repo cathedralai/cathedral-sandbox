@@ -294,6 +294,17 @@ type claimWonRecord struct {
 	Answer claimAnswerRecord `json:"answer"` // the body is the exact bytes sent
 }
 
+// winMapping is the mapping of claim c won at now: the customer's run, and
+// its initial grant (the claim's own lifetime from the win) and first
+// confirmed expiry (the claim answer's expires_at), as its won records them
+// (design 8.5).
+func winMapping(c *claimWin, now time.Time) roomMapping {
+	exp, _ := c.doc["expires_at"].(string)
+	expires, _ := parseHotelTime(exp)
+	return roomMapping{run: c.attemptID, customerLabels: c.labels, wonAt: now, vcpu: c.vcpu, memGiB: c.memGiB,
+		grant: now.Add(time.Duration(c.lifetime) * time.Second), lifetime: c.lifetime, expires: expires}
+}
+
 // claimWonBody is the won of request rq for guest g, won by c at at with
 // answer a.
 func claimWonBody(g *guestState, rq *claimRequest, c *claimWin, a *claimAnswer, at time.Time) ([]byte, error) {
@@ -381,7 +392,7 @@ func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimR
 			rm = &room{hid: c.hid, id: c.h.cfg.ID + "." + c.hid, h: c.h, state: stRunning, since: now, born: now, slot: -1}
 			c.h.rooms[c.hid] = rm
 		}
-		b.mapRoomLocked(c.h, rm, g.cfg.ID, roomMapping{run: c.attemptID, customerLabels: c.labels, wonAt: now, vcpu: c.vcpu, memGiB: c.memGiB})
+		b.mapRoomLocked(c.h, rm, g.cfg.ID, winMapping(c, now))
 		out := deletedDuringCreateOutcome(g, rq)
 		calls := b.revokeLocked(rm, out) // in the same step: no sync sees it unrevoked
 		b.mu.Unlock()
@@ -397,7 +408,7 @@ func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimR
 		compatErr(w, 503, "sold_out", "the room could not be handed over, so it was given back and nothing was billed; retry", 1)
 		return
 	}
-	b.mapRoomLocked(c.h, rm, g.cfg.ID, roomMapping{run: c.attemptID, customerLabels: c.labels, wonAt: now, vcpu: c.vcpu, memGiB: c.memGiB})
+	b.mapRoomLocked(c.h, rm, g.cfg.ID, winMapping(c, now))
 	b.usageMeter.seen(usageSightingOf(c.h, rm, c.doc["resources"]), now) // the customer run's first reading
 	own.releaseLocked()
 	b.mu.Unlock()

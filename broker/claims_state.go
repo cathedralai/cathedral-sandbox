@@ -30,6 +30,13 @@ type roomMapping struct {
 	customerLabels map[string]string // the create's labels as the customer sent them
 	wonAt          time.Time         // the win: the room's customer-facing creation time
 	vcpu, memGiB   int64             // the run's size, from the claim
+	// The billing deadline's start (design 8.5, claims_deadline.go): the
+	// latest durable grant (the claim's own lifetime from the won, or a later
+	// granted record) and its lifetime, and the first confirmed hotel expiry
+	// (the claim answer's expires_at; zero: none, no permission to bill).
+	grant    time.Time
+	lifetime int
+	expires  time.Time
 }
 
 // runID is the run the usage meter records rm under: a claimed room's
@@ -117,6 +124,8 @@ func (b *broker) mapRoomLocked(h *hotel, rm *room, guest string, m roomMapping) 
 	}
 	m.customerLabels = labels
 	rm.guest, rm.uuid, rm.born, rm.mapping = guest, m.run, m.wonAt, &m
+	rm.bill = newClaimBilling(&m)
+	b.billingDeadlineLocked(rm) // before the run's first sighting
 	// Mapped back: the pool period, if it had one, ends by absence.
 	rm.periodRun = ""
 	delete(b.savedUUIDs, rm.id) // the journal's client id wins over client-state.json

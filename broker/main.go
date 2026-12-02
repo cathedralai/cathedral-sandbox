@@ -332,6 +332,9 @@ type room struct {
 	// revoke: a claimed room's delete (claims_revoke.go); nil until then and
 	// for every room without a mapping.
 	revoke *roomRevoke
+	// bill: a claimed room's billing deadline (claims_deadline.go); nil for
+	// every room without a mapping.
+	bill *claimBilling
 }
 
 type latencies struct{ hotel, queue, overhead []float64 }
@@ -1927,10 +1930,31 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		writeErr(w, 413, "request_too_large", "the body is over 256 MiB")
 		return
 	}
+	// A claimed room's lifetime change takes the room's turn before its
+	// allowance check and holds it until its answer; its granted record is
+	// written before the call (claims_deadline.go).
+	var life *claimLifetime
+	if claimed && lifetimeRoute(r.Method, gate, tail) {
+		l, err := b.beginLifetime(r.Context(), rm)
+		if err != nil {
+			e := b.lifetimeRefusal(rm)
+			writeErr(w, e.status, e.code, e.msg)
+			return
+		}
+		life = l
+		defer life.end()
+	}
 	// A metered guest: a lifetime route is a new admission (allowance.go).
 	body, pass := b.meteredRoomRoute(w, r, g, h, hid, gate, tail, body)
 	if !pass {
 		return
+	}
+	if life != nil {
+		var e *apiErr
+		if body, e = life.prepare(body); e != nil {
+			writeErr(w, e.status, e.code, e.msg)
+			return
+		}
 	}
 	if r.Method == "POST" && tail == "snapshot" {
 		// On a claimed room written only if complete before a revoke (claims_revoke.go).
@@ -1965,6 +1989,9 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 			}
 		}
 	}
+	if life != nil {
+		timeout = claimLifetimeTimeout // the turn is held until the answer or this
+	}
 	var bodyArg []byte
 	if r.Method != "GET" && r.Method != "DELETE" {
 		bodyArg = body
@@ -1977,6 +2004,9 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		callCtx = waitForConnUntilDeadline(callCtx)
 	}
 	status, hdr, out, err := h.doHeaders(callCtx, h.cfg.API, r.Method, path, r.URL.Query(), bodyArg, timeout, guestPortHeaders(r, tail))
+	if life != nil {
+		life.answered(status, out, err)
+	}
 	if claimed {
 		// An answer already read is written only if it arrived before a
 		// revoke of the room (design 4, claims_revoke.go).
@@ -2804,6 +2834,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 				rm.diskGiB = d
 			}
 			rm.noteListed(s.Labels, s.ExpiresAt, s.EndReason)
+			b.noteListedExpiryLocked(rm, s.ExpiresAt, listAsked) // a claimed room's billing deadline (claims_deadline.go)
 			if rm.state == stDeleting && !rm.deleteSent {
 				// A list that missed the room (built before its create landed)
 				// marked it deleting; the hotel lists it, so it runs.
@@ -2817,7 +2848,9 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		rm := &room{hid: s.ID, id: h.cfg.ID + "." + s.ID, h: h, guest: s.Labels[guestLabel], state: stRunning, since: now, born: now, diskGiB: diskGiBOf(s.Resources)}
 		rm.noteListed(s.Labels, s.ExpiresAt, s.EndReason)
 		h.rooms[s.ID] = rm
-		if !b.adoptMappedLocked(h, rm) { // a claimed room after a restart: the journal's customer (claims_state.go)
+		if b.adoptMappedLocked(h, rm) { // a claimed room after a restart: the journal's customer (claims_state.go)
+			b.noteListedExpiryLocked(rm, s.ExpiresAt, listAsked)
+		} else {
 			b.poolPeriodLocked(rm, false, now) // once claimed and the pool's again: its own run
 			b.register(rm)
 		}

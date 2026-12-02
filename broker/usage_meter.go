@@ -176,18 +176,92 @@ type usageRun struct {
 	lastAt   int64         // at of the run's last queued reading
 	lastSeq  int64         // seq of the run's newest durable reading; 0: none
 	missed   bool          // an answered list since the last sighting left the room out
+	// stopped: a claimed room's run went past its billing deadline
+	// (claims_deadline.go) and adds nothing until a sighting at or before a
+	// later deadline.
+	stopped bool
 }
 
-// observe adds the time since the last sighting when the gap is short.
-func (r *usageRun) observe(at time.Time) {
+// observe adds the time since the last sighting when the gap is short. d is
+// the run's billing deadline when has (a claimed room, claims_deadline.go;
+// a zero d: no permission to bill yet): only the part of the gap up to d
+// counts, and past it the run is stopped. A stopped run adds nothing until
+// a sighting at or before a later d, and that sighting adds nothing either:
+// billing goes on from it, never back over the seconds before (design 8.5).
+// A sighting older than the last one changes nothing. It reports whether
+// the run stopped at this sighting.
+func (r *usageRun) observe(at, d time.Time, has bool) (stoppedNow bool) {
+	if !r.lastSeen.IsZero() && !at.After(r.lastSeen) {
+		return false
+	}
+	var add time.Duration
 	if !r.lastSeen.IsZero() {
-		if gap := at.Sub(r.lastSeen); gap > 0 && gap <= usageMaxGap {
-			r.observed += gap
+		if gap := at.Sub(r.lastSeen); gap <= usageMaxGap {
+			add = gap
 		}
 	}
-	if at.After(r.lastSeen) {
-		r.lastSeen = at
+	if has {
+		switch {
+		case r.stopped && !at.After(d):
+			r.stopped, add = false, 0
+		case r.stopped:
+			add = 0
+		case at.After(d):
+			add = min(add, max(0, d.Sub(r.lastSeen)))
+			r.stopped, stoppedNow = true, true
+		}
 	}
+	r.observed += add
+	r.lastSeen = at
+	return stoppedNow
+}
+
+// observeLocked observes run r at at under its billing deadline, if any,
+// and raises the alarm when it stops there. Caller holds m.mu.
+func (m *usageMeter) observeLocked(run string, r *usageRun, at time.Time) {
+	d, has := m.deadlines[run]
+	if r.observe(at, d, has) {
+		usageDeadlineAlarm(run, d)
+	}
+}
+
+// setDeadline sets claimed run run's billing deadline (claims_deadline.go):
+// its seconds stop growing past d, a zero d before any. Rooms with no
+// mapping never get one. Callers may hold b.mu.
+func (m *usageMeter) setDeadline(run string, d time.Time) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ended[run] != nil {
+		return
+	}
+	if m.deadlines == nil {
+		m.deadlines = map[string]time.Time{}
+	}
+	m.deadlines[run] = d
+}
+
+// deadlineOf is run's billing deadline; has false: it has none.
+func (m *usageMeter) deadlineOf(run string) (d time.Time, has bool) {
+	if m == nil {
+		return time.Time{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, has = m.deadlines[run]
+	return d, has
+}
+
+// usageDeadlineAlarm is logged when a claimed room's run passes its billing
+// deadline. The room is not deleted for it: the hotel ends it. Var for tests.
+var usageDeadlineAlarm = func(run string, d time.Time) {
+	if d.IsZero() {
+		log.Printf("ALARM ready rooms: claimed run %s has no confirmed hotel expiry; it is not billed until one is confirmed (the room is not deleted)", run)
+		return
+	}
+	log.Printf("ALARM ready rooms: claimed run %s passed its billing deadline %s; its seconds stop until a later expiry is confirmed (the room is not deleted)", run, d.UTC().Format(time.RFC3339))
 }
 
 // usageSighting is what the broker saw of one room. pool: a ready-room pool
@@ -313,8 +387,9 @@ type usageMeter struct {
 	// holdClaimRuns: the claim journal is not read yet (claims_state.go), so
 	// a claim run may still be mapped back to its room: none ends by absence.
 	holdClaimRuns bool
-	cutRuns       map[string]bool // runs a revoke cut (cut); guarded by mu
-	maxLines      int             // lines per file (usageFileLines; tests lower it)
+	cutRuns       map[string]bool      // runs a revoke cut (cut); guarded by mu
+	deadlines     map[string]time.Time // claimed runs' billing deadlines (setDeadline); guarded by mu
+	maxLines      int                  // lines per file (usageFileLines; tests lower it)
 	// write appends p to f and makes it durable. Tests replace it to fail.
 	write func(f *os.File, p []byte) error
 	known func(hotelID string) bool // the hotel is in the broker now; nil: every hotel
@@ -560,11 +635,15 @@ func (m *usageMeter) seenLocked(s usageSighting, at time.Time) (turnedNotBillabl
 		r = &usageRun{last: usageReading{Run: s.run, StartedAt: at.Unix()}, lastSeen: at}
 		r.update(s)
 		m.runs[s.run] = r
+		if d, has := m.deadlines[s.run]; has && at.After(d) {
+			r.stopped = true // a claim with no confirmed expiry: nothing billed until one is confirmed
+			usageDeadlineAlarm(s.run, d)
+		}
 		m.queueLocked(r, "running", at)
 		return !s.billable && !s.pool
 	}
 	turned := r.update(s)
-	r.observe(at)
+	m.observeLocked(s.run, r, at)
 	r.missed = false
 	// A run that turns not billable gets a reading now, whatever the
 	// interval: replay must restore it as not billable.
@@ -655,12 +734,14 @@ func (m *usageMeter) cut(run string) {
 
 func (m *usageMeter) endLocked(run string, at time.Time, confirmed bool) {
 	delete(m.cutRuns, run)
+	d, has := m.deadlines[run]
+	delete(m.deadlines, run)
 	r := m.runs[run]
 	if r == nil {
 		return
 	}
 	if confirmed && !r.missed {
-		r.observe(at)
+		r.observe(at, d, has)
 	}
 	m.queueLocked(r, "ended", at)
 	delete(m.runs, run)
@@ -1450,7 +1531,7 @@ func (m *usageMeter) sightListed(listed []usageSighting, at time.Time) (unseen [
 	defer m.mu.Unlock()
 	for _, s := range listed {
 		if r := m.runs[s.run]; r != nil {
-			r.observe(at)
+			m.observeLocked(s.run, r, at)
 			r.missed = false
 			continue
 		}
