@@ -21,6 +21,7 @@ Environment variables:
   SWEEPER_APPROVERS         comma separated Telegram user ids whose word counts
   SWEEPER_BROKER_OPERATOR_KEY_FILE  operator key file for drain and restart
   SWEEPER_RESTART_CMD       command run with <hotel> <GiB> after the restart check passes
+  SWEEPER_TELEGRAM_BOT_USERNAME  optional: this bot's username, so /approve@<it> counts too
   SWEEPER_DRAIN_GUARD_CMD   no-drain guard run with <hotel> before every drain; exit 0 allows
                             (required with SWEEPER_ACT=1; the release train's
                             python3 -I /root/spock/drain_guard.py, Toby 24 Nov)
@@ -61,13 +62,16 @@ COOLDOWN = 6 * 60 * 60    # after a proposal expires, that hotel is not proposed
 BROKER_SILENT = 180       # the broker unread this long is a warning
 READ_GAP = 300            # no good read for this long: the low clocks start again (a gap is not a reading)
 KEEP_PROPOSALS = 50
+# Only these are dropped when the list is over KEEP_PROPOSALS: a draining, empty, restarting or
+# restarted record is the sweeper's own work in flight and is kept until it ends.
+FINISHED = frozenset({"expired", "cancelled", "stale", "refused", "failed", "verified", "ended"})
 DRAIN_STUCK = 24 * 60 * 60   # draining this long without becoming empty: ask once
 MIN_RESTART_GIB = 16         # the smallest guest a restart may ask for
 HOOK_TIMEOUT = 45 * 60       # a restart command running longer is killed and failed
 GUARD_TIMEOUT = 300          # the no-drain guard reads every guest that may use the hotel
 BACK_TIMEOUT = 30 * 60       # a restarted hotel not admitted at its size by then has failed
 ACT_STUCK = 120              # an id marked used this long ago with no outcome: the act was cut off
-COMMAND_RE = re.compile(r"^/(approve|cancel)(?:@\w+)?\s+([A-Za-z]+\d+)(?:\s+(\d+))?\s*$")
+COMMAND_RE = re.compile(r"^/(approve|cancel)(?:@(\w+))?\s+([A-Za-z]+\d+)(?:\s+(\d+))?\s*$")
 # Restart commands this process started, by proposal id. Memory only: after a
 # sweeper restart a "restarting" proposal has no handle and is failed loudly.
 RUNNING: dict[str, tuple[subprocess.Popen, float]] = {}
@@ -253,8 +257,21 @@ def tick(state: dict, doc: dict, now: float, act: bool = False) -> list[str]:
         state["proposals"].append(p)
         minutes = int((now - state["low_since"][rid]) // 60)
         messages.append(proposal_message(p, minutes, act))
-    state["proposals"] = state["proposals"][-KEEP_PROPOSALS:]
+    state["proposals"] = trim_proposals(state["proposals"])
     return messages
+
+
+def trim_proposals(proposals: list) -> list:
+    """Drop the oldest finished records while the list is over KEEP_PROPOSALS. Records still in
+    flight stay, however many: dropping one would orphan its drain or its restart."""
+    extra = len(proposals) - KEEP_PROPOSALS
+    out = []
+    for p in proposals:
+        if extra > 0 and p.get("status") in FINISHED:
+            extra -= 1
+            continue
+        out.append(p)
+    return out
 
 
 def proposal_message(p: dict, minutes: int, act: bool = False) -> str:
@@ -371,17 +388,24 @@ def find_proposal(state: dict, pid: str) -> dict | None:
     return None
 
 
-def parse_command(text: str) -> tuple[str, str, int | None] | None:
+def parse_command(text: str, bot: str | None = None) -> tuple[str, str, int | None] | None:
+    """A command addressed to another bot (/approve@OtherBot F1) is not ours. With no bot
+    username configured, only the bare form counts."""
     m = COMMAND_RE.match(text.strip())
     if not m:
         return None
-    return (m.group(1), m.group(2).upper(), int(m.group(3)) if m.group(3) else None)
+    if m.group(2) and (not bot or m.group(2).lower() != bot.lower()):
+        return None
+    return (m.group(1), m.group(3).upper(), int(m.group(4)) if m.group(4) else None)
 
 
 def handle_updates(state: dict, updates: list, approvers: set[int], chat: str, broker: BrokerIO,
-                   restart_cmd: list[str] | None, now: float, persist=None) -> list[str]:
+                   restart_cmd: list[str] | None, now: float, persist=None, since: float = 0,
+                   bot: str | None = None) -> list[str]:
     """persist(), when given, saves the state; approve calls it after marking an id used and
-    before acting, so a crash mid-act can never make Telegram's redelivery act twice."""
+    before acting, so a crash mid-act can never make Telegram's redelivery act twice.
+    since: when this process started acting. A word sent before it is never acted on (a yes
+    must be fresh): it may have been typed while acting was off."""
     replies: list[str] = []
     for upd in updates:
         if not isinstance(upd, dict):
@@ -406,11 +430,16 @@ def handle_updates(state: dict, updates: list, approvers: set[int], chat: str, b
             text = msg.get("text")
             if not isinstance(text, str):
                 continue
-            cmd = parse_command(text)
+            cmd = parse_command(text, bot)
             if not cmd:
                 continue
             verb, pid, size = cmd
             who = str(frm.get("first_name") or frm["id"])[:32]
+            sent = msg.get("date")
+            if not isinstance(sent, (int, float)) or sent < since:
+                replies.append(f"{pid}: that word was sent before the sweeper started acting. Nothing done;"
+                               " send it again if it still stands.")
+                continue
             try:
                 if verb == "approve":
                     replies.extend(approve(state, pid, size, who, broker, restart_cmd, now, persist))
@@ -465,6 +494,10 @@ def approve(state: dict, pid: str, size: int | None, who: str, broker: BrokerIO,
         if row is None or not row_low(row):
             p["status"] = "stale"
             return [f"{pid}: {p['hotel']} no longer fits the rule (rooms, drain or memory changed). Nothing done."]
+        if row["rooms"] > p["rooms"]:
+            # The person approved the room count they were shown, not a busier hotel.
+            p["status"] = "stale"
+            return [f"{pid}: {p['hotel']} has {row['rooms']} rooms now, {p['rooms']} when proposed. Nothing done."]
         # The same guard the release train runs before any drain: customer work blocks it.
         why = broker.drain_guard(p["hotel"])
         if why:
@@ -831,7 +864,8 @@ def _round(state: dict, lock: threading.Lock, dry_run: bool, telegram: tuple | N
         with lock:
             replies = handle_updates(state, updates, act["approvers"], act["chat"],
                                      act["broker"], act["restart_cmd"], time.time(),
-                                     persist=lambda: save_state(state_path, state))
+                                     persist=lambda: save_state(state_path, state),
+                                     since=act["since"], bot=act["bot"])
             # The new offset and every outcome are on disk before the broker read.
             save_state(state_path, state)
     doc = None
@@ -961,7 +995,8 @@ def main(argv: list[str] | None = None) -> int:
                     print("SWEEPER_RESTART_CMD is not a valid command line", file=sys.stderr)
                     return 2
             act = {"broker": BrokerIO(url, key, op_key, guard_cmd), "approvers": approvers,
-                   "chat": chat, "token": token, "restart_cmd": restart_cmd}
+                   "chat": chat, "token": token, "restart_cmd": restart_cmd,
+                   "since": time.time(), "bot": os.environ.get("SWEEPER_TELEGRAM_BOT_USERNAME") or None}
         elif act_on:
             # Dry run and once never act, even with SWEEPER_ACT=1.
             print("SWEEPER_ACT=1 is ignored: acting is off for this run", file=sys.stderr)

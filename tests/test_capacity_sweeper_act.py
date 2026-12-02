@@ -59,8 +59,9 @@ APPROVER = 111
 CHAT = "-100"
 
 
-def update(uid, text, user=APPROVER, chat=CHAT, bot=False):
-    return {"update_id": uid, "message": {"chat": {"id": int(chat)}, "from": {"id": user, "is_bot": bot, "first_name": "Toby"}, "text": text}}
+def update(uid, text, user=APPROVER, chat=CHAT, bot=False, date=int(T0 + 3600)):
+    return {"update_id": uid, "message": {"chat": {"id": int(chat)}, "date": date,
+                                          "from": {"id": user, "is_bot": bot, "first_name": "Toby"}, "text": text}}
 
 
 def proposed():
@@ -340,6 +341,63 @@ class ActTests(unittest.TestCase):
         self.assertEqual(len(replies), 1)
         self.assertIn("ValueError", replies[0])
         self.assertEqual(module.find_proposal(state, "F1")["status"], "approved")
+
+    def test_trimming_keeps_records_in_flight(self):
+        # Reviewbot HOLD at 97ae75fb: 50 later proposals must not drop a draining record.
+        state = proposed()
+        fb = FakeBroker(tonight())
+        module.handle_updates(state, [update(1, "/approve F1")], {APPROVER}, CHAT, fb, None, T0 + 3600 + 10)
+        self.assertEqual(module.find_proposal(state, "F1")["status"], "draining")
+        for i in range(60):
+            state["proposals"].append({"id": f"X{100 + i}", "kind": "drain", "hotel": f"h{i}",
+                                       "status": "expired" if i % 2 else "open"})
+        state["proposals"] = module.trim_proposals(state["proposals"])
+        self.assertEqual(len(state["proposals"]), module.KEEP_PROPOSALS)
+        self.assertIsNotNone(module.find_proposal(state, "F1"))
+        self.assertEqual(sum(1 for p in state["proposals"] if p["status"] == "open"), 30)
+        replies = module.handle_updates(state, [update(2, "/cancel F1")], {APPROVER}, CHAT, fb, None, T0 + 3600 + 30)
+        self.assertNotIn("no such proposal", replies[0])
+
+    def test_trimming_never_drops_in_flight_even_over_the_limit(self):
+        live = [{"id": f"L{i}", "status": s} for i, s in
+                enumerate(["draining", "empty", "restarting", "restarted", "approved", "open"] * 10)]
+        self.assertEqual(module.trim_proposals(live), live)
+
+    def test_a_word_sent_before_acting_started_is_not_acted_on(self):
+        # Reviewbot HOLD at 97ae75fb: a yes typed while acting was off must not drain once it is on.
+        state = proposed()
+        fb = FakeBroker(tonight())
+        since = T0 + 3600 + 5
+        replies = module.handle_updates(state, [update(1, "/approve F1", date=int(since) - 1)], {APPROVER}, CHAT,
+                                        fb, None, T0 + 3600 + 10, since=since)
+        self.assertEqual(drains(fb), [])
+        self.assertEqual(module.find_proposal(state, "F1")["status"], "open")
+        self.assertIn("before the sweeper started acting", replies[0])
+        replies = module.handle_updates(state, [update(2, "/approve F1", date=int(since) + 1)], {APPROVER}, CHAT,
+                                        fb, None, T0 + 3600 + 10, since=since)
+        self.assertEqual(len(drains(fb)), 1)
+
+    def test_a_drain_refuses_when_the_rooms_grew_since_the_proposal(self):
+        state = module.new_state()
+        for t in range(61):
+            module.tick(state, tonight(nc3_rooms=8), T0 + t * 60, act=True)
+        fb = FakeBroker(tonight(nc3_rooms=9))
+        replies = module.handle_updates(state, [update(1, "/approve F1")], {APPROVER}, CHAT, fb, None, T0 + 3600 + 10)
+        self.assertEqual(drains(fb), [])
+        self.assertEqual(module.find_proposal(state, "F1")["status"], "stale")
+        self.assertIn("9 rooms now, 8 when proposed", replies[0])
+
+    def test_a_command_for_another_bot_is_ignored(self):
+        self.assertIsNone(module.parse_command("/approve@OtherBot F1"))
+        self.assertIsNone(module.parse_command("/approve@OtherBot F1", "SweeperBot"))
+        self.assertEqual(module.parse_command("/approve@sweeperbot F1", "SweeperBot"), ("approve", "F1", None))
+        self.assertEqual(module.parse_command("/approve f1 48"), ("approve", "F1", 48))
+        state = proposed()
+        fb = FakeBroker(tonight())
+        module.handle_updates(state, [update(1, "/approve@OtherBot F1")], {APPROVER}, CHAT, fb, None,
+                              T0 + 3600 + 10, bot="SweeperBot")
+        self.assertEqual(drains(fb), [])
+        self.assertEqual(module.find_proposal(state, "F1")["status"], "open")
 
     def test_the_no_drain_guard_refuses_customer_work(self):
         state = proposed()
