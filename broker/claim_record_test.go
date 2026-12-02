@@ -727,7 +727,7 @@ func TestWonIsWholeAndMapsAtReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &readyRooms{journal: j}
+	p := &readyRooms{journal: j, journalState: "complete"}
 	p.replayClaims()
 	_ = j.close()
 	cm, ok := p.mappings["a."+w.hid]

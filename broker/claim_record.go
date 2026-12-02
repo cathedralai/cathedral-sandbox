@@ -32,8 +32,8 @@ package main
 // a claim answer. Requests already blocked on the entry get the whole answer
 // through it: status, body, every X-Room-* header and the placement tier.
 // Classification is by origin: only an answer whose won is durable is a
-// claim outcome here (PR 7 adds the 409 inside a revoked, the recovery the
-// 409 request_outcome_unknown). Every other answer of a request on the path
+// claim outcome here (PR 7 adds the 409 inside a revoked; recovery,
+// claim_recovery.go, the 409 request_outcome_unknown). Every other answer of a request on the path
 // (an admission refusal, a pre-win 409 deleted_during_create, a cold
 // create's answer) goes through today's replay cache unchanged.
 //
@@ -265,9 +265,9 @@ func claimAnswerOf(c *claimWin, fingerprint string, at time.Time) *claimAnswer {
 	return &claimAnswer{status: 201, body: buf.Bytes(), hdr: hdr, fingerprint: fingerprint, at: at}
 }
 
-// claimWonRecord is the body of a won (design 2.1). The names of the fields
-// claimWon reads (claims_state.go) are the same, so the restart maps the
-// room from it.
+// claimWonRecord is the body of a won (design 2.1). Recovery reads it back
+// whole (claim_recovery.go): the restart maps the room and replays the
+// answer from it.
 type claimWonRecord struct {
 	RequestKey  string         `json:"request_key"`
 	Fingerprint string         `json:"fingerprint"`
@@ -293,11 +293,7 @@ type claimWonRecord struct {
 		Receipt1 []byte `json:"receipt_1"` // base64
 		Receipt2 []byte `json:"receipt_2"`
 	} `json:"receipts"`
-	Answer struct {
-		Status  int                 `json:"status"`
-		Body    []byte              `json:"body"` // base64 of the exact bytes sent
-		Headers map[string][]string `json:"headers"`
-	} `json:"answer"`
+	Answer claimAnswerRecord `json:"answer"` // the body is the exact bytes sent
 }
 
 // claimWonBody is the won of request rq for guest g, won by c at at with

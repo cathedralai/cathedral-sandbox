@@ -97,7 +97,6 @@ const (
 	poolTTLSeconds   = 14400
 	poolRetireLeft   = 20 * time.Minute
 	poolTick         = 50 * time.Millisecond
-	poolReadTimeout  = 10 * time.Second // design 2.6 step 7
 	poolReadsPerStep = 20
 	poolRetryFirst   = 5 * time.Second
 	poolRetryMax     = time.Minute
@@ -124,6 +123,7 @@ const (
 
 // Vars for tests.
 var (
+	poolReadTimeout   = 10 * time.Second      // one hotel read at recovery: receipts, level-1 binding (design 2.6 step 7)
 	poolSpacingFactor = 1.05                  // creates start (1 / rate) x this apart: under the rate at the hotel even with jitter
 	poolReadEvery     = 60 * time.Millisecond // receipts reads: under 20 a second per hotel, with room for timer jitter
 	poolCreateTimeout = 2 * time.Minute       // a warm image: no pull
@@ -146,7 +146,9 @@ type poolRoom struct {
 	state poolRoomState
 	why   string
 	// proven: made in this process, or its receipts read showed exactly one
-	// receipt, the pool create. Only a proven room is ever deleted.
+	// receipt, the pool create, or the claim journal's trusted history gives
+	// positive evidence it is no customer's (claim_recovery.go). Only a
+	// proven room is ever deleted.
 	proven    bool
 	att       poolAttest // the attestation it was proven under
 	receipt1  string     // receipt_sha256 of its receipt 1 (the claim's pooled_from)
@@ -202,8 +204,13 @@ type readyRooms struct {
 	// was read (complete: its mappings; incomplete: none, decision 1).
 	mappings map[string]claimMapping
 	replayed bool
+	// What recovery found for pool rooms (claim_recovery.go), by broker room
+	// id: cleanups, positive evidence a room is no customer's (taken once
+	// applied); setAside, rooms an untrusted record names.
+	cleanups map[string]string
+	setAside map[string]string
 	// The claim map (claim_record.go): claim outcomes by replay key. Guarded
-	// by outMu, which is taken after b.compat.mu and never with b.mu held.
+	// by outMu, a leaf lock: nothing else is taken while it is held.
 	outMu    sync.Mutex
 	outcomes map[string]*claimAnswer
 	outSwept time.Time // the last sweep of outcomes older than stateKeep
@@ -240,7 +247,7 @@ func (p *readyRooms) openJournal(stateDir string) {
 		p.replayClaims() // before any sync: this runs inside loadBroker
 	case errors.Is(err, errClaimJournalIncomplete):
 		p.journalState, p.journalWhy = "incomplete", err.Error()
-		p.replayed = true // no mapping from an incomplete journal: its claimed rooms are set aside (claims_state.go)
+		p.replayClaims() // no mapping from an incomplete journal: its claimed rooms are set aside (claim_recovery.go)
 		log.Printf("ready rooms: %v; the pool manager creates and deletes nothing until a person looks", err)
 	default:
 		p.journalState, p.journalWhy = "unavailable", err.Error()
@@ -321,7 +328,7 @@ func (b *broker) noteJournalOpen(j *claimJournal, err error) bool {
 	case errors.Is(err, errClaimJournalIncomplete):
 		p.journal, p.journalState, p.journalWhy, p.journalNextTry = j, "incomplete", err.Error(), time.Time{}
 		log.Printf("ready rooms: %v; the pool manager creates and deletes nothing until a person looks", err)
-		p.replayed = true // no mapping from an incomplete journal: its claim runs end by absence now
+		p.replayClaims() // no mapping from an incomplete journal: its claim runs end by absence now
 		b.usageMeter.setHoldClaimRuns(false)
 		return true
 	}
@@ -729,11 +736,22 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 			delete(ph.rooms, hid)
 		}
 	}
+	// What recovery found for a room comes first: set aside, or deleted on
+	// positive evidence once the hotel has listed (claim_recovery.go).
 	oldest := ph.oldestCreate()
 	for hid, rm := range h.rooms {
-		if rm.guest == poolGuestID && rm.state == stRunning && ph.rooms[hid] == nil && !poolMaybeInFlight(rm, oldest) {
-			ph.rooms[hid] = &poolRoom{hid: hid, state: poolUnverified, why: "not made or proven by this process"}
+		if rm.guest != poolGuestID || rm.state != stRunning {
+			continue
 		}
+		pr := ph.rooms[hid]
+		if pr == nil {
+			if poolMaybeInFlight(rm, oldest) {
+				continue
+			}
+			pr = &poolRoom{hid: hid, state: poolUnverified, why: "not made or proven by this process"}
+			ph.rooms[hid] = pr
+		}
+		p.applyRecoveryLocked(h, rm.id, pr, now)
 	}
 	w := &poolWork{}
 	w.att, w.attOK = b.poolAttestLocked(h, ph, now)

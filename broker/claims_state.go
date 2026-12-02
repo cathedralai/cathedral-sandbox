@@ -132,74 +132,32 @@ type claimMapping struct {
 	m          roomMapping
 }
 
-// claimWon is the part of a won record (design 2.1) a mapping needs. PR 5
-// writes the whole record under these names.
-type claimWon struct {
-	Guest  string `json:"guest"`
-	Winner struct {
-		AttemptID string `json:"attempt_id"`
-		Room      string `json:"room"` // broker room id, <hotel>.<hotel room id>
-	} `json:"winner"`
-	Run struct {
-		RunID     string `json:"run_id"`     // the winner's attempt id
-		StartedAt int64  `json:"started_at"` // the win, broker clock, ms
-		VCPU      int64  `json:"vcpu"`
-		MemoryGiB int64  `json:"memory_gib"`
-	} `json:"run"`
-	CustomerLabels map[string]string `json:"customer_labels"`
-}
-
-// replayClaims reads the journal once, after a complete open and before any
-// sync (it runs inside loadBroker), and keeps the mapping of every won whose
-// run has no later cancel or removed. A won that does not parse, or two runs
-// naming one room, maps nothing: such a room stays the pool's and its rules
-// set it aside (never billed, never handed out, never deleted). PR 5 extends
-// this pass with the rest of the claim state; the journal replays only once.
+// replayClaims reads the journal once, before any sync (it runs inside
+// loadBroker, or under b.mu when a late open succeeds), and rebuilds the claim
+// state (claim_recovery.go). From a complete journal: the mapping of every
+// won whose run has no later cancel or removed, the effective outcome of
+// every key, and the pool rooms trusted history proves no customer's. From
+// an incomplete one: no mapping, 409 request_outcome_unknown for every key a
+// readable record names, and every room such a record names set aside. A won
+// that does not parse, or two runs naming one room, maps nothing: such a room
+// stays the pool's and its rules set it aside (never billed, never handed
+// out, never deleted). The journal replays only once.
 func (p *readyRooms) replayClaims() {
 	p.replayed = true
 	if p.journal == nil {
 		return
 	}
-	byRun := map[string]claimMapping{}
-	err := p.journal.replay(func(r claimRecord) error {
-		switch r.Kind {
-		case "won":
-			var w claimWon
-			if json.Unmarshal(r.Body, &w) != nil || w.Guest == "" || w.Guest == poolGuestID || !usageClaimRun(w.Run.RunID) ||
-				w.Winner.AttemptID != w.Run.RunID || !strings.Contains(w.Winner.Room, ".") || w.Run.StartedAt <= 0 {
-				log.Printf("ready rooms: claim journal record %d: a won with no usable mapping; its room is not mapped", r.Seq)
-				return nil
-			}
-			byRun[w.Run.RunID] = claimMapping{bid: w.Winner.Room, guest: w.Guest, m: roomMapping{run: w.Run.RunID,
-				customerLabels: w.CustomerLabels, wonAt: time.UnixMilli(w.Run.StartedAt), vcpu: w.Run.VCPU, memGiB: w.Run.MemoryGiB}}
-		case "cancel", "removed":
-			var x struct {
-				RunID     string `json:"run_id"`
-				AttemptID string `json:"attempt_id"`
-			}
-			if json.Unmarshal(r.Body, &x) == nil {
-				delete(byRun, x.RunID)
-				delete(byRun, x.AttemptID)
-			}
-		}
-		return nil
-	})
-	if err != nil {
+	h := newClaimHistory(p.journalState == "complete")
+	if err := p.journal.replay(h.add); err != nil {
 		log.Printf("ready rooms: claim journal replay: %v; no room is mapped", err)
 		return
 	}
-	p.mappings = map[string]claimMapping{}
-	twice := map[string]bool{}
-	for _, cm := range byRun {
-		if _, ok := p.mappings[cm.bid]; ok {
-			twice[cm.bid] = true
-		}
-		p.mappings[cm.bid] = cm
+	h.finish()
+	if h.trusted {
+		p.mappings = h.mappings()
 	}
-	for bid := range twice {
-		delete(p.mappings, bid)
-		log.Printf("ready rooms: room %s is named by two claim runs; it is not mapped", bid)
-	}
+	p.cleanups, p.setAside = h.cleanups, h.setAside
+	p.installOutcomes(h.outcomes)
 }
 
 // adoptMappedLocked maps a pool-labelled room the sync adopts after a

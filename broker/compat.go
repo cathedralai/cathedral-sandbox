@@ -355,6 +355,13 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 	}
 	k := g.cfg.ID + "|" + r.URL.Path + "|" + key
 	if rq != nil {
+		// The key's claim outcome may be in a claim journal not read yet (it
+		// could not be opened at start; the pool tries again): without it the
+		// key could buy a second room. Nothing runs until it is read.
+		if !b.claimRecordsRead() {
+			compatErr(w, 503, "sold_out", "ready rooms are sold out for a moment while the broker reads its claim records; retry shortly", 1)
+			return
+		}
 		// A claim outcome for the key comes before today's replay cache.
 		if a := b.pool.claimOutcome(k); a != nil {
 			writeClaimReplay(w, a, rq.fingerprint)
@@ -614,7 +621,7 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 		b.compatCreateBatch(w, b.createMany(r.Context(), g, native, count, tRecv, pl))
 		return
 	}
-	if rq != nil && b.readyClaim != nil {
+	if rq != nil && b.readyClaim != nil && b.claimsOpen() {
 		// The claim path (PR 6). It holds the reservation admitCreate took;
 		// with no win and no end it hands the request on to createMany below.
 		switch res := b.readyClaim(r.Context(), g, req, native, pl); {
