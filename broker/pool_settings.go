@@ -69,6 +69,11 @@ const (
 type readyRoomsConfig struct {
 	Guest string              `json:"guest"`
 	Keys  []readyRoomKeyEntry `json:"keys"`
+	// ReplaceClaimsJournal retires the claim journal with this id at the next
+	// start (design 2.1, "Runbook rule"; claim_recovery.go): it is moved
+	// aside unread and a new journal starts. A no-op once claims.id names
+	// another journal.
+	ReplaceClaimsJournal string `json:"replace_claims_journal,omitempty"`
 }
 
 type readyRoomKeyEntry struct {
@@ -192,6 +197,11 @@ func (b *broker) loadReadyRooms() error {
 	p.guest = g
 	b.pool = p
 	b.setPoolMaxRoomsLocked()
+	if rc.ReplaceClaimsJournal != "" {
+		if err := setAsideClaimJournal(b.cfg.StateDir, rc.ReplaceClaimsJournal); err != nil {
+			return err
+		}
+	}
 	p.openJournal(b.cfg.StateDir)
 	if !p.replayed {
 		// Not read yet (unavailable; the retry reads it): until then no claim
