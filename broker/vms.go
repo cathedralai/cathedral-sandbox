@@ -592,37 +592,46 @@ func (e *vmCallErr) write(w http.ResponseWriter) { writeErr(w, e.status, e.code,
 // call runs one subcommand and decodes its JSON line. Never puts stderr or
 // the host's output in an error the client sees.
 func (s *vmStore) call(ctx context.Context, h vmHostConfig, timeout time.Duration, stdin []byte, args ...string) (map[string]any, *vmCallErr) {
+	doc, _, cerr := s.callOut(ctx, h, timeout, stdin, args...)
+	return doc, cerr
+}
+
+// callOut is call that also answers the host's raw output, for a caller that
+// must tell one refusal from another (hostCancel). The output never reaches a
+// client.
+func (s *vmStore) callOut(ctx context.Context, h vmHostConfig, timeout time.Duration, stdin []byte, args ...string) (map[string]any, []byte, *vmCallErr) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	out, code, err := s.exec.Run(ctx, h, stdin, args...)
 	if err != nil {
 		log.Printf("vms: host %s: %s: %v", h.ID, args[0], err)
-		return nil, &vmCallErr{502, "vm_host_unreachable", "the VM host did not answer; the outcome is unknown", true}
+		return nil, out, &vmCallErr{502, "vm_host_unreachable", "the VM host did not answer; the outcome is unknown", true}
 	}
 	switch code {
 	case 0:
 	case vmExitStale:
 		if c := vmRefusalCode(out); c != "" { // history_open, history_unknown
-			return nil, &vmCallErr{409, c, "the host has no closed history for this run (" + c + ")", false}
+			return nil, out, &vmCallErr{409, c, "the host has no closed history for this run (" + c + ")", false}
 		}
-		return nil, &vmCallErr{409, "stale_authorization", "the host holds a newer generation or a later paid_through", false}
+		return nil, out, &vmCallErr{409, "stale_authorization", "the host holds a newer generation or a later paid_through", false}
 	case vmExitUnpaid:
-		return nil, &vmCallErr{409, "not_paid", "the host has no paid_through after now for this VM", false}
+		return nil, out, &vmCallErr{409, "not_paid", "the host has no paid_through after now for this VM", false}
 	case vmExitConflict:
 		if res, ok := vmCapacityRefusal(out); ok {
 			msg := "the VM host has no room for this VM"
 			if res != "" {
 				msg += " (" + res + ")"
 			}
-			return nil, &vmCallErr{409, "no_vm_capacity", msg, false}
+			return nil, out, &vmCallErr{409, "no_vm_capacity", msg, false}
 		}
 		log.Printf("vms: host %s: %s: exit %d", h.ID, args[0], code)
-		return nil, &vmCallErr{502, "vm_host_refused", fmt.Sprintf("the VM host refused %s (exit %d)", args[0], code), false}
+		return nil, out, &vmCallErr{502, "vm_host_refused", fmt.Sprintf("the VM host refused %s (exit %d)", args[0], code), false}
 	default:
 		log.Printf("vms: host %s: %s: exit %d", h.ID, args[0], code)
-		return nil, &vmCallErr{502, "vm_host_refused", fmt.Sprintf("the VM host refused %s (exit %d)", args[0], code), false}
+		return nil, out, &vmCallErr{502, "vm_host_refused", fmt.Sprintf("the VM host refused %s (exit %d)", args[0], code), false}
 	}
-	return vmHostDoc(h, args[0], out)
+	doc, cerr := vmHostDoc(h, args[0], out)
+	return doc, out, cerr
 }
 
 // vmHostDoc decodes the JSON line of a host answer that exited 0.
