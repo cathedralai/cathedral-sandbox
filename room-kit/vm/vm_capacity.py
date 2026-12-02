@@ -1195,15 +1195,28 @@ def kit_backable(led: Ledger, model: dict, name: str, mem_gib: int, held_gib: in
     return res
 
 
+def running_gib(model: dict, name: str) -> int:
+    """GiB the kit's running QEMU declares: what it holds now. Never the unit env, which an
+    install may have edited in place to a new size before it runs."""
+    sizes = [g["declared"] for g in model["guests"] if guest_unit(g["cgroup"])[0] == name]
+    return math.ceil(max(sizes) / GIB) if sizes else 0
+
+
+def kit_memory_rule(led: Ledger, name: str, mem_gib: int, own_gib: int = 0) -> dict:
+    """kit_backable with what the kit holds now: its running QEMU, or this install's own record
+    on a re-assess. A stopped kit holds nothing, so its start is growth."""
+    model = guest_model()
+    return kit_backable(led, model, name, mem_gib, max(running_gib(model, name), own_gib))
+
+
 def check_kit_memory(env_path: str) -> dict:
     """Read only kit memory check for install-sealed.sh: no lock, no record. Warn only unless the
     guard is enforced: a refusal then comes back as the warning."""
     new = kit_from_env(None, os.path.abspath(env_path), "record")
     led = snapshot(states=True)
-    held = max((k.mem_gib for k in led.kits if k.name == new.name), default=0)
     enforced = guard_enforced()
     try:
-        res = kit_backable(led, guest_model(), new.name, new.mem_gib, held)
+        res = kit_memory_rule(led, new.name, new.mem_gib)
     except CapacityRefusal as e:
         if enforced:
             raise
@@ -1401,7 +1414,7 @@ def assess_kit(env_path: str, data_reset: bool = False, install_id: str | None =
         led = snapshot(states=True)
         led.refuse_unaccounted(skip_kit=new.name)
         cpus_before, asids_before = led.cpu_commit(), led.asid_commit()
-        held_gib = max((k.mem_gib for k in led.kits if k.name == new.name), default=0)
+        own_gib = 0
         mine = Kit(**{**new.__dict__, "dirs": list(new.dirs)})
         for k in kit_units()[0]:
             if k.name == new.name:
@@ -1411,6 +1424,7 @@ def assess_kit(env_path: str, data_reset: bool = False, install_id: str | None =
             if own is None:
                 raise ValueError(f"no open record {record_path(new.name, install_id)}")
             merge_kit(mine, own)
+            own_gib = own.mem_gib  # judged by this install's first assess
         else:
             install_id = secrets.token_hex(8)
         mine.source, mine.unit, mine.install_id = "record", None, install_id
@@ -1431,7 +1445,7 @@ def assess_kit(env_path: str, data_reset: bool = False, install_id: str | None =
         if led.mem_commit_kib() > h.mem_total_kib:
             raise CapacityRefusal("memory", f"kits, VMs, overhead and reserve need {gib(led.mem_commit_kib(), KIB_PER_GIB)}"
                                             f" of MemTotal {gib(h.mem_total_kib, KIB_PER_GIB)}")
-        memory = guard(lambda: kit_backable(led, guest_model(), new.name, check.mem_gib, held_gib))
+        memory = guard(lambda: kit_memory_rule(led, new.name, check.mem_gib, own_gib))
         for d in check.dirs:
             left, avail, grow, reserve = led.fs_left(Path(d))
             if left < 0:

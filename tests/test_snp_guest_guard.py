@@ -76,6 +76,27 @@ def test_like_for_like_roll_passes_with_a_warning(frankfurt):
     assert res["warning"] is None
 
 
+def test_an_env_edited_in_place_is_growth_not_like_for_like(frankfurt):
+    # Reviewbot HOLD at b380da60: SEALED_MEM_GIB raised in the installed sealed.env makes the
+    # ledger read the new size; what the kit holds is its running QEMU, 384 GiB.
+    _host, mod = frankfurt
+    led = ledger(mod, kits=[kit(mod, "nc-sealed", 400)])
+    assert mod.running_gib(mod.guest_model(), "nc-sealed") == 384
+    with pytest.raises(mod.CapacityRefusal) as e:
+        mod.kit_memory_rule(led, "nc-sealed", 400)
+    assert e.value.resource == "memory"
+    assert "like for like" in mod.kit_memory_rule(led, "nc-sealed", 384)["warning"]
+    # A re-assess of the same install keeps what its first assess judged.
+    assert "like for like" in mod.kit_memory_rule(led, "nc-sealed", 400, own_gib=400)["warning"]
+
+
+def test_a_stopped_kit_holds_nothing_so_its_start_is_growth(frankfurt):
+    _host, mod = frankfurt
+    assert mod.running_gib(mod.guest_model(), "nc-cold") == 0
+    with pytest.raises(mod.CapacityRefusal):
+        mod.kit_memory_rule(ledger(mod, kits=[kit(mod, "nc-cold", 16)]), "nc-cold", 16)
+
+
 def test_ledger_size_wins_over_a_smaller_running_qemu(frankfurt):
     _host, mod = frankfurt
     model = mod.guest_model()
