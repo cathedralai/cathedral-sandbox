@@ -222,7 +222,7 @@ type readyRooms struct {
 	// room id.
 	calls       map[string]map[*roomCall]struct{}
 	revocations map[string]*revokedRoom
-	revokedLive []revokedLive // replayed, not installed yet (installRevocationsLocked)
+	revokedLive []revokedLive // replayed, not installed yet, or waiting for its hotel to join (installRevocationsLocked)
 	stop        chan struct{} // closed by close(): the cleanup workers end; guarded by retryMu
 	// recentClaims: when each guest took a ready room of each key, by
 	// guest|key, the last claimShareWindow only (the share, design 6.2).

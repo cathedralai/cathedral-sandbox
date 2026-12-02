@@ -1113,6 +1113,125 @@ func TestRevokeSurvivesRestart(t *testing.T) {
 	}
 }
 
+// HOLD finding 1 (70c531a1): TestRevokeSurvivesRestart on a hotel that joined
+// at runtime. Such a hotel is not in the config, so loadBroker installs the
+// replayed revocations before the hotel is in the set: the hotel comes back
+// from hotels.json at start (loadRuntimeHotels), or joins again after start
+// (POST /v1/broker/hotels). Either way its revoked room is held revoked
+// before the hotel's first sync, a sync does not take it as the pool's, and
+// only its GET 404 releases it and writes removed.
+func TestRevokeSurvivesRestartOnARuntimeHotel(t *testing.T) {
+	for _, joinAfterStart := range []bool{false, true} {
+		name := "loaded at start"
+		if joinAfterStart {
+			name = "joined after start"
+		}
+		t.Run(name, func(t *testing.T) {
+			fastRevoke(t)
+			pc, mh, d := newRevokeChain(t, 1, nil)
+			run := mapClaimed(pc, "sbx-1", jobA)
+			mh.mu.Lock()
+			mh.delFail["sbx-1"] = 500
+			mh.mu.Unlock()
+			if del := revCall(pc, "DELETE", "/v1/sandboxes/a.sbx-1", false, nil); del.status != 202 {
+				t.Fatalf("delete: %d %s, want 202", del.status, del.body)
+			}
+			at := revokedAtOf(pc, "a.sbx-1")
+			hc := moveHotelToRuntime(t, pc, "a", !joinAfterStart)
+			pc.start()
+			if pc.b.hotelByID("a") != nil {
+				t.Fatal("hotel a is in the set before it joined")
+			}
+			if joinAfterStart {
+				mh.setIntercept(func(w http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path != "/v1/status" {
+						return false
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{}`))
+					return true
+				})
+				if status, doc := pc.operator("POST", "/v1/broker/hotels", map[string]any{"id": "a", "api": hc.API, "key": joinKey, "sealed": true}); status != 201 {
+					t.Fatalf("join a: %d %v", status, doc)
+				}
+				// The test drives the syncs: stop the loop the join started.
+				h := pc.b.hotelByID("a")
+				h.stop()
+				<-h.syncDone
+			} else if err := pc.b.loadRuntimeHotels(); err != nil {
+				t.Fatal(err)
+			}
+			revokedForG1 := func() bool {
+				pc.b.mu.Lock()
+				defer pc.b.mu.Unlock()
+				rm := pc.b.hotelByID("a").rooms["sbx-1"]
+				return rm != nil && rm.revoke != nil && rm.guest == "g1" && rm.mapping != nil && rm.mapping.run == run && rm.revoke.at.UnixMilli() == at.UnixMilli()
+			}
+			if !revokedForG1() {
+				t.Fatalf("hotel a in the set: room sbx-1 is not g1's revoked room at %v", at)
+			}
+			pc.up("a")
+			pc.sync("a")
+			if !revokedForG1() {
+				t.Fatal("after hotel a's syncs: room sbx-1 is not g1's revoked room; the sync took it")
+			}
+			if got := revCall(pc, "GET", "/v1/sandboxes/a.sbx-1", false, nil); got.status != 409 || got.code() != "sandbox_deleting" {
+				t.Fatalf("GET after the restart: %d %s, want 409 sandbox_deleting", got.status, got.body)
+			}
+			cleanupNeverBilled(t, pc, "a.sbx-1")
+			mh.mu.Lock()
+			delete(mh.delFail, "sbx-1")
+			mh.mu.Unlock()
+			waitRemoved(t, pc, "sbx-1")
+			waitFor(t, "the removed record", func() bool { return len(d.records("removed")) > 0 })
+			if capCount(pc) != 0 || len(d.records("removed")) != 1 {
+				t.Fatalf("after the hotel's 404: cap count %d, %d removed records; want 0 and 1", capCount(pc), len(d.records("removed")))
+			}
+		})
+	}
+}
+
+// moveHotelToRuntime takes hotel id out of pc's config, as a hotel that
+// joined at runtime is, and returns its config. inList: hotels.json in
+// state_dir names it, as after a join that a restart reloads.
+func moveHotelToRuntime(t *testing.T, pc *poolChain, id string, inList bool) hotelConfig {
+	t.Helper()
+	raw, err := os.ReadFile(pc.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	var moved hotelConfig
+	kept := cfg.Hotels[:0]
+	for _, hc := range cfg.Hotels {
+		if hc.ID == id {
+			moved = hc
+			continue
+		}
+		kept = append(kept, hc)
+	}
+	if moved.ID == "" {
+		t.Fatalf("no hotel %s in the config", id)
+	}
+	cfg.Hotels = kept
+	if raw, err = json.Marshal(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pc.cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if inList {
+		list, _ := json.Marshal([]hotelConfig{moved})
+		if err := os.WriteFile(filepath.Join(pc.stateDir, runtimeHotelsFile), list, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return moved
+}
+
 // Work order: every room route of a revoked room answers 409
 // sandbox_deleting and nothing reaches the hotel, native, compat and the
 // terminal; only a DELETE of the room is answered (idempotent).
