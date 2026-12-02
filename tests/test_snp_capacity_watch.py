@@ -75,7 +75,8 @@ class FakeHost:
             if backend is not None:
                 argv += [
                     "-machine", "q35,confidential-guest-support=sev0,memory-backend=ram1",
-                    "-object", f"memory-backend-memfd,id=ram1,size={backend},share=true,prealloc=false",
+                    "-object",
+                    f"memory-backend-memfd,id=ram1,size={backend},share=true,prealloc=false",
                 ]
             if snp:
                 argv += ["-object", "sev-snp-guest,id=sev0,policy=0x30000"]
@@ -173,15 +174,6 @@ def ur_box(tmp_path, monkeypatch):
     host.zone()
     host.guest(301, "sealed-chi-ur-2", "640G", "640G",
                "/system.slice/room-sealed-chi-ur-2.service", 26672844800)
-    proc = root / "proc" / "302"
-    proc.mkdir(parents=True, exist_ok=True)
-    argv = ["/usr/bin/qemu-system-x86_64", "-machine", "q35",
-            "-object", "sev-snp-guest,id=sev0"]
-    (proc / "cmdline").write_bytes("\0".join(argv).encode() + b"\0")
-    (proc / "cgroup").write_text("0::/user.slice/user-0.slice/session-1412.scope\n")
-    cg = root / "sys" / "fs" / "cgroup" / "user.slice" / "user-0.slice" / "session-1412.scope"
-    cg.mkdir(parents=True, exist_ok=True)
-    (cg / "memory.current").write_text("10137600\n")
     return host
 
 
@@ -267,10 +259,25 @@ def test_ur_box_fits(ur_box):
     assert m["overcommit"] < 0
     status = mod.watch(now=1000.0)
     assert status["level"] == "OK"
-    pid302 = next(g for g in m["guests"] if g["pid"] == 302)
-    assert pid302["declared"] == 128 * MIB
-    assert pid302["declared_from"] == "qemu-default"
-    assert pid302["name"] == "pid-302"
+    assert [g["name"] for g in m["guests"]] == ["sealed-chi-ur-2"]
+
+
+def test_snp_qemu_without_size_or_name_counts_qemu_default(ur_box):
+    """A QEMU started by hand, with no -m, backend size or -name, still counts."""
+    proc = ur_box.root / "proc" / "302"
+    proc.mkdir(parents=True, exist_ok=True)
+    argv = [b"/usr/bin/qemu-system-x86_64", b"-machine", b"q35",
+            b"-object", b"sev-snp-guest,id=sev0"]
+    (proc / "cmdline").write_bytes(b"\x00".join(argv) + b"\x00")
+    (proc / "cgroup").write_text("0::/user.slice/user-0.slice/session-1.scope\n")
+    cg = ur_box.root / "sys" / "fs" / "cgroup" / "user.slice" / "user-0.slice" / "session-1.scope"
+    cg.mkdir(parents=True, exist_ok=True)
+    (cg / "memory.current").write_text("10137600\n")
+    mod = load_capacity()
+    hand = next(g for g in mod.snp_model()["guests"] if g["pid"] == 302)
+    assert hand["declared"] == 128 * MIB
+    assert hand["declared_from"] == "qemu-default"
+    assert hand["name"] == "pid-302"
 
 
 def test_non_qemu_and_non_snp_processes_are_ignored(tmp_path, monkeypatch):
@@ -285,7 +292,8 @@ def test_non_qemu_and_non_snp_processes_are_ignored(tmp_path, monkeypatch):
     (proc / "cgroup").write_text("0::/system.slice/foo.service\n")
     proc2 = root / "proc" / "501"
     proc2.mkdir(parents=True, exist_ok=True)
-    (proc2 / "cmdline").write_bytes(b"\x00".join([b"/usr/bin/qemu-system-x86_64", b"-name", b"foo", b"-m", b"1G"]))
+    (proc2 / "cmdline").write_bytes(b"\x00".join(
+        [b"/usr/bin/qemu-system-x86_64", b"-name", b"foo", b"-m", b"1G"]))
     (proc2 / "cgroup").write_text("0::/system.slice/bar.service\n")
     mod = load_capacity()
     guests = mod.snp_guests()
