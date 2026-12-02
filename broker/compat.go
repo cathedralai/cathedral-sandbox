@@ -666,17 +666,27 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 		b.compatCreateBatch(w, b.createMany(r.Context(), g, native, count, tRecv, pl))
 		return
 	}
-	if rq != nil && b.readyClaim != nil && b.claimsOpen() {
-		// The claim path (PR 6). It holds the reservation admitCreate took;
-		// with no win and no end it hands the request on to createMany below.
-		switch res := b.readyClaim(r.Context(), g, req, native, pl); {
-		case res.win != nil:
-			b.answerClaimWin(w, g, rq, res.win)
-			return
-		case res.end != nil:
-			b.unreserve(g, 1)
-			compatErr(w, res.end.status, res.end.code, res.end.msg, 0)
-			return
+	if rq != nil && b.claimsOpen() {
+		// The claim path (ready_rooms.go). Its reservation owner holds the
+		// reservation admitCreate took; when the claim path gives up it
+		// transfers it to createMany below, which releases it as today.
+		own := &claimReservation{b: b, g: g}
+		if b.readyClaim != nil {
+			// A test's claim path (PR 5's tests hand over a claim win
+			// directly). Production leaves readyClaim nil.
+			switch res := b.readyClaim(r.Context(), g, req, native, pl); {
+			case res.win != nil:
+				b.answerClaimWin(w, g, rq, res.win, own, tRecv)
+				return
+			case res.end != nil:
+				own.release()
+				compatErr(w, res.end.status, res.end.code, res.end.msg, 0)
+				return
+			}
+		} else if k := b.readyKeyOf(req, native); k != nil {
+			if b.claimReady(r.Context(), w, g, rq, req, native, k, pl, tRecv, own) {
+				return
+			}
 		}
 	}
 	out := b.createMany(r.Context(), g, native, 1, tRecv, pl)[0]
@@ -946,6 +956,9 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 			writeJSON(w, 200, doc)
 		})
 	case tail == "network" && (r.Method == "PUT" || r.Method == "POST" || r.Method == "PATCH"):
+		if b.networkFixedRefusal(w, rm, "network", r.Method) { // a claimed room keeps deny_all (ready_rooms.go)
+			return
+		}
 		b.compatSetNetwork(w, r, rm, id)
 	case tail == "execs" && r.Method == "POST":
 		b.compatIdem(w, r, g, func(w http.ResponseWriter, raw []byte) { b.compatExecStart(w, g, rm, id, raw) })

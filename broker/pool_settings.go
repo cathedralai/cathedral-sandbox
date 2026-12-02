@@ -164,7 +164,7 @@ func (b *broker) loadReadyRooms() error {
 	if len(rc.Keys) == 0 {
 		return errors.New("config: ready_rooms.keys needs at least one key")
 	}
-	p := &readyRooms{hotels: map[string]*poolHotel{}}
+	p := &readyRooms{hotels: map[string]*poolHotel{}, recentClaims: map[string][]time.Time{}}
 	for _, k := range rc.Keys {
 		t, ok := templateByName(k.Template)
 		if !ok {

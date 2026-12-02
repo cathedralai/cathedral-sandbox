@@ -45,7 +45,9 @@
 //	ready        receipt 1 verified under the current binding (design 6.5)
 //	stale        proven never claimed and leaving: its binding changed, it is
 //	             retired (20 min left), over target, or its create had no
-//	             verified pool receipt. Never ready again; deleted.
+//	             verified pool receipt. Also a claim room this process lost
+//	             or cancelled whose front delete was refused (room_busy,
+//	             ready_rooms.go). Never ready again; deleted.
 //	unverified   a pool-labelled room this process did not make or prove (a
 //	             broker restart, a lost create answer): its receipts are read
 //	             through the front, at most 20 a second per hotel and at most
@@ -152,6 +154,7 @@ type poolRoom struct {
 	proven    bool
 	att       poolAttest // the attestation it was proven under
 	receipt1  string     // receipt_sha256 of its receipt 1 (the claim's pooled_from)
+	rc1       []byte     // its receipt 1, as the front sent it (a claim's won carries it)
 	since     time.Time  // made or proven
 	expiresAt time.Time
 	retryAt   time.Time // unverified: next read; stale: next delete
@@ -169,8 +172,10 @@ type poolHotel struct {
 	lastCreate time.Time            // the last pool create's start
 	backoff    time.Time            // a create failed: none before this
 	proofFails int                  // creates in a row whose receipt 1 did not prove a ready room
-	claims     int                  // claims in flight (poolClaimBegin)
+	claims     int                  // claims in flight (poolClaimBegin, claimSlot)
 	claimEnd   time.Time            // when the last claim ended
+	claimQueue []chan struct{}      // claims waiting for an in-flight slot, first in first out (ready_rooms.go)
+	busyUntil  time.Time            // a bulk delete is waiting at the front: no claim is sent before this
 	inflight   sync.WaitGroup       // creates started by steps, for tests
 	nextRead   time.Time            // receipts reads start at least poolReadEvery apart
 	// level1 is the binding a level-1 front served (ready_rooms_unsealed_for_tests).
@@ -214,8 +219,11 @@ type readyRooms struct {
 	outMu    sync.Mutex
 	outcomes map[string]*claimAnswer
 	outSwept time.Time // the last sweep of outcomes older than stateKeep
-	settings readyRoomsSettings
-	hotels   map[string]*poolHotel
+	// recentClaims: when each guest took a ready room of each key, by
+	// guest|key, the last claimShareWindow only (the share, design 6.2).
+	recentClaims map[string][]time.Time
+	settings     readyRoomsSettings
+	hotels       map[string]*poolHotel
 	// The open retry's lifetime (retryJournal). Guarded by retryMu.
 	retryMu   sync.Mutex
 	retryStop chan struct{} // closed by close(): the retry ends
@@ -516,6 +524,7 @@ func (b *broker) poolClaimEnd(h *hotel) {
 	ph := b.pool.hotel(h.cfg.ID)
 	ph.claims = max(ph.claims-1, 0)
 	ph.claimEnd = time.Now()
+	ph.grantClaimSlotsLocked()
 	b.mu.Unlock()
 }
 
@@ -1065,6 +1074,10 @@ func (b *broker) poolRead(ctx context.Context, h *hotel, hid string, att poolAtt
 		return
 	default:
 		pr.state, pr.why, pr.proven, pr.key, pr.att, pr.receipt1, pr.since = poolReady, "", true, k.name, att, sha, now
+		var pg poolReceiptsPage
+		if json.Unmarshal(out, &pg) == nil && len(pg.Receipts) == 1 {
+			pr.rc1 = pg.Receipts[0]
+		}
 		pr.expiresAt = poolExpiry(h.rooms[hid], now)
 		return
 	}
@@ -1219,7 +1232,7 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	}
 	switch {
 	case derr == nil && image == k.image:
-		pr.state, pr.receipt1 = poolReady, sha
+		pr.state, pr.receipt1, pr.rc1 = poolReady, sha, raw
 		ph.proofFails = 0
 	case derr == nil:
 		pr.state, pr.why = poolStale, "its receipt 1 names image "+strconv.Quote(image)

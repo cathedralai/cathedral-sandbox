@@ -93,27 +93,10 @@ func decodeReceiptHeader(v string) ([]byte, error) {
 // verifyPoolReceipt1 checks that raw is room hid's receipt 1, a pool create,
 // signed under att. It returns the receipt's sha256 and the image it names.
 func verifyPoolReceipt1(raw []byte, att poolAttest, hid string) (receiptSHA, image string, err error) {
-	var rc signedReceipt
-	if json.Unmarshal(raw, &rc) != nil || len(rc.Statement) == 0 || rc.Statement[0] != '{' {
-		return "", "", errors.New("not a signed receipt")
-	}
 	var st poolStatement
-	if json.Unmarshal(rc.Statement, &st) != nil {
-		return "", "", errors.New("statement is not a JSON object")
-	}
-	if !strings.EqualFold(st.BindingSHA256, att.binding) {
-		return "", "", errPoolReceiptBinding
-	}
-	if len(att.key) != ed25519.PublicKeySize {
-		return "", "", errors.New("no attested receipt key")
-	}
-	sum := sha256.Sum256(rc.Statement)
-	if !strings.EqualFold(rc.ReceiptSHA256, hex.EncodeToString(sum[:])) {
-		return "", "", errors.New("receipt_sha256 is not the statement's hash")
-	}
-	sig, err := base64.StdEncoding.DecodeString(rc.SignatureB64)
-	if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(att.key, rc.Statement, sig) {
-		return "", "", errors.New("signature does not verify under the attested receipt key")
+	sha, err := openReceipt(raw, att, &st)
+	if err != nil {
+		return "", "", err
 	}
 	switch {
 	case st.Schema != att.schema:
@@ -133,7 +116,37 @@ func verifyPoolReceipt1(raw []byte, att poolAttest, hid string) (receiptSHA, ima
 	case st.Image == nil || *st.Image == "":
 		return "", "", errors.New("the receipt names no image")
 	}
-	return strings.ToLower(rc.ReceiptSHA256), *st.Image, nil
+	return sha, *st.Image, nil
+}
+
+// openReceipt checks that raw is a receipt signed under att and decodes its
+// statement into st. It returns the receipt's sha256, lower case.
+func openReceipt(raw []byte, att poolAttest, st any) (string, error) {
+	var rc signedReceipt
+	if json.Unmarshal(raw, &rc) != nil || len(rc.Statement) == 0 || rc.Statement[0] != '{' {
+		return "", errors.New("not a signed receipt")
+	}
+	var head struct {
+		BindingSHA256 string `json:"binding_sha256"`
+	}
+	if json.Unmarshal(rc.Statement, &head) != nil || json.Unmarshal(rc.Statement, st) != nil {
+		return "", errors.New("statement is not a JSON object")
+	}
+	if !strings.EqualFold(head.BindingSHA256, att.binding) {
+		return "", errPoolReceiptBinding
+	}
+	if len(att.key) != ed25519.PublicKeySize {
+		return "", errors.New("no attested receipt key")
+	}
+	sum := sha256.Sum256(rc.Statement)
+	if !strings.EqualFold(rc.ReceiptSHA256, hex.EncodeToString(sum[:])) {
+		return "", errors.New("receipt_sha256 is not the statement's hash")
+	}
+	sig, err := base64.StdEncoding.DecodeString(rc.SignatureB64)
+	if err != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(att.key, rc.Statement, sig) {
+		return "", errors.New("signature does not verify under the attested receipt key")
+	}
+	return strings.ToLower(rc.ReceiptSHA256), nil
 }
 
 // poolReceiptsPage is GET /v1/sandboxes/<room>/receipts as the front serves
