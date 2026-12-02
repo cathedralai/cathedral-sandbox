@@ -72,6 +72,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import secrets
@@ -575,6 +576,327 @@ def host_facts() -> Host:
     return Host(mem_total_kib=mem.get("MemTotal"), mem_available_kib=mem.get("MemAvailable"),
                 threads=threads or None, asid_capacity=capacity or 0,
                 asid_current=misc_value(read_text("sys/fs/cgroup/misc.current"), "sev_es"))
+
+
+# ---- SNP memory watch (docs/specs/sweeper.md, PR 1) ----------------------------------------------
+
+# SNP guest memory (guest_memfd) cannot use CMA pageblocks, and Ubuntu 7.0 kernels reserve about
+# 49 GiB as KHO scratch that shows up as CMA, not in /proc/meminfo CmaTotal. Guests take host
+# memory on first touch and never return it, so the real headroom is free pages minus CMA minus
+# the zone min. This watch reads that every 30 s, compares it to what the running guests can still
+# touch, and writes a level to the journal and a JSON status file. It changes nothing on the host
+# and sends nothing off it.
+
+PAGE = 4096
+WATCH_STATUS = "run/cathedral/capacity-watch.json"
+WATCH_SCHEMA = "cathedral.snp.capacity-watch/v1"
+# DMA and DMA32 are left out because the lowmem reserve keeps Normal-zone allocations (guest
+# memory) out of them on a large host.
+WATCH_ZONES = ("Normal", "Movable")
+WATCH_STALE_S = 180
+WATCH_RATE_TAU_S = 300.0
+WATCH_WARN_MIN = 60.0
+WATCH_CRIT_MIN = 15.0
+QEMU_DEFAULT_RAM = 128 * MIB
+# Rank order, lowest first.
+WATCH_LEVELS = ("OK", "WARN", "STALE", "CRIT")
+WATCH_UNIT = "snp-capacity-watch"
+
+
+def parse_zoneinfo(text: str) -> list[dict]:
+    """One dict per zone: {"node", "zone", "fields"} with pages as values.
+
+    Only lines of exactly two tokens, a name matching [a-z_]+ and an all-digit value, are kept,
+    first value wins. That skips "pages free 123" (three tokens), "protection: (...)", "high: 3"
+    (colon) and "vm stats threshold: 14". Exact names matter: kernel 7.0 adds nr_free_pages_blocks
+    after nr_free_pages, and cma and nr_free_cma are different fields.
+    """
+    head = re.compile(r"^Node\s+(\d+),\s+zone\s+(\S+)\s*$")
+    name = re.compile(r"[a-z_]+")
+    zones: list[dict] = []
+    cur: dict | None = None
+    for line in text.splitlines():
+        m = head.match(line)
+        if m:
+            cur = {"node": int(m.group(1)), "zone": m.group(2), "fields": {}}
+            zones.append(cur)
+            continue
+        if cur is None:
+            continue
+        parts = line.split()
+        if len(parts) != 2 or not name.fullmatch(parts[0]) or not parts[1].isdigit():
+            continue
+        cur["fields"].setdefault(parts[0], int(parts[1]))
+    return zones
+
+
+def zone_totals(zones: list[dict]) -> dict[str, int]:
+    """Sum pages over every WATCH_ZONES zone on every node; values are pages."""
+    want = ("nr_free_pages", "nr_free_cma", "min", "cma",
+            "nr_zone_inactive_file", "nr_zone_active_file", "managed")
+    t = {k: 0 for k in want}
+    seen_normal = False
+    for z in zones:
+        if z["zone"] not in WATCH_ZONES:
+            continue
+        if z["zone"] == "Normal":
+            seen_normal = True
+        f = z["fields"]
+        if f.get("managed", 0) > 0:
+            for k in ("nr_free_pages", "nr_free_cma", "min"):
+                if k not in f:
+                    raise ValueError(f"zoneinfo: {z['zone']} zone on node {z['node']} has no {k}")
+        for k in want:
+            t[k] += f.get(k, 0)
+    if not seen_normal:
+        raise ValueError("zoneinfo: no Normal zone")
+    return t
+
+
+def parse_size(text: str, default_unit: int) -> int | None:
+    """QEMU size string to bytes; K/M/G/T are binary powers, no suffix means default_unit."""
+    m = re.fullmatch(r"(\d+)([KMGTkmgt]?)", text.strip())
+    if not m:
+        return None
+    mult = {"": default_unit, "k": 1 << 10, "m": 1 << 20,
+            "g": 1 << 30, "t": 1 << 40}[m.group(2).lower()]
+    return int(m.group(1)) * mult
+
+
+def snp_guests() -> list[dict]:
+    """Running SNP guests with declared memory, cgroup and touched (charged) memory, in bytes."""
+    out: list[dict] = []
+    for pid in sorted(int(p) for p in os.listdir(hp("proc")) if p.isdigit()):
+        try:
+            raw = hp(f"proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        argv = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+        if not argv:
+            continue
+        if "qemu-system" not in os.path.basename(argv[0]):
+            continue
+        if not any("sev-snp-guest" in a for a in argv):
+            continue
+        declared = None
+        declared_from = None
+        for i, a in enumerate(argv[:-1]):
+            if a == "-object" and argv[i + 1].startswith("memory-backend-"):
+                for item in argv[i + 1].split(","):
+                    if item.startswith("size="):
+                        v = parse_size(item[len("size="):], 1)
+                        if v is not None:
+                            declared, declared_from = v, "memory-backend"
+                break
+        if declared is None:
+            for i, a in enumerate(argv[:-1]):
+                if a == "-m":
+                    v = parse_size(argv[i + 1].split(",")[0].removeprefix("size="), MIB)
+                    if v is not None:
+                        declared, declared_from = v, "-m"
+                    break
+        if declared is None:
+            declared, declared_from = QEMU_DEFAULT_RAM, "qemu-default"
+        name = None
+        for i, a in enumerate(argv[:-1]):
+            if a == "-name":
+                name = argv[i + 1].split(",")[0].removeprefix("guest=")
+                break
+        if name is None:
+            name = f"pid-{pid}"
+        cgroup = None
+        cg_text = read_text(f"proc/{pid}/cgroup")
+        if cg_text:
+            for line in cg_text.splitlines():
+                if line.startswith("0::"):
+                    cgroup = line[len("0::"):].strip()
+                    break
+        # guest_memfd pages are charged to the QEMU's cgroup and are not in its RSS
+        # (2 Dec 2026: the sum matched Unevictable within 0.5 GiB).
+        touched = None
+        if cgroup:
+            cur = read_text("sys/fs/cgroup/" + cgroup.lstrip("/") + "/memory.current")
+            if cur is not None and cur.strip().isdigit():
+                touched = int(cur.strip())
+        out.append({"name": name, "pid": pid, "cgroup": cgroup, "declared": declared,
+                    "declared_from": declared_from, "touched": touched})
+    return out
+
+
+def snp_model() -> dict:
+    """Headroom against what the running SNP guests can still touch; all results in bytes."""
+    text = read_text("proc/zoneinfo")
+    if text is None:
+        raise ValueError("proc/zoneinfo unreadable")
+    t = zone_totals(parse_zoneinfo(text))
+    guests = snp_guests()
+    h = host_facts()
+    headroom = (t["nr_free_pages"] - t["nr_free_cma"] - t["min"]) * PAGE
+    kho_scratch = t["cma"] * PAGE
+    free_cma = t["nr_free_cma"] * PAGE
+    zone_min = t["min"] * PAGE
+    cma_used = max(0, t["cma"] - t["nr_free_cma"])
+    # Clean file cache outside CMA can be reclaimed for guest memory; every CMA page in use is
+    # assumed to be file cache, the low side.
+    reclaim_credit = max(0, t["nr_zone_inactive_file"] + t["nr_zone_active_file"] - cma_used) * PAGE
+    available = headroom + reclaim_credit
+    declared = 0
+    touched = 0
+    growth = 0
+    seen: set[str] = set()
+    for g in guests:
+        declared += g["declared"]
+        if g["touched"] is None:
+            growth += g["declared"]
+        else:
+            growth += max(0, g["declared"] - g["touched"])
+            if g["cgroup"] not in seen:
+                seen.add(g["cgroup"])
+                touched += g["touched"]
+    return {
+        "mem_total": h.mem_total_kib * 1024 if h.mem_total_kib is not None else None,
+        "kho_scratch": kho_scratch,
+        "free_cma": free_cma,
+        "zone_min": zone_min,
+        "headroom": headroom,
+        "reclaim_credit": reclaim_credit,
+        "available": available,
+        "declared": declared,
+        "touched": touched,
+        "growth": growth,
+        "backable": touched + available,
+        "overcommit": growth - available,
+        "asid_capacity": h.asid_capacity,
+        "asid_current": h.asid_current,
+        "guests": guests,
+    }
+
+
+def watch(now: float | None = None) -> dict:
+    """Sample once, smooth the fall rate against the previous sample, write and return the status."""
+    if now is None:
+        now = time.time()
+    path = hp(WATCH_STATUS)
+    prev = None
+    try:
+        p = json.loads(path.read_text())
+        if isinstance(p, dict) and p.get("schema") == WATCH_SCHEMA \
+                and isinstance(p.get("at"), (int, float)):
+            prev = p
+    except (OSError, ValueError):
+        prev = None
+    reasons: list[str] = []
+    level = "OK"
+
+    def raise_level(new: str) -> None:
+        nonlocal level
+        if WATCH_LEVELS.index(new) > WATCH_LEVELS.index(level):
+            level = new
+
+    try:
+        m = snp_model()
+    except (OSError, ValueError) as e:
+        status = {"schema": WATCH_SCHEMA, "at": now, "level": "STALE",
+                  "reasons": [f"STALE: inputs unreadable: {e}"]}
+        write_atomic(path, json.dumps(status, sort_keys=True) + "\n")
+        return status
+
+    rate = None
+    if prev is not None and isinstance(prev.get("available"), (int, float)):
+        dt = now - prev["at"]
+        if 0 < dt <= WATCH_STALE_S:
+            inst = (prev["available"] - m["available"]) / dt
+            if isinstance(prev.get("rate"), (int, float)):
+                a = 1 - math.exp(-dt / WATCH_RATE_TAU_S)
+                rate = prev["rate"] + a * (inst - prev["rate"])
+            else:
+                rate = inst
+        elif dt > WATCH_STALE_S:
+            reasons.append(f"STALE: no sample for {int(dt)} s before this one")
+            raise_level("STALE")
+    ttf_min = None
+    if rate is not None and rate > 0:
+        ttf_min = m["available"] / rate / 60 if m["available"] > 0 else 0.0
+    if m["overcommit"] > 0:
+        raise_level("WARN")
+        reasons.append(f"STATIC: over at full touch by {m['overcommit'] / GIB:.1f} GiB")
+        if ttf_min is not None:
+            if ttf_min < WATCH_CRIT_MIN:
+                raise_level("CRIT")
+            elif ttf_min < WATCH_WARN_MIN:
+                raise_level("WARN")
+            reasons.append(f"DYNAMIC: full in {ttf_min:.0f} min at {rate * 60 / GIB:.1f} GiB/min")
+    for g in m["guests"]:
+        if g["touched"] is None:
+            raise_level("WARN")
+            reasons.append(f"guest {g['name']}: touched unreadable, counted at full size")
+    status = {"schema": WATCH_SCHEMA, "at": now, "level": level, "reasons": reasons,
+              "rate": rate, "ttf_min": ttf_min, **{k: v for k, v in m.items()}}
+    write_atomic(path, json.dumps(status, sort_keys=True) + "\n")
+    return status
+
+
+def watch_line(status: dict) -> str:
+    """One journal line; systemd reads the <N> priority prefix on stdout."""
+    level = status.get("level", "OK")
+    prefix = {"CRIT": "<2>", "WARN": "<4>", "STALE": "<4>"}.get(level, "<6>")
+    line = f"{prefix}{WATCH_UNIT} {level}: " + \
+        "; ".join(status.get("reasons") or ["guests fit at full touch"])
+    if "available" in status:
+        line += (f" | available {status['available'] / GIB:.1f} GiB,"
+                 f" growth {status['growth'] / GIB:.1f} GiB,"
+                 f" over {status['overcommit'] / GIB:+.1f} GiB")
+    return line
+
+
+def watch_status(now: float | None = None) -> dict:
+    """Read the status file for the sweeper and operators; STALE when missing or old."""
+    if now is None:
+        now = time.time()
+    try:
+        data = json.loads(hp(WATCH_STATUS).read_text())
+        age = now - data["at"]
+        file_level = data.get("level", "STALE")
+        file_reasons = list(data.get("reasons") or [])
+    except (OSError, ValueError, TypeError, KeyError):
+        return {"level": "STALE", "age_s": None, "reasons": ["STALE: no status file"]}
+    if age > WATCH_STALE_S:
+        return {"level": "STALE", "age_s": age,
+                "reasons": [f"STALE: last sample {int(age)} s ago"] + file_reasons}
+    return {"level": file_level, "age_s": age, "reasons": file_reasons}
+
+
+def watch_units(kit: Path) -> dict[str, str]:
+    """Systemd service and timer units for the watch."""
+    service = f"""[Unit]
+Description=SNP host memory watch: headroom against what the guests can still touch (read-only)
+[Service]
+Type=oneshot
+# Never the OOM victim: guest memory is invisible to the OOM killer's ranking, so it picks small processes first.
+OOMScoreAdjust=-1000
+MemoryMax=64M
+TimeoutStartSec=25
+ExecStart=/usr/bin/python3 -I {kit}/vm_capacity.py watch
+"""
+    timer = """[Unit]
+Description=SNP host memory watch every 30 s
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target
+"""
+    return {f"{WATCH_UNIT}.service": service, f"{WATCH_UNIT}.timer": timer}
+
+
+def install_watch() -> None:
+    """Write the units and enable the timer; touches nothing about host or guest memory."""
+    kit = Path(__file__).resolve().parent
+    for name, text in watch_units(kit).items():
+        write_atomic(unit_dir() / name, text)
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "--now", f"{WATCH_UNIT}.timer"], check=True)
 
 
 # ---- disk ---------------------------------------------------------------------------------------
@@ -1096,10 +1418,26 @@ def report(broker: dict[str, int] | None = None) -> dict:
 
 
 USAGE = ("usage: vm_capacity.py assess-kit [--install-id ID] [--data-reset] <sealed.env>"
-         " | commit-kit --install-id ID <sealed.env>   (the read is vm-ctl.sh capacity)")
+         " | commit-kit --install-id ID <sealed.env>   (the read is vm-ctl.sh capacity)"
+         " | watch | watch-status | install-watch")
 
 
 def main(argv: list[str]) -> int:
+    # The watch must not import vm_ctl.py, so these run before load_history_reader().
+    if argv == ["watch"]:
+        try:
+            status = watch()
+        except OSError as e:
+            print(f"<3>{WATCH_UNIT}: status not written: {e}")
+            return 1
+        print(watch_line(status))
+        return 0
+    if argv == ["watch-status"]:
+        print(json.dumps(watch_status(), sort_keys=True))
+        return 0
+    if argv == ["install-watch"]:
+        install_watch()
+        return 0
     load_history_reader()
     cmd, args = (argv[0], list(argv[1:])) if argv else ("", [])
     install_id, reset = None, False
