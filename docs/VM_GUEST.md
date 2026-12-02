@@ -17,7 +17,7 @@ module and `room-kit/vm`.
 | `internal/vmclaim` | The premade VM's guest service (`cathedral-vm assign-wait`, AB 1033): claim fence, key install, ack. Pure Go. |
 | `cmd/cathedral-vm` | `sudo cathedral-vm recovery show`, and `assign-wait` (v2 VMs only). `slots prune` is a follow-up. |
 | `internal/vmstorage` | Hippius storage in the guest (AB#1147): reads the storage record (mailbox kind 6, `record.go`; outside `vmassign`, whose bytes the initrd pins), makes the crypt key once, writes `rclone.conf`, moves local `/storage` into the mount. Pure Go. |
-| `cmd/cathedral-storage` | `cathedral-storage sync` (its timer, every 30 s) and `sudo cathedral-storage export-key`; the three units are in `units/`. Not in any image yet. |
+| `cmd/cathedral-storage` | `cathedral-storage sync` (its timer, every 30 s) and `sudo cathedral-storage export-key`; the three units are in `units/` (installed by `build-bundle.sh`; the program is bound from the initrd at `/run/cathedral/bin`, step 3). |
 | `room-kit/vm/build-vm-initrd.py` | The VM initrd recipe and its checks. |
 | `scripts/build_vm_initrd_tools.py` | The static C tools build. |
 
@@ -236,8 +236,9 @@ later bundle (a kernel or init fix) shares it and a VM can `rebundle` to it; ano
 - The summary publishes only a base root whose `base-root.raw`, verity root, data bytes and lock are
   the pin's. The `bundle.env` step also fails when the snapshot, the base lock or the recipe
   (`recipe_sha256`) is not the pin's. The byte check is the gate.
-- The pin today: base root `2097eece`, verity `65059b4c`, of bundle `d232676b` (run 46139434416).
-  It replaces base root `0a200cc3` (verity `45044764`) of bundles `a9585311` to `f5389487`. In
+- The pin today: base root `2499fa17`, verity `71c4c8bf`, of run 46964237213, the first with rclone,
+  fuse3 and the cathedral-storage units (AB#1142 step 3). It replaces base root `2097eece` (verity
+  `65059b4c`) of bundle `d232676b` (run 46139434416), which replaced base root `0a200cc3` (verity `45044764`) of bundles `a9585311` to `f5389487`. In
   that root, openssh's postinst had linked ssh.socket into `ssh.service.requires/`, and the build
   masked ssh.socket without disabling it, so ssh.service required a masked unit and never
   started: port 22 refused on first boot. The bundle lanes now check the root's unit links

@@ -7,5 +7,5 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/cathedral-storage sync
+ExecStart=/run/cathedral/bin/cathedral-storage sync
 TimeoutStartSec=30min

@@ -46,7 +46,7 @@ func want(t *testing.T, name string, got map[string]map[string]string, section, 
 func TestSyncUnitAndTimer(t *testing.T) {
 	sync := unit(t, "cathedral-storage-sync.service")
 	want(t, "sync", sync, "[Service]", "Type", "oneshot")
-	want(t, "sync", sync, "[Service]", "ExecStart", "/usr/local/sbin/cathedral-storage sync")
+	want(t, "sync", sync, "[Service]", "ExecStart", "/run/cathedral/bin/cathedral-storage sync")
 	want(t, "sync", sync, "[Service]", "TimeoutStartSec", "30min")
 	if _, ok := sync["[Install]"]; ok {
 		t.Error("the sync service is started by its timer only")

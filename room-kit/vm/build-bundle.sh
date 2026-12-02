@@ -32,7 +32,8 @@ LOCK_TOOL=$KIT/sealed/packages_lock.py
 # bundle's and its modules are bind-mounted from the measured initrd. No cloud-init and no
 # qemu-guest-agent (spec r2 7.3, 6.5). systemd-networkd reads the file the init writes from
 # the link; sshd takes the host keys the init makes at first boot.
-BASE_PKGS=systemd,systemd-sysv,systemd-resolved,systemd-timesyncd,udev,kmod,dbus,iproute2,iputils-ping,netbase,openssh-server,sudo,ca-certificates,curl,gnupg,less,vim-tiny,procps,psmisc,util-linux,passwd,e2fsprogs,tzdata,locales,bash-completion,apt-utils,lsb-release
+# rclone and fuse3 are the Hippius storage mount (AB#1142 step 3, spec 5); both come from universe.
+BASE_PKGS=systemd,systemd-sysv,systemd-resolved,systemd-timesyncd,udev,kmod,dbus,iproute2,iputils-ping,netbase,openssh-server,sudo,ca-certificates,curl,gnupg,less,vim-tiny,procps,psmisc,util-linux,passwd,e2fsprogs,tzdata,locales,bash-completion,apt-utils,lsb-release,rclone,fuse3
 # Stock Ubuntu kernel, the package the kit boots (build-guest.sh PKGS). Only its vmlinuz
 # and module tree leave this root.
 KERNEL_PKGS=linux-image-virtual
@@ -246,6 +247,18 @@ EOF
   # systemd-resolved's postinst keeps the build host's resolv.conf here.
   rm -f "$R/etc/.resolv.conf.systemd-resolved.bak"
   in_root systemctl enable -q ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service
+  # Hippius storage (AB#1142 step 3): the units of cmd/cathedral-storage. The program is the
+  # measured initrd's, bound at /run/cathedral/bin by the init, like cathedral-vm. Each unit waits
+  # for its file (the mount for rclone.conf; sync for the mailbox), so a VM without storage idles.
+  local u
+  for u in cathedral-storage-mount.service cathedral-storage-sync.service cathedral-storage-sync.timer; do
+    install -m 0644 "$KIT/custom-guest/cmd/cathedral-storage/units/$u" "$R/etc/systemd/system/$u"
+  done
+  in_root systemctl enable -q cathedral-storage-mount.service cathedral-storage-sync.timer
+  # sudo's secure_path has /usr/local/sbin but not /run/cathedral/bin, so `sudo cathedral-storage
+  # export-key` needs this link; it dangles until the init binds the program at boot.
+  mkdir -p "$R/usr/local/sbin"
+  ln -sfn /run/cathedral/bin/cathedral-storage "$R/usr/local/sbin/cathedral-storage"
   # sshd runs as ssh.service, not socket-activated. openssh's postinst enabled ssh.socket, which
   # links it into sockets.target.wants/ and ssh.service.requires/, and a mask removes neither: a
   # service that requires a masked unit is dropped from the boot with no console line (B5, port
