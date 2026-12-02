@@ -1,6 +1,7 @@
-# VM storage: Hippius as the disk fallback (tech spec r3, AB#1142 step 1)
+# VM storage: Hippius as the disk fallback (tech spec r4, AB#1142 step 1)
 
-**Status:** r3, 2 Dec 2026. Carries Toby's key decision ("yes key", Core 20490, 11:58Z) and Spock review r1 (B1, B2, fixes 1 to 4). Aligned with merged #918 (`broker/hippius.go`) and #922 (guest tool). Section numbers match r2, which #922 cites ("spec r2 4.2").
+**Status:** r4, 2 Dec 2026. Carries Toby's key decision ("yes key", Core 20490, 11:58Z) and Spock review r1 (B1, B2, fixes 1 to 4). Aligned with merged #918 (`broker/hippius.go`) and #922 (guest tool). Section numbers match r2, which #922 cites ("spec r2 4.2").
+**r4:** 11.7 and 11.8 decided (Toby, Core 20526, "yes both"); 11.12 decided (Spock, #923); 4.1 delivers through a pending token so a failed or interrupted delivery retries (Reviewbot P2 on #923).
 **Base:** main 4ce18fb; cathedral-router feature/gamma-gateway 00242ed; polariscomputer main 0255112. `STEP0 n` is line n of the step 0 results (2 Dec, outside this repo, as cited in `hippius.go:52`).
 **Tags:** [V] read in code or step 0; [U] unverified; [E] estimate; [D owner] decision open. Paths are this repo's unless named.
 
@@ -20,7 +21,7 @@
 ## 1. State
 
 ### 1.1 Per-VM storage: `state_dir/vm-storage.json` (new `broker/vm_storage.go`)
-- `vmStorage`: `VM`, `Kind` ("hippius"), `Bucket`, `Prefix` (`vm/<id>/`), `TokenID` ("" until minted), `Created`, `OrderedDiskGiB` (2.3), `ExpiresAt` (4.4), `PrevTokenID` (revoked at delete), `State` (`attaching`, `attached`, `deleting`), `RetryAt`.
+- `vmStorage`: `VM`, `Kind` ("hippius"), `Bucket`, `Prefix` (`vm/<id>/`), `TokenID` (the delivered token, "" until the first delivery), `ExpiresAt` (its expiry, 4.4), `PendingTokenID` and `PendingExpiresAt` (minted, not yet delivered, 4.1), `PrevTokenID` (revoked at delete), `Seq` (last slot 6 seq used), `Created`, `OrderedDiskGiB` (2.3), `State` (`attaching`, `attached`, `deleting`), `RetryAt`.
 - vmRecord (`vms.go:207-239`) gains `Storage *vmStorage \`json:"-"\``: memory only; nil means local. Local VMs never get an entry, so `vms.json` keeps today's shape and an older broker still starts on it.
 - File `{"version":1,"vms":[...]}`: DisallowUnknownFields on read; writeFileDurable (`drains.go:76`, 0600) under `s.mu`, as savePoolStateLocked (`vm_pool_state.go:377-405`).
 - **Load** in loadVMs after loadPoolStateAtStart (`vms.go:390`). Unreadable: OPS-ALERT, fallback off, no Hippius call, never overwritten (as `vm_pool_state.go:331-347`). An entry with no VM in `vms.json` goes to `deleting`.
@@ -84,11 +85,17 @@
 
 ### 4.1 `b.storageEnsure(id)`, shared by claim, first boot and renewal
 - Runs outside `s.mu` with its own `storageBusy[id]`; never takes `s.busy[id]` (`vms.go:1333-1350`), so no lifecycle call answers `vm_busy` because of it.
-- **Needs a token when:** not `deleting`, `PaidThrough > now`, and `TokenID == ""` or `ExpiresAt < PaidThrough + 86400 - 43200`.
-- **Steps:** mint with `expires_at = PaidThrough + 86400`, name `cvm-<vm>-<unix>`; save `TokenID`, `ExpiresAt`, `PrevTokenID`; host write (4.2); `attached`. A failed host write revokes the new token and sets `RetryAt = now + 10 min`. A lost create answer: listSubTokens by name, revoke the unrecorded ones.
+- **Needs a token when:** not `deleting`, `PaidThrough > now`, now past `RetryAt`, and `TokenID == ""`, `ExpiresAt < PaidThrough + 86400 - 43200`, or `PendingTokenID != ""`. `TokenID` and `ExpiresAt` change only after a delivery succeeds, so a failure leaves this true.
+- **Steps:**
+  1. A `PendingTokenID` left by a failed or interrupted delivery (its secret was memory only, 3.4): revoke it, clear both pending fields, save.
+  2. Mint with `expires_at = PaidThrough + 86400`, name `cvm-<vm>-<unix>`. Save `PendingTokenID`, `PendingExpiresAt` and `Seq + 1` before the host write, so a restart finds the token and never reuses a seq.
+  3. Host write (4.2) with that seq. On `written`: `PrevTokenID = TokenID`, `TokenID` and `ExpiresAt` from the pending pair, pending cleared, `attached`, save.
+  4. On failure: revoke the pending token, clear it, `RetryAt = now + 10 min`. A restart between 2 and 3's save lands in step 1 on the next tick; if the guest had already applied that seq, its mount is refused until the re-mint lands (at most one tick).
+- A lost create answer: listSubTokens by `cvm-<vm>-`, revoke any not in `TokenID`, `PrevTokenID` or `PendingTokenID`.
+- **Callers (11.12):** the authorize hook (4.3, 4.4), the claim (4.2, after its own authorize), the loop and `POST revoke` (6). The last two mint only for a VM whose `DesiredState` (`vms.go:221`) is `starting` or `running`; a stopped VM waits for its next authorize. A mint that breaks this rule is refused with an OPS-ALERT. Teardown (revoke, deletePrefix) is exempt.
 
 ### 4.2 Claim (premade) and the slot 6 channel
-- **Pick:** a claim takes an exact shape today (`vm_pool_claim_route.go:105`). New: when none is found (line 409), the gate passes, and a local VM would not place either (placeLocked at full size fails and poolEvictPickLocked finds no host, `vm_pool_evict.go:189`), pick at disk 20 via `poolClaimPickLocked(claim, vcpus, mem, 20)` (line 82). The entry (`attaching`, `OrderedDiskGiB`) is written before the front is asked; moving to the next VM drops it. Q8.
+- **Pick:** a claim takes an exact shape today (`vm_pool_claim_route.go:105`). New: when none is found (line 409), the gate passes, and a local VM would not place either (placeLocked at full size fails and poolEvictPickLocked finds no host, `vm_pool_evict.go:189`), pick at disk 20 via `poolClaimPickLocked(claim, vcpus, mem, 20)` (line 82). The entry (`attaching`, `OrderedDiskGiB`) is written before the front is asked; moving to the next VM drops it. Pool shapes: 2 vCPU / 4 GiB now (11.8).
 - **SSH key** stays in the front-signed assign record (`vm_pool_claim.go:67`, `vm_pool_claim_route.go:221-239`). Storage stays out: the front would sign a secret, and Hippius would sit inside the under-1 s click.
 - **After hand-over:** the 201 is written (lines 416-417), then `go b.storageEnsure(id)`. The claim's authorize (lines 247-253) has already set PaidThrough.
 - **Channel:** new host verb `vm-ctl.sh storage <id>`, body on stdin like assign (`vm_ctl.py:2326-2333`; COMMANDS line 112). It writes mailbox kind 6 at 320 KiB under the VM lock, in any state. Slots 0 to 5 end at 320 KiB of 1 MiB (`vm_mailbox.py:41-43,197-199`); launch zeroes slot 5 only (`launch-vm.py:200-215,322`).
@@ -101,7 +108,7 @@
 - Same hook on every accepted authorize. The claim's own authorize (`vm_pool_claim_route.go:248`) finds no entry yet, so nothing runs. With 12 h slack: about one mint a day per Hippius VM, none for an unpaid VM, no new timer. The old token lapses at its own `ExpiresAt`.
 
 ### 4.5 Delete
-- **Step 4b** in deleteSteps (`vm_history.go:968`), after the host delete (`:1086-1104`), before the tombstone (`:1106`): mark the entry `deleting` (durable), then one try: revoke TokenID and PrevTokenID, deletePrefix, drop the entry. A Hippius failure never fails the delete; the loop finishes it. The disk holding the crypt key is gone after step 4, so teardown is about cost, not secrecy. Pool retire uses the same path (`vm_pool_keeper.go:264`).
+- **Step 4b** in deleteSteps (`vm_history.go:968`), after the host delete (`:1086-1104`), before the tombstone (`:1106`): mark the entry `deleting` (durable), then one try: revoke `TokenID`, `PrevTokenID` and `PendingTokenID`, deletePrefix, drop the entry. A Hippius failure never fails the delete; the loop finishes it. The disk holding the crypt key is gone after step 4, so teardown is about cost, not secrecy. Pool retire uses the same path (`vm_pool_keeper.go:264`).
 
 ### 4.6 Storage loop
 - `go b.vms.storageLoop(ctx)` beside the VM loops (`main.go:3809-3817`), every 10 min: storageEnsure past `RetryAt`; teardown of `deleting` entries; master rotation (3.3); hourly balance sample; daily size pass per bucket (8).
@@ -122,6 +129,7 @@
 | `GET spaces` | | `[{name, open, created, folders, gib_used, read_at}]`, `fallback_on`, `hippius_vms`; gib_used cached 10 min |
 | `POST spaces` | `{name, action: create\|open\|close}` | create: name `^cathedral-vm-[a-z0-9-]{3,40}$`, createBucket, open. close: no new folders |
 | `POST assign` | `{vm, space}` | only while the entry is `attaching` with no token; else 409 `folder_exists` |
+| `POST revoke` | `{vm}` | revoke `TokenID`, `PrevTokenID` and `PendingTokenID` at once and clear them, so 4.1 re-mints and delivers (11.12) |
 | `POST fallback` | `{on}` | the switch (9) |
 | `GET balance` | | `{remaining_usd, read_at, floor_usd, daily_use_usd, days_left, signed_calls_today, cap}` |
 | `POST topup` | `{usd, by}` | a request for Fred, below |
@@ -142,12 +150,12 @@
 | Hippius down at claim, first authorize or renewal | The claim (201) or authorize answers as today; ensure runs after. Entry keeps `RetryAt`; the loop retries. The guest mounts when slot 6 lands. A paid VM whose token has under 6 h left raises an OPS-ALERT |
 | Signer down or over its cap; master key dead and not rotated | The gate closes: new disk-short creates are sold out as today. Renewals wait. OPS-ALERT. Live VM keys work until they expire |
 | 402 or balance under the floor | The gate closes. Core alert once a day; panel |
-| Slot 6 host write fails | New token revoked; retried |
+| Slot 6 host write fails, or the broker restarts before it | Pending token revoked; `TokenID` and `ExpiresAt` unchanged, so the loop re-mints after `RetryAt` with a higher seq (4.1) |
 | Delete fails partway | Entry `deleting`; each step idempotent (revoke 404, empty list = done). The loop retries; OPS-ALERT after 24 h. The VM delete answers 200 |
-| Leaked VM key | Works from anywhere, prefix only, until revoke or `expires_at`; the data is ciphertext. Admin revoke and re-mint: Q12 |
+| Leaked VM key | Works from anywhere, prefix only, until revoke or `expires_at`; the data is ciphertext. `POST revoke {vm}` ends it and re-mints (6, 11.12) |
 | Create outcome unknown | The entry stays with the `creating` record; DELETE clears both (`vms.go:1181-1186`) |
 | State file unreadable | Fallback off, no Hippius calls, full-size disk count (2.3), OPS-ALERT, never overwritten |
-| Folder over its ordered size | Daily pass, one listing per bucket grouped by prefix; over 110% is an OPS-ALERT. Sub-tokens have no quota. Q7 |
+| Folder over its ordered size | Daily pass, one listing per bucket grouped by prefix; over 110% is an OPS-ALERT. Sub-tokens have no quota. v1 alerts only; phase 2 blocks writes (11.7) |
 | Fred says "no key" | Signer not installed; the gate stays shut; VMs stay sold out on disk as today |
 
 ## 9. Rollback
@@ -165,8 +173,8 @@
 | `broker/vm_storage_test.go` | missing files = empty; unknown field = fenced, start not stopped; local VMs leave `vms.json` byte-identical; pick = fewest folders among open; hostDiskLocked: 20 with an entry, ordered size without, full size for all when the file is unreadable |
 | `broker/vm_storage_fallback_test.go` | disk-only by count: ordered `disk_gib` on the record, host call `--disk-gib 20`, host disk counted 20; vCPU short: 409 as today; ledger disk on A: full size on B first; ledger memory at 20 GiB: 409, no entry; 3-call cap; fallback off = today's answers; `pool:` never; replay same VM; admission echoes the ordered size, `basis` kept |
 | `broker/vm_storage_api_shape_test.go` (B2) | top-level `(vcpus, mem_gib, disk_gib)` equals the order for each API check: claim 200 without proof (`customer_vms.py:1259`), claim 201 with proof (`:1324`), `GET /v1/broker/vms?account=` after a lost create (`:1685`), create 201 (`vm_provisioning_broker.py:395`); journal birth and record carry one size |
-| `broker/vm_storage_wiring_test.go` | mint after authorize with `expires_at` = paid_through + 1 day; none inside the slack; Hippius down: authorize 200 and `RetryAt`; no `vm_busy` for a start right after; claim fallback only when full size and eviction both fail; 201 before any Hippius call; delete revokes both tokens and empties the prefix; down at delete: 200 and `deleting`; restart resumes |
-| `broker/vm_storage_admin_test.go` | 401 without the operator key; read key refused on POST; topup over the limit 409; a request is journaled and posted, never spent; `done` on a balance rise, `expired` after 24 h; assign after the folder exists 409; Core post once a day across a restart |
+| `broker/vm_storage_wiring_test.go` | mint after authorize with `expires_at` = paid_through + 1 day; none inside the slack; host write fails: pending revoked, `TokenID` and `ExpiresAt` unchanged, the loop delivers after `RetryAt`; restart with a pending token: revoked, re-minted, higher seq; loop mint for a stopped VM: refused, OPS-ALERT; Hippius down: authorize 200 and `RetryAt`; no `vm_busy` for a start right after; claim fallback only when full size and eviction both fail; 201 before any Hippius call; delete revokes both tokens and empties the prefix; down at delete: 200 and `deleting`; restart resumes |
+| `broker/vm_storage_admin_test.go` | 401 without the operator key; read key refused on POST; topup over the limit 409; a request is journaled and posted, never spent; `done` on a balance rise, `expired` after 24 h; assign after the folder exists 409; revoke ends all three tokens and a new one is delivered; Core post once a day across a restart |
 | `room-kit/vm/tests` | `storage` writes slot 6 only; over 4096 bytes or another `vm_id` refused; body never echoed; launch leaves slot 6 alone; the body parses with `vmstorage/record.go` vectors |
 
 **End-to-end** (Frankfurt canary, staging broker, signer and API, a test space):
@@ -183,11 +191,11 @@
 4. [D Toby] The `storage` verb and mailbox kind 6 need a VM host kit roll. Are VM host kits inside the AB#1115 freeze?
 5. Decided: key custody (3.2). Reopens only if Fred says "no key".
 6. [U] Python 3 and bittensor-wallet 4.1.1 on the broker host, for the signer only (top-ups run on Fred's machine).
-7. [D Toby] Over-quota enforcement (Hippius has none): v1 alerts only; phase 2 drops write.
-8. [D Toby] A premade Hippius claim needs 20 GiB `vm_pool` entries in the sold vCPU and memory shapes. Which?
+7. Decided (Toby, Core 20526, "yes both"): over quota, v1 alerts only (8); phase 2 blocks writes.
+8. Decided (Toby, Core 20526): premade Hippius claims use 20 GiB `vm_pool` entries in 2 vCPU / 4 GiB now, and 4 vCPU / 8 GiB when Frankfurt has room.
 9. Done: 50, 100 and 150 GiB disk options are live on the API.
 10. **[Gate] rclone speed from Frankfurt (and Chicago A) before step 3's canary** (not run in step 0, STEP0 9): MB/s, p50 and p95 per file.
 11. [U] The Core chat id, if Core is not `alerts.ops_chat_id`; Fred's chat for top-up requests.
-12. [D Spock] Slot 6 is unsigned and the host can read the token. With no IP limit, a token read on the host or by the customer works anywhere, in its prefix, until expiry. Accept for v1, plus an admin `POST revoke {vm}` that re-mints?
+12. Decided (Spock, #923): accept the unsigned slot 6 for v1. A token read on the host or by the customer reaches only that VM's prefix, until expiry, and the data is ciphertext whose key stays in the VM. Plus `POST revoke {vm}` (6), the short expiry of 4.4, and an OPS-ALERT on any mint for a VM that is not running (4.1).
 13. [U] polariscomputer files for the label, the panel and passing `storage` through.
 14. [D Fred] `max_paid_calls_per_day` default 500 ($0.50/day) [E]. Router staging spends from the same balance (3.2).
