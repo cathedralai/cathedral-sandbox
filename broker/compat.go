@@ -362,7 +362,12 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 			compatErr(w, 503, "sold_out", "ready rooms are sold out for a moment while the broker reads its claim records; retry shortly", 1)
 			return
 		}
-		// A claim outcome for the key comes before today's replay cache.
+		// A claim outcome for the key comes before today's replay cache. A
+		// 409 request_outcome_unknown here writes no outcome record (design
+		// 2.6 as amended 2 Dec): recovery rebuilds it at every start from the
+		// unchanged records of a read-only incomplete journal, and journal
+		// replacement (item 6) sets that history aside, so a written outcome
+		// would add nothing (claim_recovery.go, unknown).
 		if a := b.pool.claimOutcome(k); a != nil {
 			writeClaimReplay(w, a, rq.fingerprint)
 			return

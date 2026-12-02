@@ -35,10 +35,7 @@ package main
 //     pool create.
 //
 // Recovery never writes a won it did not see, and nothing here writes to the
-// journal. The outcome record design 2.6 asks for the first time a 409
-// request_outcome_unknown is given is not written: such a 409 exists only on
-// an incomplete journal, which is read only (claims_journal.go). The answer
-// is rebuilt from the same unchanged records at every start instead.
+// journal or to the claims directory.
 //
 // Journal replacement: claims_replace.go.
 
@@ -277,6 +274,12 @@ func (h *claimHistory) set(guest, key, run string, a *claimAnswer) {
 
 // unknown makes guest's key answer 409 request_outcome_unknown, with the
 // fingerprint of the create that used it (another body still gets 422).
+//
+// No outcome record is written for it (design 2.6 as amended 2 Dec). The 409
+// is rebuilt at every start from the same unchanged records of a read-only
+// incomplete journal, and journal replacement (item 6, claims_replace.go)
+// sets that history aside, so a written outcome would add nothing. A trusted
+// won without its answer is rebuilt the same way from its unchanged record.
 func (h *claimHistory) unknown(guest, key, fingerprint string, at time.Time) {
 	c := &capture{hdr: http.Header{}, status: 200}
 	compatErr(c, 409, "request_outcome_unknown", claimUnknownMessage, 0)

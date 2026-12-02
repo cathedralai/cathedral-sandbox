@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -1245,5 +1246,86 @@ func TestCancelledClaimRoomAtRecovery(t *testing.T) {
 				t.Fatalf("after recovery's delete: on the hotel %v, guest %q; want gone, never adopted", there, rr.guestOf("sbx-1"))
 			}
 		})
+	}
+}
+
+// claimsDirState is every entry under the claims directory (the directory
+// itself included) with its kind, size and mtime, and claims.id's.
+func claimsDirState(t *testing.T, stateDir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	stat := func(rel string, fi fs.FileInfo) {
+		out[rel] = fmt.Sprintf("%v %d %d", fi.Mode(), fi.Size(), fi.ModTime().UnixNano())
+	}
+	dir := filepath.Join(stateDir, claimJournalDirName)
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, p)
+		stat(rel, fi)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(stateDir, claimJournalIDName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat("../"+claimJournalIDName, fi)
+	return out
+}
+
+// Design 2.6 as amended 2 Dec: the 409 request_outcome_unknown of a key a
+// readable record of an incomplete journal names is rebuilt at every start
+// and writes nothing. Over the same incomplete journal, a retry, a restart
+// and the retry again get byte-identical 409s, and no file or directory under
+// the claims directory changes: not a size, not an mtime, not the listing.
+func TestIncompleteJournal409IsStableAndWritesNothing(t *testing.T) {
+	rr := newRecoveryRig(t, 3)
+	body := claimCreateBody("a")
+	_, run0 := rr.claimed("K0")
+	rr.install("sbx-1", run0)
+	_, run1 := rr.claimed("K1")
+	rr.install("sbx-2", run1)
+	rr.pc.b.pool.close()
+	segs := rr.segments()
+	cutLastLines(t, segs[len(segs)-1], 1) // K1's acknowledged won is lost; K0's stays readable
+	before := claimsDirState(t, rr.pc.stateDir)
+	if _, ok := before[strings.TrimPrefix(segs[len(segs)-1], filepath.Join(rr.pc.stateDir, claimJournalDirName)+"/")]; !ok {
+		t.Fatalf("the snapshot misses the cut segment: %v", before)
+	}
+	var answers []claimReply
+	for i := 0; i < 2; i++ {
+		rr.restart()
+		if s := rr.journalState(); s != "incomplete" {
+			t.Fatalf("start %d: journal %s, want incomplete", i+1, s)
+		}
+		rr.settle()
+		a := rr.create("K0", body)
+		wantUnknown(t, fmt.Sprintf("start %d: same-key retry", i+1), a)
+		answers = append(answers, a)
+	}
+	if !bytes.Equal(answers[0].body, answers[1].body) {
+		t.Fatalf("the 409 changed across a restart:\n%s\n%s", answers[0].body, answers[1].body)
+	}
+	if n := rr.claimCalls(); n != 2 {
+		t.Fatalf("claim path called %d times, want 2 (K0 and K1 before the loss)", n)
+	}
+	after := claimsDirState(t, rr.pc.stateDir)
+	for rel, was := range before {
+		if now, ok := after[rel]; !ok || now != was {
+			t.Fatalf("claims directory changed: %s was %q, now %q (present %v)", rel, was, now, ok)
+		}
+	}
+	for rel, now := range after {
+		if _, ok := before[rel]; !ok {
+			t.Fatalf("claims directory changed: new entry %s (%s)", rel, now)
+		}
 	}
 }
