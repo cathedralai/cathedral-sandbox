@@ -16,10 +16,94 @@ import (
 // A restart must not hold the listener down for long: the stop path is
 // srv.Shutdown (waits for in-flight requests) then drainNativeExecs.
 
-func TestStopDefaultDrainIsShort(t *testing.T) {
-	if nativeExecDrain > 5*time.Second {
-		t.Fatalf("nativeExecDrain = %v; every restart keeps the listener down this long", nativeExecDrain)
+// A running exec the hotel front holds (it answers the re-attach read) does not
+// hold the stop: the drain returns at once, with the default bound, and the
+// exec is saved running with its handle.
+func TestStopDrainDoesNotWaitForReattachableExec(t *testing.T) {
+	tc, ff := frontChain(t, t.TempDir())
+	bid := tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
+	eid := startBGToken(t, tc, ff, bid, "job", tokenN(0), 600)
+	tc.b.stopNativeResume()
+	start := time.Now()
+	tc.b.drainNativeExecs(nativeExecDrain) // the default bound: 60 s
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("drain waited %v on an exec the front holds", d)
 	}
+	assertSavedRunning(t, tc.b.cfg.StateDir, eid)
+}
+
+// A running exec the front does not confirm (a front without the result route)
+// holds the stop until it ends: only this process can deliver its answer.
+func TestStopDrainWaitsForNonReattachableExecUntilItEnds(t *testing.T) {
+	dir := t.TempDir()
+	tc, release := execChain(t, dir) // this hotel has no exec/result route
+	bid := tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
+	eid := startBG(t, tc, "key1", bid, "job")
+	tc.b.stopNativeResume()
+	go func() { time.Sleep(600 * time.Millisecond); release() }()
+	start := time.Now()
+	tc.b.drainNativeExecs(30 * time.Second)
+	if d := time.Since(start); d < 500*time.Millisecond || d > 5*time.Second {
+		t.Fatalf("drain took %v; want it to end with the exec (about 600ms)", d)
+	}
+	tc.restart(t)
+	if _, _, doc := tc.rawCall(t, "key1", "GET", "/v1/sandboxes/"+bid+"/execs/"+eid, nil); doc["state"] != "exited" || doc["stdout"] != "out-job" {
+		t.Fatalf("after the drain and a restart: %v", doc)
+	}
+}
+
+// ...and is bounded by the drain limit when it never ends.
+func TestStopDrainOfNonReattachableExecEndsAtTheBound(t *testing.T) {
+	dir := t.TempDir()
+	tc, _ := execChain(t, dir)
+	bid := tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
+	eid := startBG(t, tc, "key1", bid, "job")
+	tc.b.stopNativeResume()
+	start := time.Now()
+	tc.b.drainNativeExecs(700 * time.Millisecond)
+	if d := time.Since(start); d < 600*time.Millisecond || d > 4*time.Second {
+		t.Fatalf("drain took %v with a 700ms bound", d)
+	}
+	assertSavedRunning(t, tc.b.cfg.StateDir, eid)
+}
+
+// A front that answers 404 exec_unknown (it could not track this exec) is not a
+// confirmation either.
+func TestStopDrainWaitsWhenFrontForgotTheExec(t *testing.T) {
+	fastResume(t)
+	tc, ff := frontChain(t, t.TempDir())
+	bid := tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
+	startBGToken(t, tc, ff, bid, "job", tokenN(0), 600)
+	ff.mu.Lock()
+	ff.forget = true
+	ff.mu.Unlock()
+	tc.b.stopNativeResume()
+	start := time.Now()
+	tc.b.drainNativeExecs(700 * time.Millisecond)
+	if d := time.Since(start); d < 600*time.Millisecond {
+		t.Fatalf("drain returned after %v on an exec the front says it does not hold", d)
+	}
+}
+
+func assertSavedRunning(t *testing.T, stateDir, eid string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(stateDir, nativeExecFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved []map[string]any
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range saved {
+		if e["id"] == eid {
+			if e["state"] != "running" || e["hotel_handle"] == nil || e["hotel_handle"] == "" {
+				t.Fatalf("saved exec: %v (want running with a hotel_handle)", e)
+			}
+			return
+		}
+	}
+	t.Fatalf("exec %s not in %s", eid, nativeExecFile)
 }
 
 // A long poll (?wait=) must end when the broker starts to stop, with the exec
@@ -55,38 +139,6 @@ func TestStopEndsLongPollAtOnce(t *testing.T) {
 	}
 }
 
-// A drain that times out with an exec still running saves it as running with
-// its hotel handle, which is what the next broker re-attaches.
-func TestStopDrainTimeoutKeepsRunningExecOnDisk(t *testing.T) {
-	dir := t.TempDir()
-	tc, _ := execChain(t, dir)
-	bid := tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
-	eid := startBG(t, tc, "key1", bid, "job")
-	tc.b.stopNativeResume()
-	start := time.Now()
-	tc.b.drainNativeExecs(300 * time.Millisecond)
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("drain took %v with a 300ms bound", d)
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, nativeExecFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var saved []map[string]any
-	if err := json.Unmarshal(raw, &saved); err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range saved {
-		if e["id"] == eid {
-			if e["state"] != "running" || e["hotel_handle"] == nil || e["hotel_handle"] == "" {
-				t.Fatalf("saved exec: %v (want running with a hotel_handle)", e)
-			}
-			return
-		}
-	}
-	t.Fatalf("exec %s not in %s", eid, nativeExecFile)
-}
-
 // The whole stop, in order: stop signal, drain with the default-sized bound
 // (scaled down), process gone. An exec still running keeps running in the
 // hotel and the next broker delivers its full output and exit code. Also the
@@ -105,7 +157,7 @@ func TestStopThenRestartDeliversRunningExecFullResult(t *testing.T) {
 			path := "/v1/sandboxes/" + bid + "/execs/" + eid
 			tc.b.stopNativeResume()
 			start := time.Now()
-			tc.b.drainNativeExecs(300 * time.Millisecond) // the exec is still running: the drain times out
+			tc.b.drainNativeExecs(nativeExecDrain) // the front holds the running exec: no wait
 			if d := time.Since(start); d > 3*time.Second {
 				t.Fatalf("drain took %v", d)
 			}
