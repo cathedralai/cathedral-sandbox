@@ -432,6 +432,7 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 	} else {
 		if !minerOnly {
 			b.addHostBlock(doc, out) // operator view only: guests and the enroller never see hosts
+			b.addStorageBlock(doc)   // Hippius VMs, the switch, the balance (vm_storage_admin.go)
 		}
 		// The gate is always on (AB#596); the ops escape is per hotel.
 		off := []string{}

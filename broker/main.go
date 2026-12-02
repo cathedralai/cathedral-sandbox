@@ -320,6 +320,12 @@ type config struct {
 	// change to it or to vm_hosts needs a restart.
 	VMsEnabled bool           `json:"vms_enabled,omitempty"`
 	VMHosts    []vmHostConfig `json:"vm_hosts,omitempty"`
+	// Hippius turns on the VM storage fallback's machinery (vm_storage.go,
+	// storage spec r5 1.2): the state files, the storage loop and
+	// /v1/broker/storage. Absent: none of it. Present, the fallback itself
+	// stays off until an operator turns the switch on (POST
+	// /v1/broker/storage/fallback). Needs vms_enabled. Restart only.
+	Hippius *hippiusConfig `json:"hippius,omitempty"`
 	// HostProbeSeconds: read every VM host's ledger (vm-ctl.sh capacity) this
 	// often and show it in the operator capacity view (host_probe.go). 0 (the
 	// default) is off; else 10 to 3600. Needs vms_enabled. Read only: no
@@ -3696,6 +3702,10 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.handleVMs(w, r, strings.TrimPrefix(p, "/v1/broker/vms")) // operator key only (vms.go)
 		return
 	}
+	if strings.HasPrefix(p, "/v1/broker/storage/") {
+		b.handleStorageAdmin(w, r, strings.TrimPrefix(p, "/v1/broker/storage/")) // operator key; the read key GETs (vm_storage_admin.go)
+		return
+	}
 	if p == "/v1/broker/guests" || strings.HasPrefix(p, "/v1/broker/guests/") {
 		b.handleGuestAdmin(w, r, strings.TrimPrefix(strings.TrimPrefix(p, "/v1/broker/guests"), "/"))
 		return
@@ -3887,6 +3897,9 @@ func main() {
 		}
 		if b.cfg.HostProbeSeconds > 0 {
 			go b.runHostProbes(ctx) // operator view of each host's memory (host_probe.go)
+		}
+		if b.vms.st != nil {
+			go b.vms.storageLoop(ctx) // Hippius folders: tokens, teardown, master key, balance (vm_storage_wiring.go)
 		}
 	}
 	if err := b.loadCompat(); err != nil {

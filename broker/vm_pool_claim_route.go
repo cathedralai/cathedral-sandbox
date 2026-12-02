@@ -404,6 +404,9 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 			// A resume above is not gated: its VM is this claim's already.
 			trial = trial || isTrial
 			id, slot = s.poolClaimPickLocked(claim, req.VCPUs, req.MemGiB, req.DiskGiB)
+			if id == "" {
+				id, slot = s.poolClaimStoragePickLocked(claim, req.Account, req.VCPUs, req.MemGiB, req.DiskGiB)
+			}
 		}
 		s.mu.Unlock()
 		if id == "" {
@@ -415,6 +418,13 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 		}
 		if end.status == 201 {
 			writeJSON(w, 201, end.view)
+			// After the 201 (storage spec 4.2): the hand-over never waits on Hippius.
+			s.mu.Lock()
+			hippius := s.recs[id] != nil && s.recs[id].Storage != nil
+			s.mu.Unlock()
+			if hippius {
+				go s.storageEnsure(context.Background(), id, vmStorageByClaim)
+			}
 		} else {
 			writeErr(w, end.status, end.code, end.msg)
 		}

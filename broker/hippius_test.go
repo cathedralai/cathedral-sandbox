@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -29,23 +32,79 @@ import (
 )
 
 const (
-	hippiusTestAPIToken = "tok-api-7f3c9e1d2b4a6f8e0c1d3e5f7a9b2c4d"
+	hippiusTestHotkey   = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" // a public dev key
+	hippiusTestMasterID = "7d1e2f3a-4b5c-4d6e-8f70-8192a3b4c5d6"
 	hippiusTestAKID     = "hip_AKIDtest0123456789"
 	hippiusTestSecret   = "s3secret/abcDEF0123456789+xyzXYZ987654321"
 	hippiusTestTokenID  = "3f2c1b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b"
 	hippiusTestBucket   = "cathedral-vm-pool-1"
 )
 
-func hippiusTestCred() hippiusCredential {
-	return hippiusCredential{APIToken: hippiusTestAPIToken, S3AccessKeyID: hippiusTestAKID, S3SecretKey: hippiusTestSecret}
+func hippiusTestCred() *hippiusCredential {
+	return &hippiusCredential{TokenID: hippiusTestMasterID, S3AccessKeyID: hippiusTestAKID, S3SecretKey: hippiusTestSecret,
+		ExpiresAt: 1_900_000_000, Created: 1_800_000_000}
 }
 
 // newHippiusTestClient points a client at test servers, with millisecond
-// backoff.
+// backoff and a fake signer (c.signer.(*fakeHippiusSigner)).
 func newHippiusTestClient(apiURL, s3URL string) *hippiusClient {
-	c := newHippiusClientWith(apiURL, s3URL, hippiusRegion, hippiusTestCred())
+	c := newHippiusClientWith(apiURL, s3URL, hippiusRegion, hippiusTestHotkey, &fakeHippiusSigner{}, hippiusTestCred())
 	c.backoffBase, c.backoffCap = time.Millisecond, 2*time.Millisecond
 	return c
+}
+
+// fakeHippiusSigner stands in for hippius-signer: a deterministic 64-byte
+// signature over what it was asked, a fresh nonce per call.
+type fakeHippiusSigner struct {
+	mu        sync.Mutex
+	calls     []hippiusSignCall
+	err       error // every sign answers this
+	statusErr error
+	stat      hippiusSignerStatus
+}
+
+type hippiusSignCall struct{ method, target, bodySHA, nonce, sig string }
+
+func (f *fakeHippiusSigner) sign(_ context.Context, method, target, bodySHA string) (http.Header, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	n := len(f.calls) + 1
+	sum := sha512.Sum512([]byte(fmt.Sprintf("%s\n%s\n%s\n%d", method, target, bodySHA, n)))
+	call := hippiusSignCall{method, target, bodySHA, strconv.Itoa(1_764_672_000_000_000_000 + n), "0x" + hex.EncodeToString(sum[:])}
+	f.calls = append(f.calls, call)
+	return checkHippiusSignedHeaders(map[string]string{"X-Bittensor-Version": "1", "X-Bittensor-Hotkey": hippiusTestHotkey,
+		"X-Bittensor-Receiver": hippiusReceiver, "X-Bittensor-Nonce": call.nonce, "X-Bittensor-Signature": call.sig}, hippiusTestHotkey)
+}
+
+func (f *fakeHippiusSigner) status(context.Context) (hippiusSignerStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.statusErr != nil {
+		return hippiusSignerStatus{}, f.statusErr
+	}
+	st := f.stat
+	if st.Cap == 0 {
+		st = hippiusSignerStatus{Hotkey: hippiusTestHotkey, Receiver: hippiusReceiver, Day: "2027-01-15", PaidCallsToday: len(f.calls), Cap: 500}
+	}
+	return st, nil
+}
+
+func (f *fakeHippiusSigner) signed() []hippiusSignCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]hippiusSignCall(nil), f.calls...)
+}
+
+// hippiusSignedHeader: a btauth/1 request as the signer answers it, with no
+// Authorization header.
+func hippiusSignedHeader(h http.Header) bool {
+	_, err := checkHippiusSignedHeaders(map[string]string{"X-Bittensor-Version": h.Get("X-Bittensor-Version"),
+		"X-Bittensor-Hotkey": h.Get("X-Bittensor-Hotkey"), "X-Bittensor-Receiver": h.Get("X-Bittensor-Receiver"),
+		"X-Bittensor-Nonce": h.Get("X-Bittensor-Nonce"), "X-Bittensor-Signature": h.Get("X-Bittensor-Signature")}, hippiusTestHotkey)
+	return err == nil && h.Get("Authorization") == ""
 }
 
 // hippiusDropConn closes the connection without an answer.
@@ -353,8 +412,8 @@ func TestHippiusCreateSubTokenRequestShape(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("body\n got %v\nwant %v", got, want)
 	}
-	if hdr.Get("Authorization") != "Token "+hippiusTestAPIToken || hdr.Get("Content-Type") != "application/json" {
-		t.Fatalf("headers: content-type %q, token auth %v", hdr.Get("Content-Type"), hdr.Get("Authorization") == "Token "+hippiusTestAPIToken)
+	if !hippiusSignedHeader(hdr) || hdr.Get("Content-Type") != "application/json" {
+		t.Fatalf("headers: content-type %q, signed %v", hdr.Get("Content-Type"), hippiusSignedHeader(hdr))
 	}
 
 	// Refused before any request.
@@ -687,8 +746,8 @@ func TestHippiusRevokeIsIdempotent(t *testing.T) {
 		if r.Method != http.MethodPost || r.URL.Path != "/api/objectstore/sub-tokens/"+hippiusTestTokenID+"/revoke/" {
 			t.Errorf("got %s %s", r.Method, r.URL.Path)
 		}
-		if r.Header.Get("Authorization") != "Token "+hippiusTestAPIToken {
-			t.Errorf("revoke without the API token")
+		if !hippiusSignedHeader(r.Header) {
+			t.Errorf("revoke not signed")
 		}
 		w.WriteHeader(status)
 		io.WriteString(w, body)
@@ -724,8 +783,8 @@ func TestHippiusListSubTokens(t *testing.T) {
 		if r.Method != http.MethodGet || r.URL.Path != "/api/objectstore/sub-tokens/" || r.URL.RawQuery != "status=active" {
 			t.Errorf("got %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery)
 		}
-		if r.Header.Get("Authorization") != "Token "+hippiusTestAPIToken {
-			t.Errorf("list without the API token")
+		if !hippiusSignedHeader(r.Header) {
+			t.Errorf("list not signed")
 		}
 		io.WriteString(w, `[{"id":"a","name":"cvm-v1-100","access_key_id":"hip_a","status":"active","expires_at":"2026-12-04T00:00:00Z","buckets":[],"created_at":"x","last4":"1234"},`+
 			`{"id":"b","name":"cvm-v2-100","status":"active","buckets":[],"created_at":"x","last4":"1"},`+
@@ -990,7 +1049,8 @@ func TestHippiusRetries(t *testing.T) {
 func TestHippiusCredentialFileModes(t *testing.T) {
 	dir := t.TempDir()
 	// Plain strings: json.Marshal of a hippiusCredential writes [redacted].
-	raw, _ := json.Marshal(map[string]string{"api_token": hippiusTestAPIToken, "s3_access_key_id": hippiusTestAKID, "s3_secret_key": " " + hippiusTestSecret + "\n"})
+	raw, _ := json.Marshal(map[string]any{"version": 1, "token_id": hippiusTestMasterID, "s3_access_key_id": hippiusTestAKID,
+		"s3_secret_key": " " + hippiusTestSecret + "\n", "expires_at": 1_900_000_000, "created": 1_800_000_000})
 	if red, _ := json.Marshal(hippiusTestCred()); strings.Contains(string(red), hippiusTestSecret) {
 		t.Fatal("a marshalled credential holds the secret")
 	}
@@ -1006,7 +1066,7 @@ func TestHippiusCredentialFileModes(t *testing.T) {
 	}
 	noSecret := func(err error) {
 		t.Helper()
-		for _, s := range []string{hippiusTestAPIToken, hippiusTestAKID, hippiusTestSecret} {
+		for _, s := range []string{hippiusTestAKID, hippiusTestSecret} {
 			if strings.Contains(err.Error(), s) {
 				t.Fatalf("error quotes the credential file")
 			}
@@ -1023,7 +1083,7 @@ func TestHippiusCredentialFileModes(t *testing.T) {
 	}
 	for _, mode := range []os.FileMode{0o600, 0o400} {
 		cred, err := loadHippiusCredential(write(fmt.Sprintf("ok-%o.json", mode), raw, mode))
-		if err != nil || cred != hippiusTestCred() {
+		if err != nil || cred != *hippiusTestCred() {
 			t.Errorf("mode %04o: %v", mode, err)
 		}
 	}
@@ -1031,32 +1091,51 @@ func TestHippiusCredentialFileModes(t *testing.T) {
 		t.Error("a directory was accepted")
 	}
 	// A broken file never comes back quoted in the error.
-	broken := []byte(`{"api_token": "` + hippiusTestAPIToken + `", "s3_secret_key": "` + hippiusTestSecret + `" oops`)
+	broken := []byte(`{"version":1,"s3_access_key_id": "` + hippiusTestAKID + `", "s3_secret_key": "` + hippiusTestSecret + `" oops`)
 	_, err := loadHippiusCredential(write("broken.json", broken, 0o600))
 	if err == nil {
 		t.Fatal("broken JSON accepted")
 	}
 	noSecret(err)
-	if _, err := loadHippiusCredential(write("partial.json", []byte(`{"api_token":"x"}`), 0o600)); err == nil {
-		t.Error("a file without the S3 keys was accepted")
+	for name, doc := range map[string]string{
+		"partial":       `{"version":1,"token_id":"` + hippiusTestMasterID + `"}`,
+		"no version":    `{"token_id":"` + hippiusTestMasterID + `","s3_access_key_id":"a","s3_secret_key":"b","expires_at":1}`,
+		"old api_token": `{"version":1,"api_token":"x","token_id":"` + hippiusTestMasterID + `","s3_access_key_id":"a","s3_secret_key":"b","expires_at":1}`,
+		"bad token id":  `{"version":1,"token_id":"x","s3_access_key_id":"a","s3_secret_key":"b","expires_at":1}`,
+	} {
+		if _, err := loadHippiusCredential(write(strings.ReplaceAll(name, " ", "-")+".json", []byte(doc), 0o600)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 
-	good := write("good.json", raw, 0o600)
-	if _, err := newHippiusClient("http://api.hippius.com", hippiusS3Base, hippiusRegion, good); err == nil {
+	// The broker's own write: 0600, the secret in the file (it must be usable),
+	// and the same credential back.
+	p := filepath.Join(dir, hippiusMasterFile)
+	if err := saveHippiusCredential(p, hippiusTestCred()); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("saved mode %04o", fi.Mode().Perm())
+	}
+	if cred, err := loadHippiusCredential(p); err != nil || cred != *hippiusTestCred() {
+		t.Fatalf("round trip: %v", err)
+	}
+
+	if _, err := newHippiusClient("http://api.hippius.com", hippiusS3Base, hippiusRegion, hippiusTestHotkey, &fakeHippiusSigner{}); err == nil {
 		t.Error("an http:// base was accepted")
 	}
-	if _, err := newHippiusClient(hippiusAPIBase, hippiusS3Base, hippiusRegion, write("wide.json", raw, 0o644)); err == nil {
-		t.Error("newHippiusClient took a world-readable file")
-	}
-	c, err := newHippiusClient(hippiusAPIBase, hippiusS3Base+"/", hippiusRegion, good)
-	if err != nil || c.s3Base != hippiusS3Base || c.cred != hippiusTestCred() || c.apiTimeout != hippiusAPITimeout || c.s3Timeout != hippiusS3Timeout {
+	c, err := newHippiusClient(hippiusAPIBase, hippiusS3Base+"/", hippiusRegion, hippiusTestHotkey, &fakeHippiusSigner{})
+	if err != nil || c.s3Base != hippiusS3Base || c.masterKey() != nil || c.apiTimeout != hippiusAPITimeout || c.s3Timeout != hippiusS3Timeout {
 		t.Fatalf("newHippiusClient: %v", err)
+	}
+	if _, err := c.bucketExists(context.Background(), hippiusTestBucket); !errors.Is(err, errHippiusNoMaster) {
+		t.Fatalf("an S3 call without a master key: %v", err)
 	}
 }
 
-// Every call against servers that echo our Authorization header, token,
-// signature and secrets back in error bodies and error codes. Nothing of it
-// may reach a log line, an error, or a printed client.
+// Every call against servers that echo our Authorization header, signature,
+// nonce and secrets back in error bodies and error codes. Nothing of it may
+// reach a log line, an error, or a printed client.
 func TestHippiusNoSecretsInLogsOrErrors(t *testing.T) {
 	var logBuf bytes.Buffer
 	prevOut, prevFlags := log.Writer(), log.Flags()
@@ -1073,13 +1152,16 @@ func TestHippiusNoSecretsInLogsOrErrors(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		a := r.Header.Get("Authorization")
+		if a == "" {
+			a = r.Header.Get("X-Bittensor-Signature")
+		}
 		seenAuth = append(seenAuth, a)
 		perPath[r.Method+" "+r.URL.Path]++
 		return a, perPath[r.Method+" "+r.URL.Path]
 	}
 	echoJSON := func(w http.ResponseWriter, status int, auth string) {
 		w.WriteHeader(status)
-		fmt.Fprintf(w, `{"code":%q,"error":%q,"detail":%q}`, hippiusTestAPIToken, auth, "you sent "+auth+" and "+hippiusTestSecret)
+		fmt.Fprintf(w, `{"code":%q,"error":%q,"detail":%q}`, auth, auth, "you sent "+auth+" and "+hippiusTestSecret)
 	}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth, n := seen(r)
@@ -1138,16 +1220,21 @@ func TestHippiusNoSecretsInLogsOrErrors(t *testing.T) {
 	collect(err)
 	_, err = c.listSubTokens(ctx, "cvm-")
 	collect(err)
+	_, err = c.mintMasterToken(ctx, "cathedral-broker-1", exp)
+	collect(err)
+	collect(c.revokeMasterToken(ctx, hippiusTestMasterID))
+	_, err = c.gammaBalance(ctx)
+	collect(err)
 
 	// Positive controls: the calls failed, retries logged, and the servers
 	// really did see (and echo) signed requests.
-	if len(errs) != 8 {
-		t.Fatalf("want 8 errors, got %d: %v", len(errs), errs)
+	if len(errs) != 11 {
+		t.Fatalf("want 11 errors, got %d: %v", len(errs), errs)
 	}
 	if !strings.Contains(logBuf.String(), "retrying") {
 		t.Fatalf("no retry was logged; the test proves nothing")
 	}
-	forbidden := []string{hippiusTestAPIToken, hippiusTestAKID, hippiusTestSecret, subSecret, hippiusTestSecret[9:25]}
+	forbidden := []string{hippiusTestAKID, hippiusTestSecret, subSecret, hippiusTestSecret[9:25]}
 	mu.Lock()
 	for _, a := range seenAuth {
 		if a == "" {
@@ -1159,7 +1246,10 @@ func TestHippiusNoSecretsInLogsOrErrors(t *testing.T) {
 		}
 	}
 	mu.Unlock()
-	if len(forbidden) < 10 {
+	for _, call := range c.signer.(*fakeHippiusSigner).signed() {
+		forbidden = append(forbidden, call.sig, call.sig[2:])
+	}
+	if len(forbidden) < 20 {
 		t.Fatalf("servers saw too few requests: %d", len(forbidden))
 	}
 
@@ -1167,10 +1257,11 @@ func TestHippiusNoSecretsInLogsOrErrors(t *testing.T) {
 	for i, e := range errs {
 		surfaces[fmt.Sprintf("error %d", i)] = e.Error()
 	}
+	mk := c.masterKey()
 	surfaces["printed client"] = fmt.Sprintf("%v %+v %#v %s %v %+v %#v", c, c, c, c, *c, *c, *c)
-	surfaces["printed credential"] = fmt.Sprintf("%v %+v %#v %s %v", c.cred, c.cred, c.cred, c.cred, &c.cred)
+	surfaces["printed credential"] = fmt.Sprintf("%v %+v %#v %v", *mk, *mk, *mk, mk)
 	surfaces["printed minted secret"] = fmt.Sprintf("%v %+v %#v %s %q %x %d", gotSecret, gotSecret, gotSecret, gotSecret, gotSecret, gotSecret, gotSecret)
-	credJSON, _ := json.Marshal(c.cred)
+	credJSON, _ := json.Marshal(mk)
 	secretJSON, _ := json.Marshal(map[string]any{"s": gotSecret})
 	surfaces["credential JSON"] = string(credJSON) + string(secretJSON)
 	for where, text := range surfaces {
@@ -1179,5 +1270,206 @@ func TestHippiusNoSecretsInLogsOrErrors(t *testing.T) {
 				t.Errorf("%s holds a secret (%d chars): %q", where, len(s), text)
 			}
 		}
+	}
+}
+
+// Spec 10, hippius_test.go row: apiCall carries the signer's headers for
+// exactly what is sent and no Authorization, and every try is signed afresh.
+func TestHippiusAPICallsAreSignedEachTry(t *testing.T) {
+	var lists atomic.Int32
+	var gotTargets []string
+	var mu sync.Mutex
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !hippiusSignedHeader(r.Header) {
+			t.Errorf("%s %s not signed, or carries Authorization", r.Method, r.URL)
+		}
+		mu.Lock()
+		gotTargets = append(gotTargets, r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("X-Bittensor-Nonce"))
+		mu.Unlock()
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/objectstore/sub-tokens/") && lists.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.URL.Path == "/api/billing/gamma/balance" {
+			fmt.Fprintf(w, `{"hotkey":%q,"credited_usd":"5","used_usd":"0.1","remaining_usd":"4.885366375"}`, hippiusTestHotkey)
+			return
+		}
+		io.WriteString(w, `[]`)
+	}))
+	defer api.Close()
+	c := newHippiusTestClient(api.URL, "https://s3.invalid")
+	f := c.signer.(*fakeHippiusSigner)
+	if _, err := c.listSubTokens(context.Background(), "cvm-"); err != nil {
+		t.Fatal(err)
+	}
+	usd, err := c.gammaBalance(context.Background())
+	if err != nil || usd != 4.885366375 {
+		t.Fatalf("balance %v %v", usd, err)
+	}
+	calls := f.signed()
+	if len(calls) != 3 {
+		t.Fatalf("signed %d times, want 3 (two tries of the list, one balance)", len(calls))
+	}
+	empty := sha256.Sum256(nil)
+	for i, want := range []string{"/api/objectstore/sub-tokens/?status=active", "/api/objectstore/sub-tokens/?status=active", "/api/billing/gamma/balance?hotkey=" + hippiusTestHotkey} {
+		if calls[i].method != http.MethodGet || calls[i].target != want || calls[i].bodySHA != hex.EncodeToString(empty[:]) {
+			t.Errorf("sign %d: %+v, want GET %s with the empty body's hash", i, calls[i], want)
+		}
+	}
+	if calls[0].nonce == calls[1].nonce || calls[0].sig == calls[1].sig {
+		t.Error("the retry reused the first signature")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i, got := range gotTargets {
+		if want := calls[i].method + " " + calls[i].target + " " + calls[i].nonce; got != want {
+			t.Errorf("request %d on the wire %q, signed %q", i, got, want)
+		}
+	}
+}
+
+// A signer refusal, outage or cap is a typed error and nothing is sent.
+func TestHippiusSignerRefusalSendsNothing(t *testing.T) {
+	var hits atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer api.Close()
+	for _, signErr := range []error{errHippiusSignerCap, errHippiusSignerDown, fmt.Errorf("%w (target_refused)", errHippiusSignerRefused)} {
+		c := newHippiusTestClient(api.URL, "https://s3.invalid")
+		c.signer.(*fakeHippiusSigner).err = signErr
+		_, _, _, err := c.createSubToken(context.Background(), "cvm-vm-0123456789ab-1", hippiusTestBucket, "vm/vm-0123456789ab/", []string{"192.0.2.10"}, time.Now().Add(time.Hour))
+		if !errors.Is(err, signErr) || !errors.Is(err, errHippiusSigner) {
+			t.Errorf("create with signer %v: %v", signErr, err)
+		}
+		if err := c.revokeSubToken(context.Background(), hippiusTestTokenID); !errors.Is(err, signErr) {
+			t.Errorf("revoke (idempotent, retried on 5xx) with signer %v: %v", signErr, err)
+		}
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("%d requests reached Hippius without a signature", n)
+	}
+}
+
+// Both answers step 0 saw for a dead key are errHippiusKeyDead; other 403s
+// are not.
+func TestHippiusDeadKeyAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+		dead   bool
+	}{{403, "InvalidAccessKeyId", true}, {400, "ExpiredToken", true}, {403, "AccessDenied", false}, {400, "InvalidArgument", false}} {
+		s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fakeS3Error(w, tc.status, tc.code) }))
+		c := newHippiusTestClient("https://api.invalid", s3.URL)
+		_, _, err := c.prefixSize(context.Background(), hippiusTestBucket, "vm/1/")
+		s3.Close()
+		if err == nil || errors.Is(err, errHippiusKeyDead) != tc.dead {
+			t.Errorf("%d %s: %v, dead want %v", tc.status, tc.code, err, tc.dead)
+		}
+	}
+}
+
+// Master key mint and revoke: request shapes, no retry of a mint, revoke
+// idempotent.
+func TestHippiusMasterTokenCalls(t *testing.T) {
+	var mints atomic.Int32
+	var body map[string]any
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !hippiusSignedHeader(r.Header) {
+			t.Errorf("not signed")
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/objectstore/master-tokens/":
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &body)
+			if mints.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"id":%q,"accessKeyId":"hip_master2","secret":"master-secret-2","name":"x","status":"active","createdAt":"x","expiresAt":"x"}`, hippiusTestMasterID)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/objectstore/master-tokens/"+hippiusTestMasterID+"/revoke/":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+		}
+	}))
+	defer api.Close()
+	c := newHippiusTestClient(api.URL, "https://s3.invalid")
+	exp := time.Unix(1_900_000_000, 0)
+	if _, err := c.mintMasterToken(context.Background(), "cathedral-broker-1", exp); err == nil || mints.Load() != 1 {
+		t.Fatalf("a 502 mint was retried or passed: %v, %d calls", err, mints.Load())
+	}
+	nc, err := c.mintMasterToken(context.Background(), "cathedral-broker-2", exp)
+	if err != nil || nc.TokenID != hippiusTestMasterID || string(nc.S3AccessKeyID) != "hip_master2" || nc.ExpiresAt != exp.Unix() {
+		t.Fatalf("mint: %+v %v", nc, err)
+	}
+	if body["name"] != "cathedral-broker-2" || body["expires_at"] != "2030-03-17T17:46:40Z" {
+		t.Fatalf("mint body %v", body)
+	}
+	if err := c.revokeMasterToken(context.Background(), hippiusTestMasterID); err != nil {
+		t.Fatalf("revoke of an unknown master key is done: %v", err)
+	}
+}
+
+// The unix socket client checks what the signer answers.
+func TestHippiusUnixSignerClient(t *testing.T) {
+	dir, err := os.MkdirTemp("", "hs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "s")
+	var answer atomic.Value
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var lastReq atomic.Value
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			line, _ := bufio.NewReader(conn).ReadBytes('\n')
+			lastReq.Store(string(line))
+			io.WriteString(conn, answer.Load().(string)+"\n")
+			conn.Close()
+		}
+	}()
+	u := unixHippiusSigner{path: sock, hotkey: hippiusTestHotkey}
+	sig := "0x" + strings.Repeat("ab", 64)
+	good := fmt.Sprintf(`{"ok":true,"headers":{"X-Bittensor-Version":"1","X-Bittensor-Hotkey":%q,"X-Bittensor-Receiver":%q,"X-Bittensor-Nonce":"1764672000000000001","X-Bittensor-Signature":%q}}`, hippiusTestHotkey, hippiusReceiver, sig)
+	answer.Store(good)
+	h, err := u.sign(context.Background(), "POST", "/api/objectstore/sub-tokens/", strings.Repeat("0", 64))
+	if err != nil || h.Get("X-Bittensor-Signature") != sig {
+		t.Fatalf("sign: %v", err)
+	}
+	if got := lastReq.Load().(string); got != `{"body_sha256":"`+strings.Repeat("0", 64)+`","method":"POST","op":"sign","target":"/api/objectstore/sub-tokens/"}`+"\n" {
+		t.Fatalf("request line %q", got)
+	}
+	for name, ans := range map[string]string{
+		"other hotkey":   strings.Replace(good, hippiusTestHotkey, "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty", 1),
+		"other receiver": strings.Replace(good, hippiusReceiver, "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty", 1),
+		"short sig":      strings.Replace(good, sig, "0xabcd", 1),
+		"refused":        `{"ok":false,"error":"target_refused"}`,
+		"garbage":        `not json`,
+	} {
+		answer.Store(ans)
+		if _, err := u.sign(context.Background(), "POST", "/api/objectstore/sub-tokens/", strings.Repeat("0", 64)); !errors.Is(err, errHippiusSignerRefused) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	answer.Store(`{"ok":false,"error":"cap_reached"}`)
+	if _, err := u.sign(context.Background(), "GET", "/api/objectstore/sub-tokens/", strings.Repeat("0", 64)); !errors.Is(err, errHippiusSignerCap) {
+		t.Errorf("cap: %v", err)
+	}
+	answer.Store(fmt.Sprintf(`{"ok":true,"hotkey":%q,"receiver":%q,"day":"2027-01-15","paid_calls_today":400,"cap":500}`, hippiusTestHotkey, hippiusReceiver))
+	if st, err := u.status(context.Background()); err != nil || st.PaidCallsToday != 400 || st.Cap != 500 {
+		t.Fatalf("status %+v %v", st, err)
+	}
+	gone := unixHippiusSigner{path: filepath.Join(dir, "none"), hotkey: hippiusTestHotkey}
+	if _, err := gone.status(context.Background()); !errors.Is(err, errHippiusSignerDown) {
+		t.Fatalf("no socket: %v", err)
 	}
 }

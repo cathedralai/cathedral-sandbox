@@ -203,6 +203,9 @@ func validateVMConfig(c config) error {
 	if c.HostRoomGuard && c.HostProbeSeconds == 0 {
 		return errors.New("config: host_room_guard needs host_probe_seconds (it reads the host memory watch)")
 	}
+	if err := validateHippiusConfig(c); err != nil {
+		return err
+	}
 	return validateVMPoolConfig(c)
 }
 
@@ -239,6 +242,9 @@ type vmRecord struct {
 	// it came with. Both are saved with the record, so they survive a restart.
 	RequestID   string `json:"request_id,omitempty"`
 	RequestHash string `json:"request_hash,omitempty"`
+	// Storage is the VM's Hippius folder (vm_storage.go), from vm-storage.json:
+	// memory only, so vms.json keeps its shape. nil: local disk.
+	Storage *vmStorage `json:"-"`
 }
 
 type vmsFileDoc struct {
@@ -330,6 +336,9 @@ type vmStore struct {
 	saveHook   func() error                         // tests: fail a vms.json save before it writes
 
 	resolveHook func() // tests: run just before a resolution is appended (vm_reservations_routes.go)
+
+	// Hippius storage (vm_storage.go): nil unless the config has a hippius block.
+	st *vmStorageState
 }
 
 func (b *broker) loadVMs() error {
@@ -395,6 +404,22 @@ func (b *broker) loadVMs() error {
 	}
 	s.poolPoll, s.poolPolls = 5*time.Second, 60
 	s.loadPoolStateAtStart() // never stops the start (vm_pool_state.go)
+	if b.cfg.Hippius != nil {
+		// Never stops the start either: an unreadable file fences the fallback (vm_storage.go).
+		s.loadStorageAtStart(b.cfg.Hippius, func(chat, text string) {
+			if b.alerts == nil {
+				log.Printf("[STORAGE] %s", text)
+				return
+			}
+			b.alerts.send("STORAGE", chat, text, nil, nil)
+		})
+		if s.st.cfg.CoreChatID == "" && b.alerts != nil {
+			s.st.cfg.CoreChatID = b.alerts.opsChat
+		}
+		if s.st.cfg.TopupChatID == "" {
+			s.st.cfg.TopupChatID = s.st.cfg.CoreChatID
+		}
+	}
 	if b.cfg.VMReservationJournal {
 		// An unreadable journal does not stop the broker: creates answer 503
 		// until it is readable again, deletes keep working (vm_reservations_wiring.go).
@@ -642,6 +667,20 @@ func vmCapacityRefusal(out []byte) (resource string, ok bool) {
 	return doc.Resource, true
 }
 
+// vmCapacityResourceOf is the ledger resource of a host's no_vm_capacity
+// refusal (call builds the message from vmCapacityRefusal), or "".
+func vmCapacityResourceOf(e *vmCallErr) string {
+	if e == nil || e.code != "no_vm_capacity" {
+		return ""
+	}
+	for res := range vmCapacityResources {
+		if strings.HasSuffix(e.msg, " ("+res+")") {
+			return res
+		}
+	}
+	return ""
+}
+
 // sshVMExecutor runs `ssh ... <target> <args...>`. The host's forced
 // command takes SSH_ORIGINAL_COMMAND, the args joined by spaces, so every
 // arg is a validated token without spaces or shell characters.
@@ -790,6 +829,9 @@ func (s *vmStore) view(r *vmRecord) map[string]any {
 	}
 	if st := s.resvCreateState(r); st != "" { // only with the journal on
 		v["state"] = st
+	}
+	if r.Storage != nil {
+		v["storage"] = storageView(r.Storage) // kind and state only (storage spec 7)
 	}
 	return v
 }
@@ -1062,31 +1104,96 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	h, port, ok := s.placeLocked(req.Host, req.VCPUs, req.MemGiB, req.DiskGiB)
-	held := false // placed under this request's hold (vm_pool_evict.go)
-	if !ok && s.poolEvict && reqID != "" && !strings.HasPrefix(req.Account, "pool:") {
-		// Evict ready pool VMs for room; never for a pool: account. It may release
-		// s.mu meanwhile; then a create with this request id may have been
-		// recorded, and that is the answer.
-		var unlocked bool
-		var refuse *vmCallErr
-		h, port, held, unlocked, refuse = b.vmPoolPlaceUnderHoldLocked(r.Context(), reqID, reqHash, req.Account, req.Host, req.VCPUs, req.MemGiB, req.DiskGiB)
-		if unlocked && replay() {
+	// The create: at most vmStorageMaxHostCalls host calls (storage spec 2.2).
+	// (B) A host ledger that refuses on disk alone is skipped and the VM is
+	// placed again, at full size first. (A) When no host takes the full size,
+	// even after eviction, and the same VM fits at the boot disk, disk was the
+	// only short resource: with the gate open (2.1) the VM gets the boot disk
+	// and a Hippius folder. The record keeps the ordered size (2.3). With the
+	// gate shut every answer is today's.
+	q := vmCreateReq{account: req.Account, vcpus: req.VCPUs, mem: req.MemGiB, disk: req.DiskGiB, key: key, host: req.Host, reqID: reqID, reqHash: reqHash}
+	skipFull, skipBoot := map[string]bool{}, map[string]bool{}
+	storage := false
+	var lastRefusal *vmCallErr
+	for calls := 0; ; {
+		var h vmHostConfig
+		var port int
+		var ok, held bool
+		if !storage {
+			h, port, ok = s.placeForLocked(req.Host, req.VCPUs, req.MemGiB, req.DiskGiB, "", skipFull)
+			if !ok && calls == 0 && s.poolEvict && reqID != "" && !strings.HasPrefix(req.Account, "pool:") {
+				// Evict ready pool VMs for room; never for a pool: account. It may release
+				// s.mu meanwhile; then a create with this request id may have been
+				// recorded, and that is the answer.
+				var unlocked bool
+				var refuse *vmCallErr
+				h, port, held, unlocked, refuse = b.vmPoolPlaceUnderHoldLocked(r.Context(), reqID, reqHash, req.Account, req.Host, req.VCPUs, req.MemGiB, req.DiskGiB)
+				if unlocked && replay() {
+					s.mu.Unlock()
+					return
+				}
+				if refuse != nil {
+					s.mu.Unlock()
+					refuse.write(w)
+					return
+				}
+				ok = held
+			}
+			if !ok && s.storageFallbackLocked(req.Account, req.DiskGiB) {
+				if _, _, fits := s.placeForLocked(req.Host, req.VCPUs, req.MemGiB, s.st.cfg.BootDiskGiB, "", skipBoot); fits {
+					storage = true
+				}
+			}
+		}
+		if storage {
+			h, port, ok = s.placeForLocked(req.Host, req.VCPUs, req.MemGiB, s.st.cfg.BootDiskGiB, "", skipBoot)
+		}
+		if !ok {
 			s.mu.Unlock()
+			if lastRefusal != nil {
+				lastRefusal.write(w) // the host ledger's own refusal, as today
+				return
+			}
+			writeErr(w, 409, "no_vm_capacity", "no VM host has the capacity and a free SSH port")
 			return
 		}
-		if refuse != nil {
+		calls++
+		refused := b.createAttempt(w, r, q, h, port, held, storage)
+		if refused == nil {
 			s.mu.Unlock()
-			refuse.write(w)
+			return // answered
+		}
+		// The ledger refused on disk alone; record and entry are gone. Another
+		// host only while the fallback could still apply.
+		if calls >= vmStorageMaxHostCalls || !s.storageFallbackLocked(req.Account, req.DiskGiB) {
+			s.mu.Unlock()
+			refused.write(w)
 			return
 		}
-		ok = held
+		lastRefusal = refused
+		if storage {
+			skipBoot[h.ID] = true
+		} else {
+			skipFull[h.ID] = true
+		}
 	}
-	if !ok {
-		s.mu.Unlock()
-		writeErr(w, 409, "no_vm_capacity", "no VM host has the capacity and a free SSH port")
-		return
-	}
+}
+
+// vmCreateReq is one checked create request.
+type vmCreateReq struct {
+	account                   string
+	vcpus, mem, disk          int // disk: the ordered size
+	key, host, reqID, reqHash string
+}
+
+// createAttempt records and creates one VM on h. storage: the VM gets the
+// boot disk on the host and a Hippius folder; rec.DiskGiB stays the ordered
+// size (spec 2.3). Called with s.mu held, returns with s.mu held. It answers
+// the request, except when the host ledger refused on disk alone and its
+// refusal is on the journal: then the record and the entry are gone and the
+// refusal is returned for the caller to answer or to try another host.
+func (b *broker) createAttempt(w http.ResponseWriter, r *http.Request, q vmCreateReq, h vmHostConfig, port int, held, storage bool) *vmCallErr {
+	s := b.vms
 	id := s.newID()
 	for s.recs[id] != nil || s.idUsedLocked(id) { // never an id a receipt or tombstone names (B4)
 		id = s.newID()
@@ -1094,21 +1201,39 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 	if s.resv != nil {
 		s.rl.seen[id] = true // from here on the journal may name it (idUsedLocked)
 	}
-	rec := &vmRecord{ID: id, Account: req.Account, Host: h.ID, SSHPort: port, VCPUs: req.VCPUs, MemGiB: req.MemGiB, DiskGiB: req.DiskGiB,
-		DesiredState: vmStateCreating, CreatedAt: s.now().Unix(), RequestID: reqID, RequestHash: reqHash}
+	rec := &vmRecord{ID: id, Account: q.account, Host: h.ID, SSHPort: port, VCPUs: q.vcpus, MemGiB: q.mem, DiskGiB: q.disk,
+		DesiredState: vmStateCreating, CreatedAt: s.now().Unix(), RequestID: q.reqID, RequestHash: q.reqHash}
+	hostDisk := q.disk
+	if storage {
+		// The entry is on rec before rec counts on its host, and saved before
+		// vms.json: the count and the place agree, and a restart finds both.
+		s.newStorageEntryLocked(rec, q.disk, "")
+		hostDisk = s.st.cfg.BootDiskGiB
+		if err := s.saveStorageLocked(); err != nil {
+			s.dropStorageEntryLocked(id)
+			rec.Storage = nil
+			log.Printf("vms: %s not saved: %v", vmStorageFile, err)
+			writeErr(w, 500, "state_not_saved", "the VM could not be recorded; nothing was sent to the host")
+			return nil
+		}
+	}
 	s.recs[id] = rec // holds the port and the capacity while the host works
 	if err := s.saveLocked(); err != nil {
 		delete(s.recs, id)
-		s.mu.Unlock()
+		if storage {
+			s.dropStorageEntryLocked(id)
+			rec.Storage = nil
+			_ = s.saveStorageLocked()
+		}
 		log.Printf("vms: %s not saved: %v", vmsFile, err)
 		writeErr(w, 500, "state_not_saved", "the VM could not be recorded; nothing was sent to the host")
-		return
+		return nil
 	}
-	if s.poolEvict && reqID != "" && s.poolHolds[reqID] != nil {
+	if s.poolEvict && q.reqID != "" && s.poolHolds[q.reqID] != nil {
 		// The record holds the room now, so the hold goes. A save that fails
 		// leaves it on disk, where the next start drops it (a record holds its
 		// request id) and the keeper's next save writes it out.
-		delete(s.poolHolds, reqID)
+		delete(s.poolHolds, q.reqID)
 		if err := s.savePoolStateLocked(); err != nil {
 			log.Printf("vms: %s not saved after create %s took its hold: %v", vmPoolStateFile, id, err)
 		}
@@ -1119,7 +1244,8 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 
 	// The birth is durable before the host is asked (record saved, then the
 	// reserved line, then the host call). Outside s.mu: the journal does file I/O.
-	if err := s.resvAppendReserved(id, req.Account, h.ID, req.VCPUs, req.MemGiB, req.DiskGiB, createdAt, reqID); err != nil {
+	// The birth carries the ordered size, as the record does.
+	if err := s.resvAppendReserved(id, q.account, h.ID, q.vcpus, q.mem, q.disk, createdAt, q.reqID); err != nil {
 		defer s.resvKick()
 		observed := s.now().Unix()
 		s.mu.Lock()
@@ -1127,41 +1253,43 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 		delete(s.recs, id)
 		if serr := s.saveLocked(); serr != nil {
 			// vms.json still holds the record; memory must say the same, or a
-			// restart would bring back a VM the host never saw.
+			// restart would bring back a VM the host never saw. The entry stays with it.
 			s.recs[id] = rec
-			s.rl.pend[id] = &resvPending{kind: "abort", account: req.Account, at: observed, createdAt: createdAt, keepRecord: true}
-			s.mu.Unlock()
+			s.rl.pend[id] = &resvPending{kind: "abort", account: q.account, at: observed, createdAt: createdAt, keepRecord: true}
 			log.Printf("vms: %s not saved after the journal refused the create of %s: %v", vmsFile, id, serr)
 			writeErr(w, 500, "state_not_saved", "the VM was not sent to the host and the broker could not clear its record; delete it to clear the record, and repeat the delete if it fails")
-			return
+			return nil
 		}
-		s.rl.pend[id] = &resvPending{kind: "abort", account: req.Account, at: observed, createdAt: createdAt}
-		s.mu.Unlock()
+		if storage {
+			s.dropStorageEntryLocked(id)
+			rec.Storage = nil
+			_ = s.saveStorageLocked()
+		}
+		s.rl.pend[id] = &resvPending{kind: "abort", account: q.account, at: observed, createdAt: createdAt}
 		log.Printf("vms: reserved line for %s not written: %v", id, err)
 		writeErr(w, 503, "reservation_journal_unavailable", "the VM was not created")
-		return
+		return nil
 	}
 
-	doc, cerr := s.call(r.Context(), h, 3*time.Minute, []byte(key+"\n"), "create", id,
-		"--vcpus", strconv.Itoa(req.VCPUs), "--mem-gib", strconv.Itoa(req.MemGiB),
-		"--disk-gib", strconv.Itoa(req.DiskGiB), "--ssh-port", strconv.Itoa(port))
+	doc, cerr := s.call(r.Context(), h, 3*time.Minute, []byte(q.key+"\n"), "create", id,
+		"--vcpus", strconv.Itoa(q.vcpus), "--mem-gib", strconv.Itoa(q.mem),
+		"--disk-gib", strconv.Itoa(hostDisk), "--ssh-port", strconv.Itoa(port))
 	// With the journal on, the host's refusal is released and an unknown outcome
 	// is raised as an issue; a line that cannot be written is queued (queue).
 	var queue *resvPending
 	if s.resv != nil && cerr != nil {
 		observed := s.now().Unix()
 		if !cerr.unknown {
-			if s.resvAppendCreateRefused(id, req.Account, observed) != nil {
-				queue = &resvPending{kind: "refused", account: req.Account, at: observed}
+			if s.resvAppendCreateRefused(id, q.account, observed) != nil {
+				queue = &resvPending{kind: "refused", account: q.account, at: observed}
 			}
-		} else if s.resvRaiseUnknownCreate(id, req.Account, createdAt, reqID) != nil {
-			queue = &resvPending{kind: "unknown", account: req.Account, at: observed, createdAt: createdAt, requestID: reqID}
+		} else if s.resvRaiseUnknownCreate(id, q.account, createdAt, q.reqID) != nil {
+			queue = &resvPending{kind: "unknown", account: q.account, at: observed, createdAt: createdAt, requestID: q.reqID}
 		}
 	}
 
 	defer s.resvKick()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	delete(s.busy, id)
 	if held && cerr != nil && cerr.code == "no_vm_capacity" {
 		// The host ledger refused room the broker placed under the hold: there the
@@ -1169,7 +1297,7 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 		// was released at the record; no eviction on this host for a while, so
 		// no second round of victims.
 		s.poolEvictPause[h.ID] = s.now().Unix() + vmPoolEvictPause
-		s.opsAlert(fmt.Sprintf("vms: the host ledger of %s refused create %s (request %s) that the broker placed under its hold; no eviction on %s for %d s", h.ID, id, reqID, h.ID, vmPoolEvictPause))
+		s.opsAlert(fmt.Sprintf("vms: the host ledger of %s refused create %s (request %s) that the broker placed under its hold; no eviction on %s for %d s", h.ID, id, q.reqID, h.ID, vmPoolEvictPause))
 	}
 	if queue != nil {
 		s.rl.pend[id] = queue
@@ -1180,17 +1308,27 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 		if err := s.saveLocked(); err != nil {
 			log.Printf("vms: %s not saved after a refused create of %s: %v", vmsFile, id, err)
 		}
+		if storage {
+			s.dropStorageEntryLocked(id) // record and entry go (spec 2.2)
+			rec.Storage = nil
+			if err := s.saveStorageLocked(); err != nil {
+				log.Printf("vms: %s not saved after a refused create of %s: %v", vmStorageFile, id, err)
+			}
+		}
+		if vmCapacityResourceOf(cerr) == "disk" {
+			return cerr // the caller answers it or tries another host
+		}
 		cerr.write(w)
-		return
+		return nil
 	case cerr != nil && !cerr.unknown:
 		cerr.write(w) // the record stays until the refusal is on the journal; replays answer 409
-		return
+		return nil
 	case cerr != nil:
-		// Kept as creating, so the port stays held; DELETE clears it.
+		// Kept as creating, so the port stays held; DELETE clears it (and its entry).
 		rec.LastError = "create: " + cerr.code
 		_ = s.saveLocked()
 		cerr.write(w)
-		return
+		return nil
 	}
 	rec.DesiredState, rec.LastError = vmStateStopped, ""
 	if err := s.saveLocked(); err != nil {
@@ -1199,13 +1337,18 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("vms: %s not saved after create of %s: %v", vmsFile, id, err)
 		writeErr(w, 500, "state_not_saved", "the host created the VM but the broker could not record it")
-		return
+		return nil
+	}
+	if storage {
+		s.storageFirstPostLocked(id, q.disk, s.fullHostsLocked(q))
 	}
 	// The host's answer as GET gives it: a sealed VM's launch values and identity_document,
-	// which the customer needs to recompute the measurement (spec r2 6.3).
+	// which the customer needs to recompute the measurement (spec r2 6.3). For a Hippius
+	// VM its disk_gib there is the boot disk; the top-level disk_gib is the ordered size.
 	v := s.view(rec)
 	v["host_status"] = doc
 	writeJSON(w, 201, v)
+	return nil
 }
 
 // vmAdmission answers GET /v1/broker/vms/admission?vcpus=&mem_gib=&disk_gib=:
@@ -1237,10 +1380,23 @@ func (b *broker) vmAdmission(w http.ResponseWriter, r *http.Request) {
 		host, _, _ := s.poolEvictPickLocked("", vcpus, mem, disk, "", nil)
 		ok = host != ""
 	}
+	storage := false
+	if !ok && s.st != nil && disk > s.st.cfg.BootDiskGiB {
+		// The create's rule after eviction (storage spec 2.3): the same VM at the
+		// boot disk, with the gate open. The ordered size is echoed.
+		if open, _ := s.storageGateLocked(); open {
+			_, _, storage = s.placeLocked("", vcpus, mem, s.st.cfg.BootDiskGiB)
+			ok = storage
+		}
+	}
 	now := s.now().Unix()
 	s.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"vcpus": vcpus, "mem_gib": mem, "disk_gib": disk,
-		"admissible": ok, "basis": "broker_placement", "checked_at": now})
+	doc := map[string]any{"vcpus": vcpus, "mem_gib": mem, "disk_gib": disk,
+		"admissible": ok, "basis": "broker_placement", "checked_at": now}
+	if storage {
+		doc["storage"] = vmStorageKindHippius
+	}
+	writeJSON(w, 200, doc)
 }
 
 // holdsComputeLocked: does this VM hold a vCPU and memory reservation on its
@@ -1280,7 +1436,7 @@ func (s *vmStore) hostUseLocked(host, except string) (vcpus, mem, disk int, port
 		if s.resv != nil && s.tombstonedLocked(r) {
 			continue // deleted on the host; only the record is left to clear
 		}
-		disk += r.DiskGiB
+		disk += s.hostDiskLocked(r) // the boot disk for a Hippius VM (storage spec 2.3)
 		ports[r.SSHPort] = true
 		if s.holdsComputeLocked(r, journalOK) {
 			vcpus, mem = vcpus+r.VCPUs, mem+r.MemGiB
@@ -1295,17 +1451,19 @@ func (s *vmStore) hostUseLocked(host, except string) (vcpus, mem, disk int, port
 // same lock (startVM). Caller holds s.mu.
 
 func (s *vmStore) placeLocked(want string, vcpus, mem, disk int) (vmHostConfig, int, bool) {
-	return s.placeForLocked(want, vcpus, mem, disk, "")
+	return s.placeForLocked(want, vcpus, mem, disk, "", nil)
 }
 
 // placeForLocked is placeLocked for the create that owns the hold of request
 // id holder ("" for every other admission). With vm_pool_evict on, each open
 // hold counts on its host like a VM that holds compute (vm_pool_evict.go),
 // and one free SSH port per hold stays back; the holder's own hold is the
-// room it may take. Off: no hold is read, as before 15b. Caller holds s.mu.
-func (s *vmStore) placeForLocked(want string, vcpus, mem, disk int, holder string) (vmHostConfig, int, bool) {
+// room it may take. Off: no hold is read, as before 15b. skip: hosts whose
+// ledger already refused this request on disk (storage spec 2.2). Caller
+// holds s.mu.
+func (s *vmStore) placeForLocked(want string, vcpus, mem, disk int, holder string, skip map[string]bool) (vmHostConfig, int, bool) {
 	for _, id := range s.order {
-		if want != "" && id != want {
+		if (want != "" && id != want) || skip[id] {
 			continue
 		}
 		h := s.hosts[id]
@@ -1455,6 +1613,12 @@ func (b *broker) authorizeVM(w http.ResponseWriter, r *http.Request, id string) 
 		return
 	}
 	writeJSON(w, 200, s.view(rec))
+	// After the 200 and outside the VM's busy mark (storage spec 4.3, 4.4): a
+	// Hippius call never delays the answer or makes a start answer vm_busy. A
+	// claim's own authorize (attaching, account still pool:) never mints.
+	if e := rec.Storage; e != nil && !(e.State == vmStorageAttaching && strings.HasPrefix(rec.Account, "pool:")) {
+		go s.storageEnsure(context.Background(), id, vmStorageByAuthorize)
+	}
 }
 
 // startVM starts a stopped VM in the next generation, or repeats a start

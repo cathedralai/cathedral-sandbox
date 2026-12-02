@@ -1,40 +1,48 @@
-// Hippius client for the VM storage fallback (AB#1145, step 2 of plan AB#1142
-// r4, approved by Toby on 2 Dec 2026; SPEC.md r1 section 3).
+// Hippius client for the VM storage fallback (AB#1145; storage spec r5,
+// docs/VM_HIPPIUS_STORAGE_SPEC.md, section 3).
 //
-// When every VM host refuses a VM and disk is the only short resource, the
-// broker will give the VM a 20 GB boot disk and a Hippius folder for /storage,
-// with a sub-token scoped to that folder. This file is the client that path
-// needs. Nothing calls it yet: no route, no create path, no admin panel. The
-// wiring is a later PR.
+// When every VM host is short of disk and of nothing else, the broker gives
+// the VM a 20 GiB boot disk and a Hippius folder for /storage, with a
+// sub-token scoped to that folder (vm_storage*.go). This file is the client.
 //
-// Two Hippius surfaces, one credential file:
+// Two Hippius surfaces:
 //
-//	API (https://api.hippius.com, "Authorization: Token <api_token>"):
-//	  POST   /api/objectstore/sub-tokens/              createSubToken
-//	  GET    /api/objectstore/sub-tokens/?status=active listSubTokens
-//	  POST   /api/objectstore/sub-tokens/{id}/revoke/  revokeSubToken
-//	  POST   /api/objectstore/buckets/                 createBucket
+//	API (https://api.hippius.com, btauth/1: each call signed by the
+//	hippius-signer service, hippius_signer_client.go; no Authorization):
+//	  POST   /api/objectstore/sub-tokens/                 createSubToken
+//	  GET    /api/objectstore/sub-tokens/?status=active   listSubTokens
+//	  POST   /api/objectstore/sub-tokens/{id}/revoke/     revokeSubToken
+//	  POST   /api/objectstore/buckets/                    createBucket
+//	  POST   /api/objectstore/master-tokens/              mintMasterToken
+//	  POST   /api/objectstore/master-tokens/{id}/revoke/  revokeMasterToken
+//	  GET    /api/billing/gamma/balance?hotkey=<ss58>     gammaBalance (free)
 //	S3 (https://s3.hippius.com, region "decentralized", path-style, SigV4 with
-//	the account's S3 master token):
+//	the account's S3 master key):
 //	  HEAD   /{bucket}                                 bucketExists, createBucket
 //	  GET    /{bucket}?list-type=2&prefix=...          prefixSize, deletePrefix
 //	  POST   /{bucket}?delete                          deletePrefix (DeleteObjects)
 //
-// The credential file is JSON, owned by the broker's uid, mode 0600, on the
-// broker host only:
+// The master key file, state_dir/hippius-master.json, is written by the
+// broker itself (a signed master-token mint, spec 3.3), owned by the
+// broker's uid, mode 0600:
 //
-//	{"api_token": "...", "s3_access_key_id": "hip_...", "s3_secret_key": "..."}
+//	{"version": 1, "token_id": "<uuid>", "s3_access_key_id": "...", "s3_secret_key": "...",
+//	 "expires_at": <unix>, "created": <unix>, "retire_token_id": "<uuid>", "retire_after": <unix>}
 //
-// Secrets: the three values and every minted secret are hippiusSecret, which
-// prints and marshals as [redacted]. No token, secret, signature or
-// Authorization header goes into a log line or an error. Errors name the
+// Secrets: the master key and every minted secret are hippiusSecret, which
+// prints and marshals as [redacted]. The signing key never reaches the
+// broker. No token, secret, signature or Authorization header goes into a
+// log line or an error. Errors name the
 // operation, the status and at most the provider's error code, matched
 // against a strict pattern. A provider body is never echoed: S3's
 // SignatureDoesNotMatch body carries the string to sign and the signature.
 //
 // Retries: at most hippiusMaxAttempts tries in all, with backoff of 1 s then
 // 4 s, or Retry-After up to 10 s, and only for a call that is harmless to
-// repeat. Such a call is retried on a 5xx (503 SlowDown included; 501
+// repeat. Every try of an API call is signed afresh (a new nonce), and each
+// signature counts against the signer's daily cap. A signer that is down,
+// refuses or is over its cap stops the call before anything is sent, as a
+// typed error (errors.Is errHippiusSigner). Such a call is retried on a 5xx (503 SlowDown included; 501
 // NotImplemented is not, no retry fixes it) or on no answer. A sub-token
 // create is never retried: a 5xx or a lost answer may still have minted a
 // token, which the caller finds with listSubTokens and revokes. A 4xx is
@@ -58,11 +66,11 @@
 //     the per-key Errors are what count.
 //   - Revoke answers 200 {"status": "revoked"}; a revoked token is refused at
 //     once.
+//   - A dead key answers 403 InvalidAccessKeyId or 400 ExpiredToken, both
+//     (step 0): errHippiusKeyDead.
+//   - The master key's revoke takes about 42 s to bite (step 0).
 //
 // [U] still unverified:
-//   - API auth is "Token <api_token>" (docs, Management API). Step 0 signed
-//     with btauth (sr25519), which the standard library cannot do. Which
-//     account token the broker holds is Fred's call.
 //   - Revoking a token twice: undocumented. 404 and 409 are taken as done
 //     (rotate answers 409 for a revoked token).
 //   - Buckets are made through the API, as step 0 made them; that needs an
@@ -94,6 +102,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -122,6 +131,13 @@ var hippiusReadWrite = []string{"read", "write"}
 // errHippiusBalance marks a 402: the account's balance cannot cover the call.
 var errHippiusBalance = errors.New("hippius: insufficient balance")
 
+// errHippiusKeyDead marks an S3 answer for a key that no longer works:
+// 403 InvalidAccessKeyId or 400 ExpiredToken (step 0 saw both for one key).
+var errHippiusKeyDead = errors.New("hippius: S3 key dead")
+
+// errHippiusNoMaster: no master key is loaded, so no S3 call can be signed.
+var errHippiusNoMaster = errors.New("hippius: no master key")
+
 var (
 	// S3 bucket naming rules, without the dotted forms: 3 to 63 lowercase
 	// letters, digits and hyphens, starting and ending with a letter or digit.
@@ -147,17 +163,33 @@ func (hippiusSecret) MarshalJSON() ([]byte, error)    { return []byte(`"` + hipp
 func (hippiusSecret) MarshalText() ([]byte, error)    { return []byte(hippiusRedacted), nil }
 func (s *hippiusSecret) UnmarshalText(b []byte) error { *s = hippiusSecret(b); return nil }
 
+// hippiusCredential is the master S3 key and its lifecycle (spec 3.3).
+// RetireTokenID is the key it replaced, revoked at RetireAfter, at least
+// 60 s after the switch (the master revoke lags about 42 s).
 type hippiusCredential struct {
-	APIToken      hippiusSecret `json:"api_token"`
+	TokenID       string        `json:"token_id"`
 	S3AccessKeyID hippiusSecret `json:"s3_access_key_id"`
 	S3SecretKey   hippiusSecret `json:"s3_secret_key"`
+	ExpiresAt     int64         `json:"expires_at"`
+	Created       int64         `json:"created"`
+	RetireTokenID string        `json:"retire_token_id,omitempty"`
+	RetireAfter   int64         `json:"retire_after,omitempty"`
+}
+
+// hippiusMasterBox holds the live master key; rotation swaps it. A pointer
+// in the client, so printing or copying a client never reaches it.
+type hippiusMasterBox struct {
+	mu   sync.Mutex
+	cred *hippiusCredential
 }
 
 type hippiusClient struct {
 	apiBase string
 	s3Base  string
 	region  string
-	cred    hippiusCredential
+	hotkey  string // the signer's public ss58, for the balance query
+	signer  hippiusSigner
+	master  *hippiusMasterBox
 	client  *http.Client
 
 	now         func() time.Time
@@ -175,26 +207,30 @@ func (c hippiusClient) Format(f fmt.State, _ rune) {
 	fmt.Fprintf(f, "hippiusClient{api: %s, s3: %s, region: %s}", c.apiBase, c.s3Base, c.region)
 }
 
-// newHippiusClient reads the credential file and checks both bases are
-// https://host.
-func newHippiusClient(apiBase, s3Base, region, credFile string) (*hippiusClient, error) {
+// checkHippiusBase: a base URL is https://host and nothing more.
+func checkHippiusBase(b string) error {
+	u, err := url.Parse(b)
+	if err != nil || u.Scheme != "https" || u.Host == "" || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.User != nil {
+		return fmt.Errorf("hippius: base URL %q must be https://host", b)
+	}
+	return nil
+}
+
+// newHippiusClient checks both bases are https://host. The master key comes
+// later (setMaster), from hippius-master.json or a mint.
+func newHippiusClient(apiBase, s3Base, region, hotkey string, signer hippiusSigner) (*hippiusClient, error) {
 	for _, b := range []string{apiBase, s3Base} {
-		u, err := url.Parse(b)
-		if err != nil || u.Scheme != "https" || u.Host == "" || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.User != nil {
-			return nil, fmt.Errorf("hippius: base URL %q must be https://host", b)
+		if err := checkHippiusBase(b); err != nil {
+			return nil, err
 		}
 	}
 	if region == "" {
 		return nil, errors.New("hippius: region is empty")
 	}
-	cred, err := loadHippiusCredential(credFile)
-	if err != nil {
-		return nil, err
-	}
-	return newHippiusClientWith(apiBase, s3Base, region, cred), nil
+	return newHippiusClientWith(apiBase, s3Base, region, hotkey, signer, nil), nil
 }
 
-func newHippiusClientWith(apiBase, s3Base, region string, cred hippiusCredential) *hippiusClient {
+func newHippiusClientWith(apiBase, s3Base, region, hotkey string, signer hippiusSigner, cred *hippiusCredential) *hippiusClient {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DialContext = (&net.Dialer{Timeout: hippiusDialTimeout, KeepAlive: 30 * time.Second}).DialContext
 	tr.TLSHandshakeTimeout = hippiusDialTimeout
@@ -202,7 +238,9 @@ func newHippiusClientWith(apiBase, s3Base, region string, cred hippiusCredential
 		apiBase: strings.TrimRight(apiBase, "/"),
 		s3Base:  strings.TrimRight(s3Base, "/"),
 		region:  region,
-		cred:    cred,
+		hotkey:  hotkey,
+		signer:  signer,
+		master:  &hippiusMasterBox{cred: cred},
 		client: &http.Client{
 			Transport: tr,
 			// A redirect is an unexpected status, never followed with a
@@ -218,7 +256,45 @@ func newHippiusClientWith(apiBase, s3Base, region string, cred hippiusCredential
 	}
 }
 
-// loadHippiusCredential reads the master credential. It can mint keys for
+// masterKey is the live master key, or nil.
+func (c *hippiusClient) masterKey() *hippiusCredential {
+	c.master.mu.Lock()
+	defer c.master.mu.Unlock()
+	return c.master.cred
+}
+
+// setMaster switches every later S3 call to cred.
+func (c *hippiusClient) setMaster(cred *hippiusCredential) {
+	c.master.mu.Lock()
+	defer c.master.mu.Unlock()
+	c.master.cred = cred
+}
+
+// hippiusMasterDisk is hippius-master.json as written: the secrets as plain
+// strings, which hippiusSecret would redact.
+type hippiusMasterDisk struct {
+	Version       int    `json:"version"`
+	TokenID       string `json:"token_id"`
+	S3AccessKeyID string `json:"s3_access_key_id"`
+	S3SecretKey   string `json:"s3_secret_key"`
+	ExpiresAt     int64  `json:"expires_at"`
+	Created       int64  `json:"created"`
+	RetireTokenID string `json:"retire_token_id,omitempty"`
+	RetireAfter   int64  `json:"retire_after,omitempty"`
+}
+
+// saveHippiusCredential writes hippius-master.json, 0600, durably.
+func saveHippiusCredential(path string, cred *hippiusCredential) error {
+	raw, err := json.MarshalIndent(hippiusMasterDisk{Version: 1, TokenID: cred.TokenID,
+		S3AccessKeyID: string(cred.S3AccessKeyID), S3SecretKey: string(cred.S3SecretKey),
+		ExpiresAt: cred.ExpiresAt, Created: cred.Created, RetireTokenID: cred.RetireTokenID, RetireAfter: cred.RetireAfter}, "", "  ")
+	if err != nil {
+		return errors.New("hippius master key: not encodable")
+	}
+	return writeFileDurable(path, raw)
+}
+
+// loadHippiusCredential reads hippius-master.json. The master key reaches
 // every bucket on the account, so the file must be the broker's alone (the
 // check of vm_channel.go ensureVMChannelDir).
 func loadHippiusCredential(path string) (hippiusCredential, error) {
@@ -239,16 +315,21 @@ func loadHippiusCredential(path string) (hippiusCredential, error) {
 	if err != nil {
 		return hippiusCredential{}, fmt.Errorf("hippius credential file %s: unreadable", path)
 	}
-	var cred hippiusCredential
+	var disk hippiusMasterDisk
 	// The decode error is not wrapped: it can quote the file.
-	if json.Unmarshal(raw, &cred) != nil {
-		return hippiusCredential{}, fmt.Errorf("hippius credential file %s: not valid JSON", path)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&disk) != nil || disk.Version != 1 {
+		return hippiusCredential{}, fmt.Errorf("hippius credential file %s: not a version 1 master key file", path)
 	}
-	for _, s := range []*hippiusSecret{&cred.APIToken, &cred.S3AccessKeyID, &cred.S3SecretKey} {
-		*s = hippiusSecret(strings.TrimSpace(string(*s)))
-		if *s == "" {
-			return hippiusCredential{}, fmt.Errorf("hippius credential file %s: needs api_token, s3_access_key_id and s3_secret_key", path)
-		}
+	cred := hippiusCredential{TokenID: disk.TokenID, S3AccessKeyID: hippiusSecret(strings.TrimSpace(disk.S3AccessKeyID)),
+		S3SecretKey: hippiusSecret(strings.TrimSpace(disk.S3SecretKey)), ExpiresAt: disk.ExpiresAt, Created: disk.Created,
+		RetireTokenID: disk.RetireTokenID, RetireAfter: disk.RetireAfter}
+	if !hippiusTokenIDRe.MatchString(cred.TokenID) || cred.S3AccessKeyID == "" || cred.S3SecretKey == "" || cred.ExpiresAt <= 0 {
+		return hippiusCredential{}, fmt.Errorf("hippius credential file %s: needs token_id, s3_access_key_id, s3_secret_key and expires_at", path)
+	}
+	if cred.RetireTokenID != "" && !hippiusTokenIDRe.MatchString(cred.RetireTokenID) {
+		return hippiusCredential{}, fmt.Errorf("hippius credential file %s: retire_token_id is not a UUID", path)
 	}
 	return cred, nil
 }
@@ -413,11 +494,17 @@ func (c *hippiusClient) createBucket(ctx context.Context, name string) error {
 // bucketExists answers true for a bucket our S3 key reaches, false for no
 // such bucket. 403 (someone else's bucket, or a bad key) is an error.
 func (c *hippiusClient) bucketExists(ctx context.Context, name string) (bool, error) {
+	return c.bucketExistsWith(ctx, nil, name)
+}
+
+// bucketExistsWith is bucketExists signed with cred, or the live master key
+// when cred is nil: a new master key is checked this way before the switch.
+func (c *hippiusClient) bucketExistsWith(ctx context.Context, cred *hippiusCredential, name string) (bool, error) {
 	const op = "S3 HeadBucket"
 	if !hippiusBucketRe.MatchString(name) {
 		return false, fmt.Errorf("hippius %s: bad bucket name %q", op, name)
 	}
-	ans, err := c.s3Call(ctx, op, http.MethodHead, name, "", nil, nil, nil)
+	ans, err := c.s3CallWith(ctx, cred, op, http.MethodHead, name, "", nil, nil, nil)
 	if err != nil {
 		return false, err
 	}
@@ -430,7 +517,111 @@ func (c *hippiusClient) bucketExists(ctx context.Context, name string) (bool, er
 	return false, c.statusErr(op, ans.status, "")
 }
 
+// ---- Master key and balance (spec 3.3, 3.4) ----
+
+// mintMasterToken makes a new master S3 key that lapses at expiresAt. Like a
+// sub-token create it is never retried: a lost answer may still have made a
+// key, which lapses at expiresAt.
+func (c *hippiusClient) mintMasterToken(ctx context.Context, name string, expiresAt time.Time) (*hippiusCredential, error) {
+	const op = "API master-token create"
+	if !hippiusNameRe.MatchString(name) {
+		return nil, fmt.Errorf("hippius %s: bad name %q", op, name)
+	}
+	if !expiresAt.After(c.now()) {
+		return nil, fmt.Errorf("hippius %s: expires_at is not in the future", op)
+	}
+	exp := expiresAt.UTC().Truncate(time.Second)
+	ans, err := c.apiCall(ctx, op, http.MethodPost, "/api/objectstore/master-tokens/",
+		map[string]string{"name": name, "expires_at": exp.Format(time.RFC3339)}, false)
+	if err != nil {
+		return nil, err
+	}
+	if ans.status != http.StatusCreated && ans.status != http.StatusOK {
+		return nil, c.statusErr(op, ans.status, apiErrorCode(ans.body))
+	}
+	var out struct {
+		ID          string `json:"id"`
+		AccessKeyID string `json:"accessKeyId"`
+		Secret      string `json:"secret"`
+	}
+	if json.Unmarshal(ans.body, &out) != nil || !hippiusTokenIDRe.MatchString(out.ID) || out.AccessKeyID == "" || out.Secret == "" {
+		return nil, fmt.Errorf("hippius %s: status %d without id, accessKeyId and secret; a key may exist and lapses at expires_at", op, ans.status)
+	}
+	return &hippiusCredential{TokenID: out.ID, S3AccessKeyID: hippiusSecret(out.AccessKeyID), S3SecretKey: hippiusSecret(out.Secret),
+		ExpiresAt: exp.Unix(), Created: c.now().Unix()}, nil
+}
+
+// revokeMasterToken revokes a master key. It bites about 42 s later (step
+// 0), so a rotation revokes the old key only after that. Already revoked or
+// unknown is done.
+func (c *hippiusClient) revokeMasterToken(ctx context.Context, tokenID string) error {
+	const op = "API master-token revoke"
+	if !hippiusTokenIDRe.MatchString(tokenID) {
+		return fmt.Errorf("hippius %s: token id is not a UUID", op)
+	}
+	ans, err := c.apiCall(ctx, op, http.MethodPost, "/api/objectstore/master-tokens/"+tokenID+"/revoke/", nil, true)
+	if err != nil {
+		return err
+	}
+	switch ans.status {
+	case http.StatusOK, http.StatusNotFound, http.StatusConflict:
+		return nil
+	}
+	return c.statusErr(op, ans.status, apiErrorCode(ans.body))
+}
+
+// gammaBalance reads the account's spendable balance in USD: signed, free.
+// credits/balance did not move after real charges (step 0); this one did.
+func (c *hippiusClient) gammaBalance(ctx context.Context) (float64, error) {
+	const op = "API gamma balance"
+	if !ss58RE.MatchString(c.hotkey) {
+		return 0, fmt.Errorf("hippius %s: no hotkey configured", op)
+	}
+	ans, err := c.apiCall(ctx, op, http.MethodGet, "/api/billing/gamma/balance?hotkey="+c.hotkey, nil, true)
+	if err != nil {
+		return 0, err
+	}
+	if ans.status != http.StatusOK {
+		return 0, c.statusErr(op, ans.status, apiErrorCode(ans.body))
+	}
+	var out struct {
+		Hotkey       string `json:"hotkey"`
+		RemainingUSD string `json:"remaining_usd"`
+	}
+	if json.Unmarshal(ans.body, &out) != nil || out.Hotkey != c.hotkey {
+		return 0, fmt.Errorf("hippius %s: unreadable answer", op)
+	}
+	usd, err := strconv.ParseFloat(out.RemainingUSD, 64)
+	if err != nil || usd < 0 || usd > 1e9 {
+		return 0, fmt.Errorf("hippius %s: unreadable answer", op)
+	}
+	return usd, nil
+}
+
 // ---- Folders ----
+
+// bucketFolderBytes lists a whole bucket once and sums bytes per VM folder
+// ("vm/<id>/"), for the daily size pass (spec 8). Keys outside any VM folder
+// are summed under "".
+func (c *hippiusClient) bucketFolderBytes(ctx context.Context, bucket string) (map[string]int64, error) {
+	if !hippiusBucketRe.MatchString(bucket) {
+		return nil, fmt.Errorf("hippius S3 ListObjectsV2: bad bucket name %q", bucket)
+	}
+	out := map[string]int64{}
+	err := c.listPrefix(ctx, bucket, "", func(objs []hippiusObject) error {
+		for _, o := range objs {
+			folder := ""
+			if rest, ok := strings.CutPrefix(o.Key, "vm/"); ok {
+				if id, _, ok := strings.Cut(rest, "/"); ok && vmIDRE.MatchString(id) {
+					folder = "vm/" + id + "/"
+				}
+			}
+			out[folder] += o.Size
+		}
+		return nil
+	})
+	return out, err
+}
 
 type hippiusObject struct {
 	Key  string `xml:"Key"`
@@ -734,12 +925,25 @@ func (c *hippiusClient) apiCall(ctx context.Context, op, method, path string, bo
 			return hippiusAnswer{}, fmt.Errorf("hippius %s: %w", op, err)
 		}
 	}
+	sum := sha256.Sum256(raw)
+	bodySHA := hex.EncodeToString(sum[:])
 	return c.do(ctx, op, c.apiTimeout, idempotent, func(ctx context.Context) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, method, c.apiBase+path, bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Token "+string(c.cred.APIToken))
+		if c.signer == nil {
+			return nil, errHippiusSignerDown
+		}
+		// Signed on every try, so a retry carries a fresh nonce. The target
+		// is the path and query exactly as sent.
+		signed, err := c.signer.sign(ctx, method, req.URL.RequestURI(), bodySHA)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range signed {
+			req.Header[k] = v
+		}
 		req.Header.Set("Accept", "application/json")
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -751,6 +955,17 @@ func (c *hippiusClient) apiCall(ctx context.Context, op, method, path string, bo
 // s3Call sends one path-style call on a bucket, or on one key when key is
 // set, signed afresh on every try. Every S3 call here is safe to repeat.
 func (c *hippiusClient) s3Call(ctx context.Context, op, method, bucket, key string, query url.Values, body []byte, header http.Header) (hippiusAnswer, error) {
+	return c.s3CallWith(ctx, nil, op, method, bucket, key, query, body, header)
+}
+
+// s3CallWith is s3Call signed with cred, or the live master key when nil.
+func (c *hippiusClient) s3CallWith(ctx context.Context, cred *hippiusCredential, op, method, bucket, key string, query url.Values, body []byte, header http.Header) (hippiusAnswer, error) {
+	if cred == nil {
+		cred = c.masterKey()
+	}
+	if cred == nil {
+		return hippiusAnswer{}, fmt.Errorf("hippius %s: %w", op, errHippiusNoMaster)
+	}
 	return c.do(ctx, op, c.s3Timeout, true, func(ctx context.Context) (*http.Request, error) {
 		u, err := url.Parse(c.s3Base)
 		if err != nil {
@@ -772,7 +987,7 @@ func (c *hippiusClient) s3Call(ctx context.Context, op, method, bucket, key stri
 		for k, v := range header {
 			req.Header[k] = v
 		}
-		signS3(req, string(c.cred.S3AccessKeyID), string(c.cred.S3SecretKey), c.region, body, c.now())
+		signS3(req, string(cred.S3AccessKeyID), string(cred.S3SecretKey), c.region, body, c.now())
 		return req, nil
 	})
 }
@@ -783,7 +998,9 @@ func (c *hippiusClient) do(ctx context.Context, op string, timeout time.Duration
 	for attempt := 1; ; attempt++ {
 		ans, retryAfter, err := c.try(ctx, timeout, build)
 		if errors.Is(err, errHippiusNotBuilt) {
-			return hippiusAnswer{}, fmt.Errorf("hippius %s: %s", op, hippiusNotBuiltText)
+			// Never sent, never retried. A signer refusal or cap stays
+			// typed (errors.Is) for the gate and the loop.
+			return hippiusAnswer{}, fmt.Errorf("hippius %s: %w", op, err)
 		}
 		if ctx.Err() != nil {
 			return hippiusAnswer{}, fmt.Errorf("hippius %s: %w", op, ctx.Err())
@@ -828,6 +1045,11 @@ func (c *hippiusClient) try(ctx context.Context, timeout time.Duration, build fu
 	defer cancel()
 	req, err := build(tctx)
 	if err != nil {
+		// A request error can quote the URL; the signer's errors are fixed
+		// text, so only they are kept.
+		if errors.Is(err, errHippiusSigner) {
+			return hippiusAnswer{}, "", fmt.Errorf("%w: %w", errHippiusNotBuilt, err)
+		}
 		return hippiusAnswer{}, "", errHippiusNotBuilt
 	}
 	resp, err := c.client.Do(req)
@@ -865,6 +1087,9 @@ func (c *hippiusClient) statusErr(op string, status int, code string) error {
 	if status == http.StatusPaymentRequired {
 		return fmt.Errorf("%s: %w", msg, errHippiusBalance)
 	}
+	if (status == http.StatusForbidden && code == "InvalidAccessKeyId") || (status == http.StatusBadRequest && code == "ExpiredToken") {
+		return fmt.Errorf("%s: %w", msg, errHippiusKeyDead)
+	}
 	return errors.New(msg)
 }
 
@@ -874,9 +1099,11 @@ func (c *hippiusClient) safeCode(code string) string {
 	if !hippiusCodeRe.MatchString(code) {
 		return ""
 	}
-	for _, s := range []hippiusSecret{c.cred.APIToken, c.cred.S3AccessKeyID, c.cred.S3SecretKey} {
-		if v := string(s); v != "" && (strings.Contains(code, v) || strings.Contains(v, code)) {
-			return ""
+	if cred := c.masterKey(); cred != nil {
+		for _, s := range []hippiusSecret{cred.S3AccessKeyID, cred.S3SecretKey} {
+			if v := string(s); v != "" && (strings.Contains(code, v) || strings.Contains(v, code)) {
+				return ""
+			}
 		}
 	}
 	return code

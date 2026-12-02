@@ -359,6 +359,6 @@ func (b *broker) vmPoolPlaceUnderHoldLocked(ctx context.Context, reqID, reqHash,
 	if cur == nil || s.requestHeldLocked(reqID) {
 		return h, 0, false, true, nil
 	}
-	h, port, ok = s.placeForLocked(cur.Host, vcpus, mem, disk, reqID)
+	h, port, ok = s.placeForLocked(cur.Host, vcpus, mem, disk, reqID, nil)
 	return h, port, ok, true, nil
 }

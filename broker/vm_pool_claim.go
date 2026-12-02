@@ -246,6 +246,9 @@ func (s *vmStore) poolClaimRetireLocked(id, slot, from, reason string) bool {
 		return false
 	}
 	log.Printf("vms: claim of %s: retiring (%s)", id, reason)
+	// A Hippius claim that moves on: nothing was minted before the 201; the
+	// storage loop drops the folder and its entry (storage spec 4.2).
+	s.markStorageDeletingLocked(id)
 	return true
 }
 
@@ -267,6 +270,21 @@ func (s *vmStore) poolClaimCommitLocked(id string) error {
 	if s.poolClaimTakenLocked(id, c.RequestID) {
 		return errPoolRequestTaken // before the claim line: this VM can still be retired
 	}
+	// A boot-disk pool VM may be a Hippius claim whose entry did not read: its
+	// ordered size is unknown, so it is not handed over (500, repeat; storage
+	// spec 2.3).
+	if s.st != nil && s.st.err != nil && rec.DiskGiB == s.st.cfg.BootDiskGiB {
+		return errors.New("vm-storage.json did not read: a boot-disk pool VM is not handed over")
+	}
+	// The ordered size: a Hippius claim's entry holds it (storage spec 2.3, B2).
+	// The record and the journal birth carry it, so the API's checks and the
+	// journal's see one size; the host keeps the boot disk.
+	ordered := rec.DiskGiB
+	if s.st != nil && s.st.err == nil {
+		if e := s.st.entries[id]; e != nil && e.State != vmStorageDeleting {
+			ordered = e.OrderedDiskGiB
+		}
+	}
 	// R6 again, under the same lock as the claim line: a bundle dropped from the allowed set after
 	// the pick is not handed over. Once the claim line is on record the hand-over only finishes,
 	// so a repeat after a failed journal birth or owner save is never stopped here.
@@ -286,6 +304,7 @@ func (s *vmStore) poolClaimCommitLocked(id string) error {
 	}
 	if s.poolClaimBirth {
 		birth := vmPoolClaimBirth(rec, c, line.At)
+		birth.DiskGiB = ordered
 		s.mu.Unlock()
 		berr := s.resvAppendClaimBirth(birth)
 		s.mu.Lock()
@@ -303,7 +322,7 @@ func (s *vmStore) poolClaimCommitLocked(id string) error {
 		}
 	}
 	prev := *rec
-	rec.Account, rec.RequestID, rec.RequestHash = c.Account, c.RequestID, c.RequestHash
+	rec.Account, rec.RequestID, rec.RequestHash, rec.DiskGiB = c.Account, c.RequestID, c.RequestHash, ordered
 	if err := s.saveLocked(); err != nil {
 		*rec = prev
 		return fmt.Errorf("vms.json: %w", err)
