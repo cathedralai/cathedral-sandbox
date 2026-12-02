@@ -116,6 +116,11 @@ case "${SEALED_ROOM_QUOTA_VCPU:-pool}" in
   pool|slots) ;;
   *[!0-9]*|0*|"") echo "SEALED_ROOM_QUOTA_VCPU must be pool, slots or a whole number of vCPUs" >&2; exit 1 ;;
 esac
+# Image cleanup idle minutes (AB#894): an image used or pulled within this many minutes stays.
+# Set, it is written into the measured room.env; unset writes nothing and install.sh keeps 60.
+case "${SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN:-60}" in
+  *[!0-9]*|0*|"") echo "SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN must be a whole number of minutes, 1 or more" >&2; exit 1 ;;
+esac
 
 # Docker Hub mirrors for the guest's dockerd (daemon.json registry-mirrors, AB#854). Part of
 # the measured room.env. Unset keeps mirror.gcr.io, so a hotel that does not set it builds the
@@ -467,6 +472,15 @@ EOF
 # AB#1001: the in-room report call is on for dedicated images only. It sits outside the
 # measured dedicated TUN block above, whose output is pinned by its own tests.
 [ "$TENANCY" != dedicated ] || echo "ROOM_IN_ROOM_ATTEST=1" >> "$R/opt/room-kit/room.env"
+# AB#894: appended, never in the heredoc above. A shared, non-miner guest starts image cleanup
+# below the broker's 80% pool stop (broker/pool.go poolDiskFullPct) and its customer admit line
+# (disk_admit_used_pct), so idle images make room before either stops a create. Dedicated and
+# miner guests keep install.sh's 85/70: a dedicated host is a customer's machine.
+if [ "$TENANCY" = shared ] && [ "$MINER" = 0 ]; then
+  printf '%s\n' ROOM_IMAGE_GC_HIGH_PCT=75 ROOM_IMAGE_GC_LOW_PCT=60 >> "$R/opt/room-kit/room.env"
+fi
+# Any class: set, it overrides install.sh's 60; unset leaves room.env byte for byte.
+[ -z "${SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN:-}" ] || echo "ROOM_IMAGE_GC_MIN_IDLE_MIN=$SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN" >> "$R/opt/room-kit/room.env"
 # AB 1033: appended, never in the heredoc above, so a build with the signer off measures as before.
 [ "$VM_SIGNER" != 1 ] || echo "ROOM_VM_SIGNER=1" >> "$R/opt/room-kit/room.env"
 if [ -n "$VOLUME_ENV" ]; then
