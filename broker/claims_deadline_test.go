@@ -38,6 +38,7 @@ type termPlan struct {
 	hold      chan struct{} // answer only once closed, or when the broker gives up
 	late      bool          // apply only after hold, or after the broker gave up
 	status    int           // not 0: refuse with it, nothing applied
+	none      bool          // apply nothing, ever: with hold, a call the broker gives up on that never landed
 	drop      bool          // apply, then close the connection: no answer is read
 	lost      bool          // close the connection, nothing applied
 	noExpires bool          // a success without expires_at
@@ -96,6 +97,9 @@ func (lh *termHotel) serve(w http.ResponseWriter, r *http.Request) bool {
 		offset = *plan.offset
 	}
 	apply := func() {
+		if plan.none {
+			return
+		}
 		f := lh.mh.f
 		f.mu.Lock()
 		e := time.Now().Add(offset + time.Duration(ttl*float64(time.Second)))
@@ -114,6 +118,10 @@ func (lh *termHotel) serve(w http.ResponseWriter, r *http.Request) bool {
 	}
 	if plan.status != 0 {
 		reply(plan.status, map[string]any{"error": map[string]any{"code": "internal", "message": "refused"}})
+		return true
+	}
+	if ttl < 1 || ttl > 48*3600 { // as the hotel checks it, before it applies anything (sandbox_provider.py heartbeat)
+		reply(400, map[string]any{"error": map[string]any{"code": "invalid_ttl", "message": "ttl_seconds must be between 1 and 172800"}})
 		return true
 	}
 	if plan.lost || plan.drop {
@@ -638,27 +646,172 @@ func TestClaimAnswerWithoutExpiresAtBillsNothingUntilConfirmed(t *testing.T) {
 	}
 }
 
-// Work order (revision 7): a failed request for a shorter lifetime still
-// lowers the grant, so the billing ceiling falls below the room's real limit.
-func TestFailedShorterLifetimeLowersTheCeiling(t *testing.T) {
-	dr := newDeadlineRig(t)
-	e1 := expiry()
-	dr.claim(e1, false)
-	dr.lh.set(func(lh *termHotel) { lh.plan = func(int) termPlan { return termPlan{status: 500} } })
-	if r := dr.extend(60, true); r.status != 500 {
-		t.Fatalf("shorter lifetime: %d %s, want the hotel's 500", r.status, r.body)
+// grantNow is the claimed room's grant in force.
+func (dr *deadlineRig) grantNow() time.Time {
+	b := dr.pc.b
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if rm := b.byUUID[dr.run]; rm != nil && rm.bill != nil {
+		return rm.bill.grant
 	}
-	g := dr.lastGrant()
-	dr.pc.sync("a") // the hotel still lists the old limit
-	if listed := dr.pc.roomExpires(dr.hid); !listed.Equal(e1) {
-		t.Fatalf("the hotel lists %v, want its limit unchanged at %v", listed, e1)
+	return time.Time{}
+}
+
+// HOLD at dac545a4: a lifetime call the hotel answers with no success
+// leaves the deadline and the grant in force as they were, in memory and
+// after a restart: the call's granted record is followed by one that puts
+// the previous grant back. Shorter calls the hotel refuses with a status it
+// chose, on a route it does not serve, or as ttl 0 (a sub-second compat
+// lifetime), or fails with a 500; and a longer call it refuses.
+func TestFailedLifetimeCallKeepsTheDeadline(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int // the hotel's planned answer; 0: its own
+		call   func(dr *deadlineRig) revReply
+	}{
+		{"native 400", 400, func(dr *deadlineRig) revReply { return dr.extend(60, false) }},
+		{"compat 400", 400, func(dr *deadlineRig) revReply { return dr.extend(60, true) }},
+		{"native 500", 500, func(dr *deadlineRig) revReply { return dr.extend(60, false) }},
+		{"unserved PUT heartbeat", 0, func(dr *deadlineRig) revReply {
+			return revCall(dr.pc, "PUT", "/v1/sandboxes/a."+dr.hid+"/heartbeat", false, map[string]any{"ttl_seconds": 1})
+		}},
+		{"compat sub-second", 0, func(dr *deadlineRig) revReply {
+			return revCall(dr.pc, "POST", "/v1/sandboxes/"+dr.run+"/lifetime", true, map[string]any{"lifetime_seconds": 0.5})
+		}},
+		{"longer 400", 400, func(dr *deadlineRig) revReply { return dr.extend(3000, false) }},
 	}
-	want := g.Add(claimDeadlineSlack)
-	if got := dr.deadline(); !got.Equal(want) || !want.Before(e1) {
-		t.Fatalf("deadline %v, want the failed shorter grant %v plus 60 s, below the real limit %v", got, g, e1)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dr := newDeadlineRig(t)
+			e1 := expiry()
+			dr.claim(e1, false)
+			d1 := e1.Add(claimDeadlineSlack)
+			prev := dr.grantNow()
+			if tc.status != 0 {
+				dr.lh.set(func(lh *termHotel) { lh.plan = func(int) termPlan { return termPlan{status: tc.status} } })
+			}
+			if r := tc.call(dr); r.status < 400 {
+				t.Fatalf("lifetime call: %d %s, want the hotel's failure", r.status, r.body)
+			}
+			if g := dr.grants(); len(g) != 2 || !g[1].Equal(time.UnixMilli(prev.UnixMilli())) {
+				t.Fatalf("granted records %v, want the call's, then the previous grant %v put back", g, prev)
+			}
+			dr.pc.sync("a") // the hotel still lists the old limit
+			if got := dr.deadline(); !got.Equal(d1) || !dr.grantNow().Equal(prev) {
+				t.Fatalf("deadline %v, grant %v after the failure and a list, want both unchanged: %v, %v", got, dr.grantNow(), d1, prev)
+			}
+			dr.restart()
+			dr.settle()
+			if got := dr.deadline(); !got.Equal(d1) {
+				t.Fatalf("deadline after the restart %v, want %v: the failed call's grant must not come back", got, d1)
+			}
+			now := time.Now()
+			if got := dr.billed(now.Add(100*time.Second), now.Add(120*time.Second), now.Add(140*time.Second), now.Add(160*time.Second), now.Add(180*time.Second)); got != 80*time.Second {
+				t.Fatalf("billed %v past the failed call's grant, inside the room's real limit, want 80s", got)
+			}
+		})
 	}
-	if got := dr.billed(want.Add(-10*time.Second), want.Add(10*time.Second), want.Add(30*time.Second)); got != 10*time.Second {
-		t.Fatalf("billed %v, want 10s: the ceiling is the shorter grant", got)
+}
+
+// HOLD at dac545a4: a shorter lifetime call the broker gives up on has an
+// unknown outcome. The longer grant in force stays: a call that never
+// landed cuts no billing short, now or after a restart; one that landed is
+// billed only to the expiry the next list shows, never past the hotel's.
+func TestTimedOutLifetimeCallKeepsTheLongerGrant(t *testing.T) {
+	for _, landed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "never landed", true: "landed"}[landed], func(t *testing.T) {
+			setDur(t, &claimLifetimeTimeout, 300*time.Millisecond)
+			dr := newDeadlineRig(t)
+			e1 := expiry()
+			dr.claim(e1, false)
+			d1 := e1.Add(claimDeadlineSlack)
+			prev := dr.grantNow()
+			never := make(chan struct{}) // the hotel answers only once the broker gave up
+			dr.lh.set(func(lh *termHotel) { lh.plan = func(int) termPlan { return termPlan{hold: never, none: !landed} } })
+			if r := dr.extend(60, false); r.status < 500 {
+				t.Fatalf("lifetime call that timed out: %d %s, want a 5xx", r.status, r.body)
+			}
+			if got := dr.deadline(); !got.Equal(d1) || !dr.grantNow().Equal(prev) {
+				t.Fatalf("deadline %v, grant %v right after the timeout, want both unchanged: %v, %v", got, dr.grantNow(), d1, prev)
+			}
+			if g := dr.lastGrant(); !g.Equal(time.UnixMilli(prev.UnixMilli())) {
+				t.Fatalf("last granted record %v, want the previous grant %v put back", g, prev)
+			}
+			if !landed {
+				dr.restart()
+				dr.settle()
+				if got := dr.deadline(); !got.Equal(d1) {
+					t.Fatalf("deadline after the restart %v, want %v", got, d1)
+				}
+				now := time.Now()
+				if got := dr.billed(now.Add(100*time.Second), now.Add(120*time.Second), now.Add(140*time.Second), now.Add(160*time.Second), now.Add(180*time.Second)); got != 80*time.Second {
+					t.Fatalf("billed %v past the failed call's grant, inside the room's real limit, want 80s", got)
+				}
+				return
+			}
+			dr.pc.sync("a") // lists the shorter expiry the call set
+			listed := dr.pc.roomExpires(dr.hid)
+			want := listed.Add(claimDeadlineSlack)
+			if got := dr.deadline(); !got.Equal(want) || !listed.Before(e1.Add(-400*time.Second)) {
+				t.Fatalf("deadline %v after a list showing %v, want the hotel's expiry plus 60 s, %v", got, listed, want)
+			}
+			if got := dr.billed(want.Add(-10*time.Second), want.Add(10*time.Second), want.Add(30*time.Second)); got != 10*time.Second {
+				t.Fatalf("billed %v, want 10s: never past the expiry the hotel lists", got)
+			}
+		})
+	}
+}
+
+// HOLD at dac545a4: while a lifetime call is in flight its grant is
+// provisional: the deadline in force stays, a list included. The hotel's
+// success moves it at once: to the answer's expires_at, or with none to
+// the call's grant, since the hotel confirmed the lifetime the call sent.
+func TestLifetimeDeadlineMovesOnlyOnTheAnswer(t *testing.T) {
+	for _, noExpires := range []bool{false, true} {
+		t.Run(map[bool]string{false: "expires_at", true: "no expires_at"}[noExpires], func(t *testing.T) {
+			dr := newDeadlineRig(t)
+			e1 := expiry()
+			dr.claim(e1, false)
+			d1 := e1.Add(claimDeadlineSlack)
+			prev := dr.grantNow()
+			gate := make(chan struct{})
+			dr.lh.set(func(lh *termHotel) {
+				lh.plan = func(int) termPlan { return termPlan{hold: gate, late: true, noExpires: noExpires} }
+			})
+			done := make(chan revReply, 1)
+			go func() { done <- dr.extend(60, false) }()
+			if dr.lh.call(1, 5*time.Second) == nil {
+				close(gate)
+				t.Fatal("the lifetime call never reached the hotel")
+			}
+			dr.pc.sync("a") // not applied yet: the hotel lists the old limit
+			if got := dr.deadline(); !got.Equal(d1) || !dr.grantNow().Equal(prev) {
+				close(gate)
+				<-done
+				t.Fatalf("deadline %v, grant %v while the call is in flight, want both unchanged: %v, %v", got, dr.grantNow(), d1, prev)
+			}
+			close(gate)
+			if r := <-done; r.status != 200 {
+				t.Fatalf("lifetime call: %d %s", r.status, r.body)
+			}
+			g := dr.lastGrant()
+			want := g.Add(claimDeadlineSlack)
+			if !noExpires {
+				want = earlier(dr.lh.snap(1).expires, g).Add(claimDeadlineSlack)
+			}
+			if got := dr.deadline(); !got.Equal(want) || !dr.grantNow().Equal(g) || !want.Before(e1) {
+				t.Fatalf("deadline %v, grant %v right after the success, no list: want %v and the call's grant %v", got, dr.grantNow(), want, g)
+			}
+			// A longer call then cut off before it landed raises only the cap:
+			// the deadline stays at what the hotel confirmed.
+			dr.lh.set(func(lh *termHotel) { lh.plan = func(int) termPlan { return termPlan{lost: true} } })
+			if r := dr.extend(3000, false); r.status < 500 {
+				t.Fatalf("lifetime call cut off: %d %s, want a 5xx", r.status, r.body)
+			}
+			if got := dr.deadline(); !got.Equal(want) || !dr.grantNow().After(want) {
+				t.Fatalf("deadline %v, grant %v after a longer call that never landed, want the deadline still %v under a raised cap", got, dr.grantNow(), want)
+			}
+		})
 	}
 }
 

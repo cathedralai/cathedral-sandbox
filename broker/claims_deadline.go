@@ -11,7 +11,10 @@ package main
 //     expiry (the claim answer's expires_at) ride inside the won; nothing is
 //     written before the claim's hotel call. Before each later lifetime call a
 //     granted record with an operation id and the deadline it allows is written
-//     and awaited. A grant is an upper bound: never dropped, never reconciled.
+//     and awaited. That grant is provisional while the call is in flight. It
+//     becomes the room's on the hotel's success, or as the later bound when
+//     the outcome is unknown (answered), so a call the hotel refuses, or one
+//     cut off, never lowers the deadline in force.
 //   - The confirmed expiry moves at once on a successful lifetime answer that
 //     carries expires_at. A list's readable expires_at raises it always and
 //     lowers it only when the list was asked for after the room's last
@@ -144,6 +147,11 @@ type claimLifetime struct {
 	rm   *room
 	turn chan struct{}
 	once sync.Once
+	// The call's provisional grant, set by grant: durable in its granted
+	// record, the room's only once the hotel answers (answered).
+	run      string
+	next     time.Time
+	nextLife int
 }
 
 // beginLifetime takes claimed room rm's lifetime turn: it waits until the
@@ -177,7 +185,8 @@ func (l *claimLifetime) end() {
 
 // prepare is a native lifetime call's body for the hotel: ttl_seconds whole,
 // or the room's granted lifetime when the body names none (the hotel would
-// reuse the room's own), so the grant and the call agree. Then the grant.
+// reuse the room's own), so the grant and the call agree. Then the call's
+// provisional grant.
 // A body that is not a JSON object, or a ttl_seconds that is not a number of
 // seconds 1 or more, is refused before anything is written or sent.
 func (l *claimLifetime) prepare(body []byte) ([]byte, *apiErr) {
@@ -204,51 +213,87 @@ func (l *claimLifetime) prepare(body []byte) ([]byte, *apiErr) {
 }
 
 // grant writes the granted record of a call that sends ttl seconds and
-// waits for it, then makes it the room's grant: the latest grant holds, a
-// shorter one included, and the confirmed expiry never stays past it. The
-// call goes ahead when the record was not acknowledged in time: a grant lost
-// at a restart leaves the older one, which bills less, never more.
+// waits for it. The grant stays provisional, and the deadline in force
+// unchanged, until the hotel answers (answered). It is written before the
+// call so a broker that dies after the hotel applied a longer lifetime
+// still bills to it from the next list, inside this grant. The call goes
+// ahead when the record was not acknowledged in time: a restart then keeps
+// the older grant, and the confirmed expiry, set only by the hotel's
+// answers and lists, still bounds the bill.
 func (l *claimLifetime) grant(ttl int) {
 	b, rm := l.b, l.rm
 	g := time.UnixMilli(time.Now().Add(time.Duration(ttl) * time.Second).UnixMilli()) // as the record holds it
 	b.mu.Lock()
 	run := rm.mapping.run
 	b.mu.Unlock()
-	body, _ := json.Marshal(claimGrantedRecord{RunID: run, OpID: newUUID(), LifetimeSeconds: ttl, Deadline: g.UnixMilli()})
-	if err := waitClaimRecord(b.appendClaimRecord("granted", body), claimGrantedWait); err != nil {
+	if err := b.writeGranted(run, ttl, g); err != nil {
 		log.Printf("ready rooms: room %s: granted not acknowledged: %v; the lifetime call goes ahead, and a restart keeps the older grant", rm.id, err)
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	cb := rm.bill
-	cb.grant, cb.lifetime = g, ttl
-	cb.confirmed = cb.capped(cb.confirmed)
-	b.billingDeadlineLocked(rm)
+	l.run, l.next, l.nextLife = run, g, ttl
 }
 
-// answered applies the lifetime call's answer and gives the turn back. A
-// success with a readable expires_at moves the confirmed expiry at once,
-// capped by the grant; any success is the room's last successful answer.
-// A failure changes nothing: its grant stays.
+// writeGranted writes a granted record of run's lifetime ttl allowing
+// deadline g, and waits for it.
+func (b *broker) writeGranted(run string, ttl int, g time.Time) error {
+	body, _ := json.Marshal(claimGrantedRecord{RunID: run, OpID: newUUID(), LifetimeSeconds: ttl, Deadline: g.UnixMilli()})
+	return waitClaimRecord(b.appendClaimRecord("granted", body), claimGrantedWait)
+}
+
+// answered applies the lifetime call's answer and gives the turn back. Only
+// the hotel's word (this answer, or a later list) moves the deadline.
+//   - A success: the hotel set the lifetime the call sent, so the call's
+//     grant is the room's and the confirmed expiry never stays past it; an
+//     expires_at moves the confirmed expiry at once, capped by that grant.
+//     Any success is the room's last successful answer.
+//   - A 4xx: the hotel applied nothing, so the grant in force stays.
+//   - No answer or any other status (a timeout, the client or a revoke
+//     cutting the call off, a 5xx): the outcome is unknown, so the later of
+//     the two grants holds. A longer call's stays, so a list that shows it
+//     applied late bills to it and never past it. A shorter call's does not,
+//     so a call that never landed cuts no billing short; if it did land, the
+//     next list lowers the confirmed expiry to the hotel's. Either way the
+//     bill never passes what the hotel confirmed: only its answers and lists
+//     set the confirmed expiry, and the grant only caps it.
+//
+// When the grant in force is not the call's, a granted record puts it back
+// as the latest, so a restart does not take the failed call's. It is written
+// before the turn is given back, so the next call's record follows it.
 func (l *claimLifetime) answered(status int, out []byte, err error) {
 	defer l.end()
-	if err != nil || status < 200 || status > 299 {
+	b, rm := l.b, l.rm
+	if err == nil && status >= 200 && status <= 299 {
+		now := time.Now()
+		var doc struct {
+			ExpiresAt string `json:"expires_at"`
+		}
+		_ = json.Unmarshal(out, &doc)
+		e, ok := parseHotelTime(doc.ExpiresAt)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		cb := rm.bill
+		cb.grant, cb.lifetime = l.next, l.nextLife
+		cb.answeredAt = now
+		if ok {
+			cb.confirmed = e
+		}
+		cb.confirmed = cb.capped(cb.confirmed)
+		b.billingDeadlineLocked(rm)
 		return
 	}
-	now := time.Now()
-	var doc struct {
-		ExpiresAt string `json:"expires_at"`
-	}
-	_ = json.Unmarshal(out, &doc)
-	e, ok := parseHotelTime(doc.ExpiresAt)
-	b, rm := l.b, l.rm
+	refused := err == nil && status >= 400 && status <= 499
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	cb := rm.bill
-	cb.answeredAt = now
-	if ok {
-		cb.confirmed = cb.capped(e)
-		b.billingDeadlineLocked(rm)
+	prev, prevLife := cb.grant, cb.lifetime
+	if !refused && l.next.After(prev) {
+		cb.grant, cb.lifetime = l.next, l.nextLife // a cap only: the confirmed expiry is unchanged
+	}
+	putBack := !cb.grant.Equal(l.next)
+	b.mu.Unlock()
+	if !putBack {
+		return
+	}
+	if werr := b.writeGranted(l.run, prevLife, prev); werr != nil {
+		log.Printf("ready rooms: room %s: granted put back not acknowledged: %v; a restart may keep the failed lifetime call's grant", rm.id, werr)
 	}
 }
 
