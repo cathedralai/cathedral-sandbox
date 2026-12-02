@@ -113,6 +113,7 @@ REFUSED = {
     "seq bool": lambda: variant(seq=True),
     "seq string": lambda: variant(seq="1"),
     "seq float": lambda: BODY.replace(b'"seq":1', b'"seq":1.0'),
+    "seq over 2**63-1": lambda: variant(seq=2**63),
     "expires_at shape": lambda: variant(expires_at="2026-12-09 12:00:00"),
     "expires_at impossible": lambda: variant(expires_at="2026-02-30T12:00:00Z"),
     "expires_at offset": lambda: variant(expires_at="2026-12-09T12:00:00+00:00"),
@@ -174,6 +175,11 @@ def test_the_same_body_twice_writes_once_and_answers_written_both_times(vm):
     assert code == 0 and json.loads(out) == {"name": VM_ID, "seq": 1, "written": True}
     assert vm.box.read_bytes() == first
     assert_no_leak(out, err)
+
+
+def test_the_largest_seq_the_guest_can_read_is_written(vm):
+    code, out, err = storage(vm, variant(seq=2**63 - 1))
+    assert code == 0 and json.loads(out) == {"name": VM_ID, "seq": 2**63 - 1, "written": True}, (out, err)
 
 
 def test_a_higher_seq_replaces_the_record(vm):
