@@ -60,7 +60,8 @@ Written to `state_dir/ready-rooms.json` before it applies, so it survives restar
 
 1. `PATCH /v1/broker/guests/fred-agents-sealed` `{"ready_rooms": false}`: new creates go cold at once. Rooms already claimed stay the customer's.
 2. `PUT /v1/broker/ready-rooms` with `{"per_hotel": {"node-22": 0}, ...}`: the manager deletes every ready room it proved unclaimed; quarantined or unverified rooms wait out their 4 h lifetime.
-3. Then, at the next planned restart, set the guest's config `ready_rooms` back to false (and `max_rooms` back to 2 if M1 is done). The `ready_rooms` block may stay. Do not use the status route's `mapped` to decide whether the block can go: it always reads 0.
+3. Set the guest's limits back: `max_rooms` 2 and `max_creates_per_minute` 10 (PATCH live, and the same in the config file).
+4. At the next planned restart, set the guest's config `ready_rooms` back to false. The `ready_rooms` block may stay. Do not use the status route's `mapped` to decide whether the block can go: it always reads 0.
 
 ## The guest
 
@@ -80,8 +81,9 @@ So switch-on needs a config file guest whose client sends compat creates with th
 
 **Config change at the roll-2 restart** (its guest entry):
 - `"ready_rooms": true`
-- `"max_rooms": 30`, up from 2. M1 needs 25 simultaneous claims plus the 2 refills. `max_rooms` is reloadable and can be PATCHed live, so it can go back to 2 after M1 without a restart.
-- Read its `max_creates_per_minute`: M1 sends 25 creates at once, so it must be at least 25.
+- `"max_rooms": 30`, up from 2. M1 needs 25 simultaneous claims plus the 2 refills.
+- `"max_creates_per_minute": 30`, up from 10. M1 sends 25 creates at once.
+- Both limits are reloadable and can be PATCHed live, so they can go back to 2 and 10 after M1 without a restart.
 
 **The client** (what makes a claim happen): a compat create, which the broker recognises by a User-Agent starting with `ctcli/`, `computesdk-cathedral/` or `cathedral-harbor/` (broker/compat.go `compatAgents`), sent to the broker with the guest's key:
 
