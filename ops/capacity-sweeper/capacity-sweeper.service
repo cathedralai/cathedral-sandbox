@@ -1,0 +1,32 @@
+[Unit]
+Description=Cathedral capacity sweeper, propose only (sweeper spec PR 9)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/cathedral/capacity-sweeper.env
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=capacity-sweeper
+EnvironmentFile=/etc/cathedral/capacity-sweeper.env
+# CATHEDRAL_SANDBOX_DIR (a reviewed checkout) is set in the environment file.
+ExecStart=/usr/bin/python3 -I ${CATHEDRAL_SANDBOX_DIR}/ops/capacity-sweeper/capacity_sweeper.py run
+Restart=always
+RestartSec=10
+MemoryMax=128M
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=read-only
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

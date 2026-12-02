@@ -359,6 +359,10 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 				lent = l
 			}
 			d["lent_from"] = lent
+			// rooms_in_use: rooms held plus creates in flight, as the hotel
+			// admin view shows it; the capacity sweeper's low-use test reads it
+			// (sweeper spec PR 9). Operator view only.
+			d["rooms_in_use"] = e.h.used()
 			diskDoc(e.h, d) // disk budget (disk.go, AB#831)
 			out = append(out, d)
 			b.addTotals(totals, e, now, sum)
