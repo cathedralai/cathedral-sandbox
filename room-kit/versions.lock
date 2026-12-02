@@ -117,7 +117,11 @@ RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
 # Since 79c0cc0 cathedral/ also carries #835 (a comment); pyproject.toml carries #776 and #820 (a dependency floor and
 # build extras; the kit installs dependencies from files/requirements.lock, not pyproject). Same make-dist.sh;
 # 79c0cc0 rebuilds to its pinned 9d3a181e... with the same tool, and 98dac64 builds to the same sha twice.
-CATHEDRAL_COMMIT=98dac64
-CATHEDRAL_TARBALL=dist/cathedral-98dac64.tar.gz
-CATHEDRAL_TARBALL_SHA256=ab863841d752f0b72ee2207d3686862d81cfb44330c86a2485daccac15034dde
+# Pinned 2026-12-02 to af6bf3f: main after #896 (request head parsing hardened where the egress proxy adds a
+# credential, cathedral/sandbox_api.py, AB#1109) and a50e5323 (#895, signed VM bundle list, cathedral/vm_bundles.py,
+# AB#1033). These are the only changes to cathedral/ and pyproject.toml since 98dac64; the hotel batch roll needs both.
+# Same make-dist.sh; af6bf3f builds to the same sha twice.
+CATHEDRAL_COMMIT=af6bf3f
+CATHEDRAL_TARBALL=dist/cathedral-af6bf3f.tar.gz
+CATHEDRAL_TARBALL_SHA256=71ba8f3d51cd70c81c27d91d8a20a822b782d03884de5d234c0317245f614f17
 PROBE_IMAGE=alpine:3.20
