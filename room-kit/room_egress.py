@@ -978,21 +978,45 @@ def credential_head_refusal(head: bytes, name: str) -> str | None:
         return "control byte in request head"
     lines = body.split(b"\r\n")
     parts = lines[0].split(b" ")
-    if len(parts) != 3 or parts[0] not in CREDENTIAL_METHODS or not parts[1].startswith(b"/") \
-            or parts[1].startswith(b"//") or parts[2] not in (b"HTTP/1.1", b"HTTP/1.0"):
-        return "request line not allowed with a credential"
-    hosts = []
+    if len(parts) != 3:
+        return "malformed request line"
+    if parts[0] not in CREDENTIAL_METHODS:
+        return "method not allowed with a credential"
+    if not parts[1].startswith(b"/") or parts[1].startswith(b"//"):
+        return "path must start with a single /"
+    if parts[2] not in (b"HTTP/1.1", b"HTTP/1.0"):
+        return "HTTP version must be 1.1 or 1.0"
+    hosts, lengths, encodings, expects = [], [], [], []
     for ln in lines[1:]:
         if not ln or ln[:1] in (b" ", b"\t") or b":" not in ln:
             return "malformed header line"
         key, value = ln.split(b":", 1)
         if not _HEADER_NAME.fullmatch(key):
             return "malformed header name"
-        if key.lower() == b"host":
-            hosts.append(value.strip(b" \t").decode("ascii", "replace").lower())
+        key, value = key.lower(), value.strip(b" \t")
+        if key == b"host":
+            hosts.append(value.decode("ascii", "replace").lower())
+        elif key == b"content-length":
+            lengths.append(value)
+        elif key == b"transfer-encoding":
+            encodings.append(value.lower())
+        elif key == b"expect":
+            expects.append(value.lower())
     if name.endswith(".") or len(hosts) != 1 or hosts[0] not in (name, name + ":80"):
         return "Host header must name the bound host once"
+    # One body framing that every server reads the same way.
+    if len(lengths) > 1 or (lengths and not lengths[0].isdigit()):
+        return "Content-Length must be one number"
+    if encodings and (lengths or encodings != [b"chunked"] or parts[2] != b"HTTP/1.1"):
+        return "Transfer-Encoding must be chunked alone, on HTTP/1.1, without Content-Length"
+    if expects and expects != [b"100-continue"]:
+        return "Expect must be 100-continue"
     return None
+
+
+def _header_key(name: bytes) -> bytes:
+    # Some servers read "_" as "-" in a header name, so X_Api_Key can reach them as X-Api-Key.
+    return name.strip().lower().replace(b"_", b"-")
 
 
 def add_credential(head: bytes, header: str, value: str) -> bytes:
@@ -1002,8 +1026,8 @@ def add_credential(head: bytes, header: str, value: str) -> bytes:
     upstream closes after one answer (Connection: close), so the next request
     on the connection cannot go up without the credential check."""
     lines = head[:-4].split(b"\r\n") if head.endswith(b"\r\n\r\n") else head.split(b"\r\n")
-    drop = HOP_HEADERS | {header.encode()}
-    kept = [lines[0]] + [ln for ln in lines[1:] if ln and ln.split(b":", 1)[0].strip().lower() not in drop]
+    drop = {_header_key(h) for h in HOP_HEADERS} | {_header_key(header.encode())}
+    kept = [lines[0]] + [ln for ln in lines[1:] if ln and _header_key(ln.split(b":", 1)[0]) not in drop]
     kept += [header.encode() + b": " + value.encode(), b"Connection: close"]
     return b"\r\n".join(kept) + b"\r\n\r\n"
 

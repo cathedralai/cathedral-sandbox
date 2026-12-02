@@ -547,6 +547,9 @@ REFUSED_HEADS = {
     "host-port-443": b"GET / HTTP/1.1\r\nHost: pypi.example:443\r\n\r\n",
     "nul-byte": b"GET / HTTP/1.1\r\nHost: pypi.example\r\nX: a\x00b\r\n\r\n",
     "del-byte": b"GET / HTTP/1.1\r\nHost: pypi.example\r\nX: a\x7fb\r\n\r\n",
+    "length-and-chunked": (b"POST /p HTTP/1.1\r\nHost: pypi.example\r\nContent-Length: 5\r\n"
+                           b"Transfer-Encoding: chunked\r\n\r\n"),
+    "two-lengths": b"POST /p HTTP/1.1\r\nHost: pypi.example\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
 }
 
 
@@ -627,9 +630,57 @@ def test_a_pipelined_second_request_goes_up_as_sent_with_no_credential(proxy_env
     (b"GET  / HTTP/1.1\r\nHost: api.example.com\r\n\r\n", False),
     (b"GET /\r\nHost: api.example.com\r\n\r\n", False),
     (b"GET / HTTP/1.1\r\nHost: api.example.com\r\n", False),
+    (b"GET / HTTP/1.1 x\r\nHost: api.example.com\r\n\r\n", False),
+    (b"GET / HTTP/1.1 \r\nHost: api.example.com\r\n\r\n", False),
+    # Body framing: one that every server reads the same way.
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\n\r\n", True),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n", True),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: Chunked\r\n\r\n", True),
+    (b"PUT /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n", True),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+     False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5, 5\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: +5\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: \r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked, identity\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: \xa0chunked\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n"
+     b"Transfer-Encoding: chunked\r\n\r\n", False),
+    (b"POST /p HTTP/1.0\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 3\r\nExpect: 200-ok\r\n\r\n", False),
 ])
 def test_credential_head_refusal_cases(head, allowed) -> None:
     assert (eg.credential_head_refusal(head, "api.example.com") is None) == allowed
+
+
+def test_the_refusal_says_why_for_a_double_slash_path(proxy_env) -> None:
+    table, store, tmp = proxy_env
+    store.put(OWNER_A, "PIP_TOKEN", VALUE)
+    answers, _, _ = asyncio.run(_through_proxy(table, store, tmp, b"GET //v1/x HTTP/1.1\r\nHost: pypi.example\r\n\r\n"))
+    assert answers[0].startswith(b"HTTP/1.1 400 ") and b"path must start with a single /" in answers[0]
+
+
+def test_a_credentialed_body_arrives_intact(proxy_env) -> None:
+    table, store, tmp = proxy_env
+    store.put(OWNER_A, "PIP_TOKEN", VALUE)
+    body = b'{"a": "b c", "d": [1, 2]}'
+    head = b"POST /upload HTTP/1.1\r\nHost: pypi.example\r\nContent-Length: %d\r\n\r\n" % len(body)
+    answers, seen, _ = asyncio.run(_through_proxy(table, store, tmp, head + body, read_all=True))
+    sent_head, sent_body = b"".join(seen).split(b"\r\n\r\n", 1)
+    assert sent_head.count(VALUE.encode()) == 1 and sent_body == body
+    assert answers[0].endswith(b"ok")
+
+
+@pytest.mark.parametrize("alias", [b"X_Api_Key", b"x_api-key", b"X-API_KEY"])
+def test_add_credential_drops_an_underscore_spelling_of_its_header(alias) -> None:
+    head = b"GET / HTTP/1.1\r\nHost: api.example.com\r\n" + alias + b": room\r\nX_Other: kept\r\n\r\n"
+    out = eg.add_credential(head, "x-api-key", "secret-value")
+    lines = out.split(b"\r\n")
+    assert b"room" not in out
+    assert [ln for ln in lines if ln.lower().replace(b"_", b"-").startswith(b"x-api-key")] == [
+        b"x-api-key: secret-value"]
+    assert b"X_Other: kept" in lines
 
 
 def test_a_bound_name_with_a_trailing_dot_is_refused() -> None:
