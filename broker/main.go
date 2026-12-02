@@ -330,6 +330,11 @@ type config struct {
 	// at its fall rate) (host_guard.go, sweeper spec 3.2). Off by default.
 	// Needs host_probe_seconds. A stale reading never blocks.
 	HostRoomGuard bool `json:"host_room_guard,omitempty"`
+	// PlacementPack: new rooms go first to hotels whose SNP guest has already
+	// touched its memory, on hosts that are not at risk, then to the fullest
+	// hotel (placement_pack.go, sweeper spec PR 8). Off by default. Tier A
+	// needs host_probe_seconds and the host watch. A change needs a restart.
+	PlacementPack bool `json:"placement_pack,omitempty"`
 	// VMPool is the premade VM pool (vm_pool_state.go, vm_pool_keeper.go, AB
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
 	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
@@ -1300,6 +1305,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 	}
 	total = b.preferWarm(hotels, weight, total, pl.image, pl.guest)
 	total = preferChip(hotels, weight, total, pl.preferChipID)
+	total = b.packWeights(hotels, weight, total)
 	if total <= 0 {
 		return nil
 	}
