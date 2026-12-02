@@ -12,7 +12,7 @@ Signs btauth/1 headers for the broker's Hippius management calls, so the broker 
 - `LimitCORE=0`: no core dump can carry the key.
 - Daily cap on paid signatures: `HIPPIUS_SIGNER_MAX_PAID_CALLS_PER_DAY` (default 500, UTC day), counted durably in `/var/lib/hippius-signer/paid-calls.json` before each signature. `[OPS-ALERT]` lines in the journal at 80% and at the cap, and when the counter is unusable (paid calls then refused).
 
-## Install (Ubuntu 24.04, as root)
+## Install (Ubuntu 24.04 with Python 3.12, or 26.04 with 3.14; as root)
 
 ```sh
 install -d -m 0755 /opt/hippius-signer
