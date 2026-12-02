@@ -14,7 +14,10 @@
 // the receiver is the pin, the signature has the sr25519 length. A signer
 // that is down, refuses or is over its cap is a typed error
 // (errHippiusSigner...), so the caller never sends the request and the gate
-// (vm_storage.go) can close.
+// (vm_storage.go) can close. A paid answer carries cap_state ("ok", "warn"
+// from 80%, "reached"); warn, reached and a cap refusal go to onCap, so the
+// OPS-ALERT lands in the broker's log, where alerts are read, and not only in
+// the signer's own journal.
 package main
 
 import (
@@ -69,10 +72,13 @@ type hippiusSigner interface {
 }
 
 // unixHippiusSigner talks to the signer's socket. hotkey is the public ss58
-// from the config: an answer naming another key is refused.
+// from the config: an answer naming another key is refused. onCap, when set,
+// hears "warn" and "reached" (with the counts) and "refused" (a cap refusal,
+// counts 0). It must not block.
 type unixHippiusSigner struct {
 	path   string
 	hotkey string
+	onCap  func(state string, paid, cap int)
 }
 
 func (u unixHippiusSigner) roundTrip(ctx context.Context, req map[string]string) (map[string]json.RawMessage, error) {
@@ -117,13 +123,28 @@ func (u unixHippiusSigner) roundTrip(ctx context.Context, req map[string]string)
 func (u unixHippiusSigner) sign(ctx context.Context, method, target, bodySHA256 string) (http.Header, error) {
 	ans, err := u.roundTrip(ctx, map[string]string{"op": "sign", "method": method, "target": target, "body_sha256": bodySHA256})
 	if err != nil {
+		if errors.Is(err, errHippiusSignerCap) && u.onCap != nil {
+			u.onCap("refused", 0, 0)
+		}
 		return nil, err
 	}
 	var hs map[string]string
 	if json.Unmarshal(ans["headers"], &hs) != nil {
 		return nil, fmt.Errorf("%w (no headers)", errHippiusSignerRefused)
 	}
-	return checkHippiusSignedHeaders(hs, u.hotkey)
+	h, err := checkHippiusSignedHeaders(hs, u.hotkey)
+	if err != nil {
+		return nil, err
+	}
+	var state string
+	var paid, limit int
+	_ = json.Unmarshal(ans["cap_state"], &state)
+	_ = json.Unmarshal(ans["paid_calls_today"], &paid)
+	_ = json.Unmarshal(ans["cap"], &limit)
+	if (state == "warn" || state == "reached") && u.onCap != nil {
+		u.onCap(state, paid, limit)
+	}
+	return h, nil
 }
 
 func (u unixHippiusSigner) status(ctx context.Context) (hippiusSignerStatus, error) {

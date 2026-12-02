@@ -1468,6 +1468,25 @@ func TestHippiusUnixSignerClient(t *testing.T) {
 	if st, err := u.status(context.Background()); err != nil || st.PaidCallsToday != 400 || st.Cap != 500 {
 		t.Fatalf("status %+v %v", st, err)
 	}
+	// cap_state: warn and reached reach onCap with the counts, ok does not,
+	// and a cap refusal reaches it as "refused".
+	var capNotes []string
+	u.onCap = func(state string, paid, limit int) {
+		capNotes = append(capNotes, fmt.Sprintf("%s %d/%d", state, paid, limit))
+	}
+	for _, cs := range []string{"ok", "warn", "reached"} {
+		answer.Store(strings.TrimSuffix(good, "}") + fmt.Sprintf(`,"cap_state":%q,"paid_calls_today":400,"cap":500}`, cs))
+		if _, err := u.sign(context.Background(), "POST", "/api/objectstore/sub-tokens/", strings.Repeat("0", 64)); err != nil {
+			t.Fatalf("sign with cap_state %s: %v", cs, err)
+		}
+	}
+	answer.Store(`{"ok":false,"error":"cap_reached"}`)
+	if _, err := u.sign(context.Background(), "POST", "/api/objectstore/sub-tokens/", strings.Repeat("0", 64)); !errors.Is(err, errHippiusSignerCap) {
+		t.Fatalf("cap: %v", err)
+	}
+	if strings.Join(capNotes, ",") != "warn 400/500,reached 400/500,refused 0/0" {
+		t.Fatalf("cap notes %q", capNotes)
+	}
 	gone := unixHippiusSigner{path: filepath.Join(dir, "none"), hotkey: hippiusTestHotkey}
 	if _, err := gone.status(context.Background()); !errors.Is(err, errHippiusSignerDown) {
 		t.Fatalf("no socket: %v", err)

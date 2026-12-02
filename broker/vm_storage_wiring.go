@@ -615,6 +615,38 @@ func (s *vmStore) storageSignerStatus(ctx context.Context) {
 	}
 }
 
+// storageSignerCapNote is the signer's cap news from a signed answer (spec
+// 3.1): an OPS-ALERT in the broker's log at 80% and at the cap (once per UTC
+// day each, shared with the status poll), and one at most hourly for each
+// refused call, so a broker or signer restart on a day already at the cap,
+// or a lowered cap, is still heard. At or over the cap the gate shuts now,
+// not at the next poll.
+func (s *vmStore) storageSignerCapNote(state string, paid, limit int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.st
+	if st == nil {
+		return
+	}
+	switch state {
+	case "warn":
+		s.alertOncePerDayLocked("signer-80", fmt.Sprintf("vms: hippius-signer has used %d of its %d paid calls today", paid, limit))
+	case "reached":
+		st.signer.PaidCallsToday, st.signer.Cap = paid, limit
+		s.alertOncePerDayLocked("signer-cap", fmt.Sprintf("vms: hippius-signer is at its daily cap (%d of %d paid calls); the Hippius fallback is shut and renewals wait for the next UTC day", paid, limit))
+	case "refused":
+		if st.signer.Cap > 0 && st.signer.PaidCallsToday < st.signer.Cap {
+			st.signer.PaidCallsToday = st.signer.Cap
+		}
+		st.signerOK = st.signerOK && st.signer.Cap > 0 // no cap known: shut until the next status read
+		now := s.now().Unix()
+		if last, ok := st.alertedAt["signer-cap-refused"]; !ok || now-last >= 3600 {
+			st.alertedAt["signer-cap-refused"] = now
+			s.opsAlert("vms: hippius-signer refused a paid call: its daily cap is reached; the Hippius fallback is shut and renewals wait for the next UTC day")
+		}
+	}
+}
+
 // storageMaster keeps one live master S3 key (spec 3.3): it revokes the one
 // it replaced once 60 s have passed, and rotates under 2 days left or after
 // a dead-key answer: mint, check HeadBucket with the new key, save, switch.

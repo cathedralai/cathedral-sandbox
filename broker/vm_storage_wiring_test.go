@@ -650,3 +650,64 @@ func TestVMStorageClaimFallbackOnlyWhenLocalFails(t *testing.T) {
 		t.Fatalf("after the tick: %+v, %d mints", st.entry(id), st.api.minted())
 	}
 }
+
+// The signer's cap news lands in the broker's log (spec 3.1): warn and
+// reached once a UTC day each, a refusal at most hourly; at the cap the gate
+// shuts at once. The loaded client wires it.
+func TestVMStorageSignerCapNoteAlertsInTheBrokerLog(t *testing.T) {
+	tb := loadVMTestBroker(t, writeConfig(t, storageConfig(t, t.TempDir(), 50)))
+	u, ok := tb.b.vms.st.client.signer.(unixHippiusSigner)
+	if !ok || u.onCap == nil {
+		t.Fatalf("the loaded signer client has no cap hook: %T", tb.b.vms.st.client.signer)
+	}
+	st := attachStorage(t, tb)
+	st.open(t)
+	alerts := st.alerts()
+	u.onCap("warn", 400, 500) // as the socket client calls it: in a goroutine
+	waitFor(t, "the 80% alert", func() bool { return len(alerts()) == 1 })
+	s := st.b.vms
+	gate := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		ok, _ := s.storageGateLocked()
+		return ok
+	}
+	s.storageSignerCapNote("warn", 401, 500)
+	if a := alerts(); len(a) != 1 || !strings.Contains(a[0], "400 of its 500") || !gate() {
+		t.Fatalf("warn: %q", a)
+	}
+	s.storageSignerCapNote("reached", 500, 500)
+	if a := alerts(); len(a) != 2 || !strings.Contains(a[1], "daily cap (500 of 500") || gate() {
+		t.Fatalf("reached: %q", a)
+	}
+	s.storageSignerCapNote("refused", 0, 0)
+	st.now = st.now.Add(59 * time.Minute)
+	s.storageSignerCapNote("refused", 0, 0)
+	if a := alerts(); len(a) != 3 || !strings.Contains(a[2], "refused a paid call") {
+		t.Fatalf("refused twice within the hour: %q", a)
+	}
+	st.now = st.now.Add(time.Minute)
+	s.storageSignerCapNote("refused", 0, 0)
+	if a := alerts(); len(a) != 4 {
+		t.Fatalf("refused an hour later: %q", a)
+	}
+}
+
+// A refusal on a broker that never read the signer's status (a restart on a
+// day already at the cap) still alerts and shuts the gate.
+func TestVMStorageSignerCapRefusalAfterARestart(t *testing.T) {
+	st := newStorageTest(t, 50)
+	st.open(t)
+	s := st.b.vms
+	s.mu.Lock()
+	s.st.signer = hippiusSignerStatus{}
+	s.mu.Unlock()
+	alerts := st.alerts()
+	s.storageSignerCapNote("refused", 0, 0)
+	s.mu.Lock()
+	ok, _ := s.storageGateLocked()
+	s.mu.Unlock()
+	if a := alerts(); len(a) != 1 || ok {
+		t.Fatalf("alerts %q, gate open %v", a, ok)
+	}
+}

@@ -212,6 +212,7 @@ type vmStorageState struct {
 	sizes      map[string]map[string]int64 // bucket -> folder -> bytes
 	sizesAt    map[string]int64
 	alertedDay map[string]string // one alert of a kind per UTC day
+	alertedAt  map[string]int64  // the last alert of a kind, for the hourly ones
 
 	topup *hippiusTopup // the open top-up request, from hippius-topups.jsonl
 
@@ -232,7 +233,7 @@ func (s *vmStore) loadStorageAtStart(cfg *hippiusConfig, post func(chat, text st
 	h := cfg.withDefaults()
 	st := &vmStorageState{cfg: h, entries: map[string]*vmStorage{}, busy: map[string]bool{},
 		sizes: map[string]map[string]int64{}, sizesAt: map[string]int64{}, alertedDay: map[string]string{},
-		post: post, loopEvery: 10 * time.Minute, masterPath: filepath.Join(s.dir, hippiusMasterFile)}
+		alertedAt: map[string]int64{}, post: post, loopEvery: 10 * time.Minute, masterPath: filepath.Join(s.dir, hippiusMasterFile)}
 	st.buckets = hippiusBucketsDoc{Version: 1, Buckets: []hippiusBucket{}, BalanceDays: []hippiusBalanceDay{}}
 	s.st = st
 	fence := func(file string, err error) {
@@ -271,7 +272,11 @@ func (s *vmStore) loadStorageAtStart(cfg *hippiusConfig, post func(chat, text st
 			log.Printf("vms: %s not saved after %d entries without a VM went to deleting: %v", vmStorageFile, orphans, err)
 		}
 	}
-	signer := unixHippiusSigner{path: h.SignerSocket, hotkey: h.HotkeySS58}
+	// The signer's cap news goes to the broker's log. In a goroutine: the
+	// signer is called from Hippius calls, which never hold s.mu, but the
+	// note takes it.
+	signer := unixHippiusSigner{path: h.SignerSocket, hotkey: h.HotkeySS58,
+		onCap: func(state string, paid, limit int) { go s.storageSignerCapNote(state, paid, limit) }}
 	client, err := newHippiusClient(h.APIURL, h.S3Endpoint, h.S3Region, h.HotkeySS58, signer)
 	if err != nil { // validateHippiusConfig checked the same
 		fence("hippius config", err)
