@@ -143,6 +143,11 @@ func (b *broker) loadReadyRooms() error {
 		if b.cfg.ReadyRoomsUnsealedForTests {
 			return errors.New("config: ready_rooms_unsealed_for_tests needs ready_rooms")
 		}
+		for id, g := range b.guests {
+			if g.limits.ReadyRooms {
+				return fmt.Errorf("config: guest %q sets ready_rooms, which needs the broker's ready_rooms config", id)
+			}
+		}
 		return nil
 	}
 	if rc.Guest != poolGuestID {
