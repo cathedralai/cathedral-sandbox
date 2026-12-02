@@ -38,13 +38,14 @@ jobs:
               d=ev/$1-$i; mkdir -p $d
               name=ms-$1-$i
               # Host-side memory of the whole sandbox (per-process RSS double-counts Chromium's shared pages).
-              ( while [ ! -f $d/done ]; do docker stats --no-stream --format '{{.MemUsage}}' $name 2>/dev/null >> $d/mem.txt; sleep 1; done ) &
+              # The sampler must survive `docker stats` failing before the container exists (the step runs with -e).
+              ( while [ ! -f $d/done ]; do docker stats --no-stream --format '{{.MemUsage}}' $name 2>/dev/null >> $d/mem.txt || true; sleep 1; done ) &
               S=$!
               t0=$(date +%s.%N)
               docker run --rm --name $name --runtime=runsc --cpus $2 --memory $3 --shm-size 1g \
                 -e HOST_T0=$t0 -v "$PWD/$d:/ev" sway-s /usr/local/bin/ms.sh \
                 | tail -1 | tee $d/result.json
-              touch $d/done; wait $S
+              touch $d/done; wait $S || true
               python3 - "$d" "$1" "$i" >> ev/all.jsonl <<'PY'
           import json, re, sys
           d, size, run = sys.argv[1], sys.argv[2], int(sys.argv[3])
