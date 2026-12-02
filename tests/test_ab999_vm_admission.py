@@ -900,7 +900,8 @@ def test_install_sealed_runs_the_ledger_after_its_own_checks_and_before_the_buil
     text = (SEALED / "install-sealed.sh").read_text()
     block = text.index("# Customer VMs on this host")
     assert text.index("only ${MEM_FREE_GIB} GiB RAM available") < block
-    assert text.index('check-kit-memory "$ENV_FILE") || exit 1') < block
+    assert text.index('check-kit-memory "$ENV_FILE"); then') < block
+    assert text.index('elif [ -e "${VM_CAPACITY_ROOT:-}/etc/cathedral/snp-guest-guard.enforce" ]; then\n  exit 1') < block
     assert block < text.index("# ---------------------------------------------------------------- 2. host packages")
     assert block < text.index('"$KIT/sealed/build-guest.sh" "$ENV_FILE"')
     block = _assess_block()
