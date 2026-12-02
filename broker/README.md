@@ -1640,6 +1640,19 @@ On a host, run it with `thin-broker.service` (in this directory) as the
 (the `amd_verifier` `kds_cache`) owned by `thinbroker` on every start: a cache
 dir owned by root fails every new chip's join with 422.
 
+The unit sets `OOMScoreAdjust=-900`, and
+`deploy/thin-broker-caddy/oom-score.conf` does the same for the Caddy proxy as
+a drop-in. Both take effect at the next start after `systemctl daemon-reload`.
+On a running host this applies it now, without a restart:
+
+```
+choom -n -900 -p "$(systemctl show -p MainPID --value thin-broker)"
+choom -n -900 -p "$(systemctl show -p MainPID --value thin-broker-caddy)"
+```
+
+Guest memory is not in any process's RSS, so on 2 Dec 2026 the OOM killer
+picked the broker before the guests.
+
 Put a TLS proxy (for example Caddy) in front of `listen`. Reach hotel APIs
 on a private path (an SSH tunnel per hotel, or a private network). Hotel
 APIs must not be public.
