@@ -1123,9 +1123,10 @@ func TestRecoveryHotelReadTimesOut(t *testing.T) {
 	if st != poolUnverified || !strings.Contains(why, "receipts not read") {
 		t.Fatalf("room after a timed-out read: %q (%s), want unverified, read again later", st, why)
 	}
-	if n := rr.hotelCalls("GET", "/v1/sandboxes/sbx-1/receipts"); n != 1 {
-		t.Fatalf("%d receipts reads, want 1", n)
-	}
+	// The hotel side sees the read end once the broker's side has hung up.
+	waitFor(t, "the given-up receipts read at the hotel", func() bool {
+		return rr.hotelCalls("GET", "/v1/sandboxes/sbx-1/receipts") == 1
+	})
 	if n := rr.deletes("sbx-1"); n != 0 {
 		t.Fatalf("%d deletes of the unread room, want none", n)
 	}
