@@ -197,3 +197,22 @@ def test_check_kit_memory_cli_warns_by_default_and_stops_when_enforced(frankfurt
     _enforce(host.root)
     assert mod.main(["check-kit-memory", str(env)]) == 1
     assert "not enough memory" in capsys.readouterr().err
+
+
+def test_a_declared_extra_guest_counts_once_in_the_guard_and_holds_in_the_ledger(frankfurt):
+    # #916: the SN94 miner guest declared in the host file holds its room in the ledger commit.
+    # The guard counts it through its running QEMU, once; stopped, the guard counts nothing while
+    # the ledger keeps its room (an enabled guest comes back).
+    host, mod = frankfurt
+    hf = host.root / "etc" / "cathedral" / "snp-vm-host.json"
+    hf.parent.mkdir(parents=True, exist_ok=True)
+    hf.write_text('{"extra_snp_guests": [{"unit": "cathedral-sn94-miner-guest.service", "mem_gib": 8, "vcpus": 4}]}')
+    led = mod.snapshot()
+    assert [e.unit for e in led.extras] == ["cathedral-sn94-miner-guest.service"]
+    assert led.unaccounted == []
+    assert mod.guest_declared(led, mod.guest_model()) == 716 * GIB
+    held = led.mem_commit_kib()
+    shutil.rmtree(host.root / "proc" / "107")
+    led = mod.snapshot()
+    assert mod.guest_declared(led, mod.guest_model()) == 708 * GIB
+    assert led.mem_commit_kib() == held
