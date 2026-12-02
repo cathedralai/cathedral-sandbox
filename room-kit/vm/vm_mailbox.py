@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import datetime
 import hashlib
 import json
 import os
@@ -73,6 +74,10 @@ SCHEMAS = {
 
 class Refusal(ValueError):
     """A record or a body that is not exactly one of the shapes here."""
+
+
+class StaleSeq(Refusal):
+    """Slot 6 holds a record whose seq is not below the new one."""
 
 
 class Torn(Refusal):
@@ -196,7 +201,11 @@ def body_sha256(body: bytes) -> str:
 
 ASSIGN_OFFSET, ACK_OFFSET = 192 << 10, 256 << 10
 KIND_ASSIGN, KIND_ACK = 4, 5
-RECORD_MAX = {KIND_ASSIGN: 16384, KIND_ACK: 4096}
+# Slot 6 (storage, AB 1145): the host writes it, the guest reads it (internal/vmstorage).
+STORAGE_OFFSET = 320 << 10
+KIND_STORAGE = 6
+RECORD_MAX = {KIND_ASSIGN: 16384, KIND_ACK: 4096, KIND_STORAGE: 4096}
+STORAGE_SCHEMA = "cathedral.vm.storage/v1"
 ASSIGN_SCHEMA = "cathedral.vm.assign/v1"
 ACK_SCHEMA = "cathedral.vm.assign-ack/v1"
 ASSIGNMENT_SCHEMA = "cathedral.vm.assignment/v1"
@@ -211,14 +220,14 @@ ED25519_BLOB_PREFIX = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 def encode_record(kind: int, body: bytes) -> bytes:
     """encode_slot for kinds 4 and 5. It refuses a body its parser refuses, so a writer never
     frames a record the reader drops."""
-    need(kind in RECORD_MAX, "not an assign or assign-ack record")
-    (parse_assign_body if kind == KIND_ASSIGN else parse_ack_body)(body)
+    need(kind in RECORD_MAX, "not an assign, assign-ack or storage record")
+    {KIND_ASSIGN: parse_assign_body, KIND_ACK: parse_ack_body, KIND_STORAGE: parse_storage_body}[kind](body)
     return HEADER.pack(MAGIC, kind, len(body), hashlib.sha256(body).digest()) + body + \
         bytes(SLOT_BYTES - HEADER.size - len(body))
 
 
 def decode_record(slot: bytes, kind: int) -> bytes | None:
-    """decode_slot for kinds 4 and 5: None for an empty slot (header all zero), Torn otherwise."""
+    """decode_slot for kinds 4, 5 and 6: None for an empty slot (header all zero), Torn otherwise."""
     need(kind in RECORD_MAX and type(slot) is bytes and len(slot) == SLOT_BYTES, "a slot is 64 KiB")
     head = slot[:HEADER.size]
     if not any(head):
@@ -394,6 +403,72 @@ def write_assign_record(fd: int, body: bytes) -> bool:
         while view:
             written = os.pwrite(fd, view, offset + len(part) - len(view))
             need(written > 0, "slot 4: a write made no progress", OSError)
+            view = view[written:]
+        os.fsync(fd)
+    return True
+
+
+# ---- storage, kind 6 (VM Hippius storage, AB 1145) -------------------------------------------
+# The shapes are the guest's, copied from internal/vmstorage/record.go; the shared vector is
+# tests/fixtures/vm_storage_record_v1.json.
+
+STORAGE_FIELDS = {"access_key_id", "bucket", "endpoint", "expires_at", "prefix", "region", "schema",
+                  "secret_access_key", "seq", "vm_id"}
+STORAGE_PATTERNS = {
+    "vm_id": re.compile(r"vm-[0-9a-f]{12}"),
+    "endpoint": re.compile(r"https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+(:[0-9]{1,5})?"),
+    "region": re.compile(r"[a-z0-9][a-z0-9-]{0,31}"),
+    "bucket": re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]"),
+    "access_key_id": re.compile(r"[A-Za-z0-9_-]{8,128}"),
+    "secret_access_key": re.compile(r"[A-Za-z0-9/+=_.~-]{16,256}"),  # it goes into an rclone.conf line
+    "expires_at": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"),
+}
+
+
+def parse_storage_body(body: bytes) -> dict:
+    """A storage body as vmstorage.ParseRecord takes it. Refusals name a field, never its value:
+    the body holds a secret key."""
+    need(type(body) is bytes and 0 < len(body) <= RECORD_MAX[KIND_STORAGE], "storage: 1 to 4096 bytes")
+    need(all(0x20 <= b <= 0x7E for b in body), "storage: printable ASCII only")
+    doc = _document(body, "storage", STORAGE_FIELDS, STORAGE_SCHEMA)
+    for field, pattern in STORAGE_PATTERNS.items():
+        _match(pattern, doc[field], field)
+    need(type(doc["seq"]) is int and doc["seq"] >= 1, "seq must be a positive integer")
+    need(doc["prefix"] == f"vm/{doc['vm_id']}/", "prefix must be vm/<vm_id>/")
+    try:
+        datetime.datetime.strptime(doc["expires_at"], "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise Refusal("expires_at is not a real UTC time") from None
+    return doc
+
+
+def write_storage_record(fd: int, body: bytes) -> bool:
+    """Write the storage record into slot 6. True when written; False when slot 6 already holds
+    these bytes. A valid record with a seq at or above this one and other bytes is refused (a
+    replayed older body must not roll the guest back). An empty or torn slot, or a well-framed one
+    this parser refuses (the guest drops it too), is written over. Body and padding first, fsync,
+    then the header, fsync: a reader between the two sees the old header, never a wrong record.
+    One writer per mailbox: vm-ctl storage runs under the VM's lock."""
+    slot = encode_record(KIND_STORAGE, body)
+    seq = parse_storage_body(body)["seq"]
+    try:
+        present = decode_record(os.pread(fd, SLOT_BYTES, STORAGE_OFFSET), KIND_STORAGE)
+    except Torn:
+        present = None
+    if present == body:
+        return False
+    if present is not None:
+        try:
+            held = parse_storage_body(present)["seq"]
+        except Refusal:
+            held = 0
+        need(held < seq, "storage: slot 6 holds a record with a seq at or above this one", StaleSeq)
+    body_part, header_part = slot[HEADER.size:], slot[:HEADER.size]
+    for offset, part in ((STORAGE_OFFSET + HEADER.size, body_part), (STORAGE_OFFSET, header_part)):
+        view = memoryview(part)
+        while view:
+            written = os.pwrite(fd, view, offset + len(part) - len(view))
+            need(written > 0, "slot 6: a write made no progress", OSError)
             view = view[written:]
         os.fsync(fd)
     return True
