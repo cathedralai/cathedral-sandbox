@@ -726,6 +726,8 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 	}
 	b.mu.Unlock()
 	copyRoomHeaders(w.Header(), out.header) // the signed receipt, when the hotel has one
+	// The hotel that took it, as on a native create.
+	w.Header().Set("X-Broker-Hotel", out.header.Get("X-Broker-Hotel"))
 	view := compatView(out.doc, u)
 	if t, _ := out.doc["placement_tier"].(string); t != "" { // a guest policy placed it (capacity.go)
 		w.Header().Set("X-Broker-Placement-Tier", t)
