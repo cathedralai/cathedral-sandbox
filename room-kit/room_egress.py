@@ -295,7 +295,9 @@ def parse_credentials(raw, policy: "Policy") -> tuple[tuple[str, str, str], ...]
         if not policy.allows_name(host):
             raise ValueError(f"credential host {host} is not in the allowlist")
         header = entry["header"].lower() if isinstance(entry["header"], str) else ""
-        if not HEADER_NAME.match(header) or header in FORBIDDEN_HEADERS or header.startswith("proxy-"):
+        # Compared with "_" read as "-": add_credential drops the room's header under that spelling too.
+        folded = header.replace("_", "-")
+        if not HEADER_NAME.match(header) or folded in FORBIDDEN_HEADERS or folded.startswith("proxy-"):
             raise ValueError("credential header is not allowed")
         secret = entry["secret"]
         if not isinstance(secret, str) or not SECRET_NAME.match(secret):

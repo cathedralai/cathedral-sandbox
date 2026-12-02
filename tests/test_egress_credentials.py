@@ -108,6 +108,9 @@ def test_policy_with_credentials_has_names_only_and_matches_the_daemon() -> None
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "Host"},)},
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "Proxy-Authorization"},)},
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "X-A\r\nX-B"},)},
+    {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "content_length"},)},
+    {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "Transfer_Encoding"},)},
+    {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "proxy_authorization"},)},
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "secret": "pip_token"},)},
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "value": "x"},)},
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": (CRED, CRED)},
@@ -118,6 +121,14 @@ def test_bad_credential_references_fail(bad) -> None:
     assert exc.value.code in ("invalid_credentials", "invalid_secret_name")
     with pytest.raises(SandboxContractError):
         NetworkPatch(**bad)
+
+
+@pytest.mark.parametrize("header", ["content_length", "Content_Length", "transfer_encoding", "keep_alive",
+                                    "proxy_authorization", "host"])
+def test_the_daemon_refuses_a_framing_or_hop_header_spelled_with_underscores(header) -> None:
+    with pytest.raises(ValueError, match="credential header is not allowed"):
+        eg.Policy.parse({"mode": "allowlist", "allow": ["pypi.example"],
+                         "credentials": [{**CRED, "header": header}]})
 
 
 def test_wildcard_allow_covers_an_exact_credential_host() -> None:
@@ -649,6 +660,9 @@ def test_a_pipelined_second_request_goes_up_as_sent_with_no_credential(proxy_env
      b"Transfer-Encoding: chunked\r\n\r\n", False),
     (b"POST /p HTTP/1.0\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n", False),
     (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 3\r\nExpect: 200-ok\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 3\r\nExpect: 100-continue\r\n"
+     b"Expect: 100-continue\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost:\tapi.example.com\t\r\nContent-Length:\t3\t\r\n\r\n", True),
 ])
 def test_credential_head_refusal_cases(head, allowed) -> None:
     assert (eg.credential_head_refusal(head, "api.example.com") is None) == allowed
@@ -681,6 +695,12 @@ def test_add_credential_drops_an_underscore_spelling_of_its_header(alias) -> Non
     assert [ln for ln in lines if ln.lower().replace(b"_", b"-").startswith(b"x-api-key")] == [
         b"x-api-key: secret-value"]
     assert b"X_Other: kept" in lines
+
+
+def test_add_credential_with_an_underscore_header_drops_the_dash_spelling() -> None:
+    head = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-Api-Key: room\r\n\r\n"
+    out = eg.add_credential(head, "x_api_key", "secret-value")
+    assert b"room" not in out and b"x_api_key: secret-value\r\n" in out
 
 
 def test_a_bound_name_with_a_trailing_dot_is_refused() -> None:
