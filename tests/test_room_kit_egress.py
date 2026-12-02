@@ -201,6 +201,28 @@ def test_state_survives_a_restart_but_not_for_gone_rooms(table, tmp_path) -> Non
     assert "10.214.0.7" not in runner.scripts[0]
 
 
+def test_a_stored_room_this_build_refuses_does_not_take_the_others_down(table, tmp_path) -> None:
+    table.fake.add("1" * 64, "10.214.0.6")
+    table.fake.add("2" * 64, "10.214.0.7", port="veth7")
+    table.put("1" * 64, "sbx_1", eg.Policy.parse(ALLOW))
+    table.put("2" * 64, "sbx_2", eg.Policy.parse({"mode": "internet"}))
+    state = tmp_path / "state.json"
+    rooms = json.loads(state.read_text())
+    for room in rooms:
+        if room["sandbox_id"] == "sbx_2":
+            # A policy an older build accepted and this one refuses.
+            room["policy"] = {"mode": "allowlist", "allow": ["api.example"],
+                              "credentials": [{"host": "api.example", "header": "content_length", "secret": "K"}]}
+    state.write_text(json.dumps(rooms + ["not a room", {"sandbox_id": "sbx_3"}]))
+    runner = Runner()
+    again = eg.Table(eg.Rules("room-test", ["10.214.0.0/22"], 15353, 15080, 15443, run=runner), table.fake,
+                     str(state))
+    again.load()
+    assert again.policy_of("10.214.0.6").document() == eg.Policy.parse(ALLOW).document()
+    assert again.policy_of("10.214.0.7") is None  # fails closed alone
+    assert "10.214.0.6" in runner.scripts[0] and "10.214.0.7" not in runner.scripts[0]
+
+
 # ---------------------------------------------------------------- DNS
 
 def _query(name: str, qtype: int = 1, qid: int = 0x1234) -> bytes:

@@ -1,0 +1,15 @@
+{
+  "bundles": [
+    "bf54d8ada6a52f8ade606a582abdbd5e3d52055c4f4db642b6cdd7d48fc17ca2",
+    "e9da18bf64c50049a69818645fa3eb8187ae5e4f60f510a7d782b83cf640aa48"
+  ],
+  "comment": "A cathedral_vm_bundles_v1 release signed by cathedral/vm_bundles.py with a throwaway test key (private half never stored). Read by the Go and the Python verifier tests.",
+  "envelope": "{\"bundles\":[\"bf54d8ada6a52f8ade606a582abdbd5e3d52055c4f4db642b6cdd7d48fc17ca2\",\"e9da18bf64c50049a69818645fa3eb8187ae5e4f60f510a7d782b83cf640aa48\"],\"generated_at\":\"2027-01-15T00:00:00Z\",\"key_id\":\"vm-bundles-test-1\",\"release\":7,\"schema\":\"cathedral_vm_bundles_v1\",\"signature\":{\"algorithm\":\"ed25519\",\"value_base64\":\"tFo8Sa9VySaV5LaeIl4K96WY+cjooxCBnTSDSQSFieoaUdkjyepc8zi1GAwaM8QVhYjAQ9GiAvfxNOp1YN8YCw==\"},\"valid_from\":\"2027-01-15T00:00:00Z\",\"valid_until\":\"2027-01-22T00:00:00Z\"}",
+  "key_id": "vm-bundles-test-1",
+  "not_after": "2030-01-01T00:00:00Z",
+  "not_before": "2026-01-01T00:00:00Z",
+  "now": "2027-01-15T08:00:00Z",
+  "public_key_hex": "39e8c410564d97e09bdc52f92b5a147434ad42eb61209a6448d98781d95eafbb",
+  "release": 7,
+  "signed_bytes_sha256": "643ed714ae4679126d22c5a4c975e9198d7fa714b595b96d039f253707473b2a"
+}

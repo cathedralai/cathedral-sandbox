@@ -163,6 +163,8 @@ case "${1:-}" in
 esac
 exit 0""",
     "ip6tables": "exit 0",
+    # FAKE_HOSTS: "name=ip name=ip", what the resolver answers.
+    "getent": r"""for x in ${FAKE_HOSTS:-}; do [ "${x%%=*}" = "${2:-}" ] && echo "${x#*=}  STREAM ${2}"; done; exit 0""",
     "ip": r"""
 case "$*" in
   "-o route show") printf '%s\n' "${FAKE_IP_ROUTES:-}" ;;
@@ -882,6 +884,27 @@ def test_host_net_refuses_the_link_a_stopped_sibling_hotel_is_set_to(host: FakeH
     assert proc.returncode == 0, proc.stderr
 
 
+def test_host_net_refuses_the_tap_a_stopped_sibling_hotel_is_set_to(host: FakeHost) -> None:
+    # AB#432 link_clash: a stopped sibling unit with the same SEALED_TAP and another /30 used to pass,
+    # so this hotel's "up" would readdress the sibling's tap and its "down" would delete it.
+    _sibling_unit(host, "nc-sealed-3", SEALED_TAP="snp1", SEALED_HOST_IP="10.215.0.9", SEALED_GUEST_IP="10.215.0.10")
+    link = {"SEALED_TAP": "snp1", "SEALED_HOST_IP": "10.215.0.5", "SEALED_GUEST_IP": "10.215.0.6"}
+    # "check" on a stopped guest leaves its link down and never reaches the clash check.
+    for action in ("clash", "up"):
+        proc = _run_host_net(host, action, link)
+        assert proc.returncode == 1, action
+        assert "room-sealed-nc-sealed-3.service is set to tap snp1, the same SEALED_TAP" in proc.stderr
+        assert not [c for c in host.calls("iptables") if " -A " in c or " -I " in c], action
+        assert not [c for c in host.calls("ip") if "addr replace" in c or "tuntap" in c], action
+    # Another tap and another /30: no clash.
+    proc = _run_host_net(host, "clash", {**link, "SEALED_TAP": "snp2"})
+    assert proc.returncode == 0, proc.stderr
+    # A sibling that names no tap is compared by its /30 only, as before.
+    _sibling_unit(host, "old-sibling", SEALED_HOST_IP="10.215.0.13", SEALED_GUEST_IP="10.215.0.14")
+    proc = _run_host_net(host, "clash", {**link, "SEALED_TAP": "snp2"})
+    assert proc.returncode == 0, proc.stderr
+
+
 @pytest.mark.parametrize("link", [{"SEALED_HOST_IP": "10.215.0.4", "SEALED_GUEST_IP": "10.215.0.5"},
                                   {"SEALED_HOST_IP": "10.215.0.5"}, {"SEALED_GUEST_IP": "10.215.0.6"}])
 def test_host_net_down_still_removes_the_tap_with_a_bad_link(host: FakeHost, link: dict[str, str]) -> None:
@@ -1109,6 +1132,40 @@ def test_host_net_ingress_forwards_443_to_the_guest_ingress_port(host: FakeHost)
     assert INGRESS_DNAT.replace(" -A ", " -D ") in host.calls("iptables")
 
 
+def test_host_net_ingress_lets_the_guest_reach_a_broker_on_this_host_only_on_its_address_and_port(host: FakeHost) -> None:
+    # AB#422: nc-sealed-2 shares Frankfurt with the broker; live.cathedral.computer resolves to this host,
+    # and the guest's DNS-01 PUT was dropped by the IN chain, so no certificate was ever ordered.
+    # Only the broker's own address opens; the host's other addresses (bridge, tailscale) stay shut.
+    addrs = {"FAKE_IP_ADDRS": "eth0=203.0.113.7/24 docker0=172.17.0.1/16 tailscale0=100.101.0.9/32"}
+    for sealed, port in ((INGRESS, "443"), ({**INGRESS, "SEALED_INGRESS_BROKER_URL": "https://broker.example:8443"}, "8443")):
+        url = sealed.get("SEALED_INGRESS_BROKER_URL", "https://live.example")
+        name = url.split("//")[1].split(":")[0]
+        proc = _run_host_net(host, "up", {**sealed, "SEALED_INGRESS_BROKER_URL": url},
+                             FAKE_HOSTS=f"{name}=203.0.113.7 other.example=198.51.100.1", **addrs)
+        assert proc.returncode == 0, proc.stderr[-3000:]
+        inn = [c.split("SEALED-SNP0-IN ")[1] for c in host.calls("iptables") if c.startswith("iptables -A SEALED-SNP0-IN ")]
+        assert inn[-3:] == [
+            "-i snp0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            f"-i snp0 -s 10.215.0.2 -d 203.0.113.7 -p tcp --dport {port} -m conntrack --ctstate NEW -j ACCEPT",
+            "-i snp0 -j DROP"], inn
+
+
+def test_host_net_ingress_with_the_broker_elsewhere_keeps_the_guest_off_this_host(host: FakeHost) -> None:
+    proc = _run_host_net(host, "up", {**INGRESS, "SEALED_INGRESS_BROKER_URL": "https://live.example"},
+                         FAKE_HOSTS="live.example=198.51.100.1", FAKE_IP_ADDRS="eth0=203.0.113.7/24")
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    inn = [c.split("SEALED-SNP0-IN ")[1] for c in host.calls("iptables") if c.startswith("iptables -A SEALED-SNP0-IN ")]
+    assert inn[-2:] == ["-i snp0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-i snp0 -j DROP"], inn
+    assert not any("--dport 443 -m conntrack --ctstate NEW" in c for c in inn)
+
+
+def test_host_net_without_ingress_keeps_the_guest_off_this_host(host: FakeHost) -> None:
+    proc = _run_host_net(host, "up", {})
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    inn = [c.split("SEALED-SNP0-IN ")[1] for c in host.calls("iptables") if c.startswith("iptables -A SEALED-SNP0-IN ")]
+    assert inn == ["-i snp0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", "-i snp0 -j DROP"]
+
+
 def test_host_net_miner_with_ingress_keeps_both_ways_in(host: FakeHost) -> None:
     proc = _run_host_net(host, "up", {**MINER, **INGRESS})
     assert proc.returncode == 0, proc.stderr[-3000:]
@@ -1304,6 +1361,36 @@ def test_install_sealed_secrets_wires_the_front_the_api_and_the_tmpfs_root(host:
     assert 'ROOM_SEALED_SECRETS="1"' in (host.etc / "room.env").read_text()
 
 
+def test_install_in_room_attest_wires_dedicated_hotels(host: FakeHost) -> None:
+    proc = host.install(str(host.room_env(CATHEDRAL_HOTEL_TENANCY="dedicated", ROOM_IN_ROOM_ATTEST="1")))
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-4000:]
+    unit = host.unit("room-a-receipts.service")
+    assert "Environment=ROOM_IN_ROOM_ATTEST=1 ROOM_ROOM_ATTEST_DIR=/run/room-attest\n" in unit
+    assert unit.index("ROOM_IN_ROOM_ATTEST=1") < unit.index("ExecStart=")
+    assert "CATHEDRAL_ROOM_ATTEST_DIR=/run/room-attest\n" in (host.etc / "api.env").read_text()
+    conf = host.root / "etc" / "tmpfiles.d" / "pool-room-attest.conf"
+    assert conf.read_text() == "d /run/room-attest 0700 poolroom poolroom -\n"
+    assert host.calls("systemd-tmpfiles") == [f"systemd-tmpfiles --create {conf}"]
+    assert 'ROOM_IN_ROOM_ATTEST="1"' in (host.etc / "room.env").read_text()
+
+
+def test_install_in_room_attest_is_ignored_off_dedicated(host: FakeHost) -> None:
+    proc = host.install(str(host.room_env(ROOM_IN_ROOM_ATTEST="1")))
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-4000:]
+    assert "ATTEST" not in host.unit("room-a-receipts.service")
+    assert "ATTEST" not in (host.etc / "api.env").read_text()
+    assert not (host.root / "etc" / "tmpfiles.d" / "pool-room-attest.conf").exists()
+    assert not host.calls("systemd-tmpfiles")
+
+
+def test_install_in_room_attest_off_by_default_even_when_dedicated(host: FakeHost) -> None:
+    proc = host.install(str(host.room_env(CATHEDRAL_HOTEL_TENANCY="dedicated")))
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-4000:]
+    assert "ATTEST" not in host.unit("room-a-receipts.service")
+    assert "ATTEST" not in (host.etc / "api.env").read_text()
+    assert not (host.root / "etc" / "tmpfiles.d" / "pool-room-attest.conf").exists()
+
+
 def test_install_sealed_exec_wires_the_front_only(host: FakeHost) -> None:
     default = host.install(str(host.room_env()))
     assert default.returncode == 0, default.stdout + default.stderr[-4000:]
@@ -1408,7 +1495,7 @@ CONFIG_GUARD = """table inet sealed_guard {
   chain input {
     type filter hook input priority -10; policy accept;
     iifname "uplink" ct state established,related accept
-    iifname "uplink" ip saddr 10.215.0.1 tcp dport 18090 accept
+    iifname "uplink" ip saddr @SEALED_HOST_IP@ tcp dport 18090 accept
     @RULES@
     iifname "uplink" drop
   }
@@ -1443,7 +1530,7 @@ def _guest_config(host: FakeHost, debug: bool, **sealed: str) -> tuple[subproces
 def test_build_config_hotel_guard_and_room_env_have_no_miner_lines(host: FakeHost, debug: bool) -> None:
     proc, root = _guest_config(host, debug)
     assert proc.returncode == 0, proc.stderr
-    ssh = 'iifname "uplink" ip saddr 10.215.0.1 tcp dport 22 accept' if debug else ""
+    ssh = 'iifname "uplink" ip saddr @SEALED_HOST_IP@ tcp dport 22 accept' if debug else ""
     assert (root / "etc" / "sealed-guard.nft").read_text() == CONFIG_GUARD.replace("@RULES@", ssh)
     env = (root / "opt" / "room-kit" / "room.env").read_text()
     assert "ROOM_MINER" not in env and "ROOM_HOTEL_NAME" not in env.replace("# ROOM_HOTEL_NAME is not set here", "")
@@ -1455,10 +1542,10 @@ def test_build_miner_hotel_opens_its_https_port_and_pins_the_signers(host: FakeH
     assert proc.returncode == 0, proc.stderr
     rules = 'iifname "uplink" tcp dport 18443 accept'
     if debug:
-        rules = 'iifname "uplink" ip saddr 10.215.0.1 tcp dport 22 accept\n    ' + rules
+        rules = 'iifname "uplink" ip saddr @SEALED_HOST_IP@ tcp dport 22 accept\n    ' + rules
     assert (root / "etc" / "sealed-guard.nft").read_text() == CONFIG_GUARD.replace("@RULES@", rules)
     env = (root / "opt" / "room-kit" / "room.env").read_text()
-    assert env.endswith(f'ROOM_MINER=1\nROOM_RECEIPTS_TLS_LISTEN=10.215.0.2:18443\n'
+    assert env.endswith(f'ROOM_MINER=1\nROOM_RECEIPTS_TLS_LISTEN=${{SEALED_LINK_GUEST_IP:?}}:18443\n'
                         f'ROOM_HOTEL_KEY_INSTALL_SIGNERS="{MINER_SIGNER}"\n')
 
 
@@ -1526,3 +1613,56 @@ def test_image_cleanup_off_keeps_the_timer_and_does_nothing(host: FakeHost) -> N
     assert proc.returncode == 0, proc.stderr[-3000:]
     exec_start = [ln for ln in host.unit("room-a-image-gc.service").splitlines() if ln.startswith("ExecStart=")]
     assert len(exec_start) == 1 and exec_start[0].endswith(" --off")
+
+
+@pytest.mark.parametrize("tun", ["0", "1"])
+def test_measured_dedicated_settings_reach_api_and_owner_front(host: FakeHost, tun: str) -> None:
+    from test_ab938_measured_tun_config import measured_config
+    measured = measured_config(SEALED_HOTEL_TENANCY="dedicated", SEALED_ROOM_ALLOW_TUN=tun)
+    assert measured.returncode == 0, measured.stderr
+    path = host.room_env()
+    path.write_text(path.read_text() + "\n" + measured.stdout + "\n")
+    proc = host.install(str(path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-4000:]
+    api_env = (host.etc / "api.env").read_text()
+    assert "CATHEDRAL_HOTEL_TENANCY=dedicated\n" in api_env
+    assert f"ROOM_ALLOW_TUN={tun}\n" in api_env
+    assert f"Environment=CATHEDRAL_HOTEL_TENANCY=dedicated ROOM_ALLOW_TUN={tun}\n" in host.unit("room-a-receipts.service")
+    resolved = (host.etc / "room.env").read_text()
+    assert 'CATHEDRAL_HOTEL_TENANCY="dedicated"\n' in resolved
+    assert f'ROOM_ALLOW_TUN="{tun}"\n' in resolved
+
+
+def test_measured_open_owner_gate_reaches_only_the_receipts_front(host: FakeHost) -> None:
+    from test_ab938_measured_tun_config import measured_config
+    measured = measured_config(SEALED_HOTEL_TENANCY="dedicated", SEALED_ROOM_ALLOW_TUN="1", SEALED_OWNER_GATE="open")
+    assert measured.returncode == 0, measured.stderr
+    path = host.room_env()
+    path.write_text(path.read_text() + "\n" + measured.stdout + "\n")
+    proc = host.install(str(path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-4000:]
+    unit = host.unit("room-a-receipts.service")
+    assert "Environment=CATHEDRAL_HOTEL_TENANCY=dedicated ROOM_ALLOW_TUN=1\nEnvironment=CATHEDRAL_OWNER_GATE=open\n" in unit
+    assert "CATHEDRAL_OWNER_GATE" not in (host.etc / "api.env").read_text()
+
+
+def test_default_install_does_not_enable_tun(host: FakeHost) -> None:
+    _clean_install(host)
+    for text in ((host.etc / "api.env").read_text(), host.unit("room-a-receipts.service")):
+        assert "CATHEDRAL_HOTEL_TENANCY=" not in text
+        assert "ROOM_ALLOW_TUN=" not in text
+        assert "CATHEDRAL_OWNER_GATE=" not in text
+
+
+@pytest.mark.parametrize("values", [
+    {"ROOM_ALLOW_TUN": "1"},
+    {"CATHEDRAL_HOTEL_TENANCY": "dedicated", "ROOM_RECEIPTS": "0"},
+    {"CATHEDRAL_HOTEL_TENANCY": "dedicated", "ROOM_ALLOW_TUN": "yes"},
+    {"CATHEDRAL_HOTEL_TENANCY": "wrong"},
+    {"CATHEDRAL_OWNER_GATE": "open"},
+    {"CATHEDRAL_HOTEL_TENANCY": "dedicated", "CATHEDRAL_OWNER_GATE": "Open"},
+])
+def test_invalid_dedicated_config_stops_before_service_changes(host: FakeHost, values) -> None:
+    proc = host.install(str(host.room_env(**values)))
+    assert proc.returncode != 0
+    assert not host.calls("systemctl")

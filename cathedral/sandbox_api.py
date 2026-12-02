@@ -408,7 +408,9 @@ def normalize_credentials(mode: str, allow: Sequence[str], credentials: object) 
         _require(isinstance(header, str) and _HEADER_NAME_RE.fullmatch(header) is not None, "invalid_credentials",
                  "credential header must be an HTTP header name")
         header = header.lower()
-        _require(header not in _FORBIDDEN_CREDENTIAL_HEADERS and not header.startswith("proxy-"),
+        # "_" read as "-", as the hotel proxy reads it when it drops the room's own header.
+        folded = header.replace("_", "-")
+        _require(folded not in _FORBIDDEN_CREDENTIAL_HEADERS and not folded.startswith("proxy-"),
                  "invalid_credentials", f"credential header {header} is not allowed")
         _require(host not in out, "invalid_credentials", f"one credential per host: {host}")
         out[host] = {"host": host, "header": header, "secret": validate_secret_name(entry["secret"])}
@@ -535,6 +537,8 @@ class WorkspaceSpec:
 
 # ---------------------------------------------------------------- §3.1 / §3.4 / §3.5 create
 def _validated_labels(labels: Mapping[str, str]) -> Mapping[str, str]:
+    # A JSON null or list here must be a 400, not a 500 (found by test_round6_properties).
+    _require(isinstance(labels, Mapping), "invalid_label", "labels must be an object")
     for key, value in labels.items():
         _require(
             isinstance(key, str) and _LABEL_KEY_RE.fullmatch(key) is not None,
@@ -578,8 +582,16 @@ class CreateSandboxRequest:
     workspace: WorkspaceSpec | None = None
     # Per-room start-up tunables (cathedral/room_tunables.py). None: the room starts as before.
     tunables: Any = None
+    # Dedicated customer Q5: "tun" asks for CAP_NET_ADMIN + /dev/net/tun (dedicated hotels;
+    # gated by ROOM_ALLOW_TUN=1 on the hotel). Default / None: ordinary networking.
+    network_capability: str | None = None
 
     def __post_init__(self) -> None:
+        if self.network_capability is not None:
+            cap = str(self.network_capability).strip().lower()
+            _require(cap in {"default", "tun"}, "invalid_network_capability",
+                     'network_capability must be "default" or "tun"')
+            object.__setattr__(self, "network_capability", None if cap == "default" else cap)
         if self.tunables is not None:
             from cathedral.room_tunables import RoomTunablesError, parse_room_tunables
             from cathedral.tee_box.tunables import Tunables

@@ -16,8 +16,20 @@ What it does, every poll (default 5 s):
 - retires a launch that served an attempt: systemctl stop, confirm QEMU is
   gone, delete scratch.raw, systemctl start (launch-guest.sh makes a new one).
 
-What it never does: create or touch a room, call the broker, send anything
-but GET to the guest, rebuild the image. Do not run install-sealed.sh on a slot
+Broker destroy (AB#683 escape-destroy): the broker retires a launch when the
+API's attempt cleanup asks, and the slot's net-check timer carries that to
+this host (--retire-channel, one shot per timer run; see
+write-escape-units.sh). The channel drops one request file per launch in
+run/escape-retire/; the supervisor retires the launch if it is the one
+running, and writes <report_id>.stopped once the unit is stopped with
+MainPID 0 and scratch is deleted (for every retire, its own included). A
+requested launch that is not the running one is not running (one unit, one
+guest), so it is recorded stopped at once. The channel posts each stopped
+record back to the broker, which only then answers "destroyed".
+
+What it never does: create or touch a room, send anything but GET to the
+guest, rebuild the image. Only the --retire-channel one shot calls the
+broker, and only its own slot's escape-retire route. Do not run install-sealed.sh on a slot
 while its supervisor runs; it restarts the unit and moves images/current.
 
 "Used" is decided from the guest's own receipt chain. Every action a player
@@ -31,14 +43,24 @@ Ordering assumption: the API creates the room before it plants the secret
 (AB683.md P5 step 3 before 6). A plant with no room would read as an ended
 attempt and retire the guest at once, which is the safe direction.
 
+Guest TLS slot (SEALED_MINER=1 with SEALED_ESCAPE_SLOT=1, the chi-escape
+re-seal of 24 Nov): the guest serves the hotel key routes only over HTTPS on
+SEALED_MINER_TLS_PORT, and the broker installs the hotel key in each launch.
+The supervisor then reads https://<SEALED_GUEST_IP>:<SEALED_MINER_TLS_PORT>
+with a copy of the broker's hotel key for this slot in SEALED_API_KEY_FILE
+(the retire channel needs it at the broker too). The broker's own
+hotel_key_install receipt opens every such chain, so it does not count as use.
+
 Live systemctl calls need CATHEDRAL_ESCAPE_SLOT_LIVE_OK=yes.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import time
@@ -52,12 +74,29 @@ from pathlib import Path
 SCHEMA = "cathedral_escape_slot_supervise_v1"
 LIVE_ENV = "CATHEDRAL_ESCAPE_SLOT_LIVE_OK"
 DEFAULT_GUEST_URL = "http://10.215.0.2:18090"  # room-kit/sealed/guest-constants.sh
+DEFAULT_MINER_TLS_PORT = "18443"  # room-kit/sealed/build-guest.sh SEALED_MINER_TLS_PORT
+# The broker's hotel key install (room_receipts.py INSTALL_ACTION): signed into the
+# chain of a guest TLS launch before any player can reach it, so it is not use.
+INSTALL_ACTION = "hotel_key_install"
+# Receipts read per poll on a guest TLS slot: enough to see past the install
+# receipts. A full page of installs only is read as used (fail toward retire).
+TLS_RECEIPTS_LIMIT = 16
+IPV4_RE = re.compile(r"^(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})(\.(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})){3}$")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,58}$")  # launch-guest.sh SEALED_NAME rule
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+RETIRE_REQUEST_SCHEMA = "cathedral.escape.retire_request/v1"  # broker escape_destroy.go
+RETIRE_CONFIRM_SCHEMA = "cathedral.escape.retire_confirm/v1"
+SNP_REPORT_ID = slice(0x140, 0x160)  # AMD SEV-SNP ABI ATTESTATION_REPORT REPORT_ID
+SNP_REPORT_MIN_LEN = 0x4A0
+STOPPED_KEEP = 64  # stopped records kept for late broker requests
 # The room API reaps a room within GC_GRACE_SECONDS of its expires_at
 # (cathedral/sandbox_api.py). A room still listed past that plus a margin is stuck.
 ROOM_GC_GRACE_SECONDS = 300
 ROOM_EXPIRY_MARGIN_SECONDS = 60
+# A fresh guest answers 401 until the broker installs the hotel key in it, which the live
+# broker log shows 4 to 5 s after the guest first answers (chi-escape, 26 Nov). A booting
+# guest that still refuses after this long has the wrong key.
+KEY_INSTALL_GRACE_SECONDS = 60
 
 Fetch = Callable[[str], "tuple[int | None, dict | None]"]
 Systemctl = Callable[[list], "tuple[int, str]"]
@@ -75,6 +114,14 @@ class SlotConfig:
     name: str
     sealed_dir: Path
     key_file: Path
+    # Guest TLS slot: the guest's HTTPS origin on the tap; None on a plain slot.
+    tls_guest_url: str | None = None
+
+    @property
+    def receipts_path(self) -> str:
+        if self.tls_guest_url:
+            return f"/room/receipts?limit={TLS_RECEIPTS_LIMIT}"
+        return "/room/receipts?limit=1"
 
     @property
     def unit(self) -> str:
@@ -91,6 +138,10 @@ class SlotConfig:
     @property
     def expected_measurement_file(self) -> Path:
         return self.sealed_dir / "images" / "current" / "expected-measurement"
+
+    @property
+    def retire_dir(self) -> Path:
+        return self.sealed_dir / "run" / "escape-retire"
 
 
 def parse_sealed_env(path: Path) -> dict:
@@ -120,10 +171,21 @@ def load_slot(sealed_env: Path) -> SlotConfig:
     name = env.get("SEALED_NAME", "")
     if not NAME_RE.fullmatch(name):
         die("SEALED_NAME missing or invalid")
-    if env.get("SEALED_MINER", "0") != "0":
-        # A miner hotel serves only /room/attestation on the plain port and
-        # holds no hotel key on the host, so this process cannot read it.
-        die("SEALED_MINER must be 0 on an Escape slot")
+    miner = env.get("SEALED_MINER", "0")
+    tls_guest_url = None
+    if miner == "1" and env.get("SEALED_ESCAPE_SLOT") == "1":
+        # Guest TLS slot: the plain port serves only /room/attestation, so read
+        # the guest over its TLS port on the tap with the slot's hotel key copy.
+        guest_ip = env.get("SEALED_GUEST_IP", "")
+        port = env.get("SEALED_MINER_TLS_PORT", DEFAULT_MINER_TLS_PORT)
+        if not IPV4_RE.fullmatch(guest_ip):
+            die("SEALED_GUEST_IP must be the guest's IPv4 address on a guest TLS slot")
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+            die("SEALED_MINER_TLS_PORT must be a TCP port")
+        tls_guest_url = f"https://{guest_ip}:{port}"
+    elif miner != "0":
+        # A miner hotel that is not an Escape slot: the host holds no hotel key.
+        die("SEALED_MINER must be 0 on an Escape slot (or 1 with SEALED_ESCAPE_SLOT=1)")
     if env.get("SEALED_DATA_GIB", "0") != "0":
         # launch-guest.sh makes data.raw on any start when this is set, and a
         # data volume outlives the guest: state would cross attempts.
@@ -136,7 +198,7 @@ def load_slot(sealed_env: Path) -> SlotConfig:
     key_file = Path(env.get("SEALED_API_KEY_FILE", ""))
     if not key_file.is_absolute() or not key_file.is_file():
         die("SEALED_API_KEY_FILE missing or not a file")
-    return SlotConfig(name=name, sealed_dir=sealed_dir, key_file=key_file)
+    return SlotConfig(name=name, sealed_dir=sealed_dir, key_file=key_file, tls_guest_url=tls_guest_url)
 
 
 # ---------------------------------------------------------------- live I/O
@@ -148,13 +210,23 @@ def http_fetcher(guest_url: str, key_file: Path, timeout: float = 5.0) -> Fetch:
     if not key:
         die("hotel key file is empty")
     base = guest_url.rstrip("/")
+    kwargs: dict = {}
+    if base.startswith("https://"):
+        # The guest's TLS key is new each launch and self-signed (its binding
+        # names it). This read crosses only the host's own tap to the guest, the
+        # same path the plain slot reads over HTTP, and the host already holds
+        # the key it sends, so the certificate adds nothing to check here.
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        kwargs["context"] = context
 
     def fetch(path: str) -> tuple:
         request = urllib.request.Request(
             base + path, method="GET", headers={"Authorization": f"Bearer {key}"}
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as answer:
+            with urllib.request.urlopen(request, timeout=timeout, **kwargs) as answer:
                 status, body = answer.status, answer.read()
         except urllib.error.HTTPError as exc:
             return exc.code, None
@@ -185,11 +257,13 @@ class Launch:
     started_at: float
     state: str = "booting"
     binding_sha256: str | None = None
+    report_id: str | None = None  # SNP REPORT_ID of this launch, from /room/attestation
     used: bool = False
     fresh_at: float | None = None
     in_use_at: float | None = None
     empty_polls: int = 0
     latest_expiry: float | None = None
+    refused_since: float | None = None  # first 401/403 of the current refusal run
     room_ids: set = field(default_factory=set)
     alerted: set = field(default_factory=set)
 
@@ -202,6 +276,62 @@ def _expiry(room: dict) -> float | None:
         return datetime.fromisoformat(raw).timestamp()
     except ValueError:
         return None
+
+
+def report_id_of(report_b64) -> str | None:
+    """REPORT_ID of an SEV-SNP report, or None (missing, malformed, all zeros)."""
+    if not isinstance(report_b64, str):
+        return None
+    try:
+        report = base64.b64decode(report_b64, validate=True)
+    except ValueError:
+        return None
+    if len(report) < SNP_REPORT_MIN_LEN:
+        return None
+    rid = report[SNP_REPORT_ID]
+    return rid.hex() if any(rid) else None
+
+
+def _write_json(path: Path, doc: dict) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="ascii") as handle:
+        json.dump(doc, handle, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        doc = json.loads(path.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def write_stopped(slot: SlotConfig, report: str, binding: str, reason: str, at: float) -> None:
+    _write_json(slot.retire_dir / f"{report}.stopped",
+                {"report_id": report, "binding_sha256": binding, "reason": reason, "stopped_at": round(at, 3)})
+    kept = sorted(slot.retire_dir.glob("*.stopped"), key=lambda p: p.stat().st_mtime)
+    for old in kept[:-STOPPED_KEEP]:
+        old.unlink(missing_ok=True)
+
+
+def read_requests(slot: SlotConfig) -> list:
+    """(report_id, binding_sha256) of each well-formed request file."""
+    out = []
+    if not slot.retire_dir.is_dir():
+        return out
+    for path in sorted(slot.retire_dir.glob("*.request")):
+        doc = _read_json(path)
+        if doc is None:
+            continue
+        report, binding = doc.get("report_id"), doc.get("binding_sha256")
+        if (isinstance(report, str) and HEX64.fullmatch(report) and path.stem == report
+                and isinstance(binding, str) and HEX64.fullmatch(binding)):
+            out.append((report, binding))
+    return out
 
 
 class SlotSupervisor:
@@ -281,6 +411,9 @@ class SlotSupervisor:
         self.slot.scratch.unlink(missing_ok=True)
         if self.slot.scratch.exists():
             die(f"could not delete {self.slot.scratch}")
+        if self.launch.report_id and self.launch.binding_sha256:
+            # Stopped, MainPID 0, scratch gone: the broker may now say destroyed.
+            write_stopped(self.slot, self.launch.report_id, self.launch.binding_sha256, reason, self.clock())
         if self.slot.serial_log.is_file():
             # QEMU overwrites serial.log each boot; keep the last launch's for boot timing.
             os.replace(self.slot.serial_log, self.slot.serial_log.with_name("serial.prev.log"))
@@ -310,6 +443,7 @@ class SlotSupervisor:
     # ------------------------------------------------------------ one poll
 
     def step(self) -> None:
+        self.serve_retire_requests()
         launch = self.launch
         if launch.state == "retiring":
             if self.clock() >= self.hold_until:
@@ -322,18 +456,27 @@ class SlotSupervisor:
             self.retire(f"unit_{unit_state}")
             return
 
-        r_status, receipts = self.fetch("/room/receipts?limit=1")
+        r_status, receipts = self.fetch(self.slot.receipts_path)
         s_status, rooms_doc = self.fetch("/v1/sandboxes")
         if r_status in (401, 403) or s_status in (401, 403):
             # Wrong key or a miner image: a config error, not a dead guest.
             # Never retire for it, or a misconfigured slot restarts forever.
-            self.alert("guest_refused_key",
-                       f"guest answered {r_status}/{s_status}; check SEALED_API_KEY_FILE")
+            # While booting, the broker may not have installed the hotel key yet:
+            # alert only once the refusal outlasts KEY_INSTALL_GRACE_SECONDS.
+            now = self.clock()
+            if launch.refused_since is None:
+                launch.refused_since = now
+            if launch.state != "booting" or now - launch.refused_since >= KEY_INSTALL_GRACE_SECONDS:
+                self.alert("guest_refused_key",
+                           f"guest answered {r_status}/{s_status}; check SEALED_API_KEY_FILE")
             return
         answered = (r_status == 200 and isinstance(receipts, dict)
                     and s_status == 200 and isinstance(rooms_doc, dict)
                     and isinstance(rooms_doc.get("sandboxes"), list))
         if answered:
+            # Only an accepted answer shows the key works. A timeout or a 500 between
+            # refusals proves nothing, so it keeps the refusal timer running.
+            launch.refused_since = None
             answered = self.observe(receipts, rooms_doc["sandboxes"])
             if self.launch is not launch or self.launch.state == "retiring":
                 return
@@ -348,15 +491,16 @@ class SlotSupervisor:
         if launch.binding_sha256 is None:
             launch.binding_sha256 = binding
             self.check_measurement()
-        elif binding != launch.binding_sha256:
+        elif launch.report_id is None:
+            self.read_report_id()  # the first read failed; a destroy waits on it
+        if binding != launch.binding_sha256:
             # The receipts front restarted inside the guest and lost its chain.
             # Whatever happened before is no longer visible: never hand this out.
             launch.used = True
             self.retire("binding_changed")
             return True
         ids = {r.get("id") if isinstance(r, dict) else None for r in rooms}
-        count = receipts.get("count")
-        chain_used = (isinstance(count, int) and count > 0) or bool(receipts.get("receipts"))
+        chain_used = self.chain_used(receipts)
         if chain_used or rooms:
             launch.used = True
         if launch.state == "booting":
@@ -392,6 +536,21 @@ class SlotSupervisor:
             self.retire("attempt_ended")
         return True
 
+    def chain_used(self, receipts: dict) -> bool:
+        count = receipts.get("count")
+        page = receipts.get("receipts")
+        if not self.slot.tls_guest_url:
+            return (isinstance(count, int) and count > 0) or bool(page)
+        if not isinstance(page, list):
+            return isinstance(count, int) and count > 0
+        if len(page) >= TLS_RECEIPTS_LIMIT or (isinstance(count, int) and count > len(page)):
+            return True  # more chain than this page shows: never guess it is only installs
+        for receipt in page:
+            statement = receipt.get("statement") if isinstance(receipt, dict) else None
+            if not isinstance(statement, dict) or statement.get("action") != INSTALL_ACTION:
+                return True
+        return False
+
     def check_clocks(self, answered: bool) -> None:
         launch, now = self.launch, self.clock()
         if launch.state == "booting" and not answered:
@@ -409,9 +568,23 @@ class SlotSupervisor:
                   + ROOM_EXPIRY_MARGIN_SECONDS):
                 self.retire("room_past_expiry")
 
+    def read_report_id(self, status=None, doc=None) -> None:
+        """Learn this launch's REPORT_ID from an attestation of its own binding."""
+        if status is None:
+            status, doc = self.fetch("/room/attestation")
+        if status != 200 or not isinstance(doc, dict):
+            return
+        if doc.get("binding_sha256") != self.launch.binding_sha256:
+            return  # not this launch's attestation: the binding check retires it
+        report = report_id_of(doc.get("report_b64"))
+        if report is not None:
+            self.launch.report_id = report
+            self.log("launch_report", report_id=report)
+
     def check_measurement(self) -> None:
         """Alert when the guest is not the build in images/current (install-sealed.sh ran?)."""
         status, doc = self.fetch("/room/attestation")
+        self.read_report_id(status, doc)
         got = None
         if status == 200 and isinstance(doc, dict) and isinstance(doc.get("binding"), dict):
             got = doc["binding"].get("measurement")
@@ -424,6 +597,43 @@ class SlotSupervisor:
             self.alert("measurement_mismatch",
                        f"guest measurement {got} differs from images/current {want}")
 
+    def still_tracked_launch(self) -> bool:
+        """True when the guest answers now with the binding and REPORT_ID this supervisor tracks."""
+        status, doc = self.fetch("/room/attestation")
+        if status != 200 or not isinstance(doc, dict):
+            return False
+        if doc.get("binding_sha256") != self.launch.binding_sha256:
+            return False
+        return report_id_of(doc.get("report_b64")) == self.launch.report_id
+
+    def serve_retire_requests(self) -> None:
+        """Act on the broker's retire requests the channel dropped in run/escape-retire/."""
+        for report, binding in read_requests(self.slot):
+            if (self.slot.retire_dir / f"{report}.stopped").is_file():
+                continue
+            launch = self.launch
+            if launch.state == "retiring":
+                return  # the stop in progress writes its own record
+            if launch.report_id == report:
+                launch.used = True
+                self.retire("broker_destroy")
+                return
+            if launch.report_id is not None:
+                # One unit runs one guest. Confirm the request's launch is not it only on a
+                # fresh attestation of the launch we track: the unit can restart on its own
+                # (Restart=on-failure) into a launch we have not seen yet, which may be the
+                # one the broker wants destroyed. Anything else waits; the binding check
+                # retires an unknown launch.
+                if self.still_tracked_launch():
+                    write_stopped(self.slot, report, binding, "not_running", self.clock())
+                    self.log("retire_not_running", report_id=report, running=launch.report_id)
+                continue
+            unit_state, pid = self.unit_status()
+            if unit_state in ("inactive", "failed") and pid == 0:
+                write_stopped(self.slot, report, binding, f"unit_{unit_state}", self.clock())
+                self.log("retire_not_running", report_id=report, running=None)
+            # Otherwise the running launch is not known yet: wait for its attestation.
+
     def run(self, poll_seconds: float, max_polls: int = 0) -> None:
         self.log("start", unit=self.slot.unit)
         polls = 0
@@ -433,27 +643,140 @@ class SlotSupervisor:
             time.sleep(poll_seconds)
 
 
+# ---------------------------------------------------------------- retire channel
+
+Request = Callable[[str, str, "bytes | None"], "tuple[int | None, dict | None]"]
+
+
+def broker_url_of(sealed_env: Path) -> str:
+    """SEALED_BROKER_URL: plain https origin, from the slot's own sealed.env (no built-in list)."""
+    env = parse_sealed_env(sealed_env)
+    if env.get("SEALED_ESCAPE_SLOT") != "1":
+        die("SEALED_ESCAPE_SLOT=1 is not set: this host is not a fresh slot")
+    url = env.get("SEALED_BROKER_URL", "")
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?", url):
+        die("SEALED_BROKER_URL must be an https origin (no path, user, query)")
+    return url
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # never carry the hotel key elsewhere
+        return None
+
+
+def broker_requester(broker_url: str, key_file: Path, timeout: float = 10.0) -> Request:
+    key = key_file.read_text(encoding="ascii").strip()
+    if not key:
+        die("hotel key file is empty")
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def request(method: str, path: str, body: bytes | None) -> tuple:
+        headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(broker_url + path, data=body, method=method, headers=headers)
+        try:
+            with opener.open(req, timeout=timeout) as answer:
+                status, raw = answer.status, answer.read(65536)
+        except urllib.error.HTTPError as exc:
+            return exc.code, None
+        except (OSError, ValueError):
+            return None, None
+        try:
+            return status, json.loads(raw)
+        except ValueError:
+            return status, None
+
+    return request
+
+
+def retire_channel(slot: SlotConfig, request: Request, *, wait_seconds: float = 150.0,
+                   poll_seconds: float = 2.0, clock: Callable[[], float] = time.monotonic,
+                   sleep: Callable[[float], None] = time.sleep,
+                   out: Callable[[str], None] = lambda line: print(line, flush=True)) -> int:
+    """One net-check run: pull retires, hand them to the supervisor, confirm the stops.
+
+    Returns the number of stops confirmed. A launch not stopped within
+    wait_seconds is left for the next timer run; the broker keeps answering
+    "pending" (never "destroyed") until its confirm arrives.
+    """
+    path = f"/v1/broker/hotels/{slot.name}/escape-retire"
+
+    def log(action: str, **fields) -> None:
+        out(json.dumps({"schema": SCHEMA, "slot": slot.name, "action": action, **fields}, sort_keys=True))
+
+    status, doc = request("GET", path, None)
+    if (status != 200 or not isinstance(doc, dict) or doc.get("schema") != RETIRE_REQUEST_SCHEMA
+            or doc.get("slot") != slot.name or not isinstance(doc.get("retire"), list)):
+        log("channel_unreadable", status=status)
+        return 0
+    wanted = {}
+    for item in doc["retire"]:
+        report = item.get("report_id") if isinstance(item, dict) else None
+        binding = item.get("binding_sha256") if isinstance(item, dict) else None
+        if isinstance(report, str) and HEX64.fullmatch(report) and isinstance(binding, str) and HEX64.fullmatch(binding):
+            wanted[report] = binding
+    slot.retire_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for stale in slot.retire_dir.glob("*.request"):
+        if stale.stem not in wanted:
+            stale.unlink(missing_ok=True)  # confirmed, or no longer asked
+    for report, binding in wanted.items():
+        target = slot.retire_dir / f"{report}.request"
+        if not target.exists():
+            _write_json(target, {"report_id": report, "binding_sha256": binding})
+            log("retire_requested", report_id=report)
+    confirmed, deadline = 0, clock() + wait_seconds
+    pending = dict(wanted)
+    while pending:
+        for report, binding in list(pending.items()):
+            stopped = _read_json(slot.retire_dir / f"{report}.stopped")
+            if stopped is None or stopped.get("binding_sha256") != binding:
+                continue
+            body = json.dumps({"schema": RETIRE_CONFIRM_SCHEMA, "slot": slot.name, "report_id": report,
+                               "binding_sha256": binding, "state": "stopped"}, sort_keys=True).encode()
+            code, _ = request("POST", path, body)
+            log("retire_confirmed" if code == 200 else "retire_confirm_failed", report_id=report, status=code)
+            if code == 200:
+                confirmed += 1
+                (slot.retire_dir / f"{report}.request").unlink(missing_ok=True)
+            del pending[report]  # a failed post is retried on the next timer run
+        if not pending or clock() >= deadline:
+            break
+        sleep(poll_seconds)
+    for report in pending:
+        log("retire_waiting", report_id=report)
+    return confirmed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sealed-env", required=True, type=Path,
                         help="the slot's sealed.env (absolute path)")
-    parser.add_argument("--guest-url", default=DEFAULT_GUEST_URL,
-                        help="where this host reaches the slot's guest port 18090")
+    parser.add_argument("--guest-url", default=None,
+                        help="where this host reaches the slot's guest port 18090 (default "
+                             f"{DEFAULT_GUEST_URL}; a guest TLS slot uses its HTTPS port)")
     parser.add_argument("--poll-seconds", type=float, default=5.0)
     parser.add_argument("--boot-timeout", type=float, default=15 * 60)
     parser.add_argument("--fresh-max-age", type=float, default=6 * 3600)
     parser.add_argument("--max-attempt-seconds", type=float, default=4 * 3600)
     parser.add_argument("--max-polls", type=int, default=0, help="0 = run until stopped")
+    parser.add_argument("--retire-channel", action="store_true",
+                        help="one net-check run of the broker retire channel, then exit")
+    parser.add_argument("--channel-wait-seconds", type=float, default=150.0)
     return parser
 
 
 def main(argv: list | None = None) -> int:
     args = build_parser().parse_args(argv)
     slot = load_slot(args.sealed_env)
+    if args.retire_channel:
+        url = broker_url_of(args.sealed_env)
+        retire_channel(slot, broker_requester(url, slot.key_file), wait_seconds=args.channel_wait_seconds)
+        return 0
     supervisor = SlotSupervisor(
         sealed_env=args.sealed_env,
-        fetch=http_fetcher(args.guest_url, slot.key_file),
+        fetch=http_fetcher(args.guest_url or slot.tls_guest_url or DEFAULT_GUEST_URL, slot.key_file),
         systemctl=live_systemctl,
         boot_timeout=args.boot_timeout,
         fresh_max_age=args.fresh_max_age,

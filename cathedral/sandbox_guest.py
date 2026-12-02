@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import shlex
 import shutil
 import stat
@@ -109,6 +110,10 @@ LABEL_OWNER = "cathedral.sandbox.owner"
 LABEL_SANDBOX_ID = "cathedral.sandbox.id"
 # Customer-sealed secrets inside a room (AB#417); room-kit room_receipts.SECRETS_IN_ROOM.
 SECRETS_IN_ROOM = "/run/secrets"
+# In-room SNP report call (AB#1001, docs/IN_ROOM_REPORT_CALL.md). On a dedicated hotel the
+# receipts front serves <CATHEDRAL_ROOM_ATTEST_DIR>/<room>/attest.sock; the room sees that
+# one directory here, read-only.
+ATTEST_IN_ROOM = "/run/cathedral"
 # -v also removes the room's anonymous volumes. An image that declares VOLUME
 # (docker:dind has VOLUME /var/lib/docker) gets one per room on the hotel data
 # disk, outside the room's quota. Without -v every deleted DinD room left its
@@ -116,6 +121,29 @@ SECRETS_IN_ROOM = "/run/secrets"
 # 99 of 100 GiB). Named volumes are never removed by -v; rooms get none.
 ROOM_RM_FLAGS = ("-f", "-v")
 SECRETS_DROP_TRIES = 5  # rmtree again while a write of the receipts front races a retire
+
+
+def _fresh_room_dir(path: Path, code: str, message: str) -> None:
+    """A new, empty per-room directory: nothing from an earlier room survives."""
+    shutil.rmtree(path, ignore_errors=True)
+    try:
+        path.mkdir(mode=0o755)
+        path.chmod(0o755)  # the room's own user may not be root
+    except OSError as exc:
+        raise SandboxOpError(code, 503, message, retry_after=30) from exc
+
+
+def _remove_room_dir(path: Path) -> None:
+    """rmtree until the directory is gone.
+
+    The receipts front may add a file (a secret, a socket) while rmtree runs, and then
+    the last rmdir fails (ENOTEMPTY, ignored). Try again a few times; reconcile drops
+    whatever is still left.
+    """
+    for _ in range(SECRETS_DROP_TRIES):
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.lexists(path):
+            return
 
 
 def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
@@ -211,6 +239,28 @@ ROOM_KERNEL_OOM_GUARD = ("--oom-score-adj", "-1000")
 # under it, and how often it asks (DockerClient.container_death).
 ROOM_DEATH_SETTLE_SECONDS = 3.0
 ROOM_DEATH_POLL_SECONDS = 0.25
+
+# The image probe (AB#732): the same checks as the single probes, in one sh.
+# bash: `bash -c :` runs. timeout: GNU `timeout 5 true` first, then BusyBox
+# `timeout -t 5 true`, as _timeout_form tries them. Only "true" and ":" run.
+IMAGE_PROBE_SCRIPT = (
+    "b=0; t=none; "
+    "if bash -c : >/dev/null 2>&1; then b=1; fi; "
+    "if timeout 5 true >/dev/null 2>&1; then t=gnu; "
+    "elif timeout -t 5 true >/dev/null 2>&1; then t=busybox; fi; "
+    'echo "cathedral-image-probe bash=$b timeout=$t"'
+)
+_IMAGE_PROBE_LINE = re.compile(r"cathedral-image-probe bash=([01]) timeout=(gnu|busybox|none)")
+
+
+def parse_image_probe(code: int, out: str) -> tuple[bool, str] | None:
+    """(has_bash, timeout form) from the probe's answer; None when it cannot be read."""
+    if code != 0:
+        return None
+    match = _IMAGE_PROBE_LINE.fullmatch(out.strip())
+    if match is None:
+        return None
+    return match.group(1) == "1", match.group(2)
 
 
 def is_dind_image(image: str) -> bool:
@@ -373,6 +423,8 @@ class GuestRecord:
     has_bash: bool | None = None
     # Whether the image can run ``sh`` (the cancel wrapper needs it). None: not probed yet.
     has_sh: bool | None = None
+    # The one-exec image probe (AB#732) has run (a paused refusal aside), so it is not asked again.
+    image_probed: bool = False
     # (owner, name, path, version_on_delete) of the mounted workspace (#305).
     workspace: tuple[str, str, str, bool] | None = None
     # Owner of the room (sandbox_owner.owner_id). The egress proxy reads the
@@ -385,6 +437,10 @@ class GuestRecord:
     # AB#414: the room's env overlay, set after create only through a sealed envelope
     # the receipts front opened. Merged under each exec's own env; never in a doc or log.
     env_overlay: dict[str, str] = field(default_factory=dict, repr=False)
+    # AB#791: unix ns of the room's first customer-sealed secret install (a file
+    # or a non-empty env overlay), taken before the install lands. Set once; from
+    # it on the room's entrypoint log is withheld. None: never sealed.
+    sealed_since_ns: int | None = None
 
 
 # A room's exec output, process log and the API's own log record are capped
@@ -416,6 +472,13 @@ def _guest_start_fault(stderr: str) -> str | None:
     return None
 
 
+# After the command exits, output still in its pipes is read for at most this long. A
+# process the command left behind can hold a pipe open forever; the call must still end.
+RUN_BOUNDED_EXIT_DRAIN_SECONDS = 2.0
+# Exit check interval where pidfd_open is missing (non-Linux or a kernel before 5.3).
+_RUN_BOUNDED_POLL_SECONDS = 0.05
+
+
 def _run_bounded(
     argv,
     *,
@@ -430,8 +493,12 @@ def _run_bounded(
 
     ``on_stdout`` and ``on_stderr`` see each retained chunk up to ``cap`` bytes,
     not the extra overflow byte, while the process is still running.
-    ``read1`` returns a short pipe read. ``BufferedReader.read`` waits until the
-    buffer fills or the process exits, which would hide a line until the command ends.
+
+    One thread does all of it with a selector (AB#877): the pipes, stdin and the
+    exit (a pidfd, so the answer comes when the command ends, not at a poll
+    point). The old form started three helper threads per call; at 1,000
+    concurrent execs that was 3,000 extra threads fighting for the GIL, and
+    each start cost the request path a GIL handoff.
     """
     proc = subprocess.Popen(
         argv,
@@ -440,48 +507,97 @@ def _run_bounded(
         stderr=subprocess.PIPE,
         env=env,
     )
-    kept: dict[str, bytes] = {}
-    hooks = {"out": on_stdout, "err": on_stderr}
-
-    def drain(name: str, stream) -> None:
-        buf = bytearray()
-        hook = hooks[name]
-        for chunk in iter(lambda: stream.read1(65536), b""):
-            if len(buf) <= cap:
-                before = len(buf)
-                buf.extend(chunk[: cap + 1 - len(buf)])
-                publish_end = min(len(buf), cap)
-                if hook is not None and publish_end > before:
-                    hook(bytes(buf[before:publish_end]))
-        kept[name] = bytes(buf)
-
-    readers = [threading.Thread(target=drain, args=(n, st), daemon=True) for n, st in (("out", proc.stdout), ("err", proc.stderr))]
-    for t in readers:
-        t.start()
-    if input_bytes is not None:
-        def feed() -> None:
-            try:
-                proc.stdin.write(input_bytes)
-                proc.stdin.close()
-            except (BrokenPipeError, OSError):
-                pass
-        threading.Thread(target=feed, daemon=True).start()
-    exited = threading.Event()
-
-    def reap() -> None:
+    out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
+    kept = {out_fd: bytearray(), err_fd: bytearray()}
+    hooks = {out_fd: on_stdout, err_fd: on_stderr}
+    deadline = None if timeout is None else time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    pidfd = None
+    try:
+        for stream in (proc.stdout, proc.stderr):
+            sel.register(stream, selectors.EVENT_READ)
+        pending = memoryview(input_bytes) if input_bytes else None
+        if proc.stdin is not None:
+            if pending:
+                os.set_blocking(proc.stdin.fileno(), False)
+                sel.register(proc.stdin, selectors.EVENT_WRITE)
+            else:
+                _close_quietly(proc.stdin)
         try:
-            proc.wait()  # blocks until the child ends; wait(timeout=...) polls with sleeps of up to 50 ms
-        finally:
-            exited.set()
+            pidfd = os.pidfd_open(proc.pid)
+            sel.register(pidfd, selectors.EVENT_READ)
+        except (AttributeError, OSError):
+            pidfd = None
+        drain_until = None  # set once the command has exited
+        while True:
+            now = time.monotonic()
+            if drain_until is None and pidfd is None and proc.poll() is not None:
+                drain_until = now + RUN_BOUNDED_EXIT_DRAIN_SECONDS
+            readers_open = any(key.fd in kept for key in sel.get_map().values())
+            if drain_until is not None and (not readers_open or now >= drain_until):
+                break
+            if drain_until is None and deadline is not None and now >= deadline:
+                proc.kill()
+                proc.wait()
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if drain_until is not None:
+                # The limit is over once the command has exited: wait for the drain only.
+                limits = [drain_until - now]
+            else:
+                limits = [] if deadline is None else [deadline - now]
+                if pidfd is None:
+                    limits.append(_RUN_BOUNDED_POLL_SECONDS)
+            for key, _events in sel.select(max(0.0, min(limits)) if limits else None):
+                if key.fd == pidfd:
+                    sel.unregister(pidfd)
+                    if drain_until is None:
+                        drain_until = time.monotonic() + RUN_BOUNDED_EXIT_DRAIN_SECONDS
+                    continue
+                if proc.stdin is not None and key.fileobj is proc.stdin:
+                    try:
+                        pending = pending[os.write(key.fd, pending[:65536]):]
+                    except BlockingIOError:
+                        continue
+                    except OSError:  # the command closed its stdin
+                        pending = None
+                    if not pending:
+                        sel.unregister(proc.stdin)
+                        _close_quietly(proc.stdin)
+                    continue
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                buf = kept[key.fd]
+                if len(buf) <= cap:
+                    before = len(buf)
+                    buf.extend(chunk[: cap + 1 - len(buf)])
+                    publish_end = min(len(buf), cap)
+                    hook = hooks[key.fd]
+                    if hook is not None and publish_end > before:
+                        hook(bytes(buf[before:publish_end]))
+        proc.wait()
+    except BaseException:
+        # A hook or read failed: the command must not outlive the call.
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        sel.close()
+        if pidfd is not None:
+            os.close(pidfd)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                _close_quietly(stream)
+    return subprocess.CompletedProcess(argv, proc.returncode, bytes(kept[out_fd]), bytes(kept[err_fd]))
 
-    threading.Thread(target=reap, daemon=True).start()
-    if not exited.wait(timeout):
-        proc.kill()
-        exited.wait()
-        raise subprocess.TimeoutExpired(argv, timeout)
-    for t in readers:
-        t.join()
-    return subprocess.CompletedProcess(argv, proc.returncode, kept.get("out", b""), kept.get("err", b""))
+
+def _close_quietly(stream) -> None:
+    try:
+        stream.close()
+    except OSError:
+        pass
 
 
 def _auth_pulled_path() -> Path:
@@ -883,6 +999,7 @@ class DockerClient:
         default_runtime: str = "",
         secrets_dir: Path | None = None,
         image_default: bool = False,
+        attest_dir: Path | None = None,
     ) -> str:
         """Start one room. ``default_runtime`` is the daemon's default OCI runtime,
         the room's runtime when no ``--runtime`` is passed."""
@@ -914,6 +1031,10 @@ class DockerClient:
             # Customer-sealed secrets (AB#417): the room's tmpfs directory, read-only
             # inside. The receipts front writes it; the room only reads.
             argv.extend(["--mount", f"type=bind,source={secrets_dir.resolve()},target={SECRETS_IN_ROOM},readonly"])
+        if attest_dir is not None:
+            # AB#1001: the room's own report socket directory, read-only. The front makes the
+            # socket; runsc reaches it only with --host-uds=open (dedicated hotels).
+            argv.extend(["--mount", f"type=bind,source={attest_dir.resolve()},target={ATTEST_IN_ROOM},readonly"])
         if user:
             argv.extend(["--user", user])
         chosen = None
@@ -1673,6 +1794,53 @@ def entrypoint_log_page(
     }
 
 
+def _before_ns(text: str, limit_ns: int) -> tuple[str, bool]:
+    """The part of one ``docker logs --timestamps`` stream stamped before *limit_ns* (AB#791).
+
+    Returns (text, True) when the stream reached the switch: nothing after the
+    kept text is ever served. A line with no stamp belongs to the line before
+    it and goes with it. The kept text ends at a line boundary whenever
+    anything was dropped.
+
+    docker stamps every partial of a line over 16 KiB with the first one's
+    time (_join_partials), so such a line may have been finished after the
+    install under an earlier stamp. Only a later line stamped before the limit
+    proves it ended before the install; the last kept line, when it is one of
+    those, is dropped and the stream ends there.
+    """
+    if limit_ns <= 0:
+        return "", bool(text)
+    pos, last, last_partial, hit = 0, 0, False, False
+    while pos < len(text):
+        end = text.find("\n", pos)
+        stop = len(text) if end < 0 else end + 1
+        stamp, sep, rest = text[pos:stop].partition(" ")
+        ns = _docker_log_ns(stamp) if sep else None
+        if ns is not None and ns >= limit_ns:
+            hit = True
+            break
+        if ns is not None:
+            last, last_partial = pos, (stamp + " ") in rest
+        pos = stop
+    if last_partial:
+        return text[:last], True
+    return text[:pos], hit
+
+
+def _withheld_page(page: dict[str, Any], sealed_ns: int) -> dict[str, Any]:
+    """The entrypoint answer of a room past its first sealed-secret install (AB#791).
+
+    sealed_since_ns marks the switch point (0: a secret with no known install
+    time, nothing is returned). The cursor stays: nothing more is ever served.
+    """
+    return {
+        **page,
+        "sealed_since_ns": sealed_ns,
+        "error": "entrypoint_log_withheld: this room has customer-sealed secrets; "
+                 "its entrypoint output from the first install on stays in the room",
+    }
+
+
 def _sweep_stale_bases(own: Path) -> None:
     """Remove work bases an earlier instance left (killed mid-stop by systemd).
 
@@ -1791,6 +1959,11 @@ class DockerGuestProvider:
         # Customer-sealed secrets (AB#417). None: CATHEDRAL_SEALED_SECRETS_DIR is unset.
         secrets_root = os.environ.get("CATHEDRAL_SEALED_SECRETS_DIR", "").strip()
         self._secrets_root = Path(secrets_root) if secrets_root else None
+        # In-room report call (AB#1001). None unless the hotel is dedicated and
+        # CATHEDRAL_ROOM_ATTEST_DIR is set: shared hotels never mount a report socket.
+        attest_root = os.environ.get("CATHEDRAL_ROOM_ATTEST_DIR", "").strip()
+        dedicated = os.environ.get("CATHEDRAL_HOTEL_TENANCY", "").strip().lower() == "dedicated"
+        self._attest_root = Path(attest_root) if attest_root and dedicated else None
         self._doomed_ws: dict[str, tuple[str, str, str, bool]] = {}  # sandbox_id -> workspace of a queued removal
         self._doomed_nets: dict[str, str | None] = {}  # sandbox_id -> network of a queued removal
         self._net_pending: dict[str, str] = {}  # sandbox_id -> network while docker run runs
@@ -2528,9 +2701,11 @@ class DockerGuestProvider:
             workspace = (owner, spec.name, spec.path, spec.version_on_delete, data)
         try:
             self._make_secrets_dir(doc["id"])
+            self._make_attest_dir(doc["id"])
             return self._start_guest_mounted(doc, request, workspace, owner)
         except BaseException:
             self._drop_secrets_dir(doc["id"])
+            self._drop_attest_dir(doc["id"])
             if workspace is not None:
                 self._workspaces.unmount(workspace[0], workspace[1], doc["id"])
             raise
@@ -2545,14 +2720,8 @@ class DockerGuestProvider:
         path = self._secrets_dir(sandbox_id)
         if path is None:
             return
-        shutil.rmtree(path, ignore_errors=True)
-        try:
-            path.mkdir(mode=0o755)
-            path.chmod(0o755)  # the room's own user may not be root
-        except OSError as exc:
-            raise SandboxOpError("sealed_secrets_unavailable", 503,
-                                 "this hotel could not make the room's /run/secrets directory",
-                                 retry_after=30) from exc
+        _fresh_room_dir(path, "sealed_secrets_unavailable",
+                        "this hotel could not make the room's /run/secrets directory")
 
     def _drop_secrets_dir(self, sandbox_id: str) -> None:
         """Remove the room's secrets at once. Idempotent; the next boot starts with none (tmpfs).
@@ -2565,10 +2734,7 @@ class DockerGuestProvider:
         path = self._secrets_dir(sandbox_id)
         if path is None:
             return
-        for _ in range(SECRETS_DROP_TRIES):
-            shutil.rmtree(path, ignore_errors=True)
-            if not os.path.lexists(path):
-                return
+        _remove_room_dir(path)
 
     def _sweep_secrets_dirs(self) -> int:
         """Drop the secrets directory of every room with no record (AB#417). Returns how many.
@@ -2576,15 +2742,42 @@ class DockerGuestProvider:
         A directory is made only after its record, and a retire drops it, so one
         with no record belongs to a room this API lost (a restart, an orphan).
         """
-        if self._secrets_root is None:
+        return self._sweep_room_dirs(self._secrets_root, self._drop_secrets_dir)
+
+    def _attest_dir(self, sandbox_id: str) -> Path | None:
+        if self._attest_root is None:
+            return None
+        return self._attest_root / sandbox_id
+
+    def _make_attest_dir(self, sandbox_id: str) -> None:
+        """A new, empty report socket directory for the room (AB#1001); the front adds the socket."""
+        path = self._attest_dir(sandbox_id)
+        if path is None:
+            return
+        _fresh_room_dir(path, "room_attest_unavailable",
+                        "this hotel could not make the room's /run/cathedral directory")
+
+    def _drop_attest_dir(self, sandbox_id: str) -> None:
+        """Remove the room's report socket directory. Idempotent; the front also closes its connections."""
+        path = self._attest_dir(sandbox_id)
+        if path is None:
+            return
+        _remove_room_dir(path)
+
+    def _sweep_attest_dirs(self) -> int:
+        """Drop the report socket directory of every room with no record (AB#1001). Returns how many."""
+        return self._sweep_room_dirs(self._attest_root, self._drop_attest_dir)
+
+    def _sweep_room_dirs(self, root: Path | None, drop: Callable[[str], None]) -> int:
+        if root is None:
             return 0
         try:
-            names = os.listdir(self._secrets_root)
+            names = os.listdir(root)
         except OSError:
             return 0
         stale = [name for name in names if not self._inner.has_record(name)]
         for name in stale:
-            self._drop_secrets_dir(name)
+            drop(name)
         return len(stale)
 
     def _start_guest_mounted(
@@ -2681,6 +2874,7 @@ class DockerGuestProvider:
                 mounts=[(workspace[4], workspace[2])] if workspace is not None else (),
                 tunables=room_tunables,
                 secrets_dir=self._secrets_dir(sandbox_id),
+                attest_dir=self._attest_dir(sandbox_id),
             )
         except BaseException:
             self._release_pending(sandbox_id)
@@ -2825,6 +3019,7 @@ class DockerGuestProvider:
         mounts: Iterable[tuple[Path, str]] = (),
         tunables: tuple[str, list[str], dict[str, Any]] | None = None,
         secrets_dir: Path | None = None,
+        attest_dir: Path | None = None,
     ) -> str:
         resolv_conf = None
         if network and self._net_pool is not None and self._net_pool.dns:
@@ -2853,15 +3048,71 @@ class DockerGuestProvider:
             attach=attach,
             mounts=mounts,
             runtime=tunables[0] if tunables is not None else None,
-            run_args=tunables[1] if tunables is not None else (),
+            run_args=self._run_args_for(request, tunables[1] if tunables is not None else ()),
             default_runtime=self._oci_runtime,
             secrets_dir=secrets_dir,
+            attest_dir=attest_dir,
         )
+
+    def _dedicated_room(self, request: CreateSandboxRequest) -> bool:
+        """True when this hotel is dedicated (one customer). Hotel config only: a request label
+        must never decide tenancy, since any customer can set its own labels."""
+        return os.environ.get("CATHEDRAL_HOTEL_TENANCY", "").strip().lower() == "dedicated"
+
+    def _run_args_for(self, request: CreateSandboxRequest, tunables_args: Iterable[str] = ()) -> tuple[str, ...]:
+        """Docker run extras on a dedicated hotel only: TUN and in-room /dev/sev-guest.
+
+        Tenancy comes from hotel env (``CATHEDRAL_HOTEL_TENANCY``), never a request label —
+        shared-pool customers cannot self-elevate. Shared hotels stay unchanged: no TUN, no
+        ``/dev/sev-guest``. Dedicated hotels bind-mount ``/dev/sev-guest`` when the device
+        exists (opt out with ``ROOM_EXPOSE_SEV_GUEST=0``); the hotel's runsc flags must use
+        ``--character-device-policy=prefer-emulated`` or opens fail with ENXIO under gVisor.
+        Custom container images are unchanged — they are the create ``image``; this path does
+        not replace the SNP guest VM image.
+        """
+        args = list(tunables_args)
+        dedicated = self._dedicated_room(request)
+        if request.network_capability == "tun":
+            if not (dedicated and os.environ.get("ROOM_ALLOW_TUN") == "1"):
+                raise SandboxOpError(
+                    "tun_requires_dedicated",
+                    403,
+                    "network_capability=tun needs a dedicated hotel that allows TUN "
+                    "(CATHEDRAL_HOTEL_TENANCY=dedicated and ROOM_ALLOW_TUN=1)",
+                )
+            if not Path("/dev/net/tun").exists():
+                raise SandboxOpError(
+                    "tun_device_missing",
+                    503,
+                    "/dev/net/tun is not present on this hotel",
+                )
+            args.extend(["--cap-add=NET_ADMIN", "--device=/dev/net/tun:/dev/net/tun"])
+        # Dedicated Confidential Host only: in-room SNP reports with caller REPORT_DATA.
+        # Shared rooms must not share /dev/sev-guest (sealing-key / boot-binding risk).
+        #
+        # Bind-mount, not ``--device``: under runsc, Docker ``--device`` lands a stub on
+        # sentry ``/dev`` (devtmpfs). Opens then hit the sentry registry and return ENXIO
+        # because gVisor does not emulate sev-guest. A bind puts the node on a gofer mount;
+        # dedicated hotels set ``--character-device-policy=prefer-emulated`` in
+        # ``ROOM_RUNSC_FLAGS`` so the gofer opens the host device (shared hotels stay
+        # ``emulated-only``). Keep runsc — do not switch the customer runtime to runc.
+        if dedicated and os.environ.get("ROOM_EXPOSE_SEV_GUEST", "1") != "0":
+            sev = Path("/dev/sev-guest")
+            if sev.exists():
+                args.extend(["--mount", f"type=bind,source={sev},target=/dev/sev-guest"])
+        return tuple(args)
 
     def _after_start(self, doc: dict[str, Any], sandbox_id: str, container_id: str, dind: bool) -> dict[str, Any]:
         if dind:
             self._capabilities_dind = True
             self._client.wait_dind_ready(container_id)
+        # AB#732: learn the image's tools while the room is made, so its first
+        # command does not wait for the probe. Best effort: on any failure the
+        # first command probes, as before.
+        try:
+            self._probe_image(self._guests[sandbox_id])
+        except SandboxOpError:
+            pass
         # Guest start can take longer than a short idle_timeout; refresh activity
         # so idle GC does not reap a sandbox mid-create.
         with self._inner._lock:  # noqa: SLF001
@@ -2884,6 +3135,14 @@ class DockerGuestProvider:
         guest = self._guests.get(sandbox_id)
         if guest is None:
             raise self._refuse_without_guest(sandbox_id)
+        # A frozen room is refused before anything reaches the engine (#704). Without this the engine's
+        # "is paused" error came back as a 200 with exit_code 1, which clients read as a command that ran.
+        # Only frozen goes through the running fence (owner check, then 409 sandbox_frozen); every other
+        # state keeps its old path.
+        with self._inner._lock:  # noqa: SLF001
+            record = self._inner._sandboxes.get(sandbox_id)  # noqa: SLF001
+            if record is not None and record.state == "frozen":
+                self._inner._require_running(sandbox_id)  # noqa: SLF001
         cwd = request.cwd or "/work"
         argv = list(request.argv)
         # Portable shell: ExecRequest maps string cmds to bash -c; many customer images
@@ -3124,8 +3383,40 @@ class DockerGuestProvider:
             if count:
                 registry.signal_end(entry, sent)
 
+    def _probe_image(self, guest: GuestRecord) -> None:
+        """Learn sh, bash and the timeout form in one ``docker exec`` (AB#732).
+
+        A room's first command used to wait for up to four probe execs in a row
+        (bash, timeout GNU, timeout BusyBox, sh), about 55 ms each in a sealed
+        room. This runs the same checks inside one ``sh``, once per room, at
+        create (_after_start) or else before the first command that needs one. An
+        answer it cannot read (no sh, odd output) leaves the fields unset and the
+        single probes run as before; a paused room is refused and nothing is kept.
+        """
+        if guest.image_probed:
+            return
+        try:
+            code, out, err, _ = self._client.exec(
+                guest.container_id, ["sh", "-c", IMAGE_PROBE_SCRIPT], cwd=None, env={}, timeout_seconds=20, stdin=None
+            )
+        except SandboxOpError:
+            return
+        self._refuse_probe_on_paused(code, err)
+        guest.image_probed = True
+        found = parse_image_probe(code, out)
+        if found is None:
+            return
+        has_bash, form = found
+        guest.has_sh = True
+        if guest.has_bash is None:
+            guest.has_bash = has_bash
+        if guest.timeout_form is None:
+            guest.timeout_form = form
+
     def _has_sh(self, guest: GuestRecord) -> bool:
         """True when the guest image can run ``sh``. Probe once; the probe has no side effect."""
+        if guest.has_sh is None:
+            self._probe_image(guest)
         if guest.has_sh is None:
             code, _, _, _ = self._client.exec(
                 guest.container_id, ["sh", "-c", ":"], cwd=None, env={}, timeout_seconds=20, stdin=None
@@ -3135,6 +3426,8 @@ class DockerGuestProvider:
 
     def _has_bash(self, guest: GuestRecord) -> bool:
         """True when the guest image can run ``bash``. Probe once; the probe has no side effect."""
+        if guest.has_bash is None:
+            self._probe_image(guest)
         if guest.has_bash is None:
             code, _, err, _ = self._client.exec(
                 guest.container_id, ["bash", "-c", ":"], cwd=None, env={}, timeout_seconds=20, stdin=None
@@ -3148,6 +3441,8 @@ class DockerGuestProvider:
 
         The probe runs only "true", so a repeat has no side effect.
         """
+        if guest.timeout_form is None:
+            self._probe_image(guest)
         if guest.timeout_form is not None:
             return guest.timeout_form
         form = "none"
@@ -3179,8 +3474,51 @@ class DockerGuestProvider:
             guest = self._guests.get(sandbox_id)
             if guest is None:
                 raise SandboxOpError("sandbox_not_found", 404, f"sandbox {sandbox_id} not found")
+            if overlay and guest.sealed_since_ns is None:
+                # An exec under the overlay can write to the entrypoint's stdout (AB#791).
+                guest.sealed_since_ns = time.time_ns()
             guest.env_overlay = overlay
         return sorted(overlay)
+
+    def mark_sealed(self, sandbox_id: str) -> int:
+        """Record the room's first sealed-secret install (AB#791). Returns the switch point, unix ns.
+
+        Only the receipts front calls this, before it puts the room's first
+        secret file in place, so every entrypoint line stamped at or after the
+        returned time may have seen a secret. Later calls return the first time.
+        """
+        if self._secrets_root is None:
+            raise SandboxOpError("sealed_mark_not_supported", 501, "this hotel does not take sealed secrets")
+        with self._inner._lock:  # noqa: SLF001
+            self._inner._require_active(sandbox_id)  # noqa: SLF001
+            guest = self._guests.get(sandbox_id)
+            if guest is None:
+                raise SandboxOpError("sandbox_not_found", 404, f"sandbox {sandbox_id} not found")
+            if guest.sealed_since_ns is None:
+                # A secret file already there with no mark has withheld the whole log (0):
+                # keep that, so a late mark cannot serve lines it withheld.
+                since = self._sealed_since_ns(sandbox_id, guest)
+                guest.sealed_since_ns = time.time_ns() if since is None else since
+            return guest.sealed_since_ns
+
+    def _sealed_since_ns(self, sandbox_id: str, guest: GuestRecord) -> int | None:
+        """The room's switch point (AB#791), or None for a room that never had a sealed secret.
+
+        A secret file with no mark (a front from before AB#791, or a mark lost)
+        has no known switch point: the whole entrypoint log is withheld (0).
+        """
+        if guest.sealed_since_ns is not None:
+            return guest.sealed_since_ns
+        path = self._secrets_dir(sandbox_id)
+        if path is None:
+            return None
+        try:
+            with os.scandir(path) as entries:
+                if any(not entry.name.startswith(".") for entry in entries):
+                    return 0
+        except OSError:
+            return None
+        return None
 
     def start_process(self, sandbox_id: str, request: ExecRequest) -> ProcessHandle:
         guest = self._guests.get(sandbox_id)
@@ -3250,12 +3588,9 @@ class DockerGuestProvider:
             # Asked for only: docker logs reads the whole kept log on each call.
             return doc
         page: dict[str, Any] = {"cursor": entrypoint_cursor}
-        if self._secrets_root is not None:
-            # A hotel with customer-sealed secrets keeps the room's own output from
-            # whoever holds the hotel key, as it keeps sealed exec output
-            # (docs/SEALED_COMMANDS.md): the entrypoint can read /run/secrets.
-            page["error"] = "entrypoint_log_withheld: this hotel keeps sealed rooms' output to the room"
-            return {**doc, "entrypoint": page}
+        sealed = self._sealed_since_ns(sandbox_id, guest)
+        if sealed is not None and min(cursor[0], cursor[2]) >= sealed:
+            return {**doc, "entrypoint": _withheld_page(page, sealed)}
         try:
             code, out, err, cut = self._client.entrypoint_logs(
                 guest.container_id, since_ns=min(cursor[0], cursor[2]), cap=ENTRYPOINT_LOG_PAGE
@@ -3267,12 +3602,29 @@ class DockerGuestProvider:
             # log (a room started with --log-driver none has none to read).
             page["error"] = (err.strip().splitlines() or ["docker logs failed"])[-1][:300]
             return {**doc, "entrypoint": page}
+        # Read the mark again after the read: the front marks before a secret lands,
+        # so a mark still absent now means no line read was written after an install.
+        sealed = self._sealed_since_ns(sandbox_id, guest)
+        if sealed is not None:
+            # A room with customer-sealed secrets keeps its own output after the first
+            # install from whoever holds the hotel key, as it keeps sealed exec output
+            # (docs/SEALED_COMMANDS.md): the entrypoint can read /run/secrets. Lines
+            # stamped before the install are the room's earlier output and are kept.
+            (out, out_hit), (err, err_hit) = _before_ns(out, sealed), _before_ns(err, sealed)
+            # Stamps rise within a stream: a stream that reached the switch has no more to read.
+            cut = (cut[0] and not out_hit, cut[1] and not err_hit)
         running = True
         if (out and not out.endswith("\n")) or (err and not err.endswith("\n")):
             # A last line without its newline is whole only once the room has stopped.
             state = self._client.container_state(guest.container_id)
             running = state is None or state[0]
-        page.update(entrypoint_log_page(out, err, cut, cursor, running=running))
+        entry = entrypoint_log_page(out, err, cut, cursor, running=running)
+        if sealed is not None:
+            if not (entry["stdout"] or entry["stderr"] or entry["more"]):
+                # Nothing before the switch is left to read.
+                return {**doc, "entrypoint": _withheld_page(page, sealed)}
+            entry["sealed_since_ns"] = sealed
+        page.update(entry)
         return {**doc, "entrypoint": page}
 
     def stop_process(self, sandbox_id: str, process_id: str) -> None:
@@ -3898,6 +4250,8 @@ class DockerGuestProvider:
             return False
         # A room on its way out keeps no secrets, even while its container lingers.
         self._drop_secrets_dir(sandbox_id)
+        # Nor its report socket: a lingering container must not reach the chip (AB#1001).
+        self._drop_attest_dir(sandbox_id)
         guest = self._guests.pop(sandbox_id, None)
         if guest is None:
             cid = self._find_labeled_container(sandbox_id)
@@ -4071,6 +4425,7 @@ class DockerGuestProvider:
             self._liveness_at = read_at
         removed = sum(1 for gone in self._remove_many(orphans) if gone)
         self._sweep_secrets_dirs()
+        self._sweep_attest_dirs()
         self._reconcile_snapshot_images()
         if self._net_pool is not None:
             # Drift guard: count ports from what this API holds now.
@@ -4494,6 +4849,34 @@ class DockerGuestProvider:
             query=query,
             headers=headers,
             body=body,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def guest_port_ws(
+        self,
+        sandbox_id: str,
+        port: int,
+        *,
+        path: str,
+        query: str = "",
+        headers: Mapping[str, str] | None = None,
+        sec_websocket_key: str,
+        timeout_seconds: float = 30.0,
+    ):
+        """WebSocket dial to 127.0.0.1:<port> inside the room's network namespace."""
+        from cathedral.guest_port_ws import dial_container_loopback_ws
+
+        guest = self._guests.get(sandbox_id)
+        if guest is None:
+            raise SandboxOpError("sandbox_not_found", 404, f"no sandbox {sandbox_id}")
+        self._inner._require_running(sandbox_id)  # noqa: SLF001 — same running fence as other mutators
+        return dial_container_loopback_ws(
+            guest.container_id,
+            port,
+            path=path,
+            query=query,
+            headers=headers,
+            sec_websocket_key=sec_websocket_key,
             timeout_seconds=timeout_seconds,
         )
 

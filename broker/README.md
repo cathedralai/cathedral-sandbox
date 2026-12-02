@@ -158,6 +158,7 @@ Each guest in the config can have limits (`guests.go`):
 | `pin_max_gib` | Image bytes the guest may pin on each hotel (prefetch `"pin": true`). Absent or 0: no pins; a pin gets 403 `pins_not_enabled`. Config only. |
 | `ops` | `true`: the guest may run `POST /v1/broker/probe` and reset the counters with `POST /v1/broker/stats`. Other guests get 403. |
 | `metered` | `true`: the guest is admitted only on the ledger's allowance, and it starts closed. Needs `state_dir`. See "Metered guests". |
+| `escape_fresh_guest` | `{"slots": ["<hotel id>", ...]}`: opts the guest into the AB#683 fresh guest capability on `GET /v1/quota` (`fresh_guest.go`). Absent: off. Needs an explicit `hotels` list holding every slot (no `policy`). Even when set, nothing is advertised and no fresh create is sent unless the top-level `escape_fresh_measurements` lists the launch measurements of guest kits that enforce the guest halves (room-kit #671 #672 #676: durable single-use reservation, expected launch and binding refusal, attempt-bound plant, durable refusal after a broker restart). Each must also be in `sealed_measurements` at start; a change needs a restart. A slot is advertised only while it is in the guest's hotels, is a sealed hotel labelled `escape=true`, is admitted now, and its AMD-verified measurement is in `escape_fresh_measurements` and the live `sealed_measurements`. A fresh create pinned to any other hotel gets 409 `escape_fresh_kit_unverified`, unsent. `GET /v1/quota` is `Cache-Control: no-store`. It also gates the fresh create (`escape_fresh_create.go`): a create carrying `X-Escape-Fresh` or `X-Escape-Expected-Launch` from a guest without this opt-in, or whose expected binding is on a hotel not in its slots and current hotels, gets 403 `escape_fresh_not_enabled` before any hotel call. |
 | `postpaid` | `true`: the guest is billed after the fact and never gated on balance. It cannot also be `metered` (the config is refused), and the meter's `freeze-all` answers 409 `guest_postpaid` and freezes nothing. For const (Fred, 22 Nov 2026: bill him, never block him). |
 
 The limits apply to the native routes and to the client (Harbor, ctcli)
@@ -172,6 +173,58 @@ limits without a restart:
 | `PATCH /v1/broker/guests/<id>` | Sets `max_rooms`, `max_creates_per_minute`, `default_sealed`, `hotels`, `policy` (`"policy": null` removes it) and `own_hosts_only`. `max_rooms: 0` and `hotels: []` get 400: in config they mean 1,000 rooms and every non-miner hotel. A bad policy gets 400 `invalid_policy`. |
 
 A runtime change stays in memory. A restart goes back to the config file.
+A PATCH of a self-serve guest gets 409 `self_serve_guest` (below).
+
+### Self-serve guests (AB#894)
+
+The optional top-level `self_serve` block lets the Polaris API give every
+customer a direct broker key without a config file change (`self_serve.go`):
+
+```json
+"self_serve": {"id_prefix": "acct-", "max_rooms_ceiling": 50, "max_creates_per_minute": 120, "policy": {"prefer": [...], "allow": [...], "deny": [...]}}
+```
+
+Absent: off, and the routes below answer 404. It needs `state_dir`. The
+policy is checked like a guest policy. A change to the block needs a restart.
+
+| Route (operator key) | What it does |
+|---|---|
+| `PUT /v1/broker/self-serve/<id>` | Body `{"key_sha256": "<hex>", "max_rooms": n}`, `max_rooms` 1 to `max_rooms_ceiling`. Creates the guest (201), or replaces its key or `max_rooms` (200). A new key stops the old one at once; the rooms stay the guest's. Answer: `{"id", "max_rooms", "revoked", "active_rooms", "created_at", "created", "key_changed", "max_creates_per_minute", "max_rooms_ceiling"}` (the last two are the block's). |
+| `DELETE /v1/broker/self-serve/<id>` | Revokes the key: it leaves the key index at once. The guest and its rooms stay (still metered until they end); a later PUT re-keys it. A DELETE of a guest already revoked writes the file again, so its 200 always means the revoke survives a restart. Unknown id: 404 `guest_not_found`. |
+| `GET /v1/broker/self-serve` | `{"guests": [{"id", "max_rooms", "revoked", "active_rooms", "created_at"}]}`. Never a hash. |
+
+Every self-serve guest is forced: `metered: true` (closed until the ledger
+sends an allowance), not postpaid, no `hotels` list, the block's `policy`,
+`own_hosts_only` and `default_sealed` false, and the block's
+`max_creates_per_minute`. A hotel `reserved_for` another guest stays out of
+its reach whatever the policy names.
+
+Refusals: an id that does not start with `id_prefix` or does not match
+`^[a-z0-9-]{6,64}$` gets 400 `invalid_guest_id`; the id of a config file
+guest (const included), the pool guest or the fresh guest gets 409
+`guest_exists`; a key hash that is another guest's key, next key or view
+token, or the operator, operator read, meter or miner enrollment key, gets
+409 `key_in_use`. Bad `key_sha256`: 400 `invalid_key_sha256`; bad
+`max_rooms`: 400 `invalid_limit`.
+
+The guests are kept in `state_dir/self-serve-guests.json` (mode 0600,
+temporary file, fsync, rename, directory fsync) before a PUT or DELETE
+answers. A PUT whose write fails answers 500 `state_write_failed` and
+changes nothing. A DELETE whose write fails still revokes the key in memory
+and answers 500 `state_write_failed`: send it again, or a restart brings the
+key back. At start the file loads after the config file guests and before
+the allowances. An entry whose id is now a config file guest's is skipped
+with a log line (the file wins) and kept in the file with its key cleared,
+so it cannot come back if that file guest goes; a key hash already taken
+revokes that entry. Such changes are written back at start. A file that does not
+parse is moved aside (`.corrupt-<time>`) and the broker starts with no
+self-serve guests: those keys do not work until the API sends them again.
+A live reload keeps every self-serve key in the key index it builds; a
+reload that adds a file guest with a self-serve id gets 409 `guest_exists`,
+and one whose guest key is a self-serve key gets 409 `key_in_use`.
+`reserved_for` in the config file must name a config file guest; an operator
+can still reserve a hotel for a self-serve guest at runtime (hotel PATCH or
+join), which only narrows who else may use that hotel.
 
 ### Meter routes (AB#890)
 
@@ -441,13 +494,20 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   first, plus `guest` with `max_rooms` and `active_rooms`, and `classes`
   over those hotels only. Each hotel also has `disk_used_pct` (how full its
   data volume is; null: no reading yet) and `disk_admit_used_pct` (the fill
-  at which it takes no more rooms; null: not set). The disk budget fields
-  stay operator only.
+  at which it takes no more rooms; null: not set) and `disk_full` (true: the
+  disk admission refuses even a base 10 GiB room now; false: it takes one; null:
+  no reading yet, so unknown). `free_rooms` is 0 where `disk_full` is true
+  (see below). The disk budget fields stay operator only.
 
 `free_rooms` comes from the function the placer uses (`admissibleFree`: 0
 when the hotel is down, draining, resting after a failure, at
-`mem_full_pct` or not admitted, else its free slots). A hotel listed with
-free rooms takes the create. `source` is `broker` for a config hotel and
+`mem_full_pct` or not admitted, else its free slots). It is also 0 when the
+hotel has a `room_data_used_pct` reading and its disk admission refuses even
+a base 10 GiB room (at or over `disk_admit_used_pct`); a hotel with a
+`disk_extra_gib` budget, even 0, and a hotel with no reading keep their free
+slots (AB#1150). A hotel listed with free rooms takes a create of the base
+disk; a bigger room still needs the disk budget (`disk_sold_out`).
+`source` is `broker` for a config hotel and
 `join` for a hotel that joined at runtime.
 
 When nothing fits, the error carries `reason` with the count of matching
@@ -503,8 +563,8 @@ guest that is not metered behaves as before.
 
 | Route (operator key) | What it does |
 |---|---|
-| `PUT /v1/broker/guests/<id>/allowance` | Body `{"issue", "cap", "lease_seconds", "max_ttl_seconds", "max_memory_gib"}`, all whole numbers: `issue` 1 or more and above the stored one, `cap` 0 or more, `max_ttl_seconds` 1 to 172,800, the others 1 or more. Stamps `ledger_seen_at` with the broker clock, writes `state_dir/guest-allowances.json` (temporary file, fsync, rename, directory fsync; mode 0600), then applies and answers the stored allowance. Bad body: 400. Unknown guest: 404. Guest not metered in the config: 409 `guest_not_metered`, nothing changes. Issue at or below the stored one: 409 `stale_allowance`, nothing changes. A write that fails at any step: 500 `state_write_failed`, and the guest is closed (cap 0, no lease, the new issue kept) until a later PUT is saved. |
-| `GET /v1/broker/guests/<id>/allowance` | The allowance, `live_rooms`, `lease_fresh`, `lease_seconds_left` and `recount_pending`. A guest that is not metered: `{"metered": false, "live_rooms"}`. |
+| `PUT /v1/broker/guests/<id>/allowance` | Body `{"issue", "cap", "lease_seconds", "max_ttl_seconds", "max_memory_gib"}`, all whole numbers: `issue` 1 or more and above the stored one, `cap` 0 or more, `max_ttl_seconds` 1 to 172,800, the others 1 or more. Stamps `ledger_seen_at` with the broker clock, writes `state_dir/guest-allowances.json` (temporary file, fsync, rename, directory fsync; mode 0600), then applies and answers the stored allowance. Bad body: 400. Unknown guest: 404. Guest not metered in the config: 409 `guest_not_metered`, nothing changes. Issue at or below the stored one: 409 `stale_allowance`, nothing changes. A write that fails at any step: 500 `state_write_failed`, and the guest is closed (cap 0, no lease, the new issue kept) until a later PUT is saved. Optional `"stop": {"reason": "account_suspended" \| "abuse"}` (AB#948): see "Allowance stop" below. Optional `"refusal": "insufficient_balance" \| "account_suspended" \| "key_disabled"` (AB#894): stored with the allowance (the file stays version 1; absent when unset) and shown in the GET; another value gets 400 `invalid_allowance`. |
+| `GET /v1/broker/guests/<id>/allowance` | The allowance, `live_rooms`, `lease_fresh`, `lease_seconds_left` and `recount_pending`; once a stop was sent since the broker started, also `stop_running` and `last_stop` (`null` while the first pass runs, else `{"at", "reason", "frozen": n, "failed": {room id: code}, "hotel_errors": [hotel ids]}`; a code is the hotel's error code for that room's freeze, `unavailable` when the hotel did not answer, or `hotel_not_found` when the guest can no longer reach the hotel; the stop log line names each room as `id=code`). A guest that is not metered: `{"metered": false, "live_rooms"}`. |
 
 A metered create, and each lifetime extension of a metered room, is refused:
 
@@ -513,6 +573,7 @@ A metered create, and each lifetime extension of a metered room, is refused:
 | 503 `allowance_recount`, `Retry-After: 5` | Until every hotel the guest may use (or has had rooms on) has answered one room list since the broker started or the hotel joined: its rooms there are not counted yet. |
 | 402 `allowance_lease_expired`, `Retry-After: 30` | `now - ledger_seen_at > lease_seconds`, or no allowance yet. The message says the key is sold out right now. |
 | 402 `allowance_exhausted` | Live rooms plus the new ones would pass `cap` (an extension: the live rooms pass it). `cap` may be 0. At cap 0 the message says the key's allowance is 0 and to check the account's balance and status: the ledger sends cap 0 for more than a lack of credit. |
+| 402 `insufficient_balance`, `account_suspended` or `key_disabled` | As `allowance_exhausted` (creates, extensions and thaws), when the stored allowance carries that `refusal`. The message is plain: for `insufficient_balance`, "Your Cathedral balance cannot cover a room. Add credit at https://cathedral.computer/console or with Gamma, then retry." Unset: `allowance_exhausted` as before. |
 
 Live rooms are the guest's creates in flight, every room the broker still
 holds for it (rooms being removed included, until the sync loop lets them
@@ -550,11 +611,32 @@ Size and lifetime of a metered room:
   the room keeps the deadline it has.
 - A room claim (`POST .../claim`, room kit) gets 403 `claim_refused_metered`:
   it sets a lifetime outside the allowance.
+- A thaw (`POST .../thaw`) is an admission like an extension: refused 402
+  `allowance_exhausted` when the live rooms pass the cap (so always at cap
+  0), 402 `allowance_lease_expired` on a stale lease, 503 `allowance_recount`
+  during a recount. A refused thaw sends nothing; the room stays frozen.
 - An owner-signed create on a dedicated machine signs the body the hotel
   receives: send `ttl_seconds` and `resources.memory_gib` within the
   allowance, so the broker changes nothing.
 
-Nothing here stops or deletes a running room. After a restart the file is
+### Allowance stop
+
+A PUT may carry `"stop": {"reason": "account_suspended" | "abuse"}`. It is
+level-triggered: the ledger sends it on every PUT while the account stays
+stopped; the broker keeps no stop id. It needs `cap` 0 in the same PUT (else
+400 `invalid_stop`; an unknown reason is 400 too). A guest that is not
+metered gets 409 `guest_not_metered` before anything changes, and a postpaid
+guest can never be metered, so a stop never reaches const. The PUT saves
+and answers at once (with `"stop": {"reason", "started"}`), then runs the
+freeze-all pass of the meter route in the background: rooms in state
+`running` are frozen, no other room is touched, nothing is deleted. One pass
+runs per guest at a time; a stop while one runs starts none (`started:
+false`). A repeated stop freezes nothing new, retries rooms that failed, and
+freezes a room that was still `creating` at the earlier stop. The last
+result shows in the GET view as `last_stop` (memory only). A frozen room
+keeps its TTL and still bills to it, like the API path's prepaid hold.
+
+Nothing else here stops a running room, and nothing here deletes one. After a restart the file is
 read again: a cap of 0 stays 0, the issue is kept, and a lease keeps its
 `ledger_seen_at`, so it can expire across the restart. A missing file leaves
 every metered guest closed. A file that does not parse is moved aside
@@ -677,8 +759,11 @@ One policy for every hotel in the pool, sealed or shared, operator or miner:
   segment: `/desktop;x` and `/terminals;x` are refused like the bare names.
   A room path with an encoded `?` or `#` (`%3F`, `%23`) is 400 `invalid_path`
   before either gate: it would become a query or fragment at the hotel.
-- The broker upgrades a WebSocket only on `/terminals/<tid>/ws` (above). Any
-  other ticketed WebSocket route that reaches a hotel arrives as a plain GET,
+- The broker upgrades a WebSocket on `/terminals/<tid>/ws` (above) and on
+  `GET /v1/sandboxes/<id>/ports/<port>/ws` (same ownership gates as
+  `POST .../ports/<port>/http`; `X-Guest-Target` names the path inside the
+  room; raw byte pump after the hotel's 101, `guest_port_ws.go`). Any other
+  ticketed WebSocket route that reaches a hotel arrives as a plain GET,
   so a ticket minted through `/access-tickets` opens no other stream through
   the broker.
 - The hotel's `/desktop` answer names the hotel's own address in `ws_url`.
@@ -892,6 +977,294 @@ Each create answer has `X-Broker-Hotel`, `X-Broker-Queue-Ms`,
   (the room→guest mapping is persisted, so a reload does not expose another
   guest's receipts).
 
+## Customer VMs (AB#991)
+
+Off by default. With `"vms_enabled": true` (needs `state_dir`,
+`operator_key_sha256` and `vm_hosts`) the broker drives `vm-ctl.sh` on VM
+hosts (`room-kit/vm`) over SSH; while off, every `/v1/broker/vms` route
+answers 404 `route_not_found`. A change to either field needs a restart.
+
+```json
+"vms_enabled": true,
+"vm_hosts": [{"id": "vmh-1", "ssh_target": "vmctl@10.0.0.5", "ssh_key_file": "/etc/thin-broker/vmctl.key",
+  "known_hosts_file": "/etc/thin-broker/vmctl.known_hosts", "public_ip": "203.0.113.9",
+  "port_min": 22000, "port_max": 22099, "max_vcpus": 16, "max_mem_gib": 64, "max_disk_gib": 500}]
+```
+
+The host's `authorized_keys` line for the broker key forces
+`vm-ctl.sh --from-broker`. The broker runs ssh with `BatchMode=yes`,
+`StrictHostKeyChecking=yes` and the configured known_hosts, sends only
+validated tokens as arguments and the customer key on stdin. start, stop
+and reboot carry `--generation N`; the host answers exit 3 when N is not
+its current authorized generation.
+
+| Route (operator key) | What it does |
+|---|---|
+| `POST /v1/broker/vms` | Body `{"account", "vcpus", "mem_gib", "disk_gib", "ssh_public_key", optional "host"}`. Picks a host with room (every VM counts, stopped or not) and its lowest free port, makes id `vm-<12 hex>`, runs `create`. 201: the VM, stopped in generation 0, with `host_status` from the host's `create` answer (a sealed VM's launch values and `identity_document`, the exact `vm-identity.json` text the customer's `verify_vm.py` needs; a replay answers without it, and GET has it). Optional idempotency key: `Idempotency-Key` header and/or body `request_id` (1 to 128 of letters, digits, `_.:-`; both must match). A repeat with the same key and body answers 200 with the existing VM and holds nothing more; same key with a different body is 409 `idempotency_key_reused`; a repeat while the first is in flight is 409 `vm_busy`. The key is saved on the record. A create the host refused leaves no record, so its key is free to retry. |
+| `GET /v1/broker/vms[/{id}]` | The record(s) with `host_status` from the host's `list` / `status`, or `host_status_error`. `host_status` is passed through unchanged, `identity_document` included. Every VM answer (create, replay, list, read and the action routes) carries `request_id`, the create's `Idempotency-Key` (or body `request_id`), when the VM was created with one; a VM created without one has no `request_id` member. A caller must read an absent member as unknown, not as a different create. |
+| `POST /v1/broker/vms/{id}/authorize` | `{"paid_through": <unix s>, "generation": n}`. A stopped VM takes only generation+1, a running (or starting) one only its own; paid_through never goes down within a generation, a new generation may be funded for less. Else 409 `stale_authorization` (also host exit 3). |
+| `POST /v1/broker/vms/{id}/start` | Optional `{"generation": n}`. Needs the generation+1 authorization installed with paid_through after now (409 `not_authorized`), records `starting` in that generation, `running` once the host confirms. A start whose host answer was lost stays `starting` and may be repeated with the same generation; a refused repeat also stays `starting` (the first attempt may have run). GET moves it to `running` when the host's status runs that generation, or to `stopped` when the host is stopped with another or a closed generation; a Stop of that generation also settles it. Only a refused first attempt goes back to stopped. Host exit 4: 409 `not_paid`. |
+| `POST /v1/broker/vms/{id}/stop` | Body `{"generation": n}` (400 without). On a stopped VM, generation+1 cancels that run before it starts: the host closes it (its `stopped_at`, or now when the host answers exit 3 because it never got that authorization), the generation is consumed, and a late start or authorize of it is refused. Any other generation: 409 `stale_generation`, no host call, no change. Answers the host's `stopped_at`; a repeat for the same stopped run answers the stored one, once it is saved (500 until then). The run then takes no more authorizations. The disk stays. |
+| `POST /v1/broker/vms/{id}/reboot` | Running VMs only, optional `{"generation": n}` that must be the current one. |
+| `POST /v1/broker/vms/{id}/rebundle` | `{"generation": G, "expect_revision": N, "op_id": X, "to": B2}` (AB#999 VM6, spec r3 7.5 step 1). Selects another bundle for a stopped VM on its host; a restore is the same call back. G is the VM's current, closed run (0 if it never ran), N its `host_status.bundle_selection_revision`, X 32 hex (128 random bits) resent unchanged on every retry. The host fences and is idempotent by X, so the broker keeps no state for it and **any 5xx is retried with the same X**: `vm_host_unreachable`, and 502 `selection_committed_sync_failed` (host exit 21: the change is committed and only `vm.env` or the unit is behind; the same X finishes it). The broker checks state before the host's retry rule, so a retry whose first answer was lost, sent after the VM started a new run, gets 409 though its change applied (as for an X the host evicted); GET `host_status` shows the selection. 409: `vm_not_stopped`, `stale_generation` (also an authorized next run: cancel or run it first), `stale_selection` (host exit 19: N is stale, or X was used for another request) and `bundle_incompatible` (host exit 20, reason `host_config_invalid`, `bundle_not_enabled`, `no_bundle`, `cpu_family_differs`, `no_verified_build` or `base_root_differs`). The host's `reason` token is in the message. Host refusals are mapped by exit code and error token together, for this route only: start's gate exits 17 and 18 stay 502. |
+| `POST /v1/broker/vms/{id}/rewrap` | `{"generation": G, "answer": {"schema", "offer_sha256", "epk", "nonce", "ct"}}` (AB#999 VM6, spec r3 7.5 step 4). Running VMs only. The customer's answer to the offer in `host_status.rewrap_offer`: exactly those fields (400 `invalid_rewrap_answer`), sent to the host as canonical JSON on stdin, never as an argument. 409: `vm_not_running`, `stale_generation`, and the host's `generation_closed`, `no_rewrap_offer`, `rewrap_offer_changed` (the guest restarted with a new offer) and `mailbox_invalid`. `rewrap_offer`, `guest_status` and `vm_state` in `host_status` are guest-controlled data: the customer's tool verifies them; the broker and the API only pass them on. |
+| `DELETE /v1/broker/vms/{id}` | Body `{"confirm": "<id>"}` or 400 `confirm_required`. The only route that removes a disk. |
+
+State is `state_dir/vms.json` (0600, fsynced). An operation records its
+intent before the host call. A host that does not answer gives 502
+`vm_host_unreachable` and leaves the intent with `last_error`: a timeout is
+never read as success or failure. A host refusal gives 502
+`vm_host_refused` with the exit code only; stderr never reaches the client.
+One exception: host exit 5 with `{"error": "host_capacity"}` (the host's
+admission ledger, room-kit/vm/README.md) is 409 `no_vm_capacity`, naming the
+resource when it is a known one. A refused create leaves no record; a refused
+first start stays stopped.
+
+### Premade VM pool (AB 1033, piece 14; off by default)
+
+With `vm_pool` set, a keeper (`vm_pool_keeper.go`, `vm_pool_prep.go`) keeps
+running pool VMs waiting for a claim (the claim is below). Empty: no keeper
+runs, no pool file is read or written beyond one read at start, and nothing
+changes. With `vm_reservation_journal` on, pool VMs write no journal line and
+are exempt from its birth checks until claimed (`vm_pool_journal.go`);
+`vm_pool_claims` is refused while the journal is on. A change needs a restart.
+
+```json
+"vm_pool": [{"host": "vmh-1", "vcpus": 2, "mem_gib": 4, "disk_gib": 20, "count": 2}],
+"vm_pool_front": "<hotel id whose front runs ROOM_VM_SIGNER>"
+```
+
+- Prep, every step durable before the next call: pool record `prepping` in
+  `state_dir/vm-pool-state.json`, the VM in `vms.json` under account
+  `pool:<host>`, a `pool_create` line in `vm-pool.jsonl`; then the front's slot
+  key (`POST /room/vm-slot-key`), host `create --pool --assignment-key K` (no
+  SSH key), authorize and start of generation 1 through the operator handlers.
+  Ready: host status shows generation 1 running, a live SSH banner with its
+  launch id, and the guest in `waiting`. The VM is not stopped.
+- Renew: `paid_through` is raised on the same generation 300 s before it ends
+  (600 s windows). A pool VM whose window ran out is retired.
+- Retire (`retiring` is the durable fence): a `pool_retire` line, then the
+  normal delete. Reasons: `prep_interrupted` (a prep cut by a restart is never
+  resumed), `lapsed`, `over_target` (count lowered, oldest first),
+  `no_target`, and the prep failures `slot_key_refused`, `create_failed`,
+  `authorize_refused`, `start_refused`, `not_ready`, `history_unavailable`,
+  `state_not_saved`. After a failed prep its entry waits 300 s before the
+  next, so a front or host that keeps refusing does not churn records.
+  A retiring VM counts toward its entry's count until it is gone, so a host
+  that refuses deletes never lets the pool grow past its size.
+- Operator routes other than GET answer 409 `vm_in_pool` for a pool VM. If
+  `vm-pool-state.json` does not read at start, the broker still starts (an
+  OPS-ALERT), the keeper does nothing, the file is never overwritten, and
+  every VM under a `pool:` account is held the same way.
+
+#### Bundle check on claim (AB 1033, r6 rule R6; `vm_pool_bundle_check`, off by default)
+
+Every VM has its own launch measurement, so the listable unit is the bundle id
+(sha256 of the bundle's manifest.json).
+
+Off (default): the pick is as before, no bundle is recorded, vm-pool-state.json
+is as an older broker wrote it. Needs `vm_pool_claims`; a change needs a
+restart.
+
+On: at ready the pool record keeps the `bundle` host status named. A claim
+picks only a VM whose bundle is in the allowed set; a ready VM of that shape
+that is not (or has none recorded) moves to `retiring` (`bundle_not_listed`)
+and the claim takes the next, or answers 409 `pool_empty`. The set is read
+again under the lock right before the claim line: a bundle dropped meanwhile is
+retired, not handed over. With `vm_pool_claim_birth` on the order is: that
+re-read, the claim line, the journal birth, then `vms.json`. Once the claim
+line is on record the set is not read again, so a repeat that finishes a
+hand-over is never refused by it.
+
+The allowed set is unreadable, expired or empty: every claim answers 409
+`pool_empty` and no ready VM is retired; create is not touched.
+
+Source, one of two:
+
+- `"vm_pool_bundles_file": "/path/vm-bundles.signed.json"`: the signed VM
+  bundle list (`vm_pool_bundles_signed.go`, schema `cathedral_vm_bundles_v1`),
+  a second signed file beside the sealed hotels list, signed with the same
+  owner key (`sealed-hotels-local-1`, the signer config's `sealed_hotels`
+  entry; there is no separate VM bundle key) and checked against the same pins
+  (`signed_measurements_pins`, or the built-in owner pin). The broker reads and verifies the local file on
+  every claim, with no cache: a new file counts at the next claim and needs no
+  restart. Refused, so every claim answers `pool_empty`: no file, not the
+  signer's exact canonical bytes, a key that is not pinned, a bad signature,
+  not yet valid, at or past `valid_until`, a lifetime over 14 days, no bundle
+  ids, a release below one accepted since the broker started, or the same
+  release with other bytes. Sign it with
+  `scripts/cathedral_vm_bundles_publish.py` (`--dry-run` shows the exact bytes
+  and signs nothing).
+- `"vm_pool_bundles": ["<64 hex>"]`: an unsigned config list, read only when
+  no file is set. A stand-in for tests and rehearsals.
+
+Limit: the bundle id is the host's word. The check stops an old-bundle pool VM
+after a bundle change; it does not stop a lying host. The customer's
+`verify_vm.py` is that check.
+
+Order when the host's `default_bundle` changes: add the new id to
+`vm_pool_bundles` first, then change the host; otherwise every new pool VM is
+retired at the next claim.
+
+Rollback: a broker older than this one does not read a vm-pool-state.json that
+has a `bundle` field. Before going back, turn the check off and let the pool
+turn over (count 0) so no record carries one.
+
+#### Claim (AB 1033, piece 15a; `vm_pool_claims`, off by default)
+
+**Activation gate. 15a alone is not a usable claim.** `vm_pool_claims` stays
+off in every deployment until ALL of these are true:
+
+1. API PR 2417 is merged and live (the API reads the claim's source in all
+   three readers).
+2. Piece 13 part 2 (the journal's pool exemption) is merged, and where
+   `vm_reservation_journal` is on, `vm_pool_claim_birth` is on too (piece
+   15c: the claim writes the customer's journal birth, source `claim`, after
+   the claim line and before `vms.json`). `vm_pool_claim_birth` is off by
+   default, needs `vm_pool_claims` and the journal, and must stay off until
+   item 1 holds. Before a rollback to a broker without it: stop claims, wait
+   until no pool record is `claiming` or `signed`, and remove the key (an
+   older broker refuses a config key it does not know).
+3. The R6 measurement-list check exists.
+4. Piece 15b (holds and eviction) is merged.
+5. A claim has passed against a real host (`vm-ctl assign` on a sealed host,
+   not the fake).
+
+Off (the default): `POST /v1/broker/vms/claim` answers 404 `vm_not_found` as
+today, no claim code runs, no file is written for it, and the keeper leaves
+`claiming` and `signed` records exactly as they are. `vm_pool_claims` without
+`vm_pool` refuses to load. A change needs a restart. The create route is not
+changed by 15a.
+
+On: `POST /v1/broker/vms/claim` (operator key) `{account, vcpus, mem_gib,
+disk_gib, ssh_public_key, request_id, paid_through}` hands over the oldest
+ready pool VM of that shape, or answers 409 `pool_empty` (the caller then
+creates one). Every step is durable before the next call:
+
+- Pick: pool record `claiming` (the request, a fresh assignment id) in
+  `vm-pool-state.json`.
+- R3: host status shows the guest `waiting` on the ready launch with the same
+  identity; otherwise the VM is retired (`not_waiting`) before any signature.
+- Sign: the front's `POST /room/vm-assign`; the proof must name this VM, this
+  identity and these keys. Then `signed` with the proof.
+- Assign: host `vm-ctl assign` with the signed record; an ack timeout retries
+  the same VM once (R9); a refusal retires it (`assign_refused`) before the
+  next VM is picked.
+- R1: authorize the customer's `paid_through` on generation 1 before the
+  answer; a refusal retires the VM.
+- Hand-over: a `claim` line in `vm-pool.jsonl`, then the owner in `vms.json`,
+  then `claimed`. One claim tries at most two VMs.
+
+The proof and the claim live in `vm-pool-state.json`, never in `vms.json`: a
+rollback to an older broker reads `vms.json` unchanged.
+
+One request id maps to one VM across claim and create (r5 4.2): a repeat
+answers the same VM (200, the same proof); a cut-short claim resumes on the
+same VM with the stored proof; a VM that already holds the request id wins
+over a claim in flight. A claim that finds another VM holding its request id
+before its claim line refuses with 409 `request_id_in_use` and retires its VM.
+After its claim line, the keeper leaves it fenced with an OPS-ALERT for an
+operator: never two owners. With claims on, the keeper finishes a hand-over
+whose claim line is on record and retires a claim with no worker after 60 s
+(`claim_abandoned`).
+
+**Front breaker.** When the front fails a signature (no answer, an error, or
+a bad proof), claims pick no VM for 60 s and answer 409 `pool_empty` (the
+caller creates the VM). Then one claim at a time tries. Each failure in a row
+doubles the wait, up to 1 h; any answer of the front for a slot closes it. So
+a front outage retires at most one ready VM per wait: about 7 in its first
+hour, then 1 an hour. A claim resumed on its own VM is not held back. Memory
+only: a restart closes it.
+
+**Switching claims off: drain first.** Off, the keeper leaves `claiming` and
+`signed` records exactly as they are. They keep counting toward their pool
+entry (the pool does not refill those slots), and a VM whose hand-over
+reached `vms.json` stays fenced, so its customer cannot stop or delete it.
+So never switch `vm_pool_claims` off with claims in flight:
+
+1. Stop the API from sending claims.
+2. Wait until no record in `vm-pool-state.json` is `claiming` or `signed`.
+   Each finishes, or the keeper retires it after 60 s with no worker
+   (`claim_abandoned`) or finishes its hand-over.
+3. Set `vm_pool_claims` off and restart.
+
+A record found frozen after a switch-off: switch claims back on, let the
+keeper finish or retire it, then drain as above.
+
+#### Holds and eviction (AB 1033, piece 15b; `vm_pool_evict`, off by default)
+
+Off (the default): no hold is read, counted or written. Holds found in
+`vm-pool-state.json` at start are dropped and the file is saved once in the
+older shape. Create, placement and admission answer exactly as before.
+`vm_pool_evict` without `vm_pool` refuses to load. A change needs a restart.
+
+On: a cold create with a request id that finds no room may evict ready pool
+VMs. Never for a `pool:` account, never without a request id.
+
+- Victims: a `ready` pool record on the host with no worker on it, whose
+  `vms.json` record is the pool's own (account `pool:<host>`, no request id,
+  running generation 1) and whose `pool_create` line is on record. Nothing
+  else is ever evicted. A ready pool record whose `vms.json` record or line
+  disagrees raises an OPS-ALERT.
+- Choice: the first host (or the requested one) where at most 4 of them,
+  oldest first, cover all the create lacks, by the broker's count (records,
+  the other open holds, one SSH port per hold) and by the host's own ledger
+  (`vm-ctl capacity`, read once per eviction): the stricter number. A ledger
+  that does not answer, has no `enforced` key, lacks a field, or lists
+  unaccounted items or a custom guest host evicts nothing. No full cover:
+  nothing is evicted and the create answers 409 `no_vm_capacity`. `capacity`
+  is among vm-ctl's broker commands (`room-kit/vm/vm_ctl.py` `COMMANDS`); a
+  host whose kit predates that change refuses the read and nothing is evicted
+  there until its kit is updated.
+- W1: the hold (`request_id`, `request_hash`, `account`, `host`, size,
+  `victims`, `created_at`, `expires_at` = +300 s) and every victim's `ready ->
+  retiring` (reason `evicted`) in one save of `vm-pool-state.json`, before any
+  call. A failed save evicts nothing (500 `state_not_saved`).
+- Each victim then takes the retire path: `pool_retire`, the operator delete
+  (the stop with its receipt, then the host delete), out of `vms.json`, out of
+  the pool state. Its compute is free only after the receipt, its disk and
+  port only after it left `vms.json`. The create waits at most 15 s for its
+  victims, then places under its hold or answers 409. A repeat with the same
+  request id places under the same hold until it expires; a repeat with
+  another body answers 409 `idempotency_key_reused`.
+- While open, a hold counts on its host for every other admission (create,
+  pool prep, admission) and keeps one free SSH port back. It is released when
+  the create's record is saved, at `expires_at` (keeper), or at a start that
+  finds a record holding its request id.
+- A host that refuses the create placed under a hold (exit 5,
+  `host_capacity`) gets no eviction for 600 s, with an OPS-ALERT.
+- A host that refuses a victim's stop or delete leaves it `retiring` and
+  counted (its compute until the stop receipt, its disk and port until it
+  leaves `vms.json`, and toward its pool entry); the keeper retries it.
+- `startVM` ignores holds: a customer's Start may take freed room, and the
+  holder then refuses. Nothing is over-admitted.
+- Admission (`GET /v1/broker/vms/admission`) also answers true when evicting
+  ready pool VMs would make room, by the broker's count. It writes nothing.
+
+Holds live in `vm-pool-state.json` (`holds`, absent when none is open), never
+in `vms.json`. An older broker (piece 14 or 15a) that reads the file while a
+hold is open refuses it (strict decode): an OPS-ALERT, the keeper idles, every
+`pool:` VM is fenced, the file is never overwritten, and customer VMs and
+sandboxes are unaffected. Rollback: set `vm_pool_evict` off and restart (holds
+are dropped and the file is saved in the older shape), then roll back.
+
+## Live config reload (AB#946)
+
+New customer keys, new hotels and new measurements need no restart.
+
+```
+POST /v1/broker/config/reload   operator key   {"sha256": "<sha256 of the config file>"}
+```
+
+- The broker reads its config file again and runs the start's config checks on it. `thin-broker -check-config -config <file>` runs the same checks with no side effect (exit 0 or 1). Not covered (checked only at start; a reload cannot change them anyway): `listen`, `uncertain_create_hold_seconds`, `usage_meter_every_seconds`, `ready_rooms`.
+- The file is compared with the last file applied, not with live state, so a runtime PATCH stays unless the file changed that field.
+- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain` and `disk_admit_used_pct` (set, changed, or removed back to the `disk_extra_gib` rule; the same 1 to 99 check as a start; the answer lists the hotel ids in `hotels_disk_admit_changed`).
+- Anything else (a removed guest or hotel, any other field) answers 409 `needs_restart` naming each field, and nothing changes. A wrong sha256 answers 409 `config_changed`; a file that would not start answers 400 `invalid_config`.
+- A measurement that leaves the list refuses its hotels at once; every gated hotel is checked again under the new lists. A removed `sealed_host_data` entry applies at the hotel's next successful check.
+- The answer lists ids and counts only, never a key or hash.
+
+A config hotel's runtime `PATCH {"drain": ...}` is kept in `state_dir/hotel-drains.json` and survives a restart, unless the file's own `drain` changed since (the file wins). The PATCH needs `state_dir` writable: on a full disk it is refused rather than kept in memory only. A file that does not parse is kept aside as `.corrupt-<time>` with an ops alert; its drains must be set again. The drains file and `hotels.json` (joined hotels' drains) are fsynced, file and directory, before the PATCH answers; a directory sync that fails after the rename puts the old file back, so a failed PATCH changes neither memory nor disk. An operator undrain of a hotel the file drains stays open across restarts and reloads while the file still says `drain: true` (AB#875).
+
 ## Hotels at runtime
 
 With `operator_key_sha256` (SHA-256 of the operator key) and `state_dir` in
@@ -939,6 +1312,7 @@ receive this policy document.
 | `POST /v1/broker/hotels` | Adds a hotel: `{"id", "api", "key", "health"?, "name"?, "concurrency"?, "labels"?, "sealed"?, "threads"?, "ram_gib"?, "max_slots"?, "reserved_for"?, "miner_hotkey"?, "require_attestation"?, "guest_tls"?, "commitment"?}`. A sealed hotel with `"guest_tls": true`, or any sealed hotel when `require_sealed_guest_tls` is on, joins like a miner hotel: HTTPS, attested guest TLS pinned before the first keyed call, 409 `guest_tls_required` otherwise. A miner hotel must set `"sealed": true` and use HTTPS with attested guest TLS; the broker pins that key before its first keyed call. `"verify": false` is refused for miners (409 `guest_tls_required`). Every hotel must set `"sealed": true` (AB#776); a join without it gets 400 `invalid_hotel`. For operator hotels, the broker calls `GET /v1/status` with the key and checks attestation; `"verify": false` is refused (400 `verify_required`). `"sealed_admission": "off"` is refused at join (400 `invalid_hotel`): a joined hotel is always gated. `miner_hotkey` (SS58) adds `miner=true` and `miner_hotkey` labels, which a PATCH cannot remove. `commitment` is for miner hotels only (see Capacity commitment). |
 | `PATCH /v1/broker/hotels/<id>` | Sets `drain`, `labels`, `max_slots` (a per-hotel room cap; a lower cap applies at once) and `reserved_for` (a guest id, or null to release the hotel to the pool). `lend: true` lends a reserved sealed hotel to the pool; `reserved_for` on a lent hotel reclaims it (see Lend and reclaim). `drain_notice` (with `drain: true`, miner hotels only) records a miner-signed planned-maintenance notice and drains the hotel at once; see `drain_notice.go`. |
 
+| `GET /v1/broker/hotels/<id>/restart-check` | Operator key. The restart guard for hotel restarts and rolls (AB#875): 200 `{"restart_ok": true, ...}` only when the hotel is drained, its room count is known (a room list answered since start and the last one did), and it holds 0 rooms (ready pool rooms included), 0 creates queued or in flight (pool creates included), 0 pool claims in flight (claim paths that call `poolClaimBegin`; none do yet), 0 unreaped create batches, and its own health count of running rooms is 0. Otherwise 409 `restart_refused` with every reason in the message and the counts in `check`. Reads only. Roll scripts call it right before they restart a hotel. |
 | `DELETE /v1/broker/hotels/<id>` | Removes a runtime hotel that has no rooms. Drain it first. `?forget_rooms=true` (operator key only, miner hotels only): when the hotel is drained, has been down for 10 minutes and has no create in flight, it asks the old guest once more on its attested key (an answer refuses and starts the 10 minutes again), writes the rooms' `deleted` tombstones to disk, removes the hotel from the runtime list, and only then releases the rooms. A failed write answers 500 and leaves every room, client id and tombstone as before. Otherwise 409 `forget_refused` with the reason. |
 | `GET /v1/broker/miner-exits` | Also for the read-only operator key. Miner hotels that went down holding customer rooms, oldest first: `hotel`, `miner_hotkey`, `down_at`, `drained_at_down`, `ended` (`up` when the same guest answered again, `forgotten` after a forget, absent while down), `ended_at`, `rooms_checked` and `rooms` (`id`, `uuid`, `guest`, `lost`: null until known, then whether the room was gone when the hotel came back; every room of a forgotten exit is lost). `?since=<RFC 3339>` keeps records that went down at or after that time. Kept in the client state file for 8 days, at most 50 per hotel and 1,000 in all. It is the input for forfeiting the miner's delivered hours for that window (AB#329); the broker itself forfeits and re-creates nothing. `drained_at_down` is not proof of notice: the miner's enroll key can set drain. |
 
@@ -1042,6 +1416,30 @@ miner hotels have always taken.
   new rooms. Rooms already on it keep working; the broker deletes none.
 - After a broker restart every sealed hotel is `pending` until its first
   check, normally within a second or two of start.
+- Fresh attestation of miner hotels (AB#947, `fresh_attest.go`). Every keyed
+  call to a miner hotel is pinned to the guest TLS key its boot report names,
+  so a replayed document cannot finish the handshake. What the boot report
+  cannot show is that the chip still vouches for the guest answering now: a
+  guest TLS key that leaked and is used after that guest died would keep
+  passing. So a miner hotel takes a new room only with a fresh report younger
+  than `miner_fresh_attest_seconds` (default 30). The sync loop asks every
+  half window, one check at a time per hotel: `POST /room/attest` over the
+  pinned client, guest id `_broker_fresh` (reserved), REPORT_DATA
+  `sha512("cathedral.broker.fresh/v1" || hotel id || admitted binding sha256
+  || 32-byte nonce)`. A pass needs REPORT_DATA equal to the value sent,
+  REPORT_ID non-empty and equal to the admitted one, measurement, CHIP_ID,
+  policy and LAUNCH_TCB equal to the admitted report's, debug off, the
+  measurement still listed, the AMD chain signature (`verify_receipts.py
+  --fresh-report`) and the firmware floors. A 429, a timeout or a busy
+  verifier keeps the last pass until its window ends; an answered failure
+  clears it. Stale, failed or never checked: the hotel is not a candidate
+  (the create goes elsewhere, or 503 `hotels_not_admitted`). Rooms already
+  running are untouched. Admission itself, the one-chip check and probation
+  do not read fresh state. The hotel document shows `admission.fresh`
+  (`at`, `ok`, `reason`, `max_age_seconds`); the operator capacity view
+  shows `miner_fresh.held_out`, the miner hotels up and admitted but held
+  out for a stale proof. Operator hotels are unchanged. One verifier slot of
+  four is reserved for fresh checks, so slow joins cannot starve them.
 
 `"sealed_admission": "off"` on one hotel's entry in the config file `hotels`
 list is the emergency ops escape: that hotel skips the gate, as config
@@ -1124,6 +1522,7 @@ Config (all optional):
 | `min_genoa_snp_spl` | Optional Genoa SNP component floor, 0 to 255. Zero leaves it unset. When nonzero, after AMD-chain verification the broker checks current, reported, committed and launch TCB SNP bytes on every gated Genoa hotel. Missing or older values refuse admission; a sealed hotel with `sealed_admission: "off"` makes the config invalid. Set it to `30` (`0x1e`) only after a patched canary is verified and the operator approves the capacity impact. This checks the AMD-SB-3059 SNP TCB component; it does not prove the separate OEM PI or microcode mitigations in AMD-SB-3059 and AMD-SB-3061. |
 | `min_genoa_microcode_spl` | Optional Genoa microcode component floor, 0 to 255 (AB#809). Zero leaves it unset. Same checks as `min_genoa_snp_spl` but on the microcode byte (byte 7) of the current, reported, committed and launch TCBs; a newer SNP byte does not compensate. AMD-SB-3061 (CVE-2026-40671) is fixed by Genoa microcode 0x0A10115B (RS-B1) / 0x0A10125B (RS-B2), which only an OEM BIOS with Genoa_100J Patch 3 delivers; the floor for it is `91` (`0x5b`). Set it only after every admitted Genoa hotel reads microcode 0x5b or later, and the operator approves the capacity impact. |
 | `attest_ttl_seconds`, `attest_every_seconds` | As above. |
+| `miner_fresh_attest_seconds` | A miner hotel takes a new room only with a fresh report younger than this (above). Default 30, 5 to 300. |
 | `require_sealed_guest_tls` | Top level, default false. Every sealed hotel must be reached over its attested guest TLS key (above). Per hotel entry: `"guest_tls": true` (sealed, `https://` api and health, not with `sealed_admission: "off"`). |
 | `sealed_admission` | Top level: `"on"` or absent; `"off"` is refused. Per hotel entry: `"gate"` (default) or `"off"`, the ops escape for one operator hotel (above). |
 | `amd_verifier` | `{"command": ["python3", "/opt/room-kit/verify_receipts.py"], "ark_sha256": "<AMD ARK DER sha256>", "kds_cache"?: "<dir>", "timeout_seconds"?: 120}`. `ark_sha256` is one pin or a list (one per product: Milan, Genoa, Turin; values in `amd_chain.go`); the verifier passes if the report's product chain has any listed ARK, in one run. The host needs Python with `cryptography` and HTTPS to `kdsintf.amd.com` (or a filled KDS cache). |
@@ -1242,6 +1641,24 @@ DELETE /v1/live/shares/<id>   -> 204
 go build -o thin-broker .
 ./thin-broker -config /etc/thin-broker/config.json
 ```
+
+On a host, run it with `thin-broker.service` (in this directory) as the
+`thinbroker` user. Its `StateDirectory` makes `/var/lib/thin-broker/amd-kds`
+(the `amd_verifier` `kds_cache`) owned by `thinbroker` on every start: a cache
+dir owned by root fails every new chip's join with 422.
+
+The unit sets `OOMScoreAdjust=-900`, and
+`deploy/thin-broker-caddy/oom-score.conf` does the same for the Caddy proxy as
+a drop-in. Both take effect at the next start after `systemctl daemon-reload`.
+On a running host this applies it now, without a restart:
+
+```
+choom -n -900 -p "$(systemctl show -p MainPID --value thin-broker)"
+choom -n -900 -p "$(systemctl show -p MainPID --value thin-broker-caddy)"
+```
+
+Guest memory is not in any process's RSS, so on 2 Dec 2026 the OOM killer
+picked the broker before the guests.
 
 Put a TLS proxy (for example Caddy) in front of `listen`. Reach hotel APIs
 on a private path (an SSH tunnel per hotel, or a private network). Hotel

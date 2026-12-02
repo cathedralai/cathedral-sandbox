@@ -31,6 +31,11 @@ ROOM_CREATES_PER_MINUTE=${ROOM_CREATES_PER_MINUTE:-100}
 CATHEDRAL_DIND_DOCKERD_ARGS="${ROOM_DIND_DOCKERD_ARGS:-}"
 CATHEDRAL_DIND_ENV="${ROOM_DIND_ENV:-}"
 EOV
+  # AB#938: explicit, measured opt-in; the front refuses a missing owner binding.
+  if [ "${CATHEDRAL_HOTEL_TENANCY:-shared}" = dedicated ]; then
+    echo "CATHEDRAL_HOTEL_TENANCY=dedicated"
+    echo "ROOM_ALLOW_TUN=${ROOM_ALLOW_TUN:-0}"
+  fi
   # Persistent workspaces (#305), opt-in. room-data.sh mounts the root
   # nosuid,nodev,noexec.
   if [ "${ROOM_WORKSPACES:-0}" = 1 ]; then
@@ -48,6 +53,11 @@ EOV
   # /run/secrets. The receipts front opens the envelopes and writes the files.
   if [ "${ROOM_SEALED_SECRETS:-0}" = 1 ]; then
     echo "CATHEDRAL_SEALED_SECRETS_DIR=/run/room-secrets"
+  fi
+  # In-room report call (AB#1001): a per-room directory for the report socket, mounted
+  # read-only at /run/cathedral. Dedicated hotels only; the API ignores it elsewhere too.
+  if [ "${ROOM_IN_ROOM_ATTEST:-0}" = 1 ] && [ "${CATHEDRAL_HOTEL_TENANCY:-shared}" = dedicated ]; then
+    echo "CATHEDRAL_ROOM_ATTEST_DIR=/run/room-attest"
   fi
   # AB#650 Gate S.1: per-guest image ownership on the hotel Docker store, and
   # Option A — refuse hotel-side builds on shared sealed hotels.

@@ -35,11 +35,15 @@ Routes it adds:
                                    path, not the value). AB#683: with "sandbox_id" and
                                    "escape_fresh", admitted once, only for the room, live
                                    incarnation and create receipt of that fresh create
-  POST /v1/sandboxes + X-Escape-Fresh
+  POST /v1/sandboxes + X-Escape-Fresh + X-Escape-Expected-Launch
                                    sealed Escape hotels only (AB#683): the API's assignment
-                                   (schema, attempt_id, report_id, request_sha256), consumed
-                                   once per boot before the create runs and signed into its
-                                   receipt as "escape_fresh"; not sent on to the room API
+                                   (schema, attempt_id, report_id, request_sha256) and its
+                                   expected launch (the same three plus binding_sha256). The
+                                   expected report_id and binding must be this guest's own;
+                                   then attempt and launch are reserved on disk before the
+                                   create runs, for good (a front or key restart keeps them),
+                                   and the assignment is signed into the receipt as
+                                   "escape_fresh". Neither header is sent on to the room API
   GET /room/hotel-key-install-key  miner hotels only: the guest X25519 install key, signed
                                    by the attested receipt key
   POST /room/hotel-key             miner hotels only: install the per-hotel API key, sealed
@@ -130,6 +134,28 @@ an Ed25519 signature by the owner key over
   "cathedral-owner-<action>-v1\\n" || timestamp || "\\n" || owner_request_sha256
 where owner_request_sha256 is owner_request_sha256(body) below. No key in
 fw_cfg: a shared machine, no gate. The binding says which ("tenancy").
+A dedicated build measured with CATHEDRAL_OWNER_GATE=open (AB#962) and no key
+in fw_cfg serves with no gate; its binding says tenancy "dedicated" and
+"owner_gate": "open".
+
+Premade VM slot signer (ROOM_VM_SIGNER=1, sealed shared non-miner hotels only;
+AB 1033). Two bearer routes:
+  POST /room/vm-slot-key  {"slot_id"}: a new Ed25519 slot key, made in memory,
+                          and a cathedral.vm.slot-key/v1 statement signed by the
+                          receipt key. The same slot id gets the same bytes.
+  POST /room/vm-assign    {"slot_id", "identity_b64", "assignment_id",
+                          "authorized_keys_b64"}: the slot key signs its one
+                          assignment (cathedral.vm.assignment/v1), then the slot
+                          drops it; the answer is {proof_b64, proof_sha256}, a
+                          cathedral.vm.slot-proof/v1 that verifies offline. The
+                          same four inputs get the same bytes; others get 409.
+Slots live in this process only: after a restart every slot is 404. The front
+checks its own launch first, with the verifier's rule, and refuses to sign on
+a debug or migration policy, a debug build, a miner or a dedicated hotel.
+Abuse: the bearer is the host's fw_cfg key, so the operator holds it: it is
+an abuse gate only. The operator can burn a slot or fill the table, but cannot
+get a signed assignment for its own key onto a VM the broker hands out.
+Flag off: the binding is byte for byte what it was, and both routes answer 403.
 
 Canonical JSON: sort_keys, separators (",", ":"), ensure_ascii=False, UTF-8.
 Verify offline with verify_receipts.py.
@@ -141,12 +167,15 @@ import datetime
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
 import os
 import re
 import select
+import selectors
 import shutil
 import socket
+import socketserver
 import ssl
 import stat
 import subprocess
@@ -202,6 +231,15 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 ESCAPE_FRESH_HEADER_MAX = 1024
 # Attempts and launches this boot consumed. Never evicted: once full, fresh creates are refused until restart.
 ESCAPE_FRESH_MAX = 4096
+# The expected launch: the API's committed assignment as the guest must find it before the create runs. report_id
+# and binding_sha256 must be this guest's own (its SNP REPORT_ID and current binding), so an assignment made for
+# another launch, or for this launch under an earlier receipt key, is refused unsent.
+ESCAPE_EXPECTED_SCHEMA = "cathedral.escape.expected_launch/v1"
+ESCAPE_EXPECTED_HEADER = "X-Escape-Expected-Launch"
+ESCAPE_EXPECTED_KEYS = frozenset({"schema", "attempt_id", "report_id", "request_sha256", "binding_sha256"})
+# Durable single-use reservations (AB#683), under the receipt store: one file per attempt and per launch, never
+# removed by the front. A later front process or receipt key on the same store finds them and refuses.
+ESCAPE_FRESH_RESERVATION_DIR = "escape-fresh"
 # Miner hotel key install (the control plane side is polariscomputer
 # cathedral_hotel_reconciler.RoomKitKeyInstaller; keep the two in step).
 INSTALL_ALGORITHM = PLANT_ALGORITHM  # the plant construction, with its own HKDF info and AAD
@@ -238,6 +276,17 @@ RELEASE_CHALLENGE_FIELDS = frozenset({
 # measured; HOST_DATA (chip-signed, fixed at launch) is what makes them count.
 OWNER_FW_CFG = "/sys/firmware/qemu_fw_cfg/by_name/opt/cathedral"
 DEDICATED_HOST_DATA_DOMAIN = b"cathedral-dedicated-v1\0"
+# AB#963: a dedicated machine launched for one bootstrap create. HOST_DATA v2 =
+# sha256(domain || manifest sha256 || owner key || bootstrap sha256), and the
+# front starts no room whose launch projection digest differs.
+DEDICATED_V2_HOST_DATA_DOMAIN = b"cathedral-dedicated-v2\0"
+LAUNCH_MISMATCH = "owner_signature_launch_mismatch"  # owner_signature_ prefix: the broker never rests the hotel for it
+# What the launch projection leaves out of a create: values that change per
+# create by design (the API's sandbox id labels, the broker's batch label) and
+# lifetime, which the host controls anyway. Every other field and label counts,
+# so a field added later is bound until removed here on purpose.
+LAUNCH_UNBOUND_FIELDS = ("ttl_seconds", "idle_timeout_seconds")
+LAUNCH_UNBOUND_LABELS = ("polaris_sandbox_id", "cathedral_sandbox_id", "broker_batch")
 OWNER_SIGNATURE_HEADER = "X-Cathedral-Owner-Signature"
 OWNER_TIMESTAMP_HEADER = "X-Cathedral-Owner-Timestamp"
 OWNER_MAX_SKEW_SECONDS = 300
@@ -366,7 +415,45 @@ ENV_ROUTE = re.compile(r"^/v1/sandboxes/(?P<id>[^/]+)/sealed-env$")
 # request that names it in any spelling is refused, as for exec-sealed.
 ENV_API_TAIL = "env-sealed"
 ENV_API_ROUTE = re.compile(r"^/v1/sandboxes/[^/]+/env-sealed$")
-INTERNAL_API_ROUTES = (EXEC_API_ROUTE, ENV_API_ROUTE)
+# The room API's route this front calls before a room's first secret file lands (AB#791): from
+# that time on the API withholds the room's entrypoint log. Refused to every caller.
+MARK_API_TAIL = "sealed-mark"
+MARK_API_ROUTE = re.compile(r"^/v1/sandboxes/[^/]+/sealed-mark$")
+MARK_TIMEOUT_SECONDS = 30
+INTERNAL_API_ROUTES = (EXEC_API_ROUTE, ENV_API_ROUTE, MARK_API_ROUTE)
+
+# Premade sealed VMs (AB 1033, VM GA spec r5 3.3 to 3.5): the slot signer. The layouts are the shared vectors'
+# (scripts/vm_slot_proof_ref.py, tests/fixtures/vm_slot_proof_v1.json) and internal/vmassign/slotproof.go's; keep
+# the three in step.
+VM_SLOT_KEY_ROUTE = "/room/vm-slot-key"
+VM_ASSIGN_ROUTE = "/room/vm-assign"
+VM_SIGNER_ROUTES = (VM_SLOT_KEY_ROUTE, VM_ASSIGN_ROUTE)
+VM_SLOT_KEY_SCHEMA = "cathedral.vm.slot-key/v1"
+VM_SLOT_KEY_PURPOSE = "cathedral vm slot key v1"
+VM_ASSIGNMENT_STATEMENT_SCHEMA = "cathedral.vm.assignment-statement/v1"
+VM_ASSIGNMENT_STATEMENT_PURPOSE = "cathedral vm assignment v1"
+VM_SLOT_PROOF_SCHEMA = "cathedral.vm.slot-proof/v1"
+VM_SLOT_PROOF_MAX = 32768
+VM_SLOT_PROOF_DEPTH = 6  # objects, counting the proof as 1 (vm_slot_proof_ref.SLOT_PROOF_DEPTH)
+# verify_receipts.sealed_policy_problem's messages, as the reason a 403 vm_signer_refused names.
+VM_SIGNER_POLICY_REASONS = {
+    "guest policy allows debug": "debug_policy",
+    "guest policy allows a migration agent (bit 18)": "migration_agent",
+    "debug build: the host can log in to this guest": "debug_build",
+}
+VM_SLOT_ID_RE = re.compile(r"slot-[0-9a-f]{12}")
+VM_ASSIGNMENT_ID_RE = re.compile(r"[0-9a-f]{32}")
+VM_SLOT_KEY_FIELDS = frozenset({"slot_id"})
+VM_ASSIGN_FIELDS = frozenset({"slot_id", "identity_b64", "assignment_id", "authorized_keys_b64"})
+# Request bounds, checked before the body is read. An assign carries base64 of the largest identity
+# (16384 bytes, vm_measure.DOC_MAX: 21848 characters) and of the largest key file (8192 bytes: 10924).
+VM_SIGNER_MAX_BYTES = {VM_SLOT_KEY_ROUTE: 1024, VM_ASSIGN_ROUTE: 40960}
+# Slots are in process memory only and never evicted: a front restart empties the table (as ESCAPE_FRESH_MAX).
+# An open slot holds a private key, and a pool needs about 30. Memory estimate: about 8 KB per assigned slot with
+# one login key and about 45 KB with an 8192-byte key file, so 4096 slots take about 32 MB, and about 185 MB at
+# worst. Full: 503 vm_slot_table_full until the front restarts.
+VM_SLOTS_OPEN_MAX = 256
+VM_SLOTS_MAX = 4096
 
 
 class PlantError(ValueError):
@@ -391,24 +478,26 @@ class ReleaseProofRefused(Exception):
         super().__init__(code)
 
 
+def _unique_members(pairs):
+    """json.loads object_pairs_hook: a member named twice is refused, never last-one-wins."""
+    doc = {}
+    for key, value in pairs:
+        if key in doc:
+            raise ValueError("duplicate member")
+        doc[key] = value
+    return doc
+
+
 def release_proof_request(body: bytes) -> tuple[str, dict]:
     """Strict, bounded challenge framing. The guest cannot authenticate the RS HMAC.
 
     The separate release service must authenticate it and enforce expiry again
     when consuming the proof. No caller field becomes a receipt field directly.
     """
-    def unique(pairs):
-        doc = {}
-        for key, value in pairs:
-            if key in doc:
-                raise ValueError("duplicate member")
-            doc[key] = value
-        return doc
-
     try:
         if not body or len(body) > RELEASE_PROOF_MAX_BYTES:
             raise ValueError
-        doc = json.loads(body, object_pairs_hook=unique)
+        doc = json.loads(body, object_pairs_hook=_unique_members)
         if not isinstance(doc, dict) or set(doc) != {"sandbox_id", "challenge"}:
             raise ValueError
         room, challenge = doc["sandbox_id"], doc["challenge"]
@@ -582,9 +671,34 @@ class OwnerBindingError(RuntimeError):
     """fw_cfg names an owner that HOST_DATA does not. The front must not serve."""
 
 
-def dedicated_host_data(manifest_sha256: bytes, owner_key: bytes) -> bytes:
-    """HOST_DATA of a dedicated machine (launch-guest.sh computes the same)."""
-    return hashlib.sha256(DEDICATED_HOST_DATA_DOMAIN + manifest_sha256 + owner_key).digest()
+def dedicated_host_data(manifest_sha256: bytes, owner_key: bytes, bootstrap_sha256: bytes | None = None) -> bytes:
+    """HOST_DATA of a dedicated machine (launch-guest.sh computes the same).
+
+    v1 without a bootstrap digest, v2 (AB#963) with one.
+    """
+    if bootstrap_sha256 is None:
+        return hashlib.sha256(DEDICATED_HOST_DATA_DOMAIN + manifest_sha256 + owner_key).digest()
+    return hashlib.sha256(DEDICATED_V2_HOST_DATA_DOMAIN + manifest_sha256 + owner_key + bootstrap_sha256).digest()
+
+
+def launch_projection(doc: dict) -> dict:
+    """The create minus what LAUNCH_UNBOUND_* names; nothing else is removed."""
+    out = {k: v for k, v in doc.items() if k not in LAUNCH_UNBOUND_FIELDS}
+    if isinstance(out.get("labels"), dict):
+        out["labels"] = {k: v for k, v in out["labels"].items() if k not in LAUNCH_UNBOUND_LABELS}
+    return out
+
+
+def launch_create_sha256(body: bytes) -> str:
+    """Bootstrap digest of a create body exactly as the front received it.
+
+    No broker rewrite is re-applied here: an omitted network would then stand
+    for two policies (deny_all here, public in the room API).
+    """
+    doc = json.loads(body)
+    if not isinstance(doc, dict):
+        raise ValueError("the request body is not a JSON object")
+    return sha(canonical(_whole_numbers(launch_projection(doc))))
 
 
 def _fw_cfg(name: str) -> bytes | None:
@@ -595,8 +709,9 @@ def _fw_cfg(name: str) -> bytes | None:
         return None
 
 
-def owner_tenancy(host_data_hex: str) -> tuple[bytes, bytes] | None:
-    """(owner key, manifest sha256) on a dedicated machine; None on a shared one.
+def owner_tenancy(host_data_hex: str) -> tuple[bytes, bytes, bytes | None] | None:
+    """(owner key, manifest sha256, bootstrap sha256 or None) on a dedicated
+    machine; None on a shared one.
 
     No owner key in fw_cfg: shared. A key that this report's HOST_DATA does
     not commit to raises OwnerBindingError: the host gave the guest an owner
@@ -614,9 +729,13 @@ def owner_tenancy(host_data_hex: str) -> tuple[bytes, bytes] | None:
     manifest = _fw_cfg("manifest-sha256")
     if manifest is None or len(manifest) != 32:
         raise OwnerBindingError("fw_cfg has an owner key but no 32-byte manifest-sha256")
-    if not hmac.compare_digest(dedicated_host_data(manifest, key), bytes.fromhex(host_data_hex)):
-        raise OwnerBindingError("HOST_DATA in the SNP report does not commit to the fw_cfg owner key")
-    return key, manifest
+    bootstrap = _fw_cfg("bootstrap-sha256")
+    if bootstrap is not None and len(bootstrap) != 32:
+        raise OwnerBindingError(f"fw_cfg bootstrap-sha256 is {len(bootstrap)} bytes, expected 32")
+    if not hmac.compare_digest(dedicated_host_data(manifest, key, bootstrap), bytes.fromhex(host_data_hex)):
+        raise OwnerBindingError("HOST_DATA in the SNP report does not commit to the fw_cfg owner key"
+                                + (" and bootstrap digest" if bootstrap is not None else ""))
+    return key, manifest, bootstrap
 
 
 def _whole_numbers(doc):
@@ -691,6 +810,30 @@ def check_owner_signature(owner_key: bytes, action: str, headers, body: bytes | 
         if any(v and v != labels.get("broker_guest") for v in all_values or []):
             return "owner_signature_invalid", "X-Cathedral-Guest differs from the signed broker_guest label", {}
     return None, "", {"owner_request_sha256": digest, "owner_timestamp": int(ts), "owner_signature_b64": b64(sig)}
+
+
+def launch_gate(bootstrap_sha256: str, action: str, body: bytes | None) -> tuple[bytes | None, dict]:
+    """(403 body, {}) unless this owner-signed request is the bootstrap create,
+    else (None, receipt fields). AB#963."""
+    def refuse(message: str, digest: str | None = None) -> tuple[bytes, dict]:
+        err = {"code": LAUNCH_MISMATCH, "message": message, "bootstrap_sha256": bootstrap_sha256}
+        if digest is not None:
+            err["launch_create_sha256"] = digest
+        return canonical({"error": err}), {}
+    if action != "create":
+        return refuse(f"this machine was launched for one bootstrap create; a {action} is refused")
+    try:
+        doc = json.loads(body or b"")
+        digest = launch_create_sha256(body or b"")
+    except (ValueError, RecursionError):
+        return refuse("the create body does not parse")
+    image = doc.get("image")
+    if not isinstance(image, str) or "@sha256:" not in image:
+        # A tag would let the registry change what the bound create runs.
+        return refuse("the bootstrap image must be a string pinned by @sha256 digest", digest)
+    if not hmac.compare_digest(digest, bootstrap_sha256):
+        return refuse("this create is not the bootstrap create named in HOST_DATA", digest)
+    return None, {"launch_bootstrap": True, "launch_create_sha256": digest}
 
 
 def escape_plant_open(ledger: "Ledger") -> bool:
@@ -1474,6 +1617,11 @@ def guest_ingress_wanted() -> bool:
     return os.environ.get("ROOM_GUEST_INGRESS") == "1"
 
 
+def vm_signer_wanted() -> bool:
+    """ROOM_VM_SIGNER=1 (premade VM slot signer, AB 1033). Unset or any other value: off."""
+    return os.environ.get("ROOM_VM_SIGNER") == "1"
+
+
 class GuestIngress:
     """The per-boot TLS key for customer Preview URLs (AB#422). Memory only.
 
@@ -1650,6 +1798,265 @@ def _replace_private_file(directory: str, path: str, data: bytes, mode: int) -> 
         raise
 
 
+# ---------------------------------------------------------------- premade VM slot signer (AB 1033)
+
+def _kit_module(name: str):
+    """A kit module the signer reuses: beside this file (install.sh puts it there with ROOM_VM_SIGNER=1) or, in a
+    kit checkout, in vm/. Loaded only with the signer on, so a front without these files never needs them."""
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    here = os.path.dirname(os.path.abspath(__file__))
+    for directory in (here, os.path.join(here, "vm")):
+        path = os.path.join(directory, name + ".py")
+        if os.path.isfile(path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module  # vm_mailbox's own "import vm_measure" then finds this one
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                raise
+            return module
+    raise ImportError(f"{name}.py is not beside the receipts front")
+
+
+def vm_slot_key_statement(hotel: str, binding_sha256: str, slot_id: str, public_key_hex: str) -> dict:
+    """What the receipt key signs for a new slot key (vm_slot_proof_ref.slot_key_statement)."""
+    return {"assignment_public_key": public_key_hex, "binding_sha256": binding_sha256, "hotel": hotel,
+            "purpose": VM_SLOT_KEY_PURPOSE, "schema": VM_SLOT_KEY_SCHEMA, "slot_id": slot_id}
+
+
+def vm_assignment_statement(hotel: str, binding_sha256: str, slot_id: str, assignment_sha256: str,
+                            identity_sha256: str) -> dict:
+    """What the receipt key signs for the one assignment of a slot (vm_slot_proof_ref.assignment_statement)."""
+    return {"assignment_sha256": assignment_sha256, "binding_sha256": binding_sha256, "hotel": hotel,
+            "identity_sha256": identity_sha256, "purpose": VM_ASSIGNMENT_STATEMENT_PURPOSE,
+            "schema": VM_ASSIGNMENT_STATEMENT_SCHEMA, "slot_id": slot_id}
+
+
+def vm_slot_proof_bytes(vm, assignment_raw: bytes, assignment_signature: bytes, assignment_statement: dict,
+                        attestation: dict, slot_key_statement: dict) -> bytes:
+    """The canonical slot proof (vm_slot_proof_ref.slot_proof_document). vm is vm_measure, whose canonical form is
+    the proof's grammar: printable ASCII, and only strings, integers and objects."""
+    return vm.canonical({
+        "assignment_b64": b64(assignment_raw),
+        "assignment_signature_b64": b64(assignment_signature),
+        "assignment_statement": assignment_statement,
+        "attestation": {"binding": attestation["binding"], "binding_sha256": attestation["binding_sha256"],
+                        "report_b64": attestation["report_b64"]},
+        "schema": VM_SLOT_PROOF_SCHEMA,
+        "slot_key_statement": slot_key_statement,
+    })
+
+
+def _proof_shape_ok(value, depth: int) -> bool:
+    """The slot proof grammar (vm_slot_proof_ref._check_shape, slotproof.go): objects at most depth deep, counting
+    the proof as 1, holding strings, objects and integers that fit a signed 64-bit value."""
+    if type(value) is dict:
+        return depth >= 1 and all(_proof_shape_ok(item, depth - 1) for item in value.values())
+    if type(value) is int:
+        return -(1 << 63) <= value < (1 << 63)
+    return type(value) is str
+
+
+class VmSignerRefused(Exception):
+    """A slot key or assign request refused. The message never names a key."""
+
+    def __init__(self, status: int, code: str, message: str, reason: str | None = None):
+        super().__init__(code)
+        self.status, self.code, self.message, self.reason = status, code, message, reason
+
+    def document(self) -> dict:
+        error = {"code": self.code, "message": self.message}
+        if self.reason is not None:
+            error["reason"] = self.reason
+        return {"error": error}
+
+
+def vm_signer_request(body: bytes, fields: frozenset, code: str) -> dict:
+    """Strict framing of a slot key or assign body: exactly these members, each a string in its one form."""
+    try:
+        doc = json.loads(body, object_pairs_hook=_unique_members)
+        if not isinstance(doc, dict) or set(doc) != fields or not all(type(doc[name]) is str for name in fields):
+            raise ValueError
+        if not VM_SLOT_ID_RE.fullmatch(doc["slot_id"]):
+            raise ValueError
+        if "assignment_id" in doc and not VM_ASSIGNMENT_ID_RE.fullmatch(doc["assignment_id"]):
+            raise ValueError
+        for name in ("identity_b64", "authorized_keys_b64"):
+            if name in doc and not _canonical_b64(doc[name]):
+                raise ValueError
+    except (ValueError, TypeError, RecursionError):
+        raise VmSignerRefused(400, code, "the body is exactly " + ", ".join(sorted(fields))
+                              + ": slot-<12 hex>, 32 hex, and non-empty canonical base64") from None
+    return doc
+
+
+class VmSlot:
+    """One slot: its key until its one assignment is signed, then only the answers it gave."""
+    __slots__ = ("public_key_hex", "key", "key_statement", "key_answer", "state", "inputs_sha256", "assign_answer")
+
+    def __init__(self, public_key_hex: str, key, key_statement: dict, key_answer: bytes):
+        self.public_key_hex = public_key_hex
+        self.key = key
+        self.key_statement = key_statement
+        self.key_answer = key_answer
+        self.state = "open"  # then "assigned", or "spent" when a sign failed after the slot key signed
+        self.inputs_sha256: str | None = None
+        self.assign_answer: bytes | None = None
+
+
+class VmSigner:
+    """The premade VM slot signer (ROOM_VM_SIGNER=1). Memory only: a new front process has no slots.
+
+    A slot key is made here, in memory, and is never written, exported or derived. It signs exactly one
+    assignment, and then the slot drops its reference: no Python reference to the key remains. That is all
+    this code can show. CPython does not zero memory, and nobody can observe erasure (VM GA spec r5 3.1).
+    Its lock is never held with the ledger lock, and nothing under it waits on the network or the disk.
+    """
+
+    def __init__(self, ledger: "Ledger", new_key=Ed25519PrivateKey.generate):
+        self.ledger = ledger
+        self._new_key = new_key
+        self.lock = threading.Lock()
+        self.slots: dict[str, VmSlot] = {}
+        self.open = 0
+        self.vm = self.mailbox = None
+        self.refused: VmSignerRefused | None = None
+        try:
+            self._start()
+        except VmSignerRefused as exc:
+            self.refused = exc
+
+    def __repr__(self) -> str:
+        return f"VmSigner(slots={len(self.slots)}, open={self.open}, refused={self.refused and self.refused.reason})"
+
+    @staticmethod
+    def _refuse(reason: str, message: str) -> None:
+        raise VmSignerRefused(403, "vm_signer_refused", message, reason)
+
+    def _start(self) -> None:
+        """The self-check, once per process: the binding and the report do not change while it runs."""
+        ledger = self.ledger
+        if not ledger.sealed:
+            self._refuse("not_sealed", "a level 1 hotel has no SNP report to bind a slot key")
+        try:
+            rule = _kit_module("verify_receipts").sealed_policy_problem
+            self.vm = _kit_module("vm_measure")
+            self.mailbox = _kit_module("vm_mailbox")
+        except (ImportError, AttributeError) as exc:
+            self._refuse("kit_modules_missing", f"the signer's kit modules did not load ({type(exc).__name__})")
+        # The verifier's rule (verify_receipts.py verify_attestation), on this front's own launch.
+        problem = rule(int.from_bytes(ledger.report[0x08:0x10], "little"), ledger.binding.get("kernel_cmdline") or "")
+        if problem is not None:
+            self._refuse(VM_SIGNER_POLICY_REASONS.get(problem, "launch_policy"), problem)
+        if ledger.miner is not None:
+            self._refuse("miner_hotel", "a miner hotel does not sign VM slots")
+        if ledger.binding.get("tenancy") != "shared":
+            self._refuse("tenancy", "only a shared hotel signs VM slots: a dedicated machine signs for no other customer")
+        # Every proof carries the binding whole, so the binding must fit the proof's grammar. A dry proof with an
+        # empty assignment checks it: printable ASCII, the value types, depth and size.
+        placeholder = {"signature_b64": b64(bytes(64))}
+        try:
+            dry = vm_slot_proof_bytes(self.vm, b"", bytes(64), placeholder, ledger.attestation(), placeholder)
+            fits = len(dry) <= VM_SLOT_PROOF_MAX and _proof_shape_ok(json.loads(dry), VM_SLOT_PROOF_DEPTH)
+        except self.vm.Refusal:
+            fits = False
+        if not fits:
+            self._refuse("binding_shape", "this hotel's binding does not fit the slot proof "
+                                          "(printable ASCII strings, 64-bit integers and objects only)")
+
+    def _signed(self, statement: dict) -> dict:
+        """The statement and the receipt key's signature over its canonical bytes, as plant_key_document."""
+        return {**statement, "signature_b64": b64(self.ledger.key.sign(self.vm.canonical(statement)))}
+
+    def slot_key(self, slot_id: str) -> bytes:
+        """POST /room/vm-slot-key: a new slot key and its signed statement. A known slot id gets the bytes it got."""
+        ledger = self.ledger
+        with self.lock:
+            slot = self.slots.get(slot_id)
+            if slot is not None:
+                return slot.key_answer
+            if self.open >= VM_SLOTS_OPEN_MAX or len(self.slots) >= VM_SLOTS_MAX:
+                raise VmSignerRefused(503, "vm_slot_table_full", "this front holds all the slots it may until it restarts")
+            key = None
+            try:
+                key = self._new_key()
+                public_key_hex = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+                statement = self._signed(vm_slot_key_statement(ledger.hotel, ledger.binding_sha256, slot_id,
+                                                               public_key_hex))
+            except Exception:  # noqa: BLE001 no slot without its statement
+                key = None
+                traceback.print_exc()
+                raise VmSignerRefused(500, "vm_sign_failed", "the slot key statement could not be signed") from None
+            answer = canonical({"public_key": public_key_hex, "slot_key_statement": statement})
+            self.slots[slot_id] = VmSlot(public_key_hex, key, statement, answer)
+            self.open += 1
+            return answer
+
+    def assign(self, request: dict) -> bytes:
+        """POST /room/vm-assign: the slot key signs its one assignment, then the slot drops it.
+
+        Refused before the sign, the slot stays open. The same four inputs again get the same bytes.
+        """
+        ledger, vm, mailbox = self.ledger, self.vm, self.mailbox
+        inputs_sha256 = sha(canonical(request))
+        with self.lock:
+            slot = self.slots.get(request["slot_id"])
+            if slot is None:
+                raise VmSignerRefused(404, "slot_unknown", "this front process made no such slot")
+            if slot.state == "assigned" and hmac.compare_digest(slot.inputs_sha256, inputs_sha256):
+                return slot.assign_answer
+            if slot.state != "open":
+                raise VmSignerRefused(409, "already_assigned", "this slot's key has signed its one assignment")
+            identity_raw = base64.b64decode(request["identity_b64"])
+            keys_raw = base64.b64decode(request["authorized_keys_b64"])
+            try:
+                identity = vm.parse_identity_v2(identity_raw)
+            except vm.Refusal:
+                raise VmSignerRefused(400, "vm_assign_identity_invalid", "identity_b64 is not a v2 identity") from None
+            if identity["assignment_public_key"] != slot.public_key_hex:
+                raise VmSignerRefused(400, "vm_assign_identity_other_slot", "the identity names another slot's key")
+            try:
+                assignment = mailbox.assignment_document(identity_raw, request["assignment_id"], keys_raw)
+            except mailbox.Refusal:
+                raise VmSignerRefused(400, "vm_assign_keys_invalid",
+                                      "authorized_keys_b64 is not one canonical key file the guest takes") from None
+            statement = vm_assignment_statement(ledger.hotel, ledger.binding_sha256, request["slot_id"],
+                                                sha(assignment), sha(identity_raw))
+            attestation = ledger.attestation()
+            # Signatures are always 64 bytes, so placeholders give the proof's exact size before anything signs.
+            placeholder = {**statement, "signature_b64": b64(bytes(64))}
+            if len(vm_slot_proof_bytes(vm, assignment, bytes(64), placeholder, attestation,
+                                       slot.key_statement)) > VM_SLOT_PROOF_MAX:
+                raise VmSignerRefused(400, "vm_assign_too_large", f"the slot proof would pass {VM_SLOT_PROOF_MAX} bytes")
+            try:
+                signed_statement = self._signed(statement)
+            except Exception:  # noqa: BLE001 the slot key has not signed: the slot stays open
+                traceback.print_exc()
+                raise VmSignerRefused(500, "vm_sign_failed", "the assignment statement could not be signed") from None
+            # The one sign that cannot be undone. From here the slot is spent whatever happens, and it keeps no key.
+            key, slot.key = slot.key, None
+            slot.state = "spent"
+            self.open -= 1
+            try:
+                signature = key.sign(mailbox.assignment_message(assignment))
+                key = None
+                proof = vm_slot_proof_bytes(vm, assignment, signature, signed_statement, attestation,
+                                            slot.key_statement)
+            except Exception:  # noqa: BLE001 a spent slot never answers a proof
+                traceback.print_exc()
+                raise VmSignerRefused(500, "vm_sign_failed", "the assignment could not be signed; the slot is spent") from None
+            finally:
+                key = None
+            slot.inputs_sha256 = inputs_sha256
+            slot.assign_answer = canonical({"proof_b64": b64(proof), "proof_sha256": sha(proof)})
+            slot.state = "assigned"
+            return slot.assign_answer
+
+
 class Ledger:
     """The receipt key, the binding and the chain of this boot."""
 
@@ -1664,8 +2071,32 @@ class Ledger:
         self.sealed_exec = sealed_exec
         # The env overlay (AB#414) opens with the secrets key: on with sealed secrets, off without.
         self.sealed_env = SealedEnv() if secrets is not None else None
+        # In-room report call (AB#1001): set by main() on a sealed dedicated hotel, else None.
+        self.room_reports: "RoomReports | None" = None
+        # Premade VM slot signer (AB 1033): set by main() with ROOM_VM_SIGNER=1 on a sealed hotel, else None.
+        self.vm_signer: "VmSigner | None" = None
         # Raw Ed25519 owner key on a dedicated sealed machine, else None (no gate).
         self.owner_key: bytes | None = None
+        # AB#963: hex sha256 of the one create this machine was launched for, else None.
+        self.bootstrap_sha256: str | None = None
+        # Measured dedicated/TUN configuration may never silently serve shared
+        # or fall back to the unsealed hotel chain when launch inputs are absent.
+        dedicated = (
+            os.environ.get("CATHEDRAL_HOTEL_TENANCY") == "dedicated"
+            or os.environ.get("ROOM_ALLOW_TUN") == "1"
+        )
+        # AB#962: CATHEDRAL_OWNER_GATE=open comes only from the measured room.env
+        # (build-guest.sh SEALED_OWNER_GATE), never fw_cfg, so the host cannot pick it.
+        # Open: a dedicated build with no owner key serves, and the binding says so.
+        gate = os.environ.get("CATHEDRAL_OWNER_GATE", "required")
+        if gate not in ("required", "open"):
+            raise OwnerBindingError(f"CATHEDRAL_OWNER_GATE is {gate!r}, expected required or open")
+        if gate == "open" and not dedicated:
+            raise OwnerBindingError("CATHEDRAL_OWNER_GATE=open needs the measured dedicated configuration")
+        self.owner_gate_open = gate == "open"
+        self.requires_owner = dedicated and not self.owner_gate_open
+        if dedicated and tsm_provider() != "sev_guest":
+            raise OwnerBindingError("dedicated configuration requires an SNP owner binding")
         if tsm_provider() == "sev_guest":
             self._init_sealed(hotel, store)
         elif miner is not None:
@@ -1715,6 +2146,8 @@ class Ledger:
         # Before any key or binding exists: a dedicated machine whose fw_cfg
         # owner HOST_DATA does not name raises here and never serves.
         owner = owner_tenancy(facts["host_data"])
+        if self.requires_owner and owner is None:
+            raise OwnerBindingError("dedicated configuration requires an SNP owner binding")
         self.binding = {
             "schema": BINDING_SCHEMA,
             "hotel": hotel,
@@ -1747,12 +2180,22 @@ class Ledger:
         if self.ingress is not None:
             # The same rule for the guest ingress key (AB#422).
             self.binding.update(self.ingress.binding_fields())
+        if owner is None and self.owner_gate_open:
+            # AB#962: dedicated build launched open (HOST_DATA is the shared-form
+            # manifest digest). No owner gate runs; a verifier must see that.
+            self.binding.update({"tenancy": "dedicated", "owner_gate": "open"})
         if owner is not None:
+            # An owner key on an open build: the owner gate runs as on any
+            # dedicated build (stricter, and the binding names the owner).
             # Enough to recompute HOST_DATA from published fields:
             # sha256(domain || manifest_sha256 || owner key) == host_data.
-            self.owner_key, manifest = owner
+            self.owner_key, manifest, bootstrap = owner
             self.binding.update({"tenancy": "dedicated", "owner_ed25519_b64": b64(self.owner_key),
                                  "manifest_sha256": manifest.hex()})
+            if bootstrap is not None:
+                # Only with a bootstrap digest: a v1 binding stays byte for byte.
+                self.bootstrap_sha256 = bootstrap.hex()
+                self.binding.update({"host_data_version": 2, "bootstrap_sha256": self.bootstrap_sha256})
         self.binding_sha256 = sha(canonical(self.binding))
         self.report = snp_report(bytes.fromhex(self.binding_sha256) + bytes(32))
         second = report_fields(self.report)
@@ -1847,8 +2290,14 @@ class Ledger:
         })
         return answer("installed"), receipt
 
-    def write_sealed_secret(self, room: str, doc) -> tuple[dict, dict | None]:
+    def write_sealed_secret(self, room: str, doc, mark=None) -> tuple[dict, dict | None]:
         """POST /v1/sandboxes/<room>/sealed-secrets. Returns (answer, receipt); raises SecretRefused.
+
+        mark() tells the room API a secret is about to land and returns the
+        room's switch point (unix ns of its first install), or raises
+        SecretRefused. It runs before the file is in place, so the API withholds
+        every entrypoint line that could have read it (AB#791); the receipt
+        names the switch point. The handler always passes it.
 
         Checked in this order: the fields, this boot's binding, the room in
         the path, the name and version, the room's incarnation (its create
@@ -1933,6 +2382,9 @@ class Ledger:
                 if held is not None:
                     return answer("unchanged"), held.receipt
             value = open_secret(doc, secrets.private)
+            # Before the file is in place and outside the lock (an HTTP call): a mark for a
+            # write that then fails only withholds more of the room's own log.
+            sealed_since_ns = mark() if mark is not None else None
             with secrets.lock:
                 # A newer write, a delete or a re-create may have landed while this one opened.
                 held = check_order()
@@ -1960,6 +2412,8 @@ class Ledger:
                         "envelope_sha256": envelope_sha256,
                         "path": path,
                         "status": 200,
+                        **({"entrypoint_log_withheld_from_ns": sealed_since_ns}
+                           if sealed_since_ns is not None else {}),
                     })
                 except Exception:  # noqa: BLE001 the file is written: answer, and say the receipt is missing
                     traceback.print_exc()
@@ -2699,14 +3153,83 @@ class Ledger:
         with self.lock:
             return self._sign_locked(fields, create)
 
+    def room_snapshot(self, room: str) -> tuple[str | None, dict | None, bool]:
+        """(incarnation, its create receipt, temporarily unusable) for *room*, read under one lock (AB#1001).
+
+        The incarnation is the receipt_sha256 of the room's last successful create receipt, so the two
+        always name the same receipt. Unusable: the room is being reaped or lost an answer."""
+        with self.lock:
+            incarnation = self.incarnations.get(room)
+            receipt = None
+            if incarnation is not None:
+                for i in reversed(self.by_room.get(room, [])):
+                    if self.chain[i]["receipt_sha256"] == incarnation:
+                        receipt = self.chain[i]
+                        break
+            return incarnation, receipt, room in self.reaping or room in self.broken
+
+    def launch_report_id(self) -> str | None:
+        """REPORT_ID of this guest's SNP launch (64 hex), or None when unsealed or all zero (fail closed).
+
+        Same field and offset as the broker's snpReportID (admission.go): ATTESTATION_REPORT 0x140, 32 bytes.
+        The firmware sets it at launch, so a receipt front or key restart keeps it and a new launch changes it."""
+        if not self.sealed or len(self.report) < 0x160:
+            return None
+        raw = self.report[0x140:0x160]
+        return raw.hex() if any(raw) else None
+
+    def _reserve_fresh_id(self, directory: str, key: str, record: bytes) -> bool:
+        """Create the reservation file for *key*, durably and without replacing one. False: it exists.
+
+        Written to a temporary name and fsynced, then linked to its final name (an atomic rename that refuses to
+        replace) and the directory fsynced. Any OSError other than an existing name propagates: no dispatch."""
+        target = os.path.join(directory, sha(key.encode()))
+        temporary = os.path.join(directory, f".{uuid.uuid4().hex}.tmp")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                os.write(fd, record)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                return False
+        finally:
+            os.unlink(temporary)
+        dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+        return True
+
     def consume_fresh(self, fresh: dict) -> bool:
-        """Take one fresh attempt and launch for this boot, before its create is sent. False: already used."""
+        """Take one fresh attempt and launch for good, before its create is sent. False: already used.
+
+        Reserved on disk under the receipt store, so a later front process or receipt key on this store refuses
+        it too. The attempt is reserved before the launch; when the launch is already taken the attempt stays
+        reserved (fail closed). OSError (the reservation could not be saved) propagates: the caller must not
+        send the create."""
         with self.lock:
             ids = (f"attempt:{fresh['attempt_id']}", f"report:{fresh['report_id']}")
             if any(i in self.fresh_used for i in ids) or len(self.fresh_used) + 2 > ESCAPE_FRESH_MAX:
                 return False
+            # Marked before the disk is touched: a failed or partial save leaves the ids used in this process.
             self.fresh_used.update(ids)
-            return True
+            directory = os.path.join(self.store_dir, ESCAPE_FRESH_RESERVATION_DIR)
+            if not os.path.isdir(directory):
+                os.makedirs(directory, mode=0o700, exist_ok=True)
+                # The new directory's entry lives in the store dir: fsync it so a crash cannot drop every reservation.
+                storefd = os.open(self.store_dir, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(storefd)
+                finally:
+                    os.close(storefd)
+            record = canonical({k: fresh[k] for k in ("attempt_id", "report_id", "request_sha256")}
+                               | {"binding_sha256": self.binding_sha256})
+            return all(self._reserve_fresh_id(directory, i, record) for i in ids)
 
     def retain_fresh(self, receipt: dict) -> None:
         """Keep a signed 2xx fresh create's assignment for its plant. Only what this front signed."""
@@ -2946,6 +3469,400 @@ class Ledger:
             self.deleted_snapshots.add(gone)
         self.store.write(canonical(receipt) + b"\n")
         return receipt
+
+
+# ---------------------------------------------------------------- in-room report call (AB#1001)
+#
+# docs/IN_ROOM_REPORT_CALL.md. On a sealed dedicated hotel (ROOM_IN_ROOM_ATTEST=1) the room API makes
+# ROOM_ROOM_ATTEST_DIR/<room>/ and mounts it read-only at /run/cathedral in that room only. This front
+# serves <dir>/<room>/attest.sock for each room it signed a create for. A room posts its own 64 bytes;
+# the front signs a statement naming the hotel, binding, room, incarnation and those bytes with the
+# receipt key, and asks the chip for a report whose REPORT_DATA is SHA-512(domain || statement). Any
+# broker guest can get a report over any 64 bytes from POST /room/attest, so the statement signature,
+# which only this path makes, is what shows a report came from inside the room.
+
+ROOM_REPORT_SCHEMA = "cathedral.room.report/v1"
+ROOM_REPORT_DOMAIN = b"cathedral.room.report/v1\0"
+ROOM_REPORT_SOCKET = "attest.sock"
+ROOM_REPORT_ROUTE = "/v1/report"
+ROOM_REPORT_BODY_MAX = 1024
+ROOM_REPORT_DEADLINE_SECONDS = 5.0  # the room's answer; the chip slot stays held until the read returns
+ROOM_REPORT_IO_SECONDS = 5.0  # per read and write on the room's connection
+ROOM_REPORT_CONNECTIONS = 4  # open connections per room
+ROOM_REPORT_API_SECONDS = 2.0  # the loopback room API check
+ROOM_REPORT_SCAN_SECONDS = 1.0
+DEFAULT_ROOM_ATTEST_DIR = "/run/room-attest"
+BROKER_FRESH_GUEST = "_broker_fresh"  # broker/fresh_attest.go freshGuestID
+ROOM_LEAVING_STATES = ("deleting", "stopped_deleting")  # cathedral/sandbox_provider.py _LEAVING
+
+
+def room_report_wanted() -> bool:
+    """ROOM_IN_ROOM_ATTEST=1 (install sets it on dedicated sealed hotels only). Anything else: off."""
+    return os.environ.get("ROOM_IN_ROOM_ATTEST") == "1"
+
+
+def room_report_data(statement: dict) -> bytes:
+    """REPORT_DATA of an in-room report: SHA-512(ROOM_REPORT_DOMAIN || canonical(statement))."""
+    return hashlib.sha512(ROOM_REPORT_DOMAIN + canonical(statement)).digest()
+
+
+class ReportScheduler:
+    """One fresh report at a time from this front, highest priority first (AB#1001).
+
+    The kernel serializes SNP guest requests anyway; this decides the order. The broker's fresh check
+    goes before the hotel attest route, which goes before in-room calls, so a broker check waits behind
+    at most the one report already running. A holder keeps the slot until its TSM read returns."""
+
+    BROKER, HOTEL, ROOM = 0, 1, 2
+
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.busy = False
+        self.waiting = [0, 0, 0]
+
+    def acquire(self, priority: int, deadline: float | None = None) -> bool:
+        """Take the slot. With *deadline* (time.monotonic), give up when it passes and leave the queue."""
+        with self.cond:
+            self.waiting[priority] += 1
+            try:
+                while self.busy or any(self.waiting[p] for p in range(priority)):
+                    if deadline is None:
+                        self.cond.wait()
+                        continue
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return False
+                    self.cond.wait(left)
+                self.busy = True
+                return True
+            finally:
+                self.waiting[priority] -= 1
+
+    def release(self) -> None:
+        with self.cond:
+            self.busy = False
+            self.cond.notify_all()
+
+
+class _RoomReportServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """The listener on one room's attest.sock. It knows its room: the socket is the caller's identity."""
+
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, path: str, reports: "RoomReports", room: str):
+        self.reports, self.room = reports, room
+        self.conns: set = set()
+        self.conns_lock = threading.Lock()
+        super().__init__(path, _RoomReportHandler)
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        with self.conns_lock:
+            self.conns.add(conn)
+        return conn, addr
+
+    def verify_request(self, request, client_address) -> bool:
+        with self.conns_lock:
+            return len(self.conns) <= ROOM_REPORT_CONNECTIONS
+
+    def shutdown_request(self, request) -> None:
+        with self.conns_lock:
+            self.conns.discard(request)
+        super().shutdown_request(request)
+
+    def handle_error(self, request, client_address) -> None:
+        # A room that hangs up, or a connection a close ended, is not the hotel's error.
+        print(f"room-receipts: room report connection for {self.room} ended: {sys.exc_info()[1]!r}", flush=True)
+
+    def close_connections(self) -> None:
+        """End every accepted connection: closing the listener alone leaves them open."""
+        with self.conns_lock:
+            conns = list(self.conns)
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class _RoomReportHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = ROOM_REPORT_IO_SECONDS
+    server: _RoomReportServer
+
+    def log_message(self, fmt, *args) -> None:  # noqa: D102 the client address of a Unix socket is empty
+        pass
+
+    def reply(self, status: int, doc: dict, headers: dict | None = None) -> None:
+        out = canonical(doc)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(out)
+
+    def do_GET(self) -> None:
+        self.reply(405, {"error": "method_not_allowed"}, {"Allow": "POST"})
+
+    do_PUT = do_DELETE = do_PATCH = do_GET
+
+    def do_POST(self) -> None:
+        if urlsplit(self.path).path != ROOM_REPORT_ROUTE:
+            return self.reply(404, {"error": "route_not_found"})
+        try:
+            length = int(self.headers.get("Content-Length") or "-1")
+        except ValueError:
+            length = -1
+        if not 0 <= length <= ROOM_REPORT_BODY_MAX:
+            self.close_connection = True
+            return self.reply(413, {"error": "body_too_large", "max_bytes": ROOM_REPORT_BODY_MAX})
+        try:
+            doc = json.loads(self.rfile.read(length) or b"")
+        except ValueError:
+            doc = None
+        raw = doc.get("report_data_hex") if isinstance(doc, dict) else None
+        if not isinstance(raw, str) or not HEX64.fullmatch(raw):
+            return self.reply(400, {"error": "report_data_hex must be 128 hex characters (64 bytes)"})
+        status, answer, headers = self.server.reports.report(self.server.room, bytes.fromhex(raw))
+        if status != 410:
+            return self.reply(status, answer, headers)
+        # Gone: the listener closes only after this answer is written. close() ends every accepted
+        # connection, this one included, so a close that ran first cut the answer after its headers.
+        self.close_connection = True
+        try:
+            self.reply(status, answer, headers)
+        finally:
+            threading.Thread(target=self.server.reports.close, args=(self.server.room,), daemon=True).start()
+
+
+class RoomReports:
+    """The per-room report sockets of a sealed dedicated hotel and the report each one answers (AB#1001)."""
+
+    def __init__(self, root: str, ledger: "Ledger", per_minute: int = 30):
+        self.root, self.ledger, self.per_minute = root, ledger, max(1, int(per_minute))
+        self.scheduler = ReportScheduler()
+        self.api_get = None  # Server.api_get, set by start()
+        self.lock = threading.Lock()
+        self.listeners: dict[str, _RoomReportServer] = {}
+        self.active: set[str] = set()  # rooms with a report waiting or running
+        self._stop = threading.Event()
+
+    # -- sockets
+
+    def start(self, api_get, scan_seconds: float | None = ROOM_REPORT_SCAN_SECONDS) -> None:
+        """Clear sockets an earlier front left, then open one per room this front signed a create for.
+
+        A front restart makes a new binding and receipt key and an empty incarnation table, so rooms made
+        before it get no socket again: recreate the room to get reports (spec, Restarts)."""
+        self.api_get = api_get
+        for room in self._room_dirs():
+            try:
+                os.unlink(os.path.join(self.root, room, ROOM_REPORT_SOCKET))
+            except OSError:
+                pass
+        self.scan()
+        if scan_seconds:
+            threading.Thread(target=self._scan_loop, args=(scan_seconds,), daemon=True, name="room-reports").start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        for room in list(self.listeners):
+            self.close(room)
+
+    def _scan_loop(self, seconds: float) -> None:
+        while not self._stop.wait(seconds):
+            try:
+                self.scan()
+            except Exception:  # noqa: BLE001 a scan failure must not end the loop
+                traceback.print_exc()
+
+    def _room_dirs(self) -> list[str]:
+        try:
+            names = os.listdir(self.root)
+        except OSError:
+            return []
+        return [n for n in names if SECRETS_ROOM_RE.fullmatch(n) and self._is_room_dir(n)]
+
+    def _is_room_dir(self, room: str) -> bool:
+        try:
+            st = os.lstat(os.path.join(self.root, room))
+        except OSError:
+            return False
+        return stat.S_ISDIR(st.st_mode)  # lstat: a link is never a room directory
+
+    def scan(self) -> None:
+        """Open a socket for each room directory with a live incarnation; close the rest."""
+        with self.ledger.lock:
+            live = set(self.ledger.incarnations)
+        dirs = set(self._room_dirs())
+        for room in sorted(dirs & live):
+            if room not in self.listeners:
+                self.open(room)
+        for room in list(self.listeners):
+            if room not in live or room not in dirs:
+                self.close(room)
+
+    def open(self, room: str) -> None:
+        path = os.path.join(self.root, room, ROOM_REPORT_SOCKET)
+        with self.lock:
+            if room in self.listeners or self._stop.is_set():
+                return
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return
+            try:
+                srv = _RoomReportServer(path, self, room)
+                # The directory is mounted in this one room only. 0666 lets a non-root room user connect.
+                os.chmod(path, 0o666)
+            except OSError as exc:
+                print(f"room-receipts: room report socket for {room} NOT open: {exc}", flush=True)
+                return
+            # Started before it is listed, so a close() never waits on a loop that never ran.
+            threading.Thread(target=srv.serve_forever, daemon=True, name=f"room-report-{room}").start()
+            self.listeners[room] = srv
+
+    def close(self, room: str) -> None:
+        """Stop the room's listener, end its accepted connections and unlink its socket."""
+        with self.lock:
+            srv = self.listeners.pop(room, None)
+        if srv is None:
+            return
+        srv.shutdown()
+        srv.server_close()
+        srv.close_connections()
+        try:
+            os.unlink(os.path.join(self.root, room, ROOM_REPORT_SOCKET))
+        except OSError:
+            pass
+
+    def retire(self, room: str, incarnation_of=None) -> None:
+        """A signed delete or room_end ended the room (retire_room). A room made again keeps its socket."""
+        if incarnation_of is not None and incarnation_of(room) is not None:
+            return
+        self.close(room)
+
+    # -- one report
+
+    def report(self, room: str, caller: bytes) -> tuple[int, dict, dict]:
+        """(status, answer, headers) for one in-room request. See docs/IN_ROOM_REPORT_CALL.md, Liveness."""
+        wait = self.ledger.attest_slot("_room:" + room, self.per_minute)
+        if wait:
+            return 429, {"error": "room_report_rate_limit"}, {"Retry-After": str(int(wait) + 1)}
+        with self.lock:
+            if room in self.active:
+                return 429, {"error": "room_report_busy"}, {"Retry-After": "1"}
+            self.active.add(room)
+        handed_off = False
+        try:
+            refused, incarnation, receipt = self._check(room)
+            if refused is not None:
+                return refused
+            statement = {"schema": ROOM_REPORT_SCHEMA, "hotel": self.ledger.hotel,
+                         "binding_sha256": self.ledger.binding_sha256, "sandbox_id": room,
+                         "incarnation": incarnation, "caller_report_data_hex": caller.hex(),
+                         "requested_at": int(time.time())}
+            result: dict = {}
+            done = threading.Event()
+            expired = threading.Event()  # the room got its answer (503); a read not yet begun is skipped
+            deadline = time.monotonic() + ROOM_REPORT_DEADLINE_SECONDS
+
+            def work() -> None:
+                # A waiter leaves the queue at the room's deadline without touching the chip. Once the
+                # read starts, the slot and the room's place are held until it returns, even past the
+                # deadline: a stalled read never lets a second in-room read in.
+                acquired = False
+                try:
+                    acquired = self.scheduler.acquire(ReportScheduler.ROOM, deadline)
+                    if not acquired or expired.is_set():
+                        return  # no chip work for a caller that already has its 503
+                    result["out"] = self.ledger.attest(room_report_data(statement))
+                except Exception as exc:  # noqa: BLE001 a TSM failure is the hotel's
+                    result["error"] = exc
+                finally:
+                    if acquired:
+                        self.scheduler.release()
+                    with self.lock:
+                        self.active.discard(room)
+                    done.set()
+
+            threading.Thread(target=work, daemon=True, name=f"room-report-work-{room}").start()
+            handed_off = True
+            if not done.wait(max(0.0, deadline - time.monotonic())) or not result:
+                expired.set()
+                return 503, {"error": "room_report_slow"}, {"Retry-After": str(int(ROOM_REPORT_DEADLINE_SECONDS))}
+            if "error" in result:
+                return 500, {"error": "attest_failed", "detail": type(result["error"]).__name__}, {}
+            # Check again: a room the API retired, or that was made again, while its report ran gets
+            # no statement, even if its container still runs.
+            refused, again, receipt = self._check(room)
+            if refused is not None:
+                return refused
+            if again != incarnation:
+                return 409, {"error": "retry", "message": "the room was made again during the report"}, {}
+            attestation = self.ledger.attestation()
+            # Fence: the ledger did not wait for the API call above. Read it again and sign under its lock,
+            # so a signed delete or a new create that landed during that call gets no statement.
+            with self.ledger.lock:
+                now = self.ledger.incarnations.get(room)
+                unusable = room in self.ledger.reaping or room in self.ledger.broken
+                signature = self.ledger.key.sign(canonical(statement)) \
+                    if now == incarnation and not unusable else None
+            if now is None:
+                return self._gone(room)
+            if now != incarnation:
+                return 409, {"error": "retry", "message": "the room was made again during the report"}, {}
+            if signature is None:
+                return 503, {"error": "room_not_ready"}, {"Retry-After": "5"}
+            out = result["out"]
+            answer = {**out, "statement": statement,
+                      "statement_sig_b64": b64(signature),
+                      "statement_sha256": sha(canonical(statement)),
+                      "create_receipt": receipt, "attestation": attestation}
+            if out.get("cert_chain") is None:
+                fields = report_fields(base64.b64decode(out["report_b64"]))
+                answer["chip_id"], answer["reported_tcb"] = fields["chip_id"], fields["reported_tcb"]
+            return 200, answer, {}
+        finally:
+            if not handed_off:
+                with self.lock:
+                    self.active.discard(room)
+
+    def _check(self, room: str) -> tuple[tuple[int, dict, dict] | None, str | None, dict | None]:
+        """(refusal or None, incarnation, create receipt). 410 only when the room is surely gone."""
+        incarnation, receipt, unusable = self.ledger.room_snapshot(room)
+        if incarnation is None or receipt is None:
+            return self._gone(room), None, None
+        if unusable:
+            return (503, {"error": "room_not_ready"}, {"Retry-After": "5"}), None, None
+        answered = self.api_get(f"/v1/sandboxes/{room}", ROOM_REPORT_API_SECONDS, ROOM_REPORT_API_SECONDS) \
+            if self.api_get is not None else None
+        if answered is None:
+            return (503, {"error": "room_not_ready"}, {"Retry-After": "5"}), None, None
+        status, body = answered
+        if status == 404:
+            return self._gone(room), None, None
+        state = None
+        if status == 200:
+            try:
+                doc = json.loads(body)
+                state = doc.get("state") if isinstance(doc, dict) else None
+            except (ValueError, RecursionError):
+                state = None
+        if state in ROOM_LEAVING_STATES:
+            return self._gone(room), None, None
+        if state != "running":
+            return (503, {"error": "room_not_ready"}, {"Retry-After": "5"}), None, None
+        return None, incarnation, receipt
+
+    def _gone(self, room: str) -> tuple[int, dict, dict]:
+        # No close here: the handler closes the listener after it has written this answer (do_POST).
+        return 410, {"error": "room_gone"}, {}
 
 
 # ---------------------------------------------------------------- proxy
@@ -3232,7 +4149,8 @@ def escape_claims_bind(report_data: bytes, claims: bytes | None) -> bool:
         and hashlib.sha256(ESCAPE_CLAIMS_DOMAIN + claims).digest() == report_data[:32]
     )
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization",
-       "proxy-authenticate", "content-length", "host", "x-room-exec-handle", "x-escape-fresh"}
+       "proxy-authenticate", "content-length", "host", "x-room-exec-handle", "x-escape-fresh",
+       "x-escape-expected-launch"}
 
 # Exec result memory (AB#756). The broker's background exec path sends its own exec handle in
 # EXEC_HANDLE_HEADER; for those execs only, the front keeps the answer it signed, so a broker that
@@ -3248,8 +4166,10 @@ EXEC_RESULT_ROUTE = re.compile("^" + ROOM + r"/exec/result$")
 # and signs terminal_session_close at the end with the byte count and sha256 of each direction, counted as the
 # front wrote them to the other side's socket.
 TERMINAL_WS_ROUTE = re.compile("^" + ROOM + r"/terminals/(?P<tid>[^/]+)/ws$")
+PORT_WS_ROUTE = re.compile("^" + ROOM + r"/ports/(?P<port>[0-9]+)/ws$")
 WS_FORWARD_HEADERS = ("Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol",
                       "X-Cathedral-Access-Ticket")
+PORT_WS_FORWARD_HEADERS = WS_FORWARD_HEADERS + ("X-Guest-Target",)
 WS_SWITCH_HEADERS = ("Sec-WebSocket-Accept", "Sec-WebSocket-Protocol")
 # The hotel PTY socket closes after 600 s with nothing from the caller (PTY_WS_IDLE_SECONDS in
 # cathedral/sandbox_server.py, AB#405). The front is the backstop: 30 s later, so the hotel's own 1000 "idle"
@@ -3412,6 +4332,8 @@ def retire_room(ledger: "Ledger", room: str, exec_results: "ExecResults | None" 
         exec_results.forget_room(room, ledger.room_life)
     if ledger.ingress is not None and ledger.ingress.serving is not None:
         ledger.ingress.serving.forget_room(room)  # its Preview URLs answer 404 from here on
+    if ledger.room_reports is not None:
+        ledger.room_reports.retire(room, ledger.room_incarnation)  # its report socket and connections go
 
 
 def room_of(path: str) -> str | None:
@@ -3482,6 +4404,185 @@ def parse_expires_at(value, now: float) -> float | None:
         return None
     epoch = moment.timestamp()
     return epoch if now < epoch <= now + EXPIRES_MAX_SECONDS else None
+
+
+# The port WebSocket over the guest-TLS line (miner hotels) is passed by ONE thread that owns both sockets.
+# Why not the two-thread pump the plain line uses: an ssl.SSLSocket keeps one SSL object for reads and writes,
+# and it is not safe for one thread to recv() while another send()s on it (a TLS read can need a write, a write
+# can need a read, and both touch the same record state). Why not select() on blocking sockets: select() sees the
+# kernel socket, but the SSL layer may already hold decrypted bytes it read ahead, so a silent peer would strand
+# them until more bytes arrive. So: non-blocking sockets, select(), pending() drained before every wait,
+# SSLWantRead / SSLWantWrite honoured, and a bounded buffer each way (a full buffer stops reading the other side,
+# which is the back pressure).
+PORT_WS_TLS_BUF_MAX = 256 << 10
+PORT_WS_TLS_CHUNK = 64 << 10
+# After one side ends, the bytes already read for the other side get this long to go out before both close.
+PORT_WS_TLS_FLUSH_SECONDS = 2.0
+# Backstop for a port socket's whole life, busy or not. The hotel API ends it at 2 hours itself
+# (PORT_WS_MAX_SESSION_SECONDS in cathedral/guest_port_ws.py); the front is 30 s later so the API's close comes first.
+PORT_WS_FRONT_MAX_SESSION_SECONDS = 2 * 60 * 60 + 30
+
+
+def pump_tls_ws(client: socket.socket, room: socket.socket, *, from_client: bytes = b"", from_room: bytes = b"",
+                sent=None, idle_seconds: float = WS_IDLE_SECONDS,
+                max_session_seconds: float = PORT_WS_FRONT_MAX_SESSION_SECONDS) -> str:
+    """Pass raw bytes between a client socket (TLS or plain) and the room socket from ONE thread.
+
+    *from_client* are bytes already read from the client (past the handshake), *from_room* bytes already read from
+    the room. *sent(side, data)* is called as bytes go out: side "client" for bytes written to the room (they came
+    from the client), side "room" for bytes written to the client. Returns why it ended: "client_closed",
+    "room_closed", "idle" or "session_bound". Both sockets are shut down on return.
+    """
+    ssl_client = isinstance(client, ssl.SSLSocket)
+    client.setblocking(False)
+    room.setblocking(False)
+    to_room = bytearray(from_client)
+    to_client = bytearray(from_room)
+    started = last_moved = time.monotonic()
+    reason = None
+    ended_at = None  # when one side ended: the other direction's buffer gets a short time to flush
+    client_wants = {"read": False, "write": False}  # an SSL call is waiting on this socket direction
+    # epoll/poll, never select(): select() raises ValueError for any descriptor number of 1024 or more, and a
+    # busy front (every room stream and exec holds descriptors) is well past that. Registered masks are kept
+    # in step with what each loop round wants.
+    sel = selectors.DefaultSelector()
+    registered: dict[int, int] = {}
+
+    def watch(sock, mask: int) -> None:
+        fd = sock.fileno()
+        if registered.get(fd) == mask:
+            return
+        if fd in registered:
+            sel.unregister(sock)
+            del registered[fd]
+        if mask:
+            sel.register(sock, mask)
+            registered[fd] = mask
+
+    def stop(why: str) -> None:
+        nonlocal reason, ended_at
+        if reason is None:
+            reason = why
+            ended_at = time.monotonic()
+
+    def read_some(sock, buf, why_ended: str) -> bool:
+        """Read what is ready into buf. True when bytes moved."""
+        moved = False
+        while len(buf) < PORT_WS_TLS_BUF_MAX:
+            try:
+                data = sock.recv(PORT_WS_TLS_CHUNK)
+            except (BlockingIOError, InterruptedError):
+                break
+            except ssl.SSLWantReadError:
+                if sock is client:
+                    client_wants["read"] = True
+                break
+            except ssl.SSLWantWriteError:
+                if sock is client:
+                    client_wants["write"] = True
+                break
+            except (ssl.SSLZeroReturnError, ssl.SSLEOFError):
+                stop(why_ended)
+                break
+            except (OSError, ValueError):
+                stop(why_ended)
+                break
+            if not data:
+                stop(why_ended)
+                break
+            buf += data
+            moved = True
+            if ssl_client and sock is client and client.pending() == 0:
+                break
+        return moved
+
+    def write_some(sock, buf, side: str) -> bool:
+        moved = False
+        while buf:
+            chunk = bytes(buf[:PORT_WS_TLS_CHUNK])
+            try:
+                n = sock.send(chunk)
+            except (BlockingIOError, InterruptedError):
+                break
+            except ssl.SSLWantWriteError:
+                if sock is client:
+                    client_wants["write"] = True
+                break
+            except ssl.SSLWantReadError:
+                if sock is client:
+                    client_wants["read"] = True
+                break
+            except (OSError, ValueError):
+                # A hard send error (reset, broken pipe): this socket takes nothing more. Drop what was queued
+                # for it, or select() keeps reporting it writable and the flush wait becomes a busy loop.
+                stop("client_closed" if sock is client else "room_closed")
+                buf.clear()
+                break
+            if n <= 0:
+                break
+            del buf[:n]
+            moved = True
+            if sent is not None:
+                sent(side, chunk[:n])
+        return moved
+
+    try:
+        while True:
+            now = time.monotonic()
+            if reason is None:
+                if now - started >= max_session_seconds:
+                    stop("session_bound")
+                elif now - last_moved >= idle_seconds:
+                    stop("idle")
+            if reason is not None:
+                # Let what was already read for the surviving side go out, briefly, then close both.
+                done = (not to_room and not to_client) or now - ended_at >= PORT_WS_TLS_FLUSH_SECONDS
+                if reason in ("idle", "session_bound"):
+                    done = True
+                if done:
+                    break
+            client_wants["read"] = client_wants["write"] = False
+            moved = False
+            if reason is None:
+                # SSL read-ahead first: pending() bytes never show up in select().
+                moved |= read_some(client, to_room, "client_closed")
+                moved |= read_some(room, to_client, "room_closed")
+            moved |= write_some(room, to_room, "client")
+            moved |= write_some(client, to_client, "room")
+            if moved:
+                last_moved = time.monotonic()
+                continue  # more may be ready: go round before waiting
+            if ssl_client and client.pending() and reason is None and len(to_room) < PORT_WS_TLS_BUF_MAX:
+                continue
+            want_client = want_room = 0
+            if reason is None:
+                if len(to_room) < PORT_WS_TLS_BUF_MAX:
+                    want_client |= selectors.EVENT_READ
+                if len(to_client) < PORT_WS_TLS_BUF_MAX:
+                    want_room |= selectors.EVENT_READ
+            if client_wants["read"]:
+                want_client |= selectors.EVENT_READ
+            if to_room:
+                want_room |= selectors.EVENT_WRITE
+            if to_client or client_wants["write"]:
+                want_client |= selectors.EVENT_WRITE
+            limits = [max_session_seconds - (now - started), idle_seconds - (now - last_moved), 1.0]
+            if ended_at is not None:
+                limits.append(PORT_WS_TLS_FLUSH_SECONDS - (now - ended_at))
+            try:
+                watch(client, want_client)
+                watch(room, want_room)
+                sel.select(max(min(limits), 0.01))
+            except (OSError, ValueError):
+                stop("client_closed")
+    finally:
+        sel.close()
+        for sock in (room, client):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except (OSError, ValueError):
+                pass
+    return reason or "room_closed"
 
 
 def wants_websocket(headers) -> bool:
@@ -3759,6 +4860,9 @@ class Handler(BaseHTTPRequestHandler):
             if length > RELEASE_PROOF_MAX_BYTES:
                 self.close_connection = True
                 return self.reply(413, b'{"error":"release_proof_too_large"}')
+        if path in VM_SIGNER_ROUTES:
+            # Reads its own bounded body; never forwarded to the room API.
+            return self.handle_vm_signer(path)
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else (b"" if self.command in ("POST", "PUT", "PATCH") else None)
         # Same path form as cathedral/sandbox_server.dispatch (urlparse): a
@@ -3816,6 +4920,12 @@ class Handler(BaseHTTPRequestHandler):
             if out is None:
                 return self.reply(503, b'{"error":"health_not_ready"}')
             return self.reply(status, out, {"X-Health-Age-Ms": str(int((time.time() - at) * 1000))})
+        volumes = getattr(self.server, "volumes", None)
+        if volumes is not None and path in volumes.PATHS:
+            # Synced volumes (AB#789, ROOM_VOLUMES=1): the guest volume agent and its lease-holder
+            # signing route. The install key read needs no bearer, like the hotel key install key.
+            status, out = volumes.handle(path, self.command, body, self.authorized())
+            return self.reply(status, canonical(out))
         if path == "/room/escape-plant-key":
             return self.handle_escape_plant_key(ledger)
         if path == "/room/escape-nonce":
@@ -3873,6 +4983,9 @@ class Handler(BaseHTTPRequestHandler):
         m = TERMINAL_WS_ROUTE.match(path)
         if m and self.command == "GET" and wants_websocket(self.headers):
             return self.handle_terminal_ws(ledger, m["id"], m["tid"], forward_path)
+        m = PORT_WS_ROUTE.match(path)
+        if m and self.command == "GET" and wants_websocket(self.headers):
+            return self.handle_port_ws(ledger, m["id"], m["port"], forward_path)
         if any(route.match(p) for route in INTERNAL_API_ROUTES for p in (path, unquote(path))):
             # The room API's sealed exec route runs an exec that leaves no history or log, and
             # its env-sealed route sets a room's env from an envelope this front opened; neither
@@ -3916,6 +5029,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(problem[0], canonical({"error": {"code": problem[1], "message": problem[2]}}))
         elif ESCAPE_FRESH_HEADER in self.headers:
             return self.reply(400, b'{"error":{"code":"escape_fresh_refused","message":"X-Escape-Fresh is for a create only"}}')
+        elif ESCAPE_EXPECTED_HEADER in self.headers:
+            # Both or neither: an expected launch alone is not a fresh create and must not reach the API.
+            return self.reply(400, b'{"error":{"code":"escape_fresh_refused","message":"X-Escape-Expected-Launch goes with X-Escape-Fresh on a create"}}')
         fork = None
         if refusal is None and action == "snapshot" and self.authorized():
             if self.snapshot_name_is_id_shaped(body):
@@ -4142,6 +5258,145 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
             self.release_turn()
 
+    def client_bytes_read_ahead(self) -> bytes:
+        """Bytes the buffered request reader already took past the handshake, without waiting for more."""
+        self.connection.setblocking(False)
+        try:
+            return self.rfile.read1(PORT_WS_TLS_CHUNK) or b""
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return b""
+        except (OSError, ValueError):
+            return b""
+
+    def handle_port_ws(self, ledger: "Ledger", room: str, port: str, forward_path: str):
+        """A guest port WebSocket: signed open, raw bytes both ways, signed close (like port_http auth)."""
+        self.close_connection = True
+        if not self.authorized():
+            return self.reply(401, b'{"error":"unauthorized"}')
+        base = {"target": f"GET {forward_path}", "sandbox_id": room, "port": port,
+                "customer_request_sha256": sha(b""), "command_sha256": None, "image": None, "image_digest": None}
+        lines = [f"GET {forward_path} HTTP/1.1", f"Host: 127.0.0.1:{self.server.api_port}", "Upgrade: websocket",
+                 "Connection: Upgrade", "Authorization: Bearer " + self.server.api_key.decode()]
+        for name in PORT_WS_FORWARD_HEADERS:
+            lines += [f"{name}: {v}" for v in self.headers.get_all(name, []) if not set(v) & {"\r", "\n"}]
+        if self.turn is not None:
+            self.turn.called = True
+        up = None
+        try:
+            up = socket.create_connection(("127.0.0.1", self.server.api_port), timeout=30)
+            up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            status, head, rest = read_ws_answer(up)
+        except (OSError, ValueError, UnicodeEncodeError):
+            if up is not None:
+                up.close()
+            up, status, head, rest = None, 502, {}, WS_NO_ANSWER
+            if self.turn is not None:
+                self.turn.lost = True
+        if status != 101:
+            if up is not None:
+                up.close()
+            extra = {}
+            try:
+                extra["X-Room-Receipt"] = base64.urlsafe_b64encode(canonical(ledger.sign({
+                    **base, "action": "port_session_open", "status": status, "result_sha256": sha(rest)}))).decode()
+            except Exception as exc:  # noqa: BLE001
+                traceback.print_exc()
+                extra["X-Room-Receipt-Error"] = type(exc).__name__
+            return self.reply(status, rest, extra, head.get("content-type", "application/json"))
+        session = uuid.uuid4().hex
+        try:
+            opened = ledger.sign({**base, "action": "port_session_open", "status": 101,
+                                  "result_sha256": sha(b""), "session_id": session})
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            up.close()
+            return self.reply(503, b'{"error":{"code":"receipt_failed","message":"the port session was not opened"}}')
+        self.close_connection = True
+        reply = ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade"]
+        reply += [f"{k}: {head[k.lower()]}" for k in WS_SWITCH_HEADERS if k.lower() in head]
+        reply.append("X-Room-Receipt: " + base64.urlsafe_b64encode(canonical(opened)).decode())
+        started = time.monotonic()
+        streams = {"client": [0, hashlib.sha256()], "room": [0, hashlib.sha256()]}
+        ended: list[str] = []
+
+        def send(sock: socket.socket, side: str, data: bytes) -> None:
+            view = memoryview(data)
+            while view:
+                n = sock.send(view)
+                streams[side][0] += n
+                streams[side][1].update(view[:n])
+                view = view[n:]
+
+        def end(reason: str) -> None:
+            if not ended:
+                ended.append(reason)
+            for sock in (up, self.connection):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def from_client() -> None:
+            while True:
+                try:
+                    data = self.rfile.read1(65536)
+                except TimeoutError:
+                    return end("idle")
+                except (OSError, ValueError):
+                    return end("client_closed")
+                if not data:
+                    return end("client_closed")
+                try:
+                    send(up, "client", data)
+                except OSError:
+                    return end("room_closed")
+
+        reader = None
+        try:
+            self.wfile.write(("\r\n".join(reply) + "\r\n\r\n").encode("latin-1"))
+            if isinstance(self.connection, ssl.SSLSocket):
+                # The guest-TLS line: one thread owns both sockets (see pump_tls_ws).
+                def count(side: str, data: bytes) -> None:
+                    streams[side][0] += len(data)
+                    streams[side][1].update(data)
+
+                end(pump_tls_ws(self.connection, up, from_client=self.client_bytes_read_ahead(), from_room=rest,
+                                sent=count, idle_seconds=WS_IDLE_SECONDS,
+                                max_session_seconds=PORT_WS_FRONT_MAX_SESSION_SECONDS))
+                return
+            self.connection.settimeout(WS_IDLE_SECONDS)
+            up.settimeout(None)
+            reader = threading.Thread(target=from_client, daemon=True, name="room-port-ws")
+            reader.start()
+            data = rest
+            while True:
+                if data:
+                    try:
+                        send(self.connection, "room", data)
+                    except OSError:
+                        end("client_closed")
+                        break
+                data = up.recv(65536)
+                if not data:
+                    end("room_closed")
+                    break
+        except OSError:
+            end("room_closed")
+        finally:
+            end("room_closed")
+            if reader is not None:
+                reader.join(5)
+            up.close()
+            try:
+                ledger.sign({**base, "action": "port_session_close", "status": None, "result_sha256": None,
+                             "session_id": session, "session_open_receipt_sha256": opened["receipt_sha256"],
+                             "close_reason": ended[0], "duration_ms": int((time.monotonic() - started) * 1000),
+                             "client_bytes": streams["client"][0], "client_sha256": streams["client"][1].hexdigest(),
+                             "room_bytes": streams["room"][0], "room_sha256": streams["room"][1].hexdigest()})
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+            self.release_turn()
+
     def handle_exec_result(self, room: str):
         """GET: a kept exec's answer (running, or the signed answer as it was) by handle. DELETE: drop it."""
         q = parse_qs(urlsplit(self.path).query)
@@ -4223,11 +5478,46 @@ class Handler(BaseHTTPRequestHandler):
             return bad(401, "unauthorized", "unauthorized")
         if refusal is not None or not escape_plant_open(ledger):
             return bad(403, "escape_fresh_disabled", "this hotel does not take a fresh Escape create")
-        values = self.headers.get_all(ESCAPE_FRESH_HEADER)
         invalid = (400, "escape_fresh_invalid", "X-Escape-Fresh must be one JSON object of schema, attempt_id, "
                                                "report_id and request_sha256")
-        if len(values) != 1 or len(values[0]) > ESCAPE_FRESH_HEADER_MAX:
+        fresh = self.fresh_header_object(ESCAPE_FRESH_HEADER, ESCAPE_FRESH_KEYS, ESCAPE_FRESH_SCHEMA)
+        if fresh is None:
             return None, invalid
+        # The expected launch goes with every fresh create: without it the guest would sign whatever launch the
+        # caller named.
+        expected = self.fresh_header_object(ESCAPE_EXPECTED_HEADER, ESCAPE_EXPECTED_KEYS, ESCAPE_EXPECTED_SCHEMA)
+        if expected is None or not SHA256_HEX_RE.fullmatch(expected["binding_sha256"]):
+            return bad(400, "escape_expected_launch_invalid", "a fresh create carries one X-Escape-Expected-Launch "
+                                                              "object of schema, attempt_id, report_id, "
+                                                              "request_sha256 and binding_sha256")
+        if self.headers.get_all("Idempotency-Key") is not None:
+            # A replayed create answers an old room: one attempt, one create actually performed.
+            return bad(400, "escape_fresh_idempotency_refused", "a fresh create is made without an Idempotency-Key")
+        if create_ask is not None or self.fork_snapshot_id(body) is not None:
+            return bad(400, "escape_fresh_plain_create_required", "a fresh create is not a serial, pool or fork create")
+        own_report = ledger.launch_report_id()
+        if any(expected[k] != fresh[k] for k in ("attempt_id", "report_id", "request_sha256")) \
+                or own_report is None or expected["report_id"] != own_report \
+                or expected["binding_sha256"] != ledger.binding_sha256:
+            # Checked before anything is reserved: a mismatch leaves this guest's launch unused.
+            return bad(409, "escape_expected_launch_mismatch", "the expected launch is not this guest's launch "
+                                                               "and binding")
+        try:
+            consumed = ledger.consume_fresh(fresh)
+        except OSError:
+            traceback.print_exc()
+            return bad(503, "escape_fresh_reservation_failed", "the launch reservation could not be saved")
+        if not consumed:
+            return bad(409, "escape_fresh_consumed", "this attempt or launch was already used on this hotel")
+        return fresh, None
+
+    def fresh_header_object(self, header: str, keys: frozenset, schema: str) -> dict | None:
+        """The one JSON object in *header*: exactly *keys*, *schema*, id fields and request_sha256 well formed.
+
+        None for anything else (absent, repeated, oversize, duplicate keys, wrong shape)."""
+        values = self.headers.get_all(header)
+        if values is None or len(values) != 1 or len(values[0]) > ESCAPE_FRESH_HEADER_MAX:
+            return None
 
         def unique(pairs):
             out = {}
@@ -4237,23 +5527,16 @@ class Handler(BaseHTTPRequestHandler):
                 out[k] = v
             return out
         try:
-            fresh = json.loads(values[0], object_pairs_hook=unique)
+            doc = json.loads(values[0], object_pairs_hook=unique)
         except (ValueError, RecursionError):
-            return None, invalid
-        if not isinstance(fresh, dict) or set(fresh) != ESCAPE_FRESH_KEYS \
-                or fresh["schema"] != ESCAPE_FRESH_SCHEMA \
-                or not all(isinstance(fresh[k], str) and ESCAPE_FRESH_ID_RE.fullmatch(fresh[k])
+            return None
+        if not isinstance(doc, dict) or set(doc) != keys or doc["schema"] != schema \
+                or not all(isinstance(doc[k], str) and ESCAPE_FRESH_ID_RE.fullmatch(doc[k])
                            for k in ("attempt_id", "report_id")) \
-                or not isinstance(fresh["request_sha256"], str) or not SHA256_HEX_RE.fullmatch(fresh["request_sha256"]):
-            return None, invalid
-        if self.headers.get_all("Idempotency-Key") is not None:
-            # A replayed create answers an old room: one attempt, one create actually performed.
-            return bad(400, "escape_fresh_idempotency_refused", "a fresh create is made without an Idempotency-Key")
-        if create_ask is not None or self.fork_snapshot_id(body) is not None:
-            return bad(400, "escape_fresh_plain_create_required", "a fresh create is not a serial, pool or fork create")
-        if not ledger.consume_fresh(fresh):
-            return bad(409, "escape_fresh_consumed", "this attempt or launch was already used on this hotel")
-        return fresh, None
+                or not all(isinstance(doc[k], str) and SHA256_HEX_RE.fullmatch(doc[k])
+                           for k in keys - {"schema", "attempt_id", "report_id"}):
+            return None
+        return doc
 
     def reserved_label_check(self, body: bytes | None) -> tuple[tuple[str, str] | None, dict | None]:
         """(refusal, ask) for a create. The ask says what the create requested, for the signing step.
@@ -4321,6 +5604,13 @@ class Handler(BaseHTTPRequestHandler):
         code, msg, fields = check_owner_signature(ledger.owner_key, action, self.headers, body, time.time())
         if code:
             return canonical({"error": {"code": code, "message": msg}}), {}
+        if ledger.bootstrap_sha256 is not None:
+            # AB#963: launched for one create. The signature check ran first, so only the owner learns
+            # the digest of a create that does not match.
+            refusal, launch_fields = launch_gate(ledger.bootstrap_sha256, action, body)
+            if refusal is not None:
+                return refusal, {}
+            fields = {**fields, **launch_fields}
         return None, (fields if action == "create" else {})
 
     def handle_release_proof(self, ledger: "Ledger", body: bytes | None):
@@ -4343,6 +5633,45 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001 signing failure never returns a successful proof
             return self.reply(503, b'{"error":"release_proof_failed"}')
         return self.reply(200, canonical({"receipt": receipt}))
+
+    def handle_vm_signer(self, path: str):
+        """POST /room/vm-slot-key and POST /room/vm-assign (AB 1033). Refused in this order: method, bearer,
+        setting and self-check, length (before the body is read), framing, the slot, then the content.
+        No receipt: the slot proof is signed by the same receipt key and carries the attestation."""
+        def early(status: int, body: bytes, headers: dict | None = None):
+            # The body is unread, so the connection cannot carry another request.
+            self.close_connection = True
+            return self.reply(status, body, headers)
+
+        if self.command != "POST":
+            return early(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
+        if not self.authorized():
+            return early(401, b'{"error":"unauthorized"}')
+        signer = self.server.ledger.vm_signer
+        if signer is None:
+            return early(403, canonical({"error": {"code": "vm_signer_disabled",
+                                                   "message": "this hotel does not sign VM slots (ROOM_VM_SIGNER)"}}))
+        if signer.refused is not None:
+            return early(403, canonical(signer.refused.document()))
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+                raise ValueError
+            length = int(lengths[0])
+        except ValueError:
+            return early(411, b'{"error":"length_required"}')
+        if length > VM_SIGNER_MAX_BYTES[path]:
+            return early(413, canonical({"error": {"code": "vm_signer_request_too_large",
+                                                   "message": f"at most {VM_SIGNER_MAX_BYTES[path]} bytes"}}))
+        body = self.rfile.read(length)
+        try:
+            if path == VM_SLOT_KEY_ROUTE:
+                answer = signer.slot_key(vm_signer_request(body, VM_SLOT_KEY_FIELDS, "vm_slot_key_request_invalid")["slot_id"])
+            else:
+                answer = signer.assign(vm_signer_request(body, VM_ASSIGN_FIELDS, "vm_assign_request_invalid"))
+        except VmSignerRefused as exc:
+            return self.reply(exc.status, canonical(exc.document()))
+        return self.reply(200, answer)
 
     def handle_attest(self, ledger: "Ledger", body: bytes | None):
         """POST /room/attest {"report_data_hex": <128 hex>, "escape_claims_b64"?}: a fresh SNP report.
@@ -4389,11 +5718,18 @@ class Handler(BaseHTTPRequestHandler):
         wait = ledger.attest_slot(guest, self.server.attest_per_minute)
         if wait:
             return self.reply(429, b'{"error":"attest_rate_limit"}', {"Retry-After": str(int(wait) + 1)})
+        reports = ledger.room_reports
+        if reports is not None:
+            # AB#1001: with in-room reports on, the broker's fresh check goes first, then this route.
+            reports.scheduler.acquire(ReportScheduler.BROKER if guest == BROKER_FRESH_GUEST else ReportScheduler.HOTEL)
         try:
             out = ledger.attest(bytes.fromhex(raw), claims)
         except Exception as exc:  # noqa: BLE001 a TSM failure is the hotel's, not the caller's
             traceback.print_exc()
             return self.reply(500, canonical({"error": "attest_failed", "detail": type(exc).__name__}))
+        finally:
+            if reports is not None:
+                reports.scheduler.release()
         if room is not None:
             # The room's signed create receipt (its tunables and tunables_sha256, when it
             # has them), under the receipt key of the binding this report names.
@@ -4452,7 +5788,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             doc = None
         try:
-            out, receipt = ledger.write_sealed_secret(room, doc)
+            out, receipt = ledger.write_sealed_secret(room, doc, self.secret_mark(room))
         except SecretRefused as exc:
             return self.reply(exc.status, canonical({"error": {"code": exc.code, "message": exc.code.replace("_", " ")}}))
         extra = {}
@@ -4462,6 +5798,36 @@ class Handler(BaseHTTPRequestHandler):
         else:
             extra["X-Room-Receipt-Error"] = "sign_failed"
         return self.reply(200, canonical(out), extra)
+
+    def secret_mark(self, room: str):
+        """The mark of a sealed secret write: tell the room API, before the file lands (AB#791).
+
+        Returns the room's switch point, unix ns. Anything but a 200 with one
+        refuses the write: no secret lands in a room whose log is still served.
+        """
+        def mark() -> int:
+            try:
+                status, _headers, out = self.upstream(
+                    self.server.api_port, b"{}", method="POST",
+                    path=f"/v1/sandboxes/{room}/{MARK_API_TAIL}", extra={"Content-Type": "application/json"},
+                    timeout=MARK_TIMEOUT_SECONDS)
+            except Exception:  # noqa: BLE001 no answer is no mark
+                traceback.print_exc()
+                raise SecretRefused(502, "sealed_secret_mark_failed") from None
+            try:
+                doc = json.loads(out)
+            except (ValueError, RecursionError):
+                doc = None
+            doc = doc if isinstance(doc, dict) else {}
+            error = doc.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if status == 404 and code != "route_not_found":
+                raise SecretRefused(404, "sealed_secret_room_not_found")
+            since = doc.get("sealed_since_ns")
+            if status != 200 or type(since) is not int or since < 0:
+                raise SecretRefused(502, "sealed_secret_mark_failed")
+            return since
+        return mark
 
     def env_apply(self, room: str):
         """The apply of a sealed env write: PUT the opened overlay on the room API over loopback.
@@ -5344,6 +6710,39 @@ class TLSServer(Server):
             conn.close()
 
 
+def start_volumes(ledger, env):
+    """The guest volume agent's routes (AB#789, ROOM_VOLUMES=1), or None: a failure never stops the front."""
+    if env.get("ROOM_VOLUMES") != "1":
+        return None
+    if not ledger.sealed:
+        print("room-receipts: ROOM_VOLUMES=1 ignored: level 1 has no SNP report to bind the lease", flush=True)
+        return None
+    # The cathedral package the room API runs; only a guest with volumes on loads it here.
+    if "/opt/pool-room/src" not in sys.path:
+        sys.path.insert(0, "/opt/pool-room/src")
+    try:
+        from cathedral import volume_agent
+        volumes = volume_agent.from_env(ledger.key, ledger.binding, env)
+    except Exception as exc:  # noqa: BLE001 the hotel keeps serving rooms with volumes off
+        # ImportError (an API tarball without the agent), RuntimeError or KeyError (config),
+        # VolumeRefused restic_not_pinned, OSError: volumes off, as guest ingress does in main().
+        print(f"room-receipts: volumes NOT serving: {type(exc).__name__}: {exc}", flush=True)
+        return None
+    print(f"room-receipts: volumes on: install key {volumes.agent.keys.public_b64}, restic "
+          f"{volume_agent.RESTIC_VERSION}", flush=True)
+    return volumes
+
+
+def console_line(msg: str) -> None:
+    """One line to stderr and to the console: the guest serial port, the one log the host operator can read."""
+    print(msg, file=sys.stderr, flush=True)
+    try:
+        with open("/dev/console", "w") as console:
+            console.write(msg + "\n")
+    except OSError:
+        pass
+
+
 def main() -> int:
     env = os.environ
     host, port = env["ROOM_RECEIPTS_LISTEN"].rsplit(":", 1)
@@ -5366,18 +6765,12 @@ def main() -> int:
                         ingress=ingress)
     except OwnerBindingError as exc:
         # Fail closed: nothing listens, so the broker sees the hotel down.
-        # The console is the guest serial port, the one log the host operator can read.
-        msg = f"room-receipts: REFUSING TO SERVE (dedicated owner check): {exc}"
-        print(msg, file=sys.stderr, flush=True)
-        try:
-            with open("/dev/console", "w") as console:
-                console.write(msg + "\n")
-        except OSError:
-            pass
+        console_line(f"room-receipts: REFUSING TO SERVE (dedicated owner check): {exc}")
         return 2
     if ledger.sealed:
         print(f"room-receipts: binding {ledger.binding_sha256} measurement {ledger.binding['measurement']} "
-              f"tenancy {ledger.binding['tenancy']}", flush=True)
+              f"tenancy {ledger.binding['tenancy']}"
+              + (" owner_gate open" if ledger.binding.get("owner_gate") == "open" else ""), flush=True)
         if ledger.secrets is not None:
             print(f"room-receipts: sealed secrets on: key {ledger.secrets.public_b64} in the binding; "
                   f"room directories under {ledger.secrets.root}", flush=True)
@@ -5409,13 +6802,40 @@ def main() -> int:
         except (ValueError, OSError) as exc:
             # The hotel keeps serving rooms; expose goes to the API (501) as with the flag off.
             print(f"room-receipts: guest ingress NOT serving: {exc}", flush=True)
+    volumes = start_volumes(ledger, env)
+    if room_report_wanted():
+        if ledger.sealed:
+            ledger.room_reports = RoomReports(env.get("ROOM_ROOM_ATTEST_DIR") or DEFAULT_ROOM_ATTEST_DIR, ledger,
+                                              int(env.get("ROOM_ATTEST_PER_MINUTE", "30")))
+        else:
+            print("room-receipts: ROOM_IN_ROOM_ATTEST=1 ignored: level 1 has no SNP report", flush=True)
+    if vm_signer_wanted():
+        if ledger.sealed:
+            ledger.vm_signer = VmSigner(ledger)
+            refused = ledger.vm_signer.refused
+            if refused is None:
+                print(f"room-receipts: VM slot signer on: POST {VM_SLOT_KEY_ROUTE} and {VM_ASSIGN_ROUTE}, "
+                      "slots in memory only", flush=True)
+            else:
+                # The hotel keeps serving rooms; both routes answer 403 vm_signer_refused with this reason.
+                console_line(f"room-receipts: VM slot signer REFUSED ({refused.reason}): {refused.message}")
+        else:
+            print("room-receipts: ROOM_VM_SIGNER=1 ignored: level 1 has no SNP report to bind a slot key", flush=True)
     if miner is None:
         srv = Server((host, int(port)), *args, look_seconds=look or None, **reaper)
+        srv.volumes = volumes
+        if ledger.room_reports is not None:
+            ledger.room_reports.start(srv.api_get)
+            print(f"room-receipts: in-room reports on: {ledger.room_reports.root}/<room>/{ROOM_REPORT_SOCKET}",
+                  flush=True)
         srv.serve_forever()
         return 0
     tls_host, tls_port = env["ROOM_RECEIPTS_TLS_LISTEN"].rsplit(":", 1)
     tls = TLSServer((tls_host, int(tls_port)), *args, tls_context=miner.tls_context(store), look_seconds=look or None,
                     **reaper)
+    tls.volumes = volumes
+    if ledger.room_reports is not None:
+        ledger.room_reports.start(tls.api_get)
     plain = Server((host, int(port)), *args, attestation_only=True)
     threading.Thread(target=plain.serve_forever, daemon=True).start()
     print(f"room-receipts: miner hotel: HTTPS {tls_host}:{tls_port} tls_spki_sha256 {miner.tls_spki_sha256}; "
