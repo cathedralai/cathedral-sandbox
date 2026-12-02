@@ -1893,7 +1893,8 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 	// room answers 409 sandbox_deleting except to a DELETE of itself, and a
 	// revoke cancels a claimed room's calls. Other rooms: today's path.
 	del := r.Method == "DELETE" && tail == ""
-	ectx, leave, refusal := b.enterRoom(r.Context(), rm, del)
+	reqCtx := r.Context() // the guest's request alone: a revoke does not cancel it (the snapshot route)
+	ectx, leave, refusal := b.enterRoom(reqCtx, rm, del)
 	defer leave()
 	if refusal != nil {
 		writeErr(w, refusal.status, refusal.code, refusal.msg)
@@ -1957,8 +1958,17 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		}
 	}
 	if r.Method == "POST" && tail == "snapshot" {
-		// On a claimed room written only if complete before a revoke (claims_revoke.go).
-		b.fenceAnswer(w, rm, claimed, false, func(w http.ResponseWriter) { b.roomSnapshot(w, r, g, h, hid, body) })
+		// On a claimed room written only if complete before a revoke
+		// (claims_revoke.go); a snapshot the hotel made for a withheld answer
+		// is deleted there, since the client never learns its id. The hotel
+		// call runs on reqCtx, not the room call a revoke cancels: the hotel
+		// captures a snapshot inside the request and finishes it when the
+		// broker goes away, so a cancel would stop nothing there and only
+		// lose the id the delete needs. A client that goes away still ends it.
+		var sid string
+		if b.fenceAnswer(w, rm, claimed, false, func(w http.ResponseWriter) { sid = b.roomSnapshot(w, r, reqCtx, g, h, hid, body) }) && sid != "" {
+			b.deleteFencedSnapshot(rm, g, sid)
+		}
 		return
 	}
 	if b.routeNativeExec(w, r, g, rm, bid, tail, body) {
