@@ -115,6 +115,11 @@ func newNativeExecs() *nativeExecs {
 // stopNativeResume ends the re-attach loops; their execs stay running on disk.
 func (b *broker) stopNativeResume() { b.nexec.stopFunc() }
 
+// stopping is closed when the broker starts to stop. Long waits that a client
+// simply repeats (polls, the live event stream) end on it, so they do not hold
+// srv.Shutdown for its whole grace.
+func (b *broker) stopping() <-chan struct{} { return b.nexec.stop.Done() }
+
 // loadNativeExecs reads the saved execs. A command that was running when the
 // file was written is re-attached by resumeNativeExecs when it has a hotel
 // handle; one from before handles (or with no time limit saved) is lost.
@@ -504,7 +509,7 @@ func (b *broker) nativeExecPoll(w http.ResponseWriter, r *http.Request, g *guest
 		case <-ex.done:
 		case <-time.After(time.Duration(wait) * time.Second):
 		case <-r.Context().Done():
-		case <-n.stop.Done():
+		case <-b.stopping():
 			// The broker is stopping: answer now with the state as it is, so this
 			// poll does not hold srv.Shutdown for its whole wait. The caller polls again.
 		}

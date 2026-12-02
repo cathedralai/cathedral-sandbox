@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -80,4 +85,103 @@ func TestStopDrainTimeoutKeepsRunningExecOnDisk(t *testing.T) {
 		}
 	}
 	t.Fatalf("exec %s not in %s", eid, nativeExecFile)
+}
+
+// The whole stop, in order: stop signal, drain with the default-sized bound
+// (scaled down), process gone. An exec still running keeps running in the
+// hotel and the next broker delivers its full output and exit code. Also the
+// finished-but-not-yet-collected case: the hotel front holds the answer.
+func TestStopThenRestartDeliversRunningExecFullResult(t *testing.T) {
+	fastResume(t)
+	for _, finishBeforeRestart := range []bool{false, true} {
+		name := "still running at exit"
+		if finishBeforeRestart {
+			name = "finished in the hotel before the new broker reads it"
+		}
+		t.Run(name, func(t *testing.T) {
+			tc, ff := frontChain(t, t.TempDir())
+			bid := tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
+			eid := startBGToken(t, tc, ff, bid, "job", tokenN(0), 600)
+			path := "/v1/sandboxes/" + bid + "/execs/" + eid
+			tc.b.stopNativeResume()
+			start := time.Now()
+			tc.b.drainNativeExecs(300 * time.Millisecond) // the exec is still running: the drain times out
+			if d := time.Since(start); d > 3*time.Second {
+				t.Fatalf("drain took %v", d)
+			}
+			if finishBeforeRestart {
+				ff.release()
+			}
+			crashRestart(t, tc) // the old process is gone; the new one reads the file the drain wrote
+			ff.release()
+			status, hdr, doc := tc.rawCall(t, "key1", "GET", path+"?wait=10", nil)
+			if status != 200 || doc["state"] != "exited" || doc["exit_code"] != float64(3) || doc["stdout"] != "out-job" || doc["stderr"] != "err-job" {
+				t.Fatalf("after stop and restart: %d %v", status, doc)
+			}
+			if hdr.Get("X-Room-Receipt") != "signed-job" {
+				t.Errorf("receipt %q", hdr.Get("X-Room-Receipt"))
+			}
+			if n := ff.execs.Load(); n != 1 {
+				t.Errorf("hotel execs: %d, want 1", n)
+			}
+		})
+	}
+}
+
+// The live event stream ends at stop, so Shutdown does not wait out its grace
+// on an open page. The page's EventSource reconnects to the next broker.
+func TestStopEndsLiveEventStream(t *testing.T) {
+	tc := newChain(t)
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.PostForm(tc.srv.URL+"/g1/live/sign-in", url.Values{"token": {"view1"}})
+	if err != nil || len(resp.Cookies()) != 1 {
+		t.Fatalf("sign-in: %v", err)
+	}
+	resp.Body.Close()
+	req, _ := http.NewRequest("GET", tc.srv.URL+"/g1/live/events", nil)
+	req.AddCookie(resp.Cookies()[0])
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	rd := bufio.NewReader(resp.Body)
+	if _, err := rd.ReadString('\n'); err != nil { // the first snapshot arrived: the stream is open
+		t.Fatal(err)
+	}
+	tc.b.stopNativeResume()
+	ended := make(chan struct{})
+	go func() { _, _ = io.Copy(io.Discard, rd); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(4 * time.Second):
+		t.Fatal("event stream still open 4 s after stop")
+	}
+}
+
+// The older in-memory exec poll ends at stop too, with the exec still running.
+func TestStopEndsCompatExecPoll(t *testing.T) {
+	tc, id, _ := compatExecChain(t, t.TempDir())
+	held, err := tc.b.answers.reserve(context.Background(), "g1", answerPoolGuestBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held()
+	status, doc := compatStart(t, tc, id, "big", "100")
+	if status != 202 {
+		t.Fatalf("start: %d %v", status, doc)
+	}
+	eid := doc["exec_id"].(string)
+	out := make(chan map[string]any, 1)
+	go func() { out <- compatPoll(t, tc, "key1", id, eid+"?wait=25") }()
+	time.Sleep(300 * time.Millisecond)
+	tc.b.stopNativeResume()
+	select {
+	case d := <-out:
+		if d["state"] != "running" {
+			t.Fatalf("poll at stop: %v; want running", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("compat poll still parked 5 s after stop")
+	}
 }
