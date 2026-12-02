@@ -87,6 +87,9 @@ func hostProbeSubset(doc map[string]any) map[string]any {
 	if h, ok := doc["host"].(map[string]any); ok {
 		out["host"] = pickKeys(h, "mem_total_mib", "mem_available_mib", "threads", "asid_capacity", "asid_current")
 	}
+	if s, ok := doc["vm_share"].(map[string]any); ok {
+		out["vm_share"] = pickKeys(s, "mem_gib", "vcpus", "asids", "disk_gib")
+	}
 	if c, ok := doc["commit"].(map[string]any); ok {
 		out["commit"] = pickKeys(c, "mem_mib", "vcpus", "asids")
 	}

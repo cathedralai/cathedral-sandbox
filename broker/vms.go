@@ -197,6 +197,9 @@ func validateVMConfig(c config) error {
 			return errors.New("config: host_probe_seconds must be 0 (off) or 10 to 3600")
 		}
 	}
+	if c.VMCapsFromLedger && c.HostProbeSeconds == 0 {
+		return errors.New("config: vm_caps_from_ledger needs host_probe_seconds (it reads the host ledger)")
+	}
 	if c.HostRoomGuard && c.HostProbeSeconds == 0 {
 		return errors.New("config: host_room_guard needs host_probe_seconds (it reads the host memory watch)")
 	}
@@ -294,6 +297,7 @@ type vmStore struct {
 	// poolEvictWait: how long a create waits for its victims; tests shorten it.
 	// The last three are memory only. Guarded by mu.
 	poolEvict      bool
+	ledgerMemCap   func(host string) (int, bool) // vm_caps.go; nil: static max_mem_gib only
 	poolHolds      map[string]*vmPoolHold
 	poolHoldWait   map[string]bool
 	poolEvictPause map[string]int64
@@ -381,6 +385,9 @@ func (b *broker) loadVMs() error {
 	s.poolTargets, s.poolFront = append([]vmPoolTarget(nil), b.cfg.VMPool...), b.cfg.VMPoolFront
 	s.poolClaims = b.cfg.VMPoolClaims
 	s.poolEvict, s.poolEvictWait = b.cfg.VMPoolEvict, vmPoolEvictWait // read by the load just below
+	if b.cfg.VMCapsFromLedger {
+		s.ledgerMemCap = b.ledgerVMMemGiB
+	}
 	s.poolClaimBirth = b.cfg.VMPoolClaimBirth
 	s.poolBundleCheck, s.poolBundles = b.cfg.VMPoolBundleCheck, vmPoolConfigBundles(b.cfg.VMPoolBundles)
 	if b.cfg.VMPoolBundlesFile != "" {
@@ -1311,7 +1318,7 @@ func (s *vmStore) placeForLocked(want string, vcpus, mem, disk int, holder strin
 			heldC, heldM, heldD, n := s.poolHeldLocked(id, holder)
 			usedC, usedM, usedD, keep = usedC+heldC, usedM+heldM, usedD+heldD, n
 		}
-		if usedC+vcpus > h.MaxVCPUs || usedM+mem > h.MaxMemGiB || usedD+disk > h.MaxDiskGiB {
+		if usedC+vcpus > h.MaxVCPUs || usedM+mem > s.memCapLocked(id, h) || usedD+disk > h.MaxDiskGiB {
 			continue
 		}
 		for p := h.PortMin; p <= h.PortMax; p++ {
@@ -1497,7 +1504,7 @@ func (b *broker) startVM(w http.ResponseWriter, r *http.Request, id string) {
 	// starting state below: of two starts for the last room one is refused.
 	// The sum leaves this VM out and adds it once, so a retry, which already
 	// holds its room as starting, is not counted twice.
-	if usedC, usedM, _, _ := s.hostUseLocked(rec.Host, id); usedC+rec.VCPUs > h.MaxVCPUs || usedM+rec.MemGiB > h.MaxMemGiB {
+	if usedC, usedM, _, _ := s.hostUseLocked(rec.Host, id); usedC+rec.VCPUs > h.MaxVCPUs || usedM+rec.MemGiB > s.memCapLocked(rec.Host, h) {
 		delete(s.busy, id)
 		s.mu.Unlock()
 		writeErr(w, 409, "no_vm_capacity", "the VM host has no room to start this VM (broker_compute)")

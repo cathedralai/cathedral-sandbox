@@ -325,6 +325,12 @@ type config struct {
 	// default) is off; else 10 to 3600. Needs vms_enabled. Read only: no
 	// admission or placement reads it.
 	HostProbeSeconds int `json:"host_probe_seconds,omitempty"`
+	// VMCapsFromLedger: a VM host's memory cap for placing and starting VMs
+	// is the smaller of its max_mem_gib and its own ledger's VM share
+	// (vm_share.mem_gib, host_probe.go) while that read is fresh; a stale or
+	// missing read keeps max_mem_gib (vm_caps.go, sweeper spec PR 11). Off by
+	// default. Needs host_probe_seconds. A change needs a restart.
+	VMCapsFromLedger bool `json:"vm_caps_from_ledger,omitempty"`
 	// HostRoomGuard: a hotel on a VM host that is over at full touch takes
 	// no new room while the host's usable memory is under max(16 GiB, 10 min
 	// at its fall rate) (host_guard.go, sweeper spec 3.2). Off by default.
