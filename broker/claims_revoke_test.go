@@ -1427,3 +1427,136 @@ func TestFenceCoversEveryAnsweringRoute(t *testing.T) {
 		}
 	})
 }
+
+// snapshotDeletes is the snapshot deletes hotel a's fake recorded, as
+// "<path> <guest header>".
+func snapshotDeletes(pc *poolChain) []string {
+	f := pc.hotels["a"]
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.calls {
+		if c.method == "DELETE" && strings.HasPrefix(c.path, "/v1/snapshots/") {
+			out = append(out, c.path+" "+c.header.Get(guestHeader))
+		}
+	}
+	return out
+}
+
+// The hotel finishes a snapshot after revoked_at: the client gets 409
+// sandbox_deleting and never learns its id, so the broker deletes it at the
+// hotel as the guest, retried past a 503 as the cleanup retries.
+func TestFencedSnapshotIsDeletedAtTheHotel(t *testing.T) {
+	fastRevoke(t)
+	reached, release, answerRead := make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 1)
+	setHook(t, &roomAnswerReady, func(bid string) {
+		if bid == "a.sbx-1" {
+			select {
+			case answerRead <- struct{}{}:
+			default:
+			}
+		}
+	})
+	setHook(t, &revokeAfterCut, func(bid string) {
+		if bid != "a.sbx-1" {
+			return
+		}
+		close(release) // the hotel answers after revoked_at, before the cancels
+		select {
+		case <-answerRead:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	pc, mh, _ := newRevokeChain(t, 1, nil)
+	mapClaimed(pc, "sbx-1", jobA)
+	var deletes atomic.Int32
+	mh.setIntercept(func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/v1/sandboxes/sbx-1/snapshot":
+			_, _ = io.Copy(io.Discard, r.Body)
+			reached <- struct{}{}
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(202)
+			_, _ = w.Write([]byte(`{"operation_id":"op-1","status":"succeeded","result":{"snapshot_id":"snap-1"}}`))
+			return true
+		case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/snapshots/"):
+			mh.record(r)
+			w.Header().Set("Content-Type", "application/json")
+			if deletes.Add(1) == 1 {
+				w.WriteHeader(503)
+				_, _ = w.Write([]byte(`{"error":{"code":"busy"}}`))
+				return true
+			}
+			_, _ = w.Write([]byte(`{"deleted":true}`))
+			return true
+		}
+		return false
+	})
+	del := make(chan revReply, 1)
+	go func() {
+		<-reached
+		del <- revCall(pc, "DELETE", "/v1/sandboxes/a.sbx-1", false, nil)
+	}()
+	got := revCall(pc, "POST", "/v1/sandboxes/a.sbx-1/snapshot", false, map[string]any{})
+	if got.status != 409 || got.code() != "sandbox_deleting" {
+		t.Fatalf("a snapshot that finished after revoked_at: %d %s, want 409 sandbox_deleting", got.status, got.body)
+	}
+	if d := <-del; d.status != 204 {
+		t.Fatalf("delete: %d %s", d.status, d.body)
+	}
+	waitFor(t, "the withheld snapshot deleted after a 503", func() bool { return deletes.Load() >= 2 })
+	want := "/v1/snapshots/snap-1 g1"
+	for _, d := range snapshotDeletes(pc) {
+		if d != want {
+			t.Fatalf("snapshot deletes %q, want each %q", snapshotDeletes(pc), want)
+		}
+	}
+	time.Sleep(300 * time.Millisecond) // the 200 ends the retries
+	if n := deletes.Load(); n != 2 {
+		t.Fatalf("%d snapshot deletes, want 2 (a 503, then the 200 that ends them)", n)
+	}
+}
+
+// A snapshot answered before revoked_at is the client's: written with its
+// id, and never deleted, also after the room's cleanup is done.
+func TestUnfencedSnapshotIsKept(t *testing.T) {
+	fastRevoke(t)
+	var pc *poolChain
+	var once sync.Once
+	setHook(t, &roomAnswerReady, func(bid string) {
+		if bid != "a.sbx-1" {
+			return
+		}
+		once.Do(func() { // the answer is complete; the revoke lands before it is written
+			pc.b.mu.Lock()
+			rm := pc.b.hotelByID("a").rooms["sbx-1"]
+			pc.b.mu.Unlock()
+			pc.b.revokeClaimed(rm, nil)
+		})
+	})
+	pc, mh, _ := newRevokeChain(t, 1, nil)
+	mapClaimed(pc, "sbx-1", jobA)
+	mh.setIntercept(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != "POST" || r.URL.Path != "/v1/sandboxes/sbx-1/snapshot" {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(202)
+		_, _ = w.Write([]byte(`{"operation_id":"op-1","status":"succeeded","result":{"snapshot_id":"snap-1"}}`))
+		return true
+	})
+	got := revCall(pc, "POST", "/v1/sandboxes/a.sbx-1/snapshot", false, map[string]any{})
+	res, _ := got.doc()["result"].(map[string]any)
+	if got.status != 202 || res["snapshot_id"] != "a.snap-1" || revokedAtOf(pc, "a.sbx-1").IsZero() {
+		t.Fatalf("a snapshot answered before revoked_at: %d %s (revoked %v), want it written with a.snap-1", got.status, got.body, !revokedAtOf(pc, "a.sbx-1").IsZero())
+	}
+	waitRemoved(t, pc, "sbx-1")
+	time.Sleep(300 * time.Millisecond)
+	if d := snapshotDeletes(pc); len(d) != 0 {
+		t.Fatalf("snapshot deletes %q of a snapshot the client got, want none", d)
+	}
+}

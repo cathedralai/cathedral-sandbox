@@ -28,6 +28,10 @@ package main
 // Background results. A command that finished before revoked_at keeps its
 // result; one that had not becomes cancelled_by_delete with no output, and a
 // later hotel answer for it is dropped, after a restart too.
+//
+// Withheld snapshots. A snapshot answer the fence withholds names a snapshot
+// the hotel made that the client never learns of; the broker deletes it at
+// the hotel in the background (deleteFencedSnapshot).
 
 import (
 	"context"
@@ -202,11 +206,11 @@ func (b *broker) fenced(rm *room, readAt time.Time) bool {
 // the answer themselves (compat files, tar and stat, snapshot,
 // release-proof): the handler's end stands in for the time its hotel answer
 // was read, so the check errs toward the 409. Unclaimed rooms are served as
-// today, unbuffered.
-func (b *broker) fenceAnswer(w http.ResponseWriter, rm *room, claimed, compat bool, serve func(w http.ResponseWriter)) {
+// today, unbuffered. withheld: the 409 replaced the answer.
+func (b *broker) fenceAnswer(w http.ResponseWriter, rm *room, claimed, compat bool, serve func(w http.ResponseWriter)) (withheld bool) {
 	if !claimed {
 		serve(w)
-		return
+		return false
 	}
 	c := &capture{hdr: http.Header{}, status: 200}
 	serve(c)
@@ -216,13 +220,57 @@ func (b *broker) fenceAnswer(w http.ResponseWriter, rm *room, claimed, compat bo
 		} else {
 			writeErr(w, 409, "sandbox_deleting", "this sandbox is being deleted")
 		}
-		return
+		return true
 	}
 	for k, v := range c.hdr {
 		w.Header()[k] = v
 	}
 	w.WriteHeader(c.status)
 	_, _ = w.Write(c.buf.Bytes())
+	return false
+}
+
+// deleteFencedSnapshot deletes snapshot sid at rm's hotel: the hotel made it
+// for a snapshot answer of claimed room rm that the fence withheld, so the
+// client never learns its id and nothing else would delete it. The call is a
+// customer's snapshot delete (handleSnapshot), owner-scoped to g, in the
+// background with the cleanup's backoff until the hotel answers 2xx or 404,
+// or the pool stops.
+func (b *broker) deleteFencedSnapshot(rm *room, g *guestState, sid string) {
+	log.Printf("ready rooms: room %s: snapshot %s.%s finished after the revoke; its answer is withheld and the snapshot is deleted at the hotel", rm.id, rm.h.cfg.ID, sid)
+	b.mu.Lock()
+	var stop <-chan struct{}
+	if b.pool != nil {
+		stop = b.pool.stopCh()
+	}
+	b.mu.Unlock()
+	go fencedSnapshotWorker(rm.h, g, sid, stop, currentRevokeBounds())
+}
+
+func fencedSnapshotWorker(h *hotel, g *guestState, sid string, stop <-chan struct{}, lim revokeBounds) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	path := "/v1/snapshots/" + url.PathEscape(sid)
+	for backoff := lim.retryFirst; ; backoff = min(backoff*2, lim.retryMax) {
+		status, _, _, err := h.doGuest(ctx, g, "DELETE", path, nil, nil, 2*time.Minute)
+		if err == nil && (status/100 == 2 || status == 404) {
+			return
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return
+		}
+	}
 }
 
 // revokeResult is how far a claimed room's delete got (design 4's table).
