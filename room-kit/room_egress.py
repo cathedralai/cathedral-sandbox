@@ -297,7 +297,7 @@ def parse_credentials(raw, policy: "Policy") -> tuple[tuple[str, str, str], ...]
         header = entry["header"].lower() if isinstance(entry["header"], str) else ""
         # Compared with "_" read as "-": add_credential drops the room's header under that spelling too.
         folded = header.replace("_", "-")
-        if not HEADER_NAME.match(header) or folded in FORBIDDEN_HEADERS or folded.startswith("proxy-"):
+        if not HEADER_NAME.fullmatch(header) or folded in FORBIDDEN_HEADERS or folded.startswith("proxy-"):
             raise ValueError("credential header is not allowed")
         secret = entry["secret"]
         if not isinstance(secret, str) or not SECRET_NAME.match(secret):
@@ -640,16 +640,27 @@ class Table:
 
     def load(self) -> None:
         rooms: list[Room] = []
+        stored: list = []
         if self.state_path and os.path.exists(self.state_path):
             try:
                 with open(self.state_path) as f:
-                    for d in json.load(f):
-                        rooms.append(Room(d["container_id"], d["sandbox_id"], d["ip"], d["mac"], d.get("port"),
-                                          Policy.parse(d["policy"]), d.get("applied_at", time.time()),
-                                          d.get("owner", "")))
-            except (OSError, ValueError, KeyError) as exc:
+                    stored = json.load(f)
+                if not isinstance(stored, list):
+                    raise ValueError("state is not a list")
+            except (OSError, ValueError) as exc:
                 print(f"room-egress: state not loaded: {exc}", file=sys.stderr, flush=True)
-                rooms = []
+                stored = []
+        for d in stored:
+            # One room at a time: a room whose stored policy this build refuses
+            # loses its network alone (no policy, no traffic), not every room
+            # on the hotel.
+            try:
+                rooms.append(Room(d["container_id"], d["sandbox_id"], d["ip"], d["mac"], d.get("port"),
+                                  Policy.parse(d["policy"]), d.get("applied_at", time.time()),
+                                  d.get("owner", "")))
+            except (ValueError, KeyError, TypeError) as exc:
+                room = d.get("sandbox_id") if isinstance(d, dict) else None
+                print(f"room-egress: room {room} not loaded: {exc}", file=sys.stderr, flush=True)
         if rooms:
             # After a room daemon restart the old rooms are gone; their
             # addresses must not carry a policy to new rooms.

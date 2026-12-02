@@ -123,8 +123,16 @@ def test_bad_credential_references_fail(bad) -> None:
         NetworkPatch(**bad)
 
 
+@pytest.mark.parametrize("header", ["x_api_key", "X_Api_Key"])
+def test_an_underscore_header_name_is_kept_as_configured_in_both_validators(header) -> None:
+    cred = {**CRED, "header": header}
+    doc = NetworkSpec(mode="allowlist", allow=("pypi.example",), credentials=(cred,)).policy
+    assert doc["credentials"] == [{"host": "pypi.example", "header": header.lower(), "secret": "PIP_TOKEN"}]
+    assert eg.Policy.parse(doc).document() == doc
+
+
 @pytest.mark.parametrize("header", ["content_length", "Content_Length", "transfer_encoding", "keep_alive",
-                                    "proxy_authorization", "host"])
+                                    "proxy_authorization", "host", "content-length\n", "x-api-key\n"])
 def test_the_daemon_refuses_a_framing_or_hop_header_spelled_with_underscores(header) -> None:
     with pytest.raises(ValueError, match="credential header is not allowed"):
         eg.Policy.parse({"mode": "allowlist", "allow": ["pypi.example"],
