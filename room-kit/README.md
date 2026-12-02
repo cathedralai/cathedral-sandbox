@@ -618,6 +618,18 @@ daemon keeps the values and adds them to requests outside the room.
 
 - The proxy reads the value for each request: a new value takes effect at
   once, with no room restart. A missing value gives 502 with the secret name.
+- A request that gets a value must have a plain head: CRLF line ends, no
+  folded lines, no control characters other than tab, header names that are
+  HTTP tokens, exactly one `Host` naming the credential host (`:80` allowed),
+  a path that starts with a single `/` (not `//`, which a base URL ending in
+  `/` joined with a path starting with `/` produces), `HTTP/1.1` or
+  `HTTP/1.0`, one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, and one
+  body framing: at most one numeric `Content-Length`, or `Transfer-Encoding:
+  chunked` alone on HTTP/1.1, and `Expect` only as `100-continue`. Anything
+  else gets 400 with the reason and no value. Common HTTP clients and SDKs
+  send this form. Requests without a credential are not checked.
+- The proxy also drops the room's own header of the credential's name when
+  it is spelled with `_` for `-` (`X_Api_Key` for `x-api-key`).
 - Port 443 from the room stays a TLS pass-through with no credential.
 - The answer of the host goes to the room unchanged. A host that echoes
   request headers shows the value to the room. Give a credential only to a

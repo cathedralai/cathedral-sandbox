@@ -20,6 +20,7 @@ import base64
 import hashlib
 import json
 import os
+import queue
 import re
 import socket
 import sys
@@ -167,6 +168,7 @@ def _create_request(payload: dict[str, Any]) -> CreateSandboxRequest:
         "workspace": api.WorkspaceSpec.parse(payload.get("workspace")),
         "tunables": payload.get("tunables"),
         "start_image": start == "image",
+        "network_capability": payload.get("network_capability"),
     }
     return CreateSandboxRequest(**kwargs)
 
@@ -227,6 +229,17 @@ class SandboxApplication:
     def __init__(self, provider: SandboxProvider | None = None, *, require_auth: bool = True) -> None:
         self.provider = provider or InMemorySandboxProvider()
         self.require_auth = require_auth
+        # Open guest port sockets (cathedral/guest_port_ws.py): caps and the
+        # live-socket bounds. Attributes, so a test can shrink them.
+        from cathedral.guest_port_ws import (
+            PORT_WS_MAX_SESSION_SECONDS,
+            PORT_WS_RECHECK_SECONDS,
+            PortSocketLimiter,
+        )
+
+        self.port_sockets = PortSocketLimiter()
+        self.port_ws_max_session_seconds = PORT_WS_MAX_SESSION_SECONDS
+        self.port_ws_recheck_seconds = PORT_WS_RECHECK_SECONDS
         self._routes: list[tuple[str, re.Pattern[str], Callable[..., Response]]] = []
         self._register()
         self._reaper: threading.Thread | None = None
@@ -298,6 +311,9 @@ class SandboxApplication:
         # The receipts front's own route for an env overlay it opened from a sealed envelope
         # (AB#414); the front refuses it to every caller, as it does exec-sealed.
         self._add("PUT", s + r"/(?P<id>[^/]+)/env-sealed", self.set_env_sealed)
+        # The receipts front's own call before a room's first sealed secret lands (AB#791):
+        # the switch point of the room's entrypoint log. Refused to every caller by the front.
+        self._add("POST", s + r"/(?P<id>[^/]+)/sealed-mark", self.mark_sealed)
         self._add("POST", s + r"/(?P<id>[^/]+)/heartbeat", self.heartbeat)
         self._add("POST", s + r"/(?P<id>[^/]+)/lifetime", self.heartbeat)
         self._add("PATCH", s + r"/(?P<id>[^/]+)/lifetime", self.heartbeat)
@@ -566,8 +582,27 @@ class SandboxApplication:
             spill_token=payload.get("spill_token"),
             launch_by=payload.get("launch_by"),
         )
+        if sealed:
+            self._mark_sealed_exec(id)
         result = self.provider.exec(id, req)
         return Response.json(200, result.to_document())
+
+    def _mark_sealed_exec(self, id) -> None:
+        """Mark the room before a sealed exec runs (AB#791): it can write to the entrypoint's stdout.
+
+        ROOM_SEALED_EXEC does not imply a secret file, so without this a room that
+        only ran sealed execs would serve that output in its log. A hotel without
+        sealed secrets has no mark and withholds nothing, as before; any other
+        failure refuses the exec, as a failed mark refuses a secret file.
+        """
+        marker = getattr(self.provider, "mark_sealed", None)
+        if not callable(marker):
+            return
+        try:
+            marker(id)
+        except SandboxOpError as exc:
+            if exc.code != "sealed_mark_not_supported":
+                raise
 
     def exec_cancel(self, *, id, body, **_):
         """Stop the exec that started with this spill_token (AB#406).
@@ -599,6 +634,13 @@ class SandboxApplication:
             return Response.error(501, "env_overlay_not_supported", "this runtime has no env overlay")
         names = setter(id, env)
         return Response.json(200, {"sandbox_id": id, "names": names})
+
+    def mark_sealed(self, *, id, **_):
+        """Record the room's first sealed-secret install; answers its switch point, unix ns (AB#791)."""
+        marker = getattr(self.provider, "mark_sealed", None)
+        if not callable(marker):
+            return Response.error(501, "sealed_mark_not_supported", "this runtime has no sealed secrets")
+        return Response.json(200, {"sandbox_id": id, "sealed_since_ns": marker(id)})
 
     def start_process(self, *, id, body, **_):
         payload = self._json(body)
@@ -1040,6 +1082,7 @@ _PATH_ITEMS: list[tuple[str, str, str, str]] = [
     ("/v1/sandboxes/{id}/terminals/{tid}/output", "get", "Read terminal output", "Agent IDE G4 REST PTY"),
     ("/v1/sandboxes/{id}/terminals/{tid}/resize", "post", "Resize terminal", "AB#405; PTY mode resizes the room's tty"),
     ("/v1/sandboxes/{id}/terminals/{tid}/ws", "get", "Terminal WebSocket PTY", "Agent IDE G4; Upgrade + ticket"),
+    ("/v1/sandboxes/{id}/ports/{port}/ws", "get", "Guest port WebSocket dial", "AB#605; Upgrade + X-Guest-Target"),
     ("/v1/sandboxes/{id}/publish", "post", "Publish template from sandbox", "Agent IDE G6"),
     ("/v1/sandboxes/{id}/desktop", "get", "Desktop availability", "Agent IDE G5; gated"),
     ("/v1/sandboxes/{id}/desktop/ws", "get", "Desktop RFB WebSocket", "Agent IDE G5; ticket + CATHEDRAL_AGENT_DESKTOP=1"),
@@ -1258,14 +1301,162 @@ class _Handler(BaseHTTPRequestHandler):
         term_match = re.match(
             r"^/v1/sandboxes/(?P<id>[^/]+)/terminals/(?P<tid>[^/]+)/ws$", path
         )
+        port_match = re.match(
+            r"^/v1/sandboxes/(?P<id>[^/]+)/ports/(?P<port>[0-9]+)/ws$", path
+        )
         desk_match = re.match(r"^/v1/sandboxes/(?P<id>[^/]+)/desktop/ws$", path)
         if term_match:
             self._ws_terminal(term_match.group("id"), term_match.group("tid"), ticket, key, ws)
+            return
+        if port_match:
+            self._ws_guest_port(port_match.group("id"), port_match.group("port"), key)
             return
         if desk_match:
             self._ws_desktop(desk_match.group("id"), ticket, key, ws, agent_rfb)
             return
         self._ws_fail(404, "route_not_found", f"no websocket route for {path}")
+
+    def _ws_guest_port(self, sandbox_id: str, port: str, key: str) -> None:
+        """GET /v1/sandboxes/{id}/ports/{port}/ws — dial guest localhost WebSocket (AB#605)."""
+        # Same Bearer gate as the REST routes, before any provider call (and so
+        # before docker inspect / nsenter). The broker dials this route with the
+        # hotel key as Bearer, so its path is unchanged.
+        try:
+            api_key = self.app._authenticate(dict(self.headers))  # noqa: SLF001
+        except SandboxOpError as exc:
+            self._ws_fail(exc.http_status, exc.code, str(exc))
+            return
+        try:
+            port_num = int(port)
+        except (TypeError, ValueError):
+            self._ws_fail(400, "invalid_port", "port must be an integer")
+            return
+        # The cap is taken before any docker or nsenter call and given back on
+        # every exit path, including a dial that raised and a client that vanished.
+        limiter = self.app.port_sockets
+        refused = limiter.acquire(sandbox_id)
+        if refused:
+            self._ws_fail(429, refused, "too many open port sockets for this room or hotel")
+            return
+        self._ws_101_sent = False
+        released = []
+
+        def release() -> None:
+            # Exactly once, and BEFORE any error answer is written: a client that
+            # retries the moment it sees the refusal must not meet a stale count.
+            if not released:
+                released.append(True)
+                limiter.release(sandbox_id)
+
+        try:
+            self._ws_guest_port_serve(sandbox_id, port_num, key, api_key, release)
+        except Exception:  # noqa: BLE001
+            # Typed and bounded: never the exception text, a guest answer or a
+            # traceback (the default handler would print one to stderr).
+            release()
+            if not self._ws_101_sent:
+                try:
+                    self._ws_fail(502, "port_unreachable", "the hotel could not open the port socket")
+                except OSError:
+                    pass
+        finally:
+            release()
+
+    def _ws_guest_port_serve(
+        self, sandbox_id: str, port_num: int, key: str, api_key: str | None, release: Callable[[], None]
+    ) -> None:
+        from cathedral.guest_port_ws import pump_ws
+
+        target = self.headers.get("X-Guest-Target") or self.headers.get("x-guest-target") or "/"
+        if "?" in target:
+            path, _, query = target.partition("?")
+        else:
+            path, query = target, ""
+        try:
+            dial = self.app.provider.guest_port_ws(
+                sandbox_id,
+                port_num,
+                path=path or "/",
+                query=query,
+                headers=dict(self.headers),
+                sec_websocket_key=key,
+            )
+        except SandboxOpError as exc:
+            release()
+            self._ws_fail(exc.http_status, exc.code, str(exc))
+            return
+        from cathedral import agent_websocket as ws
+
+        # The 101 is built from the guest's own answer. The guest picks ONE
+        # subprotocol from the client's offer; extensions are never negotiated.
+        answer = {str(k).lower(): v for k, v in (getattr(dial, "headers", None) or {}).items()}
+        proto = (answer.get("sec-websocket-protocol") or "").strip()
+        offered = [
+            p.strip()
+            for p in (self.headers.get("Sec-WebSocket-Protocol") or "").split(",")
+            if p.strip()
+        ]
+        bad = None
+        if answer.get("sec-websocket-extensions"):
+            bad = "the guest answered with a WebSocket extension that was not offered"
+        elif proto and proto not in offered:
+            bad = "the guest chose a subprotocol the client did not offer"
+        elif re.search(r"[\r\n]", proto):
+            bad = "the guest answered with a malformed subprotocol"
+        if bad:
+            try:
+                dial.sock.close()
+            except OSError:
+                pass
+            release()
+            self._ws_fail(502, "port_ws_bad_handshake", bad)
+            return
+        accept = ws.accept_key(key)
+        lines = [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Accept: {accept}",
+        ]
+        if proto:
+            lines.append(f"Sec-WebSocket-Protocol: {proto}")
+        lines.extend(["", ""])
+        self._ws_101_sent = True  # from here the socket is not HTTP: no error body can be sent
+        try:
+            self.wfile.write("\r\n".join(lines).encode("ascii"))
+            self.wfile.flush()
+            # Raw bytes after the 101: read from the TCP socket, not rfile (the
+            # buffered request reader stops at the handshake headers).
+            pump_ws(
+                self.connection,
+                self.connection,
+                dial,
+                max_session_seconds=self.app.port_ws_max_session_seconds,
+                recheck_seconds=self.app.port_ws_recheck_seconds,
+                still_valid=lambda: self._port_socket_still_valid(sandbox_id, api_key),
+            )
+        finally:
+            # A dial that never reached the pump (101 write failed) must not leak.
+            try:
+                dial.sock.close()
+            except OSError:
+                pass
+
+    def _port_socket_still_valid(self, sandbox_id: str, api_key: str | None) -> bool:
+        """The checks the HTTP port route makes per request, asked again for a live socket.
+
+        The key must still authorize (not revoked) and the room must still run
+        (not deleted, stopped, frozen or expired). Runs on the handler thread,
+        the same one that authorized.
+        """
+        provider = self.app.provider
+        try:
+            if api_key is not None:
+                provider.authorize(api_key)
+            serves = getattr(provider, "room_serves_port_ws", None)
+            return bool(serves(sandbox_id)) if serves is not None else True
+        except SandboxOpError:
+            return False
 
     def _ws_terminal(self, sandbox_id: str, terminal_id: str, ticket: str | None, key: str, ws) -> None:
         if not ticket:
@@ -1567,6 +1758,66 @@ class _Server(ThreadingHTTPServer):
     # caller retries 1 s later.
     # room_receipts.py's front sets the same value for the same reason.
     request_queue_size = 1024
+    # A worker with no connection for this long ends, so the pool shrinks after a burst.
+    worker_idle_seconds = 300.0
+
+    def __init__(self, *args, **kwargs) -> None:
+        # Kept worker threads instead of one new thread per connection (AB#877).
+        # The receipts front opens a new connection for every exec, so at 1,000
+        # concurrent execs the accept thread started 1,000 threads, each start a
+        # wait for the GIL. Workers are added only when none is idle, so a burst
+        # never waits for a free worker.
+        self._idle_workers = 0
+        self._workers = 0
+        self._pool_lock = threading.Lock()
+        self._pool_queue: queue.SimpleQueue = queue.SimpleQueue()
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address) -> None:
+        with self._pool_lock:
+            spawn = self._idle_workers == 0
+            if not spawn:
+                self._idle_workers -= 1  # this connection is that worker's
+            else:
+                self._workers += 1
+        if spawn:
+            try:
+                threading.Thread(target=self._pool_worker, name="cathedral-sandbox-conn", daemon=True).start()
+            except BaseException:
+                # No thread and nothing queued: the caller closes the connection (handle_error).
+                with self._pool_lock:
+                    self._workers -= 1
+                raise
+        self._pool_queue.put((request, client_address))
+
+    def _pool_worker(self) -> None:
+        while True:
+            try:
+                request, client_address = self._pool_queue.get(timeout=self.worker_idle_seconds)
+            except queue.Empty:
+                with self._pool_lock:
+                    # Leave only while a spare idle worker exists: a reserved
+                    # connection may be on its way into the queue.
+                    if self._idle_workers > 0:
+                        self._idle_workers -= 1
+                        self._workers -= 1
+                        return
+                continue
+            if request is None:  # server_close
+                return
+            self.process_request_thread(request, client_address)
+            with self._pool_lock:
+                self._idle_workers += 1
+
+    def server_close(self) -> None:
+        super().server_close()
+        # End every worker once it is done with its connection. Like the
+        # stdlib's daemon request threads (ThreadingHTTPServer.daemon_threads,
+        # which _Threads never joins), requests in flight are not waited for.
+        with self._pool_lock:
+            workers, self._workers, self._idle_workers = self._workers, 0, 0
+        for _ in range(workers):
+            self._pool_queue.put((None, None))
 
 
 def serve(app: SandboxApplication, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:

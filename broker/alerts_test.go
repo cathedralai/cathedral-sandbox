@@ -62,7 +62,7 @@ func alertGoDown(tc *testChain, id string) {
 	tc.b.hotelByID(id).lastAnswer.Store(time.Now().Add(-time.Minute).UnixNano())
 }
 
-func TestFirstMissedHeartbeatAlertsTheMinerOperatorOnce(t *testing.T) {
+func TestMissedHeartbeatAlertsTheMinerOperatorOnce(t *testing.T) {
 	tc := newChain(t)
 	take, clk := captureAlerts(t, tc, "-100200")
 	setHotel(tc, "a", func(h *hotel) { h.cfg.AlertChatID = "4242" })
@@ -73,7 +73,8 @@ func TestFirstMissedHeartbeatAlertsTheMinerOperatorOnce(t *testing.T) {
 	}
 
 	setHealthFail(tc, "a", true)
-	syncNow(tc, "a") // first miss: the operator hears at once
+	ageHealth(tc, "a")
+	syncNow(tc, "a") // health missing for alertMissMin: the operator hears
 	got := take()
 	if len(got) != 1 || got[0].ChatID != "4242" || !strings.Contains(got[0].Text, "hotel a") || !strings.Contains(got[0].Text, "missed a heartbeat") {
 		t.Fatalf("first miss: %+v", got)
@@ -89,6 +90,7 @@ func TestFirstMissedHeartbeatAlertsTheMinerOperatorOnce(t *testing.T) {
 	syncNow(tc, "a")
 	setHealthFail(tc, "a", true)
 	clk.t = clk.t.Add(alertCooldown - time.Second)
+	ageHealth(tc, "a")
 	syncNow(tc, "a")
 	if got := take(); len(got) != 0 {
 		t.Fatalf("a flap inside the cooldown alerted: %v", got)
@@ -104,6 +106,7 @@ func TestFirstMissedHeartbeatAlertsTheMinerOperatorOnce(t *testing.T) {
 	syncNow(tc, "a")
 	setHealthFail(tc, "a", true)
 	clk.t = clk.t.Add(alertCooldown)
+	ageHealth(tc, "a")
 	syncNow(tc, "a")
 	if got := take(); len(got) != 1 || got[0].ChatID != "4242" {
 		t.Fatalf("new streak after the cooldown: %+v", got)
@@ -130,6 +133,7 @@ func TestMissWithoutOperatorChatIsALogLineOnly(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	syncNow(tc, "a")
 	setHealthFail(tc, "a", true)
+	ageHealth(tc, "a")
 	syncNow(tc, "a")
 	if got := take(); len(got) != 0 {
 		t.Fatalf("delivery without an operator chat: %v", got)
@@ -301,8 +305,8 @@ func TestLateHealthWhileRoomCallsAnswerStillAlertsTheOperator(t *testing.T) {
 	setHotel(tc, "b", func(h *hotel) { h.cfg.AlertChatID = "4242" })
 	syncNow(tc, "b")
 	setHealthFail(tc, "b", true)
-	setHotel(tc, "b", func(h *hotel) { h.lastOK = time.Now().Add(-time.Minute) }) // health late for a minute
-	tc.b.hotelByID("b").lastAnswer.Store(time.Now().UnixNano())                   // room calls answer
+	setHotel(tc, "b", func(h *hotel) { h.lastOK = tc.b.alerts.now().Add(-alertMissMin) }) // health late for the minimum
+	tc.b.hotelByID("b").lastAnswer.Store(time.Now().UnixNano())                           // room calls answer
 	syncNow(tc, "b")
 	var ok, late bool
 	setHotel(tc, "b", func(h *hotel) { ok, late = h.ok, h.healthLate })
@@ -342,6 +346,7 @@ func TestFullQueueKeepsMissRetryable(t *testing.T) {
 	setHotel(tc, "a", func(h *hotel) { h.cfg.AlertChatID = "4242" })
 	syncNow(tc, "a")
 	setHealthFail(tc, "a", true)
+	ageHealth(tc, "a")
 	syncNow(tc, "a")
 	var missSent bool
 	setHotel(tc, "a", func(h *hotel) { missSent = h.alerts.missSent })
@@ -522,6 +527,7 @@ func TestWebhookGiveUpThenSyncRetries(t *testing.T) {
 	setHotel(tc, "a", func(h *hotel) { h.cfg.AlertChatID = "4242" })
 	syncNow(tc, "a")
 	setHealthFail(tc, "a", true)
+	ageHealth(tc, "a")
 	syncNow(tc, "a")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -617,6 +623,7 @@ func TestStaleMissCallbackAfterRecovery(t *testing.T) {
 	go func() { a.run(ctx); close(done) }()
 
 	setHealthFail(tc, "a", true)
+	ageHealth(tc, "a")
 	syncNow(tc, "a") // streak A: operator alert queued
 	select {
 	case <-holdFirst:
@@ -627,6 +634,7 @@ func TestStaleMissCallbackAfterRecovery(t *testing.T) {
 	setHealthFail(tc, "a", false)
 	syncNow(tc, "a") // recovery ends streak A
 	setHealthFail(tc, "a", true)
+	ageHealth(tc, "a")
 	syncNow(tc, "a") // streak B: second alert queued
 
 	close(releaseFirst) // streak A POST succeeds with a stale callback
@@ -815,6 +823,8 @@ func TestHotelChatIDIsTheDefaultOperatorChat(t *testing.T) {
 	syncNow(tc, "b")
 	setHealthFail(tc, "a", true)
 	setHealthFail(tc, "b", true)
+	ageHealth(tc, "a")
+	ageHealth(tc, "b")
 	syncNow(tc, "a")
 	syncNow(tc, "b")
 	got := take()
@@ -842,5 +852,96 @@ func TestHotelChatIDConfigIsValidated(t *testing.T) {
 	a, err := newAlerter(&alertsConfig{OpsChatID: "-1003861198283", HotelChatID: "-1003861198283"})
 	if err != nil || a.hotelChat != "-1003861198283" || a.opsChat != "-1003861198283" {
 		t.Fatalf("one chat for ops and hotels: %+v %v", a, err)
+	}
+}
+
+// goodAnswer syncs a good health answer and pins lastOK to the test clock,
+// so "missing for" is measured on one clock.
+func goodAnswer(tc *testChain, clk *alertClock, id string) {
+	syncNow(tc, id)
+	setHotel(tc, id, func(h *hotel) { h.lastOK = clk.t })
+}
+
+// ageHealth makes the last good health answer alertMissMin old on the
+// alerter's clock, so the next failed sync is a miss long enough to alert.
+func ageHealth(tc *testChain, id string) {
+	setHotel(tc, id, func(h *hotel) { h.lastOK = tc.b.alerts.now().Add(-alertMissMin) })
+}
+
+// A short miss that the next sync answers sends nothing: the streak ends
+// with no alert.
+func TestShortMissFollowedByGoodAnswerSendsNoAlert(t *testing.T) {
+	tc := newChain(t)
+	take, clk := captureAlerts(t, tc, "-100200")
+	setHotel(tc, "a", func(h *hotel) { h.cfg.AlertChatID = "4242" })
+	goodAnswer(tc, clk, "a")
+	setHealthFail(tc, "a", true)
+	clk.t = clk.t.Add(13 * time.Second)
+	syncNow(tc, "a")
+	if got := take(); len(got) != 0 {
+		t.Fatalf("13 s miss alerted: %v", got)
+	}
+	setHealthFail(tc, "a", false)
+	syncNow(tc, "a")
+	if got := take(); len(got) != 0 {
+		t.Fatalf("recovery alerted: %v", got)
+	}
+}
+
+// A miss that lasts alertMissMin sends exactly one alert, with the real
+// missing duration in the text.
+func TestMissOfAtLeastAlertMissMinAlertsExactlyOnce(t *testing.T) {
+	tc := newChain(t)
+	take, clk := captureAlerts(t, tc, "-100200")
+	setHotel(tc, "a", func(h *hotel) { h.cfg.AlertChatID = "4242" })
+	goodAnswer(tc, clk, "a")
+	setHealthFail(tc, "a", true)
+	clk.t = clk.t.Add(alertMissMin - time.Second)
+	syncNow(tc, "a")
+	if got := take(); len(got) != 0 {
+		t.Fatalf("miss below the minimum alerted: %v", got)
+	}
+	clk.t = clk.t.Add(time.Second)
+	syncNow(tc, "a")
+	got := take()
+	if len(got) != 1 || got[0].ChatID != "4242" || !strings.Contains(got[0].Text, "no /room/health answer for 1m0s") {
+		t.Fatalf("miss at the minimum: %+v", got)
+	}
+	clk.t = clk.t.Add(time.Minute)
+	syncNow(tc, "a")
+	if got := take(); len(got) != 0 {
+		t.Fatalf("second alert in one streak: %v", got)
+	}
+}
+
+// A streak that alerted, recovered and missed again follows the cooldown.
+func TestLongMissRecoverLongMissFollowsCooldown(t *testing.T) {
+	tc := newChain(t)
+	take, clk := captureAlerts(t, tc, "-100200")
+	setHotel(tc, "a", func(h *hotel) { h.cfg.AlertChatID = "4242" })
+	longMiss := func() {
+		setHealthFail(tc, "a", true)
+		clk.t = clk.t.Add(alertMissMin)
+		syncNow(tc, "a")
+	}
+	recover := func() {
+		setHealthFail(tc, "a", false)
+		goodAnswer(tc, clk, "a")
+	}
+	goodAnswer(tc, clk, "a")
+	longMiss()
+	if got := take(); len(got) != 1 {
+		t.Fatalf("first streak: %+v", got)
+	}
+	recover()
+	longMiss() // alertMissMin after the first alert: inside the cooldown
+	if got := take(); len(got) != 0 {
+		t.Fatalf("second streak inside the cooldown alerted: %v", got)
+	}
+	recover()
+	clk.t = clk.t.Add(alertCooldown)
+	longMiss()
+	if got := take(); len(got) != 1 {
+		t.Fatalf("streak after the cooldown: %+v", got)
 	}
 }
