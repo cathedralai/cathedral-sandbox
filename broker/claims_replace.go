@@ -9,6 +9,12 @@ package main
 // journal has no record and goes through recovery as such a room: set aside,
 // unless its receipts show only the pool create (pool.go). The id comparison
 // here is the only one made at start.
+//
+// For the runbook: the old journal's claim outcomes go aside with it. A key
+// whose create won a claim before the replacement and is retried inside
+// stateKeep is a new request (a fresh admission, maybe a new room), as when
+// the key itself is gone (design 2.6); the old room is set aside by its claim
+// receipt, so it is neither deleted nor billed.
 
 import (
 	"errors"

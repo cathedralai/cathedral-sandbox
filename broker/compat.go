@@ -340,8 +340,10 @@ func (b *broker) compatIdemLimit(w http.ResponseWriter, r *http.Request, g *gues
 
 // compatIdemRun is compatIdemLimit. create: the route is the compat create,
 // whose requests on the phase 2 path carry a claim request record (rq) and
-// follow the claim-path outcome rule (claim_record.go). Every other request
-// (rq nil) takes exactly today's steps.
+// follow the claim-path outcome rule (claim_record.go). A keyed compat create
+// off the path (rq nil) also looks at the claim map; a key with no claim
+// outcome then takes exactly today's steps. Every other request takes
+// exactly today's steps.
 func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestState, limit int64, create bool, fn func(http.ResponseWriter, []byte, *claimRequest)) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, limit))
 	key := r.Header.Get("Idempotency-Key")
@@ -354,11 +356,29 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 		return
 	}
 	k := g.cfg.ID + "|" + r.URL.Path + "|" + key
-	if rq != nil {
+	// claimKey: the key may hold a claim outcome, so the claim map is looked
+	// at whether or not this request is on the phase 2 path. A key that won a
+	// claim stays that claim's key when its retry is off the path: the guest's
+	// ready_rooms turned off (the rollback), or a body whose count is not 1.
+	// Without the look such a retry would find no replay entry (the claim's
+	// answer is never in today's cache) and make a second room under the key.
+	claimKey := create && b.pool != nil
+	// fingerprint is the request's body fingerprint, compared with a claim
+	// outcome's to answer 422 for another body: the request record's, or
+	// computed the same way off the path. Only a hit computes it.
+	fingerprint := func() string {
+		if rq != nil {
+			return rq.fingerprint
+		}
+		return claimFingerprintOf(body)
+	}
+	if claimKey {
 		// The key's claim outcome may be in a claim journal not read yet (it
 		// could not be opened at start; the pool tries again): without it the
-		// key could buy a second room. Nothing runs until it is read.
-		if !b.claimRecordsRead() {
+		// key could buy a second room. Nothing runs until it is read. Only a
+		// guest with ready_rooms on waits: a guest without it keeps today's
+		// steps (work order PR 5, "Must not change").
+		if (rq != nil || b.readyRoomsOn(g)) && !b.claimRecordsRead() {
 			compatErr(w, 503, "sold_out", "ready rooms are sold out for a moment while the broker reads its claim records; retry shortly", 1)
 			return
 		}
@@ -369,7 +389,7 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 		// replacement (item 6) sets that history aside, so a written outcome
 		// would add nothing (claim_recovery.go, unknown).
 		if a := b.pool.claimOutcome(k); a != nil {
-			writeClaimReplay(w, a, rq.fingerprint)
+			writeClaimReplay(w, a, fingerprint())
 			return
 		}
 		afterClaimLook()
@@ -377,15 +397,15 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 	b.compat.mu.Lock()
 	e := b.compat.idem[k]
 	if e == nil {
-		if rq != nil {
+		if claimKey {
 			// Look again before becoming the key's owner: an owner that
 			// published a claim outcome since the first look has removed
 			// its entry, and this request must replay that outcome, not
-			// claim again. Publication holds b.compat.mu, so this look and
-			// the new entry below are one step against it.
+			// claim again or create cold. Publication holds b.compat.mu, so
+			// this look and the new entry below are one step against it.
 			if a := b.pool.claimOutcome(k); a != nil {
 				b.compat.mu.Unlock()
-				writeClaimReplay(w, a, rq.fingerprint)
+				writeClaimReplay(w, a, fingerprint())
 				return
 			}
 		}
@@ -420,8 +440,9 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 		w.Header().Set("Content-Type", "application/json")
 		if a := e.claim; a != nil {
 			// The owner's answer was a claim outcome: the whole answer,
-			// headers included, or 422 for another body on the path.
-			if rq != nil && rq.fingerprint != a.fingerprint {
+			// headers included, or 422 for another body, on the path or off
+			// it (a count other than 1 is another body).
+			if fingerprint() != a.fingerprint {
 				writeKeyReused(w)
 				return
 			}
