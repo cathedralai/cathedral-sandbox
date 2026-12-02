@@ -611,6 +611,43 @@ func TestNoRetroactiveBillingAfterAStop(t *testing.T) {
 	}
 }
 
+// HOLD at f9599c1c: an extension confirmed after the deadline had passed,
+// with no sighting in between, bills only up to the old deadline and then
+// from the next sighting, the same as when a sighting stopped the run first
+// (TestNoRetroactiveBillingAfterAStop). A renewal confirmed before the
+// deadline passed bills the whole gap: the room was covered throughout.
+func TestExtensionConfirmedAfterTheDeadlineBillsOnlyToIt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		confirmAt time.Duration // after the old deadline d1
+		want      time.Duration // billed for sightings at d1-10s, d1+10s, d1+30s
+	}{
+		{"confirmed 5 s after the deadline", 5 * time.Second, 10*time.Second + 20*time.Second},
+		{"renewed 5 s before the deadline", -5 * time.Second, 40 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dr := newDeadlineRig(t)
+			e1 := expiry()
+			dr.claim(e1, false)
+			d1 := e1.Add(claimDeadlineSlack)
+			dr.sight(d1.Add(-10 * time.Second))
+			o := dr.observed()
+			usageClock = func() time.Time { return d1.Add(tc.confirmAt) }
+			t.Cleanup(func() { usageClock = time.Now })
+			if r := dr.extend(3000, true); r.status != 200 {
+				t.Fatalf("extension: %d %s", r.status, r.body)
+			}
+			if !dr.deadline().After(d1.Add(100 * time.Second)) {
+				t.Fatalf("deadline %v, want moved by the extension", dr.deadline())
+			}
+			dr.sight(d1.Add(10*time.Second), d1.Add(30*time.Second))
+			if got := dr.observed() - o; got != tc.want {
+				t.Fatalf("billed %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // Work order (revision 7): a claim answer without expires_at: nothing is
 // billed until a list or a lifetime answer confirms an expiry, and the
 // seconds before that are never billed.

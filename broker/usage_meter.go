@@ -180,6 +180,12 @@ type usageRun struct {
 	// (claims_deadline.go) and adds nothing until a sighting at or before a
 	// later deadline.
 	stopped bool
+	// cutoff: a billing deadline that passed before setDeadline replaced it
+	// and before any sighting saw it pass. The next sighting after it adds
+	// only up to it, then billing goes on from that sighting, exactly as if a
+	// sighting had stopped the run there (design 8.5). hasCutoff: set.
+	cutoff    time.Time
+	hasCutoff bool
 }
 
 // observe adds the time since the last sighting when the gap is short. d is
@@ -199,6 +205,10 @@ func (r *usageRun) observe(at, d time.Time, has bool) (stoppedNow bool) {
 		if gap := at.Sub(r.lastSeen); gap <= usageMaxGap {
 			add = gap
 		}
+	}
+	if r.hasCutoff && at.After(r.cutoff) {
+		add = min(add, max(0, r.cutoff.Sub(r.lastSeen)))
+		r.hasCutoff = false
 	}
 	if has {
 		switch {
@@ -240,8 +250,21 @@ func (m *usageMeter) setDeadline(run string, d time.Time) {
 	if m.deadlines == nil {
 		m.deadlines = map[string]time.Time{}
 	}
+	// An extension confirmed after the deadline in force had passed, with no
+	// sighting in between, must not bill the seconds from that deadline to the
+	// confirmation: the next sighting bills only up to it (observe). A renewal
+	// confirmed before the deadline passed keeps the run covered throughout.
+	if old, had := m.deadlines[run]; had {
+		if r := m.runs[run]; r != nil && !r.stopped && !r.hasCutoff && usageClock().After(old) {
+			r.cutoff, r.hasCutoff = old, true
+		}
+	}
 	m.deadlines[run] = d
 }
+
+// usageClock is the broker clock (the clock of sightings' at): setDeadline
+// reads it to tell whether the deadline it replaces has passed. Var for tests.
+var usageClock = time.Now
 
 // deadlineOf is run's billing deadline; has false: it has none.
 func (m *usageMeter) deadlineOf(run string) (d time.Time, has bool) {
