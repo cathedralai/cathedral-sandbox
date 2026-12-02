@@ -200,6 +200,9 @@ func validateVMConfig(c config) error {
 	if c.VMCapsFromLedger && c.HostProbeSeconds == 0 {
 		return errors.New("config: vm_caps_from_ledger needs host_probe_seconds (it reads the host ledger)")
 	}
+	if c.HostRoomGuard && c.HostProbeSeconds == 0 {
+		return errors.New("config: host_room_guard needs host_probe_seconds (it reads the host memory watch)")
+	}
 	return validateVMPoolConfig(c)
 }
 

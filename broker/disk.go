@@ -167,3 +167,17 @@ func diskDoc(h *hotel, d map[string]any) {
 	d["disk_extra_used_gib"] = h.diskExtraUsed()
 	d["room_data_used_pct"] = pct // null: no reading yet
 }
+
+// diskFullDoc adds disk_full to a capacity row: whether h's disk admission
+// refuses even the smallest room, the base disk (the same diskFits the placer
+// runs for a base create). A hotel with a disk_extra_gib budget, even 0, always
+// fits a base room, so only a hotel at or over disk_admit_used_pct is full. null
+// when h has no room_data_used_pct reading yet, so a reader says unknown, never
+// fine. Caller holds b.mu.
+func (b *broker) diskFullDoc(h *hotel, d map[string]any) {
+	if h.roomDataPct == nil {
+		d["disk_full"] = nil
+		return
+	}
+	d["disk_full"] = !b.diskFits(h, baseRoomDiskGiB)
+}

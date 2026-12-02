@@ -331,6 +331,11 @@ type config struct {
 	// missing read keeps max_mem_gib (vm_caps.go, sweeper spec PR 11). Off by
 	// default. Needs host_probe_seconds. A change needs a restart.
 	VMCapsFromLedger bool `json:"vm_caps_from_ledger,omitempty"`
+	// HostRoomGuard: a hotel on a VM host that is over at full touch takes
+	// no new room while the host's usable memory is under max(16 GiB, 10 min
+	// at its fall rate) (host_guard.go, sweeper spec 3.2). Off by default.
+	// Needs host_probe_seconds. A stale reading never blocks.
+	HostRoomGuard bool `json:"host_room_guard,omitempty"`
 	// VMPool is the premade VM pool (vm_pool_state.go, vm_pool_keeper.go, AB
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
 	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
@@ -496,8 +501,15 @@ type hotel struct {
 	// 0 is unsupported: absent, unknown, or a hotel not yet heard from, so the
 	// port WebSocket route fails closed (guest_port_ws.go).
 	guestPortWS     atomic.Int32
-	kernelIsolation *bool  // kernel_isolation of the last good /room/health; nil when absent
-	listOK          bool   // last room list answered
+	kernelIsolation *bool // kernel_isolation of the last good /room/health; nil when absent
+	listOK          bool  // last room list answered
+	// listAnswered: the last answered room list, or, before any since start,
+	// the first list asked; listFails: failed lists since. listSilent: none
+	// answered for listSilentAfter over listSilentFails lists, so the hotel
+	// takes no new room (list_silence.go).
+	listAnswered    time.Time
+	listFails       int
+	listSilent      bool
 	apiStartedAt    string // the hotel API's start time from its list (AB#864); "": not sent
 	lastErr         string
 	caps            map[string]any // capability probe results (probe.go)
@@ -2982,7 +2994,7 @@ func (b *broker) handleStats(w http.ResponseWriter, r *http.Request, g *guestSta
 			}
 		}
 		hotels = append(hotels, map[string]any{
-			"id": h.cfg.ID, "ok": h.ok, "drain": h.drain(), "sealed": h.cfg.Sealed, "slots": h.slots, "broker_running": running, "queued": h.queued, "creating": h.creating,
+			"id": h.cfg.ID, "ok": h.ok, "drain": h.drain(), "list_silent": h.listSilent, "sealed": h.cfg.Sealed, "slots": h.slots, "broker_running": running, "queued": h.queued, "creating": h.creating,
 			"api_running": h.apiRunning, "api_deleting": h.apiDeleting, "containers": h.containers,
 			"runtime": h.hotelRuntime(), "kernel_isolation": h.kernelIsolation, "guest_port_ws": h.guestPortWS.Load(),
 			"cpu_pct": h.cpuPct, "mem_pct": h.memPct, "mem_gib": h.memGiB, "load1": h.load1, "mem_full": b.memFull(h), "mem_full_pct": b.memFullLimit(h),
@@ -3077,6 +3089,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.lastErr = err.Error()
 	}
 	h.listOK = lerr == nil
+	h.noteList(lerr == nil, listAsked, listedAt) // before the meter's pass, deferred above, reads it
 	hadHealth := !h.lastOK.IsZero()
 	if herr == nil {
 		h.lastOK, h.healthMs = now, healthMs
@@ -3487,7 +3500,7 @@ func (b *broker) snapshot(g *guestState) map[string]any {
 			"grid": string(grid), "cpu": h.cpuPct, "mem_pct": h.memPct, "mem_gib": h.memGiB, "load1": h.load1,
 			"containers": h.containers,
 			"queued":     h.queued, "creating": h.creating,
-			"seen_age_s": seenAge(h.lastOK, now), "down_since": downSince(h), "health_late": h.healthLate, "health_ms": h.healthMs, "list_ok": h.listOK, "caps": h.caps,
+			"seen_age_s": seenAge(h.lastOK, now), "down_since": downSince(h), "health_late": h.healthLate, "health_ms": h.healthMs, "list_ok": h.listOK, "list_silent": h.listSilent, "caps": h.caps,
 			"mine": map[string]int{"running": mine[stRunning], "creating": mine[stCreating], "deleting": mine[stDeleting], "failed": mine[stFailed]},
 		}
 		// All-guest counts only where this guest owns a room (AB#577).
@@ -3544,6 +3557,8 @@ func (b *broker) stream(w http.ResponseWriter, r *http.Request, g *guestState, s
 		select {
 		case <-r.Context().Done():
 			return
+		case <-b.stopping():
+			return // the page's EventSource reconnects to the next broker
 		case <-t.C:
 		}
 	}
