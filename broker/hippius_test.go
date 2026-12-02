@@ -385,11 +385,14 @@ func TestHippiusCreateSubTokenRequestShape(t *testing.T) {
 
 // AWS's published examples, "Examples: Signature Calculations" in
 // https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
-// (access key AKIAIOSFODNN7EXAMPLE, secret
-// wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY, us-east-1, 20130524T000000Z).
+// (the page's example secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY,
+// us-east-1, 20130524T000000Z). The access key id is a placeholder: SigV4
+// never signs it (it only names the key in Credential=), so the signatures
+// are the page's, and the page's AWS-shaped key id stays out of this public
+// repository (docs/LEAK_GUARD.md).
 func TestHippiusSigV4AWSTestVectors(t *testing.T) {
 	const (
-		akid   = "AKIAIOSFODNN7EXAMPLE"
+		akid   = "EXAMPLE-ACCESS-KEY-ID"
 		secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 		empty  = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 	)
@@ -420,7 +423,7 @@ func TestHippiusSigV4AWSTestVectors(t *testing.T) {
 			req.Header.Set(k, v)
 		}
 		signS3(req, akid, secret, "us-east-1", []byte(tc.body), at)
-		want := "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=" + tc.signed + ",Signature=" + tc.signature
+		want := "AWS4-HMAC-SHA256 Credential=" + akid + "/20130524/us-east-1/s3/aws4_request,SignedHeaders=" + tc.signed + ",Signature=" + tc.signature
 		if got := req.Header.Get("Authorization"); got != want {
 			t.Errorf("%s:\n got %s\nwant %s", tc.name, got, want)
 		}
