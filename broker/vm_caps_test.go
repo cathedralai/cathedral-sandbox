@@ -132,3 +132,22 @@ func TestHostProbeSubsetKeepsVMShare(t *testing.T) {
 		t.Fatalf("vm_share %v, want %v", got, want)
 	}
 }
+
+// Reviewbot HOLD at d15ef724: with the ledger share the binding limit, pool
+// eviction must make room against that share, not the static max_mem_gib, or
+// a customer create gets 409 while ready pool VMs sit on the host.
+func TestPoolEvictionMakesRoomUnderTheLedgerShare(t *testing.T) {
+	et := newEvictTest(t, 2, true)
+	r := et.ready()
+	s := et.b.vms
+	s.mu.Lock()
+	s.ledgerMemCap = func(host string) (int, bool) { return 10, host == "vmh-b" }
+	s.mu.Unlock()
+	st, doc := et.createOn(t, "req-cap", 2, 4)
+	if st != 201 {
+		t.Fatalf("4 GiB create under a 10 GiB ledger share with 2 ready 4 GiB pool VMs: %d %v, want 201", st, doc)
+	}
+	if et.calls("delete", r[0]) != 1 || et.calls("delete", r[1]) != 0 {
+		t.Fatalf("deletes: %s %d, %s %d; want the oldest only", r[0], et.calls("delete", r[0]), r[1], et.calls("delete", r[1]))
+	}
+}
