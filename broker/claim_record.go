@@ -386,8 +386,18 @@ func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimR
 	b.mu.Lock()
 	if b.tombstoned(g.cfg.ID, labelsAny(c.labels), tRecv) {
 		own.releaseLocked()
+		// Installed with no reading, so it never bills, then revoked through
+		// the one revoke of claimed rooms (claims_revoke.go).
+		rm := c.h.rooms[c.hid]
+		if rm == nil {
+			rm = &room{hid: c.hid, id: c.h.cfg.ID + "." + c.hid, h: c.h, state: stRunning, since: now, born: now, slot: -1}
+			c.h.rooms[c.hid] = rm
+		}
+		b.mapRoomLocked(c.h, rm, g.cfg.ID, roomMapping{run: c.attemptID, customerLabels: c.labels, wonAt: now, vcpu: c.vcpu, memGiB: c.memGiB})
+		out := deletedDuringCreateOutcome(g, rq)
+		calls := b.revokeLocked(rm, out) // in the same step: no sync sees it unrevoked
 		b.mu.Unlock()
-		b.revokeWonClaim(w, g, rq, c)
+		b.revokeWonClaim(w, g, rq, c, rm, calls, out)
 		return
 	}
 	rm := c.h.rooms[c.hid]
@@ -448,32 +458,33 @@ func (b *broker) claimReadingDurable(bound time.Duration) error {
 }
 
 // revokeWonClaim is the after-win path of a delete by label that matched a
-// create during its journal wait (design 2.4), for a room not installed
-// yet: the room is deleted through the front first (the hotel's own bound),
-// then one revoked record carries the request's new outcome, 409
-// deleted_during_create, awaited before the 409 leaves. The room never
-// became the customer's in this process, so nothing reached it and nothing
-// bills it. The revoke of an installed room, its fence and its cleanup are
-// PR 7's.
-func (b *broker) revokeWonClaim(w http.ResponseWriter, g *guestState, rq *claimRequest, c *claimWin) {
-	b.deleteCancelledClaim(c.h, c.hid)
+// create during its journal wait (design 2.4). The room, installed with no
+// reading, goes through the one revoke of claimed rooms (revokeClaimed): the
+// hotel delete first, then one revoked record that carries the request's
+// new outcome, 409 deleted_during_create, awaited before the 409 leaves;
+// then the cleanup until the hotel GET answers 404. Its customer run has no
+// reading, so nothing bills it.
+func (b *broker) revokeWonClaim(w http.ResponseWriter, g *guestState, rq *claimRequest, c *claimWin, rm *room, calls []*roomCall, out *claimOutcomeRecord) {
+	if res := b.finishRevoke(rm, calls); !res.durable {
+		log.Printf("ready rooms: claim %s of guest %s: revoked not acknowledged; the room is fenced and its cleanup goes on", c.attemptID, g.cfg.ID)
+		compatErr(w, 503, "sold_out", "the room could not be recorded in time, so it was given back; retry", 1)
+		return
+	}
+	a := &claimAnswer{status: out.Answer.Status, body: out.Answer.Body, hdr: http.Header{}, fingerprint: rq.fingerprint, at: time.UnixMilli(out.At)}
+	rq.answer = a
+	writeClaimAnswer(w, a)
+}
+
+// deletedDuringCreateOutcome is the new outcome of a won create that a
+// delete by label caught (design 2.4): 409 deleted_during_create in the
+// create's envelope, kept in the revoked record.
+func deletedDuringCreateOutcome(g *guestState, rq *claimRequest) *claimOutcomeRecord {
 	end := deletedDuringCreate()
 	code, msg := compatCreateErr(end)
 	cp := &capture{hdr: http.Header{}, status: 200}
 	compatErr(cp, end.status, code, msg, 0)
-	now := time.Now()
-	rec := claimRevokedRecord{RunID: c.attemptID, RevokedAt: now.UnixMilli(), Outcome: &claimOutcomeRecord{Guest: g.cfg.ID,
-		RequestKey: rq.key, Fingerprint: rq.fingerprint, At: now.UnixMilli(),
-		Answer: claimAnswerRecord{Status: end.status, Body: cp.buf.Bytes(), Headers: map[string][]string{}}}}
-	body, _ := json.Marshal(rec)
-	if err := waitClaimRecord(b.appendClaimRecord("revoked", body), claimCancelWait); err != nil {
-		log.Printf("ready rooms: claim %s of guest %s: revoked not acknowledged: %v; the room was deleted", c.attemptID, g.cfg.ID, err)
-		compatErr(w, 503, "sold_out", "the room could not be recorded in time, so it was given back; retry", 1)
-		return
-	}
-	a := &claimAnswer{status: end.status, body: cp.buf.Bytes(), hdr: http.Header{}, fingerprint: rq.fingerprint, at: now}
-	rq.answer = a
-	writeClaimAnswer(w, a)
+	return &claimOutcomeRecord{Guest: g.cfg.ID, RequestKey: rq.key, Fingerprint: rq.fingerprint, At: time.Now().UnixMilli(),
+		Answer: claimAnswerRecord{Status: end.status, Body: cp.buf.Bytes(), Headers: map[string][]string{}}}
 }
 
 // cancelClaim is the cancel path of a won that was not acknowledged in time

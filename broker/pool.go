@@ -219,6 +219,13 @@ type readyRooms struct {
 	outMu    sync.Mutex
 	outcomes map[string]*claimAnswer
 	outSwept time.Time // the last sweep of outcomes older than stateKeep
+	// Revocations (claims_revoke.go), guarded by b.mu: the calls registered
+	// on claimed rooms, and every revocation the broker knows of, by broker
+	// room id.
+	calls       map[string]map[*roomCall]struct{}
+	revocations map[string]*revokedRoom
+	revokedLive []revokedLive // replayed, not installed yet, or waiting for its hotel to join (installRevocationsLocked)
+	stop        chan struct{} // closed by close(): the cleanup workers end; guarded by retryMu
 	// recentClaims: when each guest took a ready room of each key, by
 	// guest|key, the last claimShareWindow only (the share, design 6.2).
 	recentClaims map[string][]time.Time
@@ -330,7 +337,8 @@ func (b *broker) noteJournalOpen(j *claimJournal, err error) bool {
 		p.journal, p.journalState, p.journalWhy, p.journalNextTry = j, "complete", "", time.Time{}
 		log.Printf("ready rooms: claim journal opened on try %d; the pool starts on each hotel after its receipts reads", p.journalTries)
 		p.replayClaims()
-		b.mapLateLocked() // claimed rooms the syncs took as the pool's since start (claims_state.go)
+		b.installRevocationsLocked() // revoked rooms first: the late mapping must not adopt them (claims_revoke.go)
+		b.mapLateLocked()            // claimed rooms the syncs took as the pool's since start (claims_state.go)
 		b.usageMeter.setHoldClaimRuns(false)
 		return true
 	case errors.Is(err, errClaimJournalIncomplete):
@@ -359,6 +367,9 @@ func (p *readyRooms) close() {
 	first := !p.closed
 	p.closed = true
 	stop, done := p.retryStop, p.retryDone
+	if first && p.stop != nil {
+		close(p.stop)
+	}
 	p.retryMu.Unlock()
 	if done != nil {
 		if first {

@@ -1030,6 +1030,8 @@ func TestCancelDuringJournalWait(t *testing.T) {
 			cc.b.claimDeletes.Wait()
 			again := cc.create(context.Background(), "key1", "K", claimCreateBody("a"))
 			if durable {
+				// The revoke's cleanup lets the room go at the hotel GET's 404 (PR 7).
+				waitFor(t, "the revoked room let go", func() bool { return cc.ownerOf("a", "sbx-1") != "g1" })
 				if again.status != 409 || again.code() != "deleted_during_create" || cc.onHotel("a", "sbx-1") || cc.ownerOf("a", "sbx-1") == "g1" {
 					t.Fatalf("durable: retry %d %s, room on hotel %v; want the revoked 409 and the room gone", again.status, again.body, cc.onHotel("a", "sbx-1"))
 				}

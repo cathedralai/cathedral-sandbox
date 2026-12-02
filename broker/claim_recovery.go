@@ -83,9 +83,15 @@ type claimOutcomeRecord struct {
 // claimRevokedRecord is the part of a revoked (design 2.1) recovery reads:
 // the request's new outcome when a bulk delete caught a won create.
 type claimRevokedRecord struct {
-	RunID     string              `json:"run_id"`
-	RevokedAt int64               `json:"revoked_at"` // ms
-	Outcome   *claimOutcomeRecord `json:"outcome,omitempty"`
+	RunID     string `json:"run_id"`
+	Room      string `json:"room,omitempty"`   // the broker room id (PR 7)
+	Guest     string `json:"guest,omitempty"`  // the customer (PR 7)
+	RevokedAt int64  `json:"revoked_at"`       // ms
+	EndAt     int64  `json:"end_at,omitempty"` // ms: the customer run's end (PR 7)
+	// HotelAccepted: the hotel accepted the delete (a 204) before the record
+	// was written (PR 7); nil in records written before.
+	HotelAccepted *bool               `json:"hotel_accepted,omitempty"`
+	Outcome       *claimOutcomeRecord `json:"outcome,omitempty"`
 }
 
 // claimAbandonedRecord is an abandoned. hotel and room name the attempt's
@@ -114,17 +120,20 @@ func (w *claimWonRecord) rooms() []string {
 // claimHistory is what one pass over the journal rebuilds.
 type claimHistory struct {
 	trusted  bool
-	wons     map[string]*claimWonRecord // by run id: wons no later cancel took back
-	keyRun   map[string]string          // replay key -> the run whose won or revoked set its outcome
-	outcomes map[string]*claimAnswer    // replay key -> the effective outcome
-	byRun    map[string]claimMapping    // trusted: the mappings, by run
-	cleanups map[string]string          // broker room id -> the positive evidence
-	setAside map[string]string          // broker room id -> why
+	wons     map[string]*claimWonRecord     // by run id: wons no later cancel took back
+	keyRun   map[string]string              // replay key -> the run whose won or revoked set its outcome
+	outcomes map[string]*claimAnswer        // replay key -> the effective outcome
+	byRun    map[string]claimMapping        // trusted: the mappings, by run
+	cleanups map[string]string              // broker room id -> the positive evidence
+	setAside map[string]string              // broker room id -> why
+	revoked  map[string]*claimRevokedRecord // trusted: revocations, by run (PR 7)
+	removed  map[string]bool                // trusted: runs whose room a hotel GET 404 released (PR 7)
 }
 
 func newClaimHistory(trusted bool) *claimHistory {
 	return &claimHistory{trusted: trusted, wons: map[string]*claimWonRecord{}, keyRun: map[string]string{},
-		outcomes: map[string]*claimAnswer{}, byRun: map[string]claimMapping{}, cleanups: map[string]string{}, setAside: map[string]string{}}
+		outcomes: map[string]*claimAnswer{}, byRun: map[string]claimMapping{}, cleanups: map[string]string{}, setAside: map[string]string{},
+		revoked: map[string]*claimRevokedRecord{}, removed: map[string]bool{}}
 }
 
 // add takes one record, in seq order.
@@ -145,8 +154,15 @@ func (h *claimHistory) add(r claimRecord) error {
 			log.Printf("ready rooms: claim journal record %d: a revoked that does not parse; ignored", r.Seq)
 			return nil
 		}
+		if h.trusted && v.RunID != "" {
+			if old := h.revoked[v.RunID]; old == nil || old.RevokedAt == 0 {
+				h.revoked[v.RunID] = &v // the first revoke holds; a repeated delete writes the same one again
+			} else if v.HotelAccepted != nil && *v.HotelAccepted {
+				old.HotelAccepted = v.HotelAccepted
+			}
+		}
 		if v.Outcome == nil {
-			return nil // the fence, the cutoff and the cleanup at restart are PR 7's
+			return nil
 		}
 		if w := h.wons[v.RunID]; w != nil {
 			// The revoked's outcome belongs to the request its run won.
@@ -168,6 +184,9 @@ func (h *claimHistory) add(r claimRecord) error {
 		}
 		if json.Unmarshal(r.Body, &x) != nil {
 			return nil
+		}
+		if r.Kind == "removed" && h.trusted && x.RunID != "" {
+			h.removed[x.RunID] = true
 		}
 		h.ended(r, x.RunID)
 		if x.AttemptID != "" && x.AttemptID != x.RunID {
@@ -245,7 +264,9 @@ func (h *claimHistory) ended(r claimRecord, run string) {
 	if run == "" || !h.trusted {
 		return // an untrusted won's rooms are set aside already
 	}
-	delete(h.byRun, run)
+	if r.Kind == "cancel" || r.Kind == "removed" {
+		delete(h.byRun, run)
+	}
 	w := h.wons[run]
 	if r.Kind != "cancel" || w == nil {
 		return
