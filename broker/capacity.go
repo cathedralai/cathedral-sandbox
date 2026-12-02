@@ -263,7 +263,7 @@ func (b *broker) capacityDoc(e capacityEntry, now time.Time, mb *minerBudget) ma
 		reserved = r
 	}
 	d := map[string]any{
-		"id": h.cfg.ID, "class": hotelClass(h), "labels": labels, "up": h.ok, "drain": h.drain(),
+		"id": h.cfg.ID, "class": hotelClass(h), "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent,
 		"free_rooms": b.admissibleFreeIn(h, now, mb), "source": e.source, "down_since": downSince(h),
 		"reserved_for": reserved, "slots": h.slots, "admission": b.admissionDoc(h, now),
 		// last_ok_at: the last good /room/health answer. health_late: rooms
@@ -295,11 +295,14 @@ type classTotals struct {
 	Hotels    int `json:"hotels"`
 	Joined    int `json:"joined"`
 	Up        int `json:"up"`
-	Placeable int `json:"placeable"` // free_rooms > 0 is not needed: up, admitted, not draining or resting
+	Placeable int `json:"placeable"` // free_rooms > 0 is not needed: up, admitted, not draining, resting or list silent
 	Pending   int `json:"pending_admission"`
 	Draining  int `json:"draining"`
-	Slots     int `json:"slots"`
-	FreeRooms int `json:"free_rooms"`
+	// ListSilent: up, but its room list does not answer, so it takes no
+	// new room (list_silence.go).
+	ListSilent int `json:"list_silent"`
+	Slots      int `json:"slots"`
+	FreeRooms  int `json:"free_rooms"`
 }
 
 // addTotals adds h to the class totals. It takes h's free rooms from mb, so
@@ -322,6 +325,8 @@ func (b *broker) addTotals(t map[string]*classTotals, e capacityEntry, now time.
 		c.Draining++
 	case h.ok && (!b.admitted(h, now) || b.awaitsRoomCheck(h) || !b.freshAttestOK(h, now)):
 		c.Pending++
+	case h.ok && h.listSilent:
+		c.ListSilent++
 	case h.ok && !now.Before(h.backoffUntil):
 		c.Placeable++
 	}

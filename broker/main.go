@@ -488,9 +488,11 @@ type hotel struct {
 	kernelIsolation *bool // kernel_isolation of the last good /room/health; nil when absent
 	listOK          bool  // last room list answered
 	// listAnswered: the last answered room list, or, before any since start,
-	// the first list asked. listSilent: none answered for listSilentAfter, so
-	// the hotel takes no new room (list_silence.go).
+	// the first list asked; listFails: failed lists since. listSilent: none
+	// answered for listSilentAfter over listSilentFails lists, so the hotel
+	// takes no new room (list_silence.go).
 	listAnswered    time.Time
+	listFails       int
 	listSilent      bool
 	apiStartedAt    string // the hotel API's start time from its list (AB#864); "": not sent
 	lastErr         string
@@ -2975,7 +2977,7 @@ func (b *broker) handleStats(w http.ResponseWriter, r *http.Request, g *guestSta
 			}
 		}
 		hotels = append(hotels, map[string]any{
-			"id": h.cfg.ID, "ok": h.ok, "drain": h.drain(), "sealed": h.cfg.Sealed, "slots": h.slots, "broker_running": running, "queued": h.queued, "creating": h.creating,
+			"id": h.cfg.ID, "ok": h.ok, "drain": h.drain(), "list_silent": h.listSilent, "sealed": h.cfg.Sealed, "slots": h.slots, "broker_running": running, "queued": h.queued, "creating": h.creating,
 			"api_running": h.apiRunning, "api_deleting": h.apiDeleting, "containers": h.containers,
 			"runtime": h.hotelRuntime(), "kernel_isolation": h.kernelIsolation, "guest_port_ws": h.guestPortWS.Load(),
 			"cpu_pct": h.cpuPct, "mem_pct": h.memPct, "mem_gib": h.memGiB, "load1": h.load1, "mem_full": b.memFull(h), "mem_full_pct": b.memFullLimit(h),

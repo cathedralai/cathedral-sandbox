@@ -192,18 +192,23 @@ func (r *usageRun) observe(at time.Time) {
 
 // lastSeenOf is when run was last sighted, the lastSeen its seconds count
 // from. A run with no sighting since this broker started (replayed from the
-// log, ended, or never seen) reads as sighted when the meter started. on
-// false: the meter is off. Callers may hold b.mu.
-func (m *usageMeter) lastSeenOf(run string) (seen time.Time, on bool) {
+// log, or never seen) reads as sighted when the meter started. ended: the
+// run has its ended reading, and later sightings are not metered while the
+// meter remembers it (seenLocked). on false: the meter is off. Callers may
+// hold b.mu.
+func (m *usageMeter) lastSeenOf(run string) (seen time.Time, ended, on bool) {
 	if m == nil {
-		return time.Time{}, false
+		return time.Time{}, false, false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if r := m.runs[run]; r != nil && !r.lastSeen.IsZero() {
-		return r.lastSeen, true
+	if m.ended[run] != nil {
+		return time.Time{}, true, true
 	}
-	return m.opened, true
+	if r := m.runs[run]; r != nil && !r.lastSeen.IsZero() {
+		return r.lastSeen, false, true
+	}
+	return m.opened, false, true
 }
 
 // usageSighting is what the broker saw of one room. pool: a ready-room pool
@@ -337,8 +342,8 @@ type usageMeter struct {
 	listedAt    map[string]time.Time // hotel id -> its last room list that answered
 	savedIssued int64                // highest issued seq that acked.json holds: no page serves above it
 	// unobserved: hotels whose latest completed room list failed and that
-	// take no new room (down, leaving, draining, or lists silent for
-	// listSilentAfter). Their rooms are not metered now, by design, and they
+	// take no new room (down, leaving, draining, or lists silent:
+	// list_silence.go). Their rooms are not metered now, by design, and they
 	// are left out of observed_at.
 	unobserved  map[string]bool
 	burned      [][2]int64      // seq ranges of appends the file could not take back: not durable, never served
@@ -1269,8 +1274,8 @@ func (b *broker) usageMeterHotel(h *hotel, listed []usageSighting, at time.Time,
 		present[s.run] = true
 	}
 	// The broker places no new room on a hotel that is down, leaving or
-	// draining, or whose list has not answered for listSilentAfter
-	// (admissibleFreeIn, capacity.go). A shorter list outage does not stop
+	// draining, or whose list is silent (listSilentAfter, listSilentFails;
+	// admissibleFreeIn, capacity.go). A shorter list outage does not stop
 	// placement: h.ok comes from health and room calls.
 	unplaceable := !h.ok || h.leaving || h.drain() || h.listSilent
 	return b.usageMeter.hotelPass(h.cfg.ID, listed, present, at, listOK, listOK && !h.roomsUnchecked, unplaceable)
