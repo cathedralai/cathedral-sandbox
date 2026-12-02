@@ -45,10 +45,8 @@ package main
 // outcome gets 422 idempotency_key_reused, which replaces nothing and is
 // kept nowhere.
 //
-// The claim itself is PR 6's (b.readyClaim, nil until then). Until PR 6, no
-// request ever reaches answerClaimWin outside the tests; the claimed room's
-// mapping and the reservation owner's locked release at the win are PR 6's
-// as well (work order PR 6 item 4).
+// The claim itself is PR 6's (ready_rooms.go); answerClaimWin installs the
+// claimed room and releases the request's reservation at the win.
 
 import (
 	"bytes"
@@ -343,13 +341,23 @@ func waitClaimRecord(done <-chan error, bound time.Duration) error {
 	}
 }
 
-// answerClaimWin writes the won of claim win c, waits for it, and answers:
-// the 201 once the won is durable, a claim outcome (rq.answer); otherwise
-// the cancel path (cancelClaim) and 503 sold_out with Retry-After: 1. Either
-// way the request's reservation is released once. PR 6 moves the release on
-// a win into the b.mu step that installs the mapping (the locked release,
-// design 2.2 step 6).
-func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimRequest, c *claimWin) {
+// answerClaimWin writes the won of claim win c, waits for it, and answers
+// (design 2.2 step 6, 2.4, 2.5). The request waits for the won's result
+// whether or not its client is still there.
+//   - Not acknowledged in time (failed or timed out): the cancel path
+//     (cancelClaim), the ordinary release, and 503 sold_out with
+//     Retry-After: 1. That stays the decision in this process even if the
+//     won turns out durable later: the room is never installed here, and the
+//     queued cancel keeps it unadopted at recovery.
+//   - Durable, and a delete by label matched the create meanwhile: the
+//     after-win path (revokeWonClaim).
+//   - Durable: in one b.mu critical section the room becomes the customer's
+//     (mapRoomLocked), its customer run starts with its first reading, and
+//     the reservation goes with the locked release. The answer leaves only
+//     once that first reading is durable in the usage log (work order PR 6,
+//     requirement of 21 Nov): PR 4 maps a room at a restart only when the
+//     meter holds its run open.
+func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimRequest, c *claimWin, own *claimReservation, tRecv time.Time) {
 	now := time.Now()
 	a := claimAnswerOf(c, rq.fingerprint, now)
 	body, err := claimWonBody(g, rq, c, a, now)
@@ -359,11 +367,93 @@ func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimR
 	if err != nil {
 		log.Printf("ready rooms: claim %s of guest %s (room %s.%s): won not acknowledged: %v; the claim is cancelled", c.attemptID, g.cfg.ID, c.h.cfg.ID, c.hid, err)
 		b.cancelClaim(c)
-		b.unreserve(g, 1)
+		own.release()
 		compatErr(w, 503, "sold_out", "the room could not be recorded in time, so it was given back and nothing was billed; retry", 1)
 		return
 	}
-	b.unreserve(g, 1)
+	b.mu.Lock()
+	if b.tombstoned(g.cfg.ID, labelsAny(c.labels), tRecv) {
+		own.releaseLocked()
+		b.mu.Unlock()
+		b.revokeWonClaim(w, g, rq, c)
+		return
+	}
+	rm := c.h.rooms[c.hid]
+	if rm == nil || rm.state != stRunning {
+		own.releaseLocked()
+		b.mu.Unlock()
+		log.Printf("ready rooms: claim %s of guest %s: room %s.%s left the room map before its install; the claim is cancelled", c.attemptID, g.cfg.ID, c.h.cfg.ID, c.hid)
+		b.cancelClaim(c)
+		compatErr(w, 503, "sold_out", "the room could not be handed over, so it was given back and nothing was billed; retry", 1)
+		return
+	}
+	b.mapRoomLocked(c.h, rm, g.cfg.ID, roomMapping{run: c.attemptID, customerLabels: c.labels, wonAt: now, vcpu: c.vcpu, memGiB: c.memGiB})
+	b.usageMeter.seen(usageSightingOf(c.h, rm, c.doc["resources"]), now) // the customer run's first reading
+	own.releaseLocked()
+	b.mu.Unlock()
+	if err := b.claimReadingDurable(claimWonWait); err != nil {
+		log.Printf("ready rooms: claim %s of guest %s: first reading not durable: %v; the claim is cancelled", c.attemptID, g.cfg.ID, err)
+		b.mu.Lock()
+		rm.state, rm.since, rm.vanished = stDeleting, time.Now(), time.Now()
+		b.usageMeter.end(c.attemptID, time.Now(), false)
+		b.mu.Unlock()
+		b.cancelClaim(c)
+		compatErr(w, 503, "sold_out", "the room could not be recorded in time, so it was given back; retry", 1)
+		return
+	}
+	rq.answer = a
+	writeClaimAnswer(w, a)
+}
+
+// claimReadingDurable flushes the usage log until what is queued is durable,
+// at most bound. The writer may hold the log meanwhile; a failed flush keeps
+// the readings queued and is tried again.
+func (b *broker) claimReadingDurable(bound time.Duration) error {
+	deadline := time.Now().Add(bound)
+	done := make(chan error, 1)
+	go func() {
+		for {
+			err := b.usageMeter.flush()
+			if err == nil || time.Now().After(deadline) {
+				done <- err
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(bound):
+		return errClaimRecordTimeout
+	}
+}
+
+// revokeWonClaim is the after-win path of a delete by label that matched a
+// create during its journal wait (design 2.4), for a room not installed
+// yet: the room is deleted through the front first (the hotel's own bound),
+// then one revoked record carries the request's new outcome, 409
+// deleted_during_create, awaited before the 409 leaves. The room never
+// became the customer's in this process, so nothing reached it and nothing
+// bills it. The revoke of an installed room, its fence and its cleanup are
+// PR 7's.
+func (b *broker) revokeWonClaim(w http.ResponseWriter, g *guestState, rq *claimRequest, c *claimWin) {
+	b.deleteCancelledClaim(c.h, c.hid)
+	end := deletedDuringCreate()
+	code, msg := compatCreateErr(end)
+	cp := &capture{hdr: http.Header{}, status: 200}
+	compatErr(cp, end.status, code, msg, 0)
+	now := time.Now()
+	rec := claimRevokedRecord{RunID: c.attemptID, RevokedAt: now.UnixMilli(), Outcome: &claimOutcomeRecord{Guest: g.cfg.ID,
+		RequestKey: rq.key, Fingerprint: rq.fingerprint, At: now.UnixMilli(),
+		Answer: claimAnswerRecord{Status: end.status, Body: cp.buf.Bytes(), Headers: map[string][]string{}}}}
+	body, _ := json.Marshal(rec)
+	if err := waitClaimRecord(b.appendClaimRecord("revoked", body), claimCancelWait); err != nil {
+		log.Printf("ready rooms: claim %s of guest %s: revoked not acknowledged: %v; the room was deleted", c.attemptID, g.cfg.ID, err)
+		compatErr(w, 503, "sold_out", "the room could not be recorded in time, so it was given back; retry", 1)
+		return
+	}
+	a := &claimAnswer{status: end.status, body: cp.buf.Bytes(), hdr: http.Header{}, fingerprint: rq.fingerprint, at: now}
 	rq.answer = a
 	writeClaimAnswer(w, a)
 }

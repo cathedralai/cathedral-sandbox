@@ -104,6 +104,16 @@ func (cr *claimRig) win(n int, req map[string]any) *claimWin {
 		hdr:  http.Header{"X-Room-Receipt": {"signed-claim-" + run}, "X-Room-Sequence": {"2"}, "Content-Type": {"application/json"}},
 		tier: "prefer", labels: labels, vcpu: 1, memGiB: 4, lifetime: ttl,
 		receipt1: []byte(`{"receipt":"pool create"}`), receipt2: []byte(`{"receipt":"claim ` + run + `"}`)}
+	// The claimed room is a pool room of hotel a in the room map, as a ready
+	// room is: the win installs it (PR 6).
+	b := cr.tc.b
+	b.mu.Lock()
+	now := time.Now()
+	rm := &room{h: w.h, guest: poolGuestID, state: stRunning, since: now, born: now, hid: hid, id: "a." + hid,
+		labels: map[string]string{poolLabel: "1", guestLabel: poolGuestID}}
+	w.h.rooms[hid] = rm
+	b.register(rm)
+	b.mu.Unlock()
 	cr.mu.Lock()
 	cr.wins = append(cr.wins, w)
 	cr.mu.Unlock()

@@ -521,9 +521,9 @@ type broker struct {
 	// pool is the ready-room pool (pool.go). nil: no ready_rooms config.
 	pool *readyRooms
 
-	// readyClaim is the claim path of a create on the phase 2 path (PR 6,
-	// design 2.2 steps 3 to 7; claim_record.go). nil: there is none, and
-	// every create goes on to createMany as before. Set before serving.
+	// readyClaim replaces the claim path (ready_rooms.go) for tests that hand
+	// a claim win over directly (PR 5's outcome and recovery tests). nil in
+	// production: the claim path is claimReady. Set before serving.
 	readyClaim claimFunc
 	// claimDeletes counts the front deletes of cancelled claims in flight.
 	claimDeletes sync.WaitGroup

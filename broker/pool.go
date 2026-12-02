@@ -152,6 +152,7 @@ type poolRoom struct {
 	proven    bool
 	att       poolAttest // the attestation it was proven under
 	receipt1  string     // receipt_sha256 of its receipt 1 (the claim's pooled_from)
+	rc1       []byte     // its receipt 1, as the front sent it (a claim's won carries it)
 	since     time.Time  // made or proven
 	expiresAt time.Time
 	retryAt   time.Time // unverified: next read; stale: next delete
@@ -1065,6 +1066,10 @@ func (b *broker) poolRead(ctx context.Context, h *hotel, hid string, att poolAtt
 		return
 	default:
 		pr.state, pr.why, pr.proven, pr.key, pr.att, pr.receipt1, pr.since = poolReady, "", true, k.name, att, sha, now
+		var pg poolReceiptsPage
+		if json.Unmarshal(out, &pg) == nil && len(pg.Receipts) == 1 {
+			pr.rc1 = pg.Receipts[0]
+		}
 		pr.expiresAt = poolExpiry(h.rooms[hid], now)
 		return
 	}
@@ -1219,7 +1224,7 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	}
 	switch {
 	case derr == nil && image == k.image:
-		pr.state, pr.receipt1 = poolReady, sha
+		pr.state, pr.receipt1, pr.rc1 = poolReady, sha, raw
 		ph.proofFails = 0
 	case derr == nil:
 		pr.state, pr.why = poolStale, "its receipt 1 names image "+strconv.Quote(image)
