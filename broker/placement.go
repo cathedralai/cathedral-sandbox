@@ -79,9 +79,10 @@ func checkMemFullPct(p *float64) error {
 }
 
 // freeFor is the number of rooms h can take now: its free slots, or 0 when
-// it is at the memory limit. Caller holds b.mu.
+// it is at the memory limit or its host is at risk (host_guard.go). Caller
+// holds b.mu.
 func (b *broker) freeFor(h *hotel) int {
-	if b.memFull(h) {
+	if b.memFull(h) || b.hostGuardCloses(h) {
 		return 0
 	}
 	return h.slots - h.used()

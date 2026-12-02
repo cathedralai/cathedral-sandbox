@@ -206,6 +206,32 @@ func (b *broker) admissibleFree(h *hotel, now time.Time) int {
 	return b.admissibleFreeIn(h, now, mb)
 }
 
+// reportedFree and reportedFreeIn are what the capacity reads publish as free
+// rooms (the catalog, its totals, the hotel list): admissibleFree, and 0 when
+// the hotel's disk admission refuses even the smallest room, the base disk
+// (diskFits with baseRoomDiskGiB, the rule pickIn runs for a base create). So a
+// hotel with a disk_extra_gib budget, even 0, is never full here: a base room
+// always fits it. Only a hotel with disk_admit_used_pct at or over its line is.
+// No room_data_used_pct reading yet keeps admissibleFree as it was. The placer, the pool keeper and the "sold out of disk" probe keep
+// admissibleFreeIn: they apply diskFits with the create's own disk, and a
+// smaller or unchecked room must still find a hotel the default room cannot.
+// Caller holds b.mu.
+func (b *broker) reportedFree(h *hotel, now time.Time) int {
+	var mb *minerBudget
+	if h.cfg.MinerHotkey != "" {
+		mb = b.minerBudgetNow()
+	}
+	return b.reportedFreeIn(h, now, mb)
+}
+
+func (b *broker) reportedFreeIn(h *hotel, now time.Time, mb *minerBudget) int {
+	f := b.admissibleFreeIn(h, now, mb)
+	if f > 0 && h.roomDataPct != nil && !b.diskFits(h, baseRoomDiskGiB) {
+		return 0
+	}
+	return f
+}
+
 // admissibleFreeIn is admissibleFree with the miner caps (placement.go) read
 // once by the caller; mb nil is no cap. Caller holds b.mu.
 func (b *broker) admissibleFreeIn(h *hotel, now time.Time, mb *minerBudget) int {
@@ -264,7 +290,7 @@ func (b *broker) capacityDoc(e capacityEntry, now time.Time, mb *minerBudget) ma
 	}
 	d := map[string]any{
 		"id": h.cfg.ID, "class": hotelClass(h), "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent,
-		"free_rooms": b.admissibleFreeIn(h, now, mb), "source": e.source, "down_since": downSince(h),
+		"free_rooms": b.reportedFreeIn(h, now, mb), "source": e.source, "down_since": downSince(h),
 		"reserved_for": reserved, "slots": h.slots, "admission": b.admissionDoc(h, now),
 		// last_ok_at: the last good /room/health answer. health_late: rooms
 		// answer but health is slow; the hotel is still up and placed (AB#869).
@@ -331,7 +357,7 @@ func (b *broker) addTotals(t map[string]*classTotals, e capacityEntry, now time.
 		c.Placeable++
 	}
 	c.Slots += h.slots
-	f := b.admissibleFreeIn(h, now, mb)
+	f := b.reportedFreeIn(h, now, mb)
 	mb.consume(h, f)
 	c.FreeRooms += f
 }
@@ -364,6 +390,7 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			// (sweeper spec PR 9). Operator view only.
 			d["rooms_in_use"] = e.h.used()
 			diskDoc(e.h, d) // disk budget (disk.go, AB#831)
+			b.diskFullDoc(e.h, d)
 			out = append(out, d)
 			b.addTotals(totals, e, now, sum)
 			continue
@@ -383,6 +410,7 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			d["reservation_generation"] = gen
 		}
 		guestDiskDoc(e.h, d)
+		b.diskFullDoc(e.h, d)
 		out = append(out, d)
 	}
 	heldOut := b.freshHeldOutCount(now)

@@ -197,6 +197,9 @@ func validateVMConfig(c config) error {
 			return errors.New("config: host_probe_seconds must be 0 (off) or 10 to 3600")
 		}
 	}
+	if c.HostRoomGuard && c.HostProbeSeconds == 0 {
+		return errors.New("config: host_room_guard needs host_probe_seconds (it reads the host memory watch)")
+	}
 	return validateVMPoolConfig(c)
 }
 
