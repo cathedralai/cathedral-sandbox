@@ -89,7 +89,7 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 ## 5. Decisions
 
 - **Fred:**
-  - S, F, O or V after M-S;
+  - S, F, O or V after M-S. **Status (2 Dec, 15:10Z): S is Fred's focus ("lets first focus on sway", said before M-S); the pick is confirmed on his reply to the M-S numbers (runner, not hotel: 1x4 first frame 2.67 s cold, Chromium ready 7.15 s; 2x8 1.26 s).**
   - "build it";
   - prices per size;
   - the self-serve caps;

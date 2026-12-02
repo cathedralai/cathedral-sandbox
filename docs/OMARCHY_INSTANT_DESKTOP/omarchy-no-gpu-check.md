@@ -124,7 +124,7 @@ Host: Apple M4 Mac, colima VZ VM, 3 vCPU, 6 GiB, Ubuntu 24.04 kernel 6.8.0-151, 
 - `arch-runc-vkms/`: `hypr-drm` (Hyprland default config), `hypr-omarchy` (Omarchy configs: frames, `gl-renderer.txt`, `configerrors.txt`, `resources.txt`).
 - `deb-runc/`, `deb-runsc/`: `hypr-plain` abort under runc and runsc; `deb-runsc/sway-control` (gVisor control PASS), `deb-runsc/hypr-nested`.
 - `deb-runc-vkms/`: `hypr-drm`, `hypr-drm-lite` (native numbers). `deb-runsc-vkms/hypr-drm-runsc` (ENXIO abort).
-- `scripts/exp.sh` (cases `inv`, `hypr-plain`, `sway-control`, `hypr-nested`, `hypr-drm`) and `scripts/rfb.py` (stdlib RFB client: frame to PNG, pointer and keys, update counter).
+- `omarchy-no-gpu-evidence/scripts/exp.sh` (cases `inv`, `hypr-plain`, `sway-control`, `hypr-nested`, `hypr-drm`) and `omarchy-no-gpu-evidence/scripts/rfb.py` (stdlib RFB client: frame to PNG, pointer and keys, update counter).
 
 ## Appendix: GitHub Actions fallback (written, not pushed)
 
@@ -137,7 +137,7 @@ jobs:
   probe:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4          # repo holds scripts/exp.sh and scripts/rfb.py
+      - uses: actions/checkout@v4          # a bench branch holds bench/no-gpu/exp.sh and bench/no-gpu/rfb.py (copies of the evidence scripts)
       - name: vkms and runsc on the runner VM
         run: |
           sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" zstd
@@ -152,7 +152,7 @@ jobs:
           FROM archlinux:latest
           RUN pacman -Syu --noconfirm hyprland wayvnc sway foot seatd python procps-ng grim \
            && setcap -r /usr/bin/sway || true
-          COPY scripts/exp.sh scripts/rfb.py /usr/local/bin/
+          COPY bench/no-gpu/exp.sh bench/no-gpu/rfb.py /usr/local/bin/
           RUN chmod 755 /usr/local/bin/exp.sh /usr/local/bin/rfb.py
           EOF
           docker build -t omx .
