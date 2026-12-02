@@ -7,7 +7,9 @@ Signs btauth/1 headers for the broker's Hippius management calls, so the broker 
 ## What it does
 
 - Socket `/run/hippius-signer/sign.sock` (root:thinbroker 0660). One JSON line in, one JSON line out, per connection.
-- Signs only `/api/objectstore/...` (paid, $0.001 each) and `GET /api/billing/gamma/balance?hotkey=<own ss58>` (free). The receiver is pinned in code.
+- Signs only the six object store routes the broker calls (`PAID_ROUTES`: sub-token create, list and revoke, bucket create, master token mint and revoke; GET and POST only; paid, $0.001 each) and `GET /api/billing/gamma/balance?hotkey=<own ss58>` (free). The receiver is pinned in code.
+- A paid answer carries `cap_state` (`ok`, `warn` from 80%, `reached`), `paid_calls_today` and `cap`; the broker logs the OPS-ALERT in its own log. The signer also logs one on every refusal at or over the cap, at most once an hour.
+- `LimitCORE=0`: no core dump can carry the key.
 - Daily cap on paid signatures: `HIPPIUS_SIGNER_MAX_PAID_CALLS_PER_DAY` (default 500, UTC day), counted durably in `/var/lib/hippius-signer/paid-calls.json` before each signature. `[OPS-ALERT]` lines in the journal at 80% and at the cap, and when the counter is unusable (paid calls then refused).
 
 ## Install (Ubuntu 24.04, as root)

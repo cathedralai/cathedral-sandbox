@@ -5,12 +5,14 @@ The broker runs as thinbroker with NoNewPrivileges and must never read the
 gamma_pay hotkey. This service holds it (systemd LoadCredential) and signs
 over a unix socket, one JSON request line per connection:
 
-  {"op":"sign","method":"POST","target":"/api/objectstore/...","body_sha256":"<64 hex>"}
+  {"op":"sign","method":"POST","target":"/api/objectstore/sub-tokens/","body_sha256":"<64 hex>"}
   {"op":"status"}
 
-It signs only Hippius object store targets (paid, $0.001 each, under a daily
-cap) and the balance read for its own hotkey (free). Never an extrinsic, never
-a Gamma spend. Spec: docs/VM_HIPPIUS_STORAGE_SPEC.md 3.1, 3.2.
+It signs only the object store routes the broker uses (PAID_ROUTES: paid,
+$0.001 each, under a daily cap) and the balance read for its own hotkey
+(free). Never an extrinsic, never a Gamma spend, never a delete. A paid
+answer carries cap_state ("ok", "warn" at 80%, "reached"), so the broker
+raises the alert in its own log. Spec: docs/VM_HIPPIUS_STORAGE_SPEC.md 3.1, 3.2.
 
 Standard library only; bittensor_wallet is imported inside the key loader.
 """
@@ -52,11 +54,25 @@ CAP_MIN, CAP_MAX = 1, 100000
 COUNTER_FILE = "paid-calls.json"
 CREDENTIAL_NAME = "hotkey"
 
-METHODS = frozenset({"GET", "POST", "DELETE"})
+METHODS = frozenset({"GET", "POST"})
 SIGN_KEYS = frozenset({"op", "method", "target", "body_sha256"})
 STATUS_KEYS = frozenset({"op"})
 BODY_SHA256_RE = re.compile(r"[0-9a-f]{64}")
-PAID_TARGET_RE = re.compile(r"/api/objectstore/[A-Za-z0-9._~/-]*(\?[A-Za-z0-9._~=&-]*)?")
+CAP_ALERT_EVERY_S = 3600.0  # a refusal at or over the cap alerts at most this often
+
+# The exact Hippius routes the broker calls (broker/hippius.go: createSubToken,
+# listSubTokens, revokeSubToken, createBucket, mintMasterToken,
+# revokeMasterToken). Nothing else under /api/objectstore/ is signed: not a
+# bucket delete, not a token auth, not a page of a list.
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+PAID_ROUTES = (
+    ("POST", re.compile(r"/api/objectstore/sub-tokens/")),
+    ("GET", re.compile(r"/api/objectstore/sub-tokens/\?status=active")),
+    ("POST", re.compile(rf"/api/objectstore/sub-tokens/{_UUID}/revoke/")),
+    ("POST", re.compile(r"/api/objectstore/buckets/")),
+    ("POST", re.compile(r"/api/objectstore/master-tokens/")),
+    ("POST", re.compile(rf"/api/objectstore/master-tokens/{_UUID}/revoke/")),
+)
 LOGGABLE_PATH_RE = re.compile(r"[A-Za-z0-9._~/-]{1,200}")
 DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 BALANCE_PATH = "/api/billing/gamma/balance"
@@ -186,18 +202,9 @@ def classify_target(method: str, target: str, own_ss58: str) -> str:
         if method == "GET":
             return "free"
         raise RequestError("target_refused")
-    if not PAID_TARGET_RE.fullmatch(target):
-        raise RequestError("target_refused")
-    path = target.split("?", 1)[0]
-    # The pattern already excludes most of these. Kept explicit so that a later
-    # edit to the pattern cannot let a traversal or an encoded byte through.
-    if "//" in target or "%" in target:
-        raise RequestError("target_refused")
-    if any(seg in (".", "..") for seg in path.split("/")):
-        raise RequestError("target_refused")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in target):
-        raise RequestError("target_refused")
-    return "paid"
+    if any(method == m and route.fullmatch(target) for m, route in PAID_ROUTES):
+        return "paid"
+    raise RequestError("target_refused")
 
 
 # ---------------------------------------------------------------------------
@@ -224,13 +231,30 @@ class PaidCounter:
     so a crash can only over-count. A corrupt file is never overwritten.
     """
 
-    def __init__(self, state_dir: str, cap: int, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, state_dir: str, cap: int, clock: Callable[[], float] = time.time,
+                 monotonic: Callable[[], float] = time.monotonic) -> None:
         self.state_dir = state_dir
         self.path = os.path.join(state_dir, COUNTER_FILE)
         self.cap = cap
         self.clock = clock
+        self.monotonic = monotonic
         self._lock = threading.Lock()
         self._alerted_unavailable = False
+        self._cap_alert_at: Optional[float] = None
+
+    def _alert_cap(self, message: str, *args: Any) -> None:
+        """The cap alert, at most once per CAP_ALERT_EVERY_S. Caller holds _lock."""
+        now = self.monotonic()
+        if self._cap_alert_at is not None and now - self._cap_alert_at < CAP_ALERT_EVERY_S:
+            return
+        self._cap_alert_at = now
+        LOG.warning("[OPS-ALERT] hippius-signer: " + message, *args)
+
+    def cap_state(self, count: int) -> str:
+        """'reached' when no paid call is left today, 'warn' from 80%, else 'ok'."""
+        if count >= self.cap:
+            return "reached"
+        return "warn" if count * 5 >= self.cap * 4 else "ok"
 
     def _alert_unavailable(self, why: str) -> None:
         if not self._alerted_unavailable:
@@ -296,8 +320,9 @@ class PaidCounter:
             self._alerted_unavailable = False
             return state
 
-    def charge(self) -> None:
-        """Count one paid call, durably. Raises RequestError when it must not be signed."""
+    def charge(self) -> CounterState:
+        """Count one paid call, durably, and answer the new state. Raises
+        RequestError when it must not be signed."""
         with self._lock:
             try:
                 state = self._current()
@@ -305,6 +330,10 @@ class PaidCounter:
                 raise RequestError("counter_unavailable") from None
             self._alerted_unavailable = False
             if state.count >= self.cap:
+                # Every refusal can alert (rate-limited), so a restart on a day
+                # already at the cap, or a lowered cap, is still heard.
+                self._alert_cap("paid call refused on %s: the daily cap is reached (%d of %d paid calls used); refused until 00:00 UTC",
+                                state.day, state.count, self.cap)
                 raise RequestError("cap_reached")
             new = CounterState(state.day, state.count + 1)
             try:
@@ -315,7 +344,10 @@ class PaidCounter:
             if state.count * 5 < self.cap * 4 <= new.count * 5:
                 LOG.warning("[OPS-ALERT] hippius-signer: paid calls on %s at 80%% of the daily cap (%d/%d)", new.day, new.count, self.cap)
             if new.count == self.cap:
-                LOG.warning("[OPS-ALERT] hippius-signer: paid calls on %s reached the daily cap (%d/%d); further paid calls refused until 00:00 UTC", new.day, new.count, self.cap)
+                self._cap_alert_at = None  # reaching the cap always alerts
+                self._alert_cap("paid calls on %s reached the daily cap (%d/%d); further paid calls refused until 00:00 UTC",
+                                new.day, new.count, self.cap)
+            return new
 
 
 def parse_cap(environ: Mapping[str, str]) -> int:
@@ -388,11 +420,12 @@ class Signer:
 
     def _sign(self, req: dict[str, Any]) -> dict[str, Any]:
         method, target = req["method"], req["target"]
+        charged = None
         if classify_target(method, target, self.holder.ss58) == "paid":
-            self.counter.charge()
+            charged = self.counter.charge()
         nonce = self.next_nonce()
         sig = self.holder.sign(payload(method, target, req["body_sha256"], nonce, self.holder.ss58, RECEIVER))
-        return {
+        answer: dict[str, Any] = {
             "ok": True,
             "headers": {
                 "X-Bittensor-Version": "1",
@@ -402,6 +435,12 @@ class Signer:
                 "X-Bittensor-Signature": "0x" + sig.hex(),
             },
         }
+        if charged is not None:
+            # The broker logs an OPS-ALERT on warn and reached in its own log,
+            # where alerts are read; this service's journal is not.
+            answer["cap_state"] = self.counter.cap_state(charged.count)
+            answer["paid_calls_today"], answer["cap"] = charged.count, self.counter.cap
+        return answer
 
     def _status(self) -> dict[str, Any]:
         try:

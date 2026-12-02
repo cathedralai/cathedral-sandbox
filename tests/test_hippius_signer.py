@@ -179,7 +179,12 @@ def test_sign_answers_the_five_headers_over_the_payload(tmp_path):
             "X-Bittensor-Nonce": str(NONCE),
             "X-Bittensor-Signature": "0x" + hashlib.sha512(b"fake-signature|" + expected_payload).hexdigest(),
         },
+        "cap_state": "ok",
+        "paid_calls_today": 1,
+        "cap": 5,
     }
+    # A free call carries no cap fields: it does not touch the counter.
+    assert set(signer.handle_line(sign_req(BALANCE, "GET"))) == {"ok", "headers"}
 
 
 def test_receiver_is_pinned(tmp_path):
@@ -277,36 +282,79 @@ REFUSED_TARGETS = [
 @pytest.mark.parametrize("target", REFUSED_TARGETS)
 def test_targets_outside_the_allowlist_are_refused(tmp_path, target):
     signer, keypair = make_signer(tmp_path)
-    for method in ("GET", "POST", "DELETE"):
+    for method in ("GET", "POST"):
         assert signer.handle_line(sign_req(target, method)) == {"ok": False, "error": "target_refused"}
+    # No route needs DELETE: the method itself is refused.
+    assert signer.handle_line(sign_req(target, "DELETE")) == {"ok": False, "error": "bad_request"}
     assert keypair.signed == []
     assert not counter_file(tmp_path).exists()
 
 
-@pytest.mark.parametrize("method", ["POST", "DELETE"])
-def test_balance_target_is_free_for_get_only(tmp_path, method):
+@pytest.mark.parametrize("method,error", [("POST", "target_refused"), ("DELETE", "bad_request")])
+def test_balance_target_is_free_for_get_only(tmp_path, method, error):
     signer, keypair = make_signer(tmp_path)
-    assert signer.handle_line(sign_req(BALANCE, method)) == {"ok": False, "error": "target_refused"}
+    assert signer.handle_line(sign_req(BALANCE, method)) == {"ok": False, "error": error}
     assert keypair.signed == []
 
 
-@pytest.mark.parametrize(
-    "target",
-    [
-        "/api/objectstore/",
-        "/api/objectstore/sub-tokens/",
-        "/api/objectstore/sub-tokens/1f2e-3d4c/revoke/",
-        "/api/objectstore/master-tokens/",
-        "/api/objectstore/buckets/cathedral-vm-a/",
-        "/api/objectstore/sub-tokens/?page=2&page_size=100",
-        "/api/objectstore/a.b_c~d/...",
-    ],
-)
-def test_object_store_targets_are_signed(tmp_path, target):
+TOKEN_ID = "7d1e2f3a-4b5c-4d6e-8f70-8192a3b4c5d6"
+
+# Exactly the calls in broker/hippius.go.
+BROKER_ROUTES = [
+    ("POST", "/api/objectstore/sub-tokens/"),
+    ("GET", "/api/objectstore/sub-tokens/?status=active"),
+    ("POST", f"/api/objectstore/sub-tokens/{TOKEN_ID}/revoke/"),
+    ("POST", f"/api/objectstore/sub-tokens/{TOKEN_ID.upper()}/revoke/"),
+    ("POST", "/api/objectstore/buckets/"),
+    ("POST", "/api/objectstore/master-tokens/"),
+    ("POST", f"/api/objectstore/master-tokens/{TOKEN_ID}/revoke/"),
+]
+
+
+@pytest.mark.parametrize("method,target", BROKER_ROUTES)
+def test_the_broker_routes_are_signed_and_paid(tmp_path, method, target):
     signer, keypair = make_signer(tmp_path)
-    answer = signer.handle_line(sign_req(target))
-    assert answer["ok"] is True
-    assert keypair.signed[0].split(b"\n")[3] == target.encode()
+    answer = signer.handle_line(sign_req(target, method))
+    assert answer["ok"] is True and answer["cap_state"] == "ok" and answer["paid_calls_today"] == 1
+    assert keypair.signed[0].split(b"\n")[2:4] == [method.encode(), target.encode()]
+    assert stored(tmp_path)["count"] == 1
+
+
+# Object store routes nothing in the broker calls, each refused with nothing
+# signed and nothing counted.
+UNNEEDED_ROUTES = [
+    ("DELETE", "/api/objectstore/buckets/cathedral-vm-a/", "bad_request"),
+    ("DELETE", f"/api/objectstore/sub-tokens/{TOKEN_ID}/", "bad_request"),
+    ("DELETE", "/api/objectstore/master-tokens/", "bad_request"),
+    ("POST", "/api/objectstore/tokens/auth/", "target_refused"),
+    ("GET", "/api/objectstore/tokens/auth/", "target_refused"),
+    ("POST", "/api/objectstore/", "target_refused"),
+    ("GET", "/api/objectstore/buckets/", "target_refused"),
+    ("POST", "/api/objectstore/buckets/cathedral-vm-a/", "target_refused"),
+    ("GET", "/api/objectstore/buckets/cathedral-vm-a/", "target_refused"),
+    ("GET", "/api/objectstore/sub-tokens/", "target_refused"),
+    ("GET", "/api/objectstore/sub-tokens/?page=2&page_size=100", "target_refused"),
+    ("GET", "/api/objectstore/sub-tokens/?status=revoked", "target_refused"),
+    ("POST", "/api/objectstore/sub-tokens/?status=active", "target_refused"),
+    ("GET", f"/api/objectstore/sub-tokens/{TOKEN_ID}/", "target_refused"),
+    ("POST", f"/api/objectstore/sub-tokens/{TOKEN_ID}/", "target_refused"),
+    ("GET", f"/api/objectstore/sub-tokens/{TOKEN_ID}/revoke/", "target_refused"),
+    ("POST", "/api/objectstore/sub-tokens/1f2e-3d4c/revoke/", "target_refused"),
+    ("POST", f"/api/objectstore/sub-tokens/{TOKEN_ID}/revoke/x", "target_refused"),
+    ("POST", f"/api/objectstore/sub-tokens/{TOKEN_ID}/revoke", "target_refused"),
+    ("GET", "/api/objectstore/master-tokens/", "target_refused"),
+    ("POST", f"/api/objectstore/master-tokens/{TOKEN_ID}/", "target_refused"),
+    ("POST", "/api/objectstore/master-tokens/../sub-tokens/", "target_refused"),
+    ("POST", "/api/objectstore/a.b_c~d/...", "target_refused"),
+]
+
+
+@pytest.mark.parametrize("method,target,error", UNNEEDED_ROUTES)
+def test_routes_the_broker_never_calls_are_refused(tmp_path, method, target, error):
+    signer, keypair = make_signer(tmp_path)
+    assert signer.handle_line(sign_req(target, method)) == {"ok": False, "error": error}
+    assert keypair.signed == []
+    assert not counter_file(tmp_path).exists()
 
 
 BAD_REQUESTS = [
@@ -405,7 +453,7 @@ def test_cap_counts_paid_calls_only_and_refuses_at_the_limit(tmp_path):
         assert signer.handle_line(sign_req(BALANCE, "GET"))["ok"] is True
     assert not counter_file(tmp_path).exists()
     assert signer.handle_line(sign_req())["ok"] is True
-    assert signer.handle_line(sign_req("/api/objectstore/buckets/b/", "DELETE"))["ok"] is True
+    assert signer.handle_line(sign_req("/api/objectstore/buckets/", "POST"))["ok"] is True
     signed = len(keypair.signed)
     assert signer.handle_line(sign_req()) == {"ok": False, "error": "cap_reached"}
     assert len(keypair.signed) == signed
@@ -511,6 +559,65 @@ def test_ops_alerts_at_80_percent_and_at_the_cap_once_per_day(tmp_path, caplog):
     assert len(alerts()) == 2 and "reached the daily cap" in alerts()[1]
     assert restarted.handle_line(sign_req()) == {"ok": False, "error": "cap_reached"}
     assert len(alerts()) == 2
+
+
+def test_paid_answers_carry_the_cap_state(tmp_path):
+    signer, _ = make_signer(tmp_path, cap=5)
+    states = [signer.handle_line(sign_req())["cap_state"] for _ in range(5)]
+    assert states == ["ok", "ok", "ok", "warn", "reached"]
+    assert signer.handle_line(sign_req()) == {"ok": False, "error": "cap_reached"}
+
+
+class Mono:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def _cap_alerts(caplog):
+    return [m for m in (r.getMessage() for r in caplog.records)
+            if "[OPS-ALERT]" in m and ("reached the daily cap" in m or "the daily cap is reached" in m)]
+
+
+def test_every_refusal_at_the_cap_can_alert_once_an_hour(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    mono = Mono()
+    counter = mod.PaidCounter(str(tmp_path), 2, Clock(), mono)
+    signer = mod.Signer(mod.HotkeyHolder(FakeKeypair("//x")), counter, nonce_clock=lambda: NONCE)
+    signer.handle_line(sign_req())
+    signer.handle_line(sign_req())  # 2 of 2: the reached alert
+    assert len(_cap_alerts(caplog)) == 1
+    for _ in range(3):
+        assert signer.handle_line(sign_req()) == {"ok": False, "error": "cap_reached"}
+    assert len(_cap_alerts(caplog)) == 1  # within the hour of the last one
+    mono.t += 3600
+    assert signer.handle_line(sign_req()) == {"ok": False, "error": "cap_reached"}
+    alerts = _cap_alerts(caplog)
+    assert len(alerts) == 2 and "refused" in alerts[1] and "2 of 2" in alerts[1]
+
+
+def test_a_restart_on_a_day_at_the_cap_alerts_on_the_first_refusal(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    counter_file(tmp_path).write_text(json.dumps({"day": DAY0, "count": 2}))
+    signer, _ = make_signer(tmp_path, cap=2)
+    assert signer.handle_line(sign_req()) == {"ok": False, "error": "cap_reached"}
+    assert len(_cap_alerts(caplog)) == 1
+
+
+def test_a_lowered_cap_alerts_on_the_first_refusal(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    counter_file(tmp_path).write_text(json.dumps({"day": DAY0, "count": 7}))
+    signer, _ = make_signer(tmp_path, cap=5)
+    assert signer.handle_line(sign_req()) == {"ok": False, "error": "cap_reached"}
+    alerts = _cap_alerts(caplog)
+    assert len(alerts) == 1 and "7 of 5" in alerts[0]
+
+
+def test_the_unit_forbids_core_dumps():
+    unit = (SIGNER_PATH.parent / "hippius-signer.service").read_text()
+    assert "\nLimitCORE=0\n" in unit
 
 
 def test_counter_is_on_disk_before_the_signature(tmp_path):

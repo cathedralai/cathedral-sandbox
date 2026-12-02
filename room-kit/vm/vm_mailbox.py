@@ -425,6 +425,9 @@ STORAGE_PATTERNS = {
 }
 
 
+SEQ_MAX = 2**63 - 1
+
+
 def parse_storage_body(body: bytes) -> dict:
     """A storage body as vmstorage.ParseRecord takes it. Refusals name a field, never its value:
     the body holds a secret key."""
@@ -433,7 +436,8 @@ def parse_storage_body(body: bytes) -> dict:
     doc = _document(body, "storage", STORAGE_FIELDS, STORAGE_SCHEMA)
     for field, pattern in STORAGE_PATTERNS.items():
         _match(pattern, doc[field], field)
-    need(type(doc["seq"]) is int and doc["seq"] >= 1, "seq must be a positive integer")
+    # The guest reads seq as an int64: a larger number would be written here and refused there.
+    need(type(doc["seq"]) is int and 1 <= doc["seq"] <= SEQ_MAX, "seq must be 1 to 2**63-1")
     need(doc["prefix"] == f"vm/{doc['vm_id']}/", "prefix must be vm/<vm_id>/")
     try:
         datetime.datetime.strptime(doc["expires_at"], "%Y-%m-%dT%H:%M:%SZ")
