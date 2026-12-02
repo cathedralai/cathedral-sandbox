@@ -247,6 +247,12 @@ func (b *broker) serveCompat(w http.ResponseWriter, r *http.Request, g *guestSta
 		}
 		writeJSON(w, 200, b.imageView(img))
 	case p == "/v1/sandboxes" && r.Method == "POST":
+		if hasFreshHeader(r) {
+			// AB#683: a fresh create is the native create only; this path
+			// would start a room without the headers (a legacy create).
+			compatErr(w, 400, "escape_fresh_refused", "a fresh create (X-Escape-Fresh) is made on the native create, not the compat API", 0)
+			return
+		}
 		b.compatIdemRun(w, r, g, 1<<20, true, func(w http.ResponseWriter, body []byte, rq *claimRequest) { b.compatCreate(w, r, g, body, rq) })
 	case p == "/v1/sandboxes" && r.Method == "GET":
 		b.compatList(w, r, g)
@@ -312,18 +318,31 @@ func (b *broker) compatImport(w http.ResponseWriter, r *http.Request, g *guestSt
 	// As the guest (AB#859): the hotel grants the image to the guest, and the
 	// guest's creates of it then prefer the hotels that hold it.
 	for _, ht := range b.hotelList() {
-		if !g.limitsAllow(b, ht.cfg.ID) { // never touch a hotel outside the guest's list
+		gen, ok := b.claimForImport(g, ht)
+		if !ok {
 			continue
 		}
-		b.mu.Lock()
-		full, gen := b.prefetchDiskFull(ht), ht.warmGen
-		b.mu.Unlock()
-		if full { // AB#861
-			continue
-		}
-		go b.prefetchRef(ht, g, img.Ref, nil, gen, true)
+		go func(ht *hotel) {
+			defer b.releaseClaim(ht)
+			b.prefetchRef(ht, g, img.Ref, nil, gen, true)
+		}(ht)
 	}
 	writeJSON(w, 200, map[string]any{"image_id": img.ID, "state": "ready", "image": img.Ref})
+}
+
+// claimForImport decides whether the compat image import may pull on ht as g
+// and takes the claim in the same b.mu hold: the hotel is in the guest's list
+// now (a reservation made a moment ago counts), is not pin_only or held by a
+// custom guest, and its scratch is not full (AB#861). It returns ht.warmGen for the pull. The caller
+// releases the claim (pin_only.go, AB#982).
+func (b *broker) claimForImport(g *guestState, ht *hotel) (gen int, ok bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !g.allowsHotel(ht) || ht.closedToShared() || ht.held() || b.prefetchDiskFull(ht) {
+		return 0, false
+	}
+	ht.claim()
+	return ht.warmGen, true
 }
 
 // compatIdem runs fn at most once per guest + Idempotency-Key and replays its answer.
@@ -1031,8 +1050,9 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		}
 		// A metered guest: the extension is a new admission, checked after
 		// the body is read and the hotel lookup is done, right before the
-		// heartbeat goes out (allowance.go).
-		maxTTL, e, retry := b.meteredExtension(g)
+		// heartbeat goes out (allowance.go), and the room's use must have
+		// been observed lately (list_silence.go).
+		maxTTL, e, retry := b.meteredLifetime(g, rm.id)
 		if e != nil {
 			compatErr(w, e.status, e.code, e.msg, retry)
 			return
@@ -1257,6 +1277,7 @@ func (b *broker) compatExecPoll(w http.ResponseWriter, r *http.Request, bid, roo
 		case <-ex.done:
 		case <-time.After(time.Duration(wait) * time.Second):
 		case <-r.Context().Done():
+		case <-b.stopping(): // answer with the state as it is; the caller polls again
 		}
 	}
 	b.compat.mu.Lock()
@@ -1473,8 +1494,8 @@ func (b *broker) freeRoomsFor(g *guestState) int {
 	defer b.mu.Unlock()
 	free := 0
 	for _, h := range b.hotelList() {
-		if !h.ok || !g.allowsHotel(h) || !b.admitted(h, time.Now()) {
-			continue
+		if !h.ok || !g.allowsHotel(h) || h.closedToShared() || !b.admitted(h, time.Now()) {
+			continue // a pin_only hotel is no free room for unmarked creates (pin_only.go)
 		}
 		if f := b.freeFor(h); f > 0 {
 			free += f

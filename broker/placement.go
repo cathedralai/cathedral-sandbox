@@ -79,9 +79,10 @@ func checkMemFullPct(p *float64) error {
 }
 
 // freeFor is the number of rooms h can take now: its free slots, or 0 when
-// it is at the memory limit. Caller holds b.mu.
+// it is at the memory limit or its host is at risk (host_guard.go). Caller
+// holds b.mu.
 func (b *broker) freeFor(h *hotel) int {
-	if b.memFull(h) {
+	if b.memFull(h) || b.hostGuardCloses(h) {
 		return 0
 	}
 	return h.slots - h.used()
@@ -212,8 +213,9 @@ func (h *hotel) expectedWait(extra int) float64 {
 	return float64(ahead) / float64(slots) * create
 }
 
-// weight of a hotel with free > 0 free rooms. Caller holds b.mu.
-func (h *hotel) weight(free int) float64 {
+// cpuHeadroom is the share of CPU the hotel has left, floored at
+// minHeadroom so a busy hotel keeps a small weight. Caller holds b.mu.
+func (h *hotel) cpuHeadroom() float64 {
 	headroom := 1.0
 	if h.cpuPct > 0 {
 		headroom = (100 - h.cpuPct) / 100
@@ -221,6 +223,12 @@ func (h *hotel) weight(free int) float64 {
 	if headroom < minHeadroom {
 		headroom = minHeadroom
 	}
+	return headroom
+}
+
+// weight of a hotel with free > 0 free rooms. Caller holds b.mu.
+func (h *hotel) weight(free int) float64 {
+	headroom := h.cpuHeadroom()
 	create := h.createEWMA
 	if create <= 0 {
 		create = defaultCreateSec

@@ -108,6 +108,9 @@ def test_policy_with_credentials_has_names_only_and_matches_the_daemon() -> None
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "Host"},)},
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "Proxy-Authorization"},)},
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "X-A\r\nX-B"},)},
+    {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "content_length"},)},
+    {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "Transfer_Encoding"},)},
+    {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "header": "proxy_authorization"},)},
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "secret": "pip_token"},)},
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": ({**CRED, "value": "x"},)},
     {"mode": "allowlist", "allow": ("pypi.example",), "credentials": (CRED, CRED)},
@@ -118,6 +121,22 @@ def test_bad_credential_references_fail(bad) -> None:
     assert exc.value.code in ("invalid_credentials", "invalid_secret_name")
     with pytest.raises(SandboxContractError):
         NetworkPatch(**bad)
+
+
+@pytest.mark.parametrize("header", ["x_api_key", "X_Api_Key"])
+def test_an_underscore_header_name_is_kept_as_configured_in_both_validators(header) -> None:
+    cred = {**CRED, "header": header}
+    doc = NetworkSpec(mode="allowlist", allow=("pypi.example",), credentials=(cred,)).policy
+    assert doc["credentials"] == [{"host": "pypi.example", "header": header.lower(), "secret": "PIP_TOKEN"}]
+    assert eg.Policy.parse(doc).document() == doc
+
+
+@pytest.mark.parametrize("header", ["content_length", "Content_Length", "transfer_encoding", "keep_alive",
+                                    "proxy_authorization", "host", "content-length\n", "x-api-key\n"])
+def test_the_daemon_refuses_a_framing_or_hop_header_spelled_with_underscores(header) -> None:
+    with pytest.raises(ValueError, match="credential header is not allowed"):
+        eg.Policy.parse({"mode": "allowlist", "allow": ["pypi.example"],
+                         "credentials": [{**CRED, "header": header}]})
 
 
 def test_wildcard_allow_covers_an_exact_credential_host() -> None:
@@ -327,7 +346,7 @@ def proxy_env(tmp_path, monkeypatch):
 
 
 async def _through_proxy(table, store, tmp: Path, request: bytes, *, cert_name: str = "pypi.example",
-                         repeat: int = 1, tls: bool = False):
+                         repeat: int = 1, tls: bool = False, read_all: bool = False):
     cert, key = _cert(tmp, cert_name)
     server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     server_ctx.load_cert_chain(cert, key)
@@ -340,6 +359,14 @@ async def _through_proxy(table, store, tmp: Path, request: bytes, *, cert_name: 
             writer.close()
             return
         seen.append(head)
+        while read_all:  # keep whatever else the proxy sends on this connection
+            try:
+                more = await asyncio.wait_for(reader.read(65536), 0.5)
+            except asyncio.TimeoutError:
+                break
+            if not more:
+                break
+            seen.append(more)
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
         await writer.drain()
         writer.close()
@@ -438,7 +465,12 @@ def test_wrong_upstream_certificate_fails_closed(proxy_env) -> None:
     assert VALUE.encode() not in answers[0]
 
 
-def test_other_allowed_host_gets_no_credential(proxy_env) -> None:
+@pytest.mark.parametrize("request_head", [
+    b"GET / HTTP/1.1\r\nHost: files.example\r\n\r\n",
+    # The head check applies only where a credential is added.
+    b"POST / HTTP/1.1\r\nHost: files.example\r\nContent-Length: 3\n\nB\r\n\r\n",
+], ids=["plain", "not-plain"])
+def test_other_allowed_host_gets_no_credential(proxy_env, request_head) -> None:
     table, store, tmp = proxy_env
     table.put("1" * 64, "s1", eg.Policy.parse({"mode": "allowlist", "allow": ["pypi.example", "files.example"],
                                                "credentials": [CRED]}), OWNER_A)
@@ -478,7 +510,7 @@ def test_other_allowed_host_gets_no_credential(proxy_env) -> None:
         r, w = await asyncio.open_connection("127.0.0.1", front.sockets[0].getsockname()[1])
         asyncio.open_connection = open_upstream
         try:
-            w.write(b"GET / HTTP/1.1\r\nHost: files.example\r\n\r\n")
+            w.write(request_head)
             await w.drain()
             await asyncio.wait_for(r.read(65536), 5)
         finally:
@@ -488,6 +520,7 @@ def test_other_allowed_host_gets_no_credential(proxy_env) -> None:
         front.close()
 
     asyncio.run(run())
+    assert got["head"] == request_head  # passed on as the room sent it
     assert VALUE.encode() not in got["head"] and b"authorization" not in got["head"].lower()
 
 
@@ -513,6 +546,174 @@ def test_add_credential_cannot_be_split_by_the_room() -> None:
     assert [ln for ln in lines if ln.lower().startswith(b"authorization")] == [b"authorization: Bearer v"]
     assert not any(ln.lower().startswith((b"upgrade", b"te:")) for ln in lines)
     assert out.endswith(b"Connection: close\r\n\r\n")
+
+
+# ---------------------------------------------------------------- request head check
+
+# Heads the proxy refuses to add a credential to, sent through the real proxy.
+REFUSED_HEADS = {
+    "bare-lf": b"POST /p HTTP/1.1\r\nHost: pypi.example\r\nContent-Length: 300\n\nB\r\n\r\n",
+    "bare-cr": b"GET / HTTP/1.1\r\nHost: pypi.example\r\nX: a\rb\r\n\r\n",
+    "folded-line": b"GET / HTTP/1.1\r\nHost: pypi.example\r\nX: a\r\n b\r\n\r\n",
+    "two-hosts": b"GET / HTTP/1.1\r\nHost: pypi.example\r\nHost: evil.example\r\n\r\n",
+    "space-before-colon": b"GET / HTTP/1.1\r\nHost: pypi.example\r\nHost : evil.example\r\n\r\n",
+    "absolute-target": b"GET http://evil.example/ HTTP/1.1\r\nHost: pypi.example\r\n\r\n",
+    "double-slash-target": b"GET //evil.example/x HTTP/1.1\r\nHost: pypi.example\r\n\r\n",
+    "options-star": b"OPTIONS * HTTP/1.1\r\nHost: pypi.example\r\n\r\n",
+    "trace": b"TRACE / HTTP/1.1\r\nHost: pypi.example\r\n\r\n",
+    "connect": b"CONNECT pypi.example:443 HTTP/1.1\r\nHost: pypi.example\r\n\r\n",
+    "http2-version": b"GET / HTTP/2.0\r\nHost: pypi.example\r\n\r\n",
+    "host-port-443": b"GET / HTTP/1.1\r\nHost: pypi.example:443\r\n\r\n",
+    "nul-byte": b"GET / HTTP/1.1\r\nHost: pypi.example\r\nX: a\x00b\r\n\r\n",
+    "del-byte": b"GET / HTTP/1.1\r\nHost: pypi.example\r\nX: a\x7fb\r\n\r\n",
+    "length-and-chunked": (b"POST /p HTTP/1.1\r\nHost: pypi.example\r\nContent-Length: 5\r\n"
+                           b"Transfer-Encoding: chunked\r\n\r\n"),
+    "two-lengths": b"POST /p HTTP/1.1\r\nHost: pypi.example\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+}
+
+
+@pytest.mark.parametrize("head", list(REFUSED_HEADS.values()), ids=list(REFUSED_HEADS))
+def test_a_head_that_is_not_plain_gets_400_and_no_credential(proxy_env, head) -> None:
+    table, store, tmp = proxy_env
+    store.put(OWNER_A, "PIP_TOKEN", VALUE)
+    answers, seen, resolved = asyncio.run(_through_proxy(table, store, tmp, head))
+    assert answers[0].startswith(b"HTTP/1.1 400 ")
+    assert seen == [] and resolved == []  # refused before any lookup or upstream byte
+    assert VALUE.encode() not in answers[0]
+
+
+ACCEPTED_HEADS = {
+    "host-port-80": b"GET / HTTP/1.1\r\nHost: pypi.example:80\r\n\r\n",
+    "lowercase-host-key": b"GET / HTTP/1.1\r\nhost: pypi.example\r\nconnection: keep-alive\r\n\r\n",
+    "uppercase-host-value": b"GET / HTTP/1.1\r\nHost: PyPI.Example\r\n\r\n",
+    "tab-in-value": b"GET / HTTP/1.1\r\nHost: pypi.example\r\nX: a\tb\r\n\r\n",
+    "http-1.0": b"GET / HTTP/1.0\r\nHost: pypi.example\r\n\r\n",
+    "urllib": (b"GET /x HTTP/1.1\r\nAccept-Encoding: identity\r\nHost: pypi.example\r\n"
+               b"User-Agent: Python-urllib/3.12\r\nConnection: close\r\n\r\n"),
+    **{f"method-{m.decode()}": m + b" /x?a=1 HTTP/1.1\r\nHost: pypi.example\r\nContent-Length: 0\r\n\r\n"
+       for m in sorted(eg.CREDENTIAL_METHODS)},
+}
+
+
+@pytest.mark.parametrize("head", list(ACCEPTED_HEADS.values()), ids=list(ACCEPTED_HEADS))
+def test_a_plain_head_gets_the_credential_once(proxy_env, head) -> None:
+    table, store, tmp = proxy_env
+    store.put(OWNER_A, "PIP_TOKEN", VALUE)
+    answers, seen, _ = asyncio.run(_through_proxy(table, store, tmp, head))
+    assert len(seen) == 1 and seen[0].count(VALUE.encode()) == 1
+    assert seen[0].startswith(head.split(b"\r\n", 1)[0] + b"\r\n")
+    assert answers[0].endswith(b"ok")
+
+
+@pytest.mark.parametrize("second", [
+    b"GET /second HTTP/1.1\r\nHost: pypi.example\r\n\r\n",
+    b"POST /second HTTP/1.1\r\nHost: pypi.example\r\nContent-Length: 300\n\nB\r\n\r\n",
+], ids=["plain", "not-plain"])
+def test_a_pipelined_second_request_goes_up_as_sent_with_no_credential(proxy_env, second) -> None:
+    table, store, tmp = proxy_env
+    store.put(OWNER_A, "PIP_TOKEN", VALUE)
+    answers, seen, _ = asyncio.run(_through_proxy(table, store, tmp, REQ + second, read_all=True))
+    sent = b"".join(seen)
+    assert sent.count(VALUE.encode()) == 1
+    first, rest = sent.split(b"\r\n\r\n", 1)
+    assert f"authorization: {VALUE}".encode() in first and b"Connection: close" in first
+    assert rest == second
+    assert VALUE.encode() not in answers[0]
+
+
+@pytest.mark.parametrize("head,allowed", [
+    (b"GET /v1/x?a=1 HTTP/1.1\r\nHost: api.example.com\r\nAccept: */*\r\n\r\n", True),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com:80\r\n\r\n", True),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 3\r\n\r\n", True),
+    (b"GET / HTTP/1.1\r\nhost: api.example.com\r\nconnection: keep-alive\r\n\r\n", True),
+    (b"GET / HTTP/1.1\r\nHost: API.Example.com\r\n\r\n", True),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX: a\tb\r\n\r\n", True),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 300\n\nB\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX: a\rb\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com\r\nHost: evil.example\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n", False),
+    (b"GET http://evil.example/ HTTP/1.1\r\nHost: api.example.com\r\n\r\n", False),
+    (b"TRACE / HTTP/1.1\r\nHost: api.example.com\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX: a\r\n b\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost : evil.example\r\nHost: api.example.com\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\n", False),
+    (b"GET //evil.example/x HTTP/1.1\r\nHost: api.example.com\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com.\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com\x0b\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: u@api.example.com\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX\t: a\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com\r\n: a\r\n\r\n", False),
+    (b"OPTIONS * HTTP/1.1\r\nHost: api.example.com\r\n\r\n", False),
+    (b"get / HTTP/1.1\r\nHost: api.example.com\r\n\r\n", False),
+    (b"GET  / HTTP/1.1\r\nHost: api.example.com\r\n\r\n", False),
+    (b"GET /\r\nHost: api.example.com\r\n\r\n", False),
+    (b"GET / HTTP/1.1\r\nHost: api.example.com\r\n", False),
+    (b"GET / HTTP/1.1 x\r\nHost: api.example.com\r\n\r\n", False),
+    (b"GET / HTTP/1.1 \r\nHost: api.example.com\r\n\r\n", False),
+    # Body framing: one that every server reads the same way.
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 0\r\n\r\n", True),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n", True),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: Chunked\r\n\r\n", True),
+    (b"PUT /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n", True),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+     False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5, 5\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: +5\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: \r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked, identity\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: \xa0chunked\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n"
+     b"Transfer-Encoding: chunked\r\n\r\n", False),
+    (b"POST /p HTTP/1.0\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 3\r\nExpect: 200-ok\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 3\r\nExpect: 100-continue\r\n"
+     b"Expect: 100-continue\r\n\r\n", False),
+    (b"POST /p HTTP/1.1\r\nHost:\tapi.example.com\t\r\nContent-Length:\t3\t\r\n\r\n", True),
+])
+def test_credential_head_refusal_cases(head, allowed) -> None:
+    assert (eg.credential_head_refusal(head, "api.example.com") is None) == allowed
+
+
+def test_the_refusal_says_why_for_a_double_slash_path(proxy_env) -> None:
+    table, store, tmp = proxy_env
+    store.put(OWNER_A, "PIP_TOKEN", VALUE)
+    answers, _, _ = asyncio.run(_through_proxy(table, store, tmp, b"GET //v1/x HTTP/1.1\r\nHost: pypi.example\r\n\r\n"))
+    assert answers[0].startswith(b"HTTP/1.1 400 ") and b"path must start with a single /" in answers[0]
+
+
+def test_a_credentialed_body_arrives_intact(proxy_env) -> None:
+    table, store, tmp = proxy_env
+    store.put(OWNER_A, "PIP_TOKEN", VALUE)
+    body = b'{"a": "b c", "d": [1, 2]}'
+    head = b"POST /upload HTTP/1.1\r\nHost: pypi.example\r\nContent-Length: %d\r\n\r\n" % len(body)
+    answers, seen, _ = asyncio.run(_through_proxy(table, store, tmp, head + body, read_all=True))
+    sent_head, sent_body = b"".join(seen).split(b"\r\n\r\n", 1)
+    assert sent_head.count(VALUE.encode()) == 1 and sent_body == body
+    assert answers[0].endswith(b"ok")
+
+
+@pytest.mark.parametrize("alias", [b"X_Api_Key", b"x_api-key", b"X-API_KEY"])
+def test_add_credential_drops_an_underscore_spelling_of_its_header(alias) -> None:
+    head = b"GET / HTTP/1.1\r\nHost: api.example.com\r\n" + alias + b": room\r\nX_Other: kept\r\n\r\n"
+    out = eg.add_credential(head, "x-api-key", "secret-value")
+    lines = out.split(b"\r\n")
+    assert b"room" not in out
+    assert [ln for ln in lines if ln.lower().replace(b"_", b"-").startswith(b"x-api-key")] == [
+        b"x-api-key: secret-value"]
+    assert b"X_Other: kept" in lines
+
+
+def test_add_credential_with_an_underscore_header_drops_the_dash_spelling() -> None:
+    head = b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-Api-Key: room\r\n\r\n"
+    out = eg.add_credential(head, "x_api_key", "secret-value")
+    assert b"room" not in out and b"x_api_key: secret-value\r\n" in out
+
+
+def test_a_bound_name_with_a_trailing_dot_is_refused() -> None:
+    assert eg.credential_head_refusal(b"GET / HTTP/1.1\r\nHost: api.example.com.\r\n\r\n",
+                                      "api.example.com.") is not None
 
 
 # ---------------------------------------------------------------- store on disk

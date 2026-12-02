@@ -1,0 +1,11 @@
+# Reads mailbox slot 6 and applies a new storage record (AB#1147). A local VM finds the slot
+# empty and the run ends at once. Started by cathedral-storage-sync.timer, which never starts a
+# run that is still going, so a hung run is stopped after 30 min; every step is safe to repeat.
+[Unit]
+Description=Cathedral storage: apply the host's storage record (mailbox slot 6)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cathedral-storage sync
+TimeoutStartSec=30min

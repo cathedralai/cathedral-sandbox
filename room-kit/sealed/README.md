@@ -27,6 +27,13 @@ sudo ./install.sh --sealed sealed.env
    - `cmdline`: the kernel command line.
    It writes `manifest.json` with the sha256 of each file and of OVMF. It
    computes the expected launch measurement with `sev-snp-measure` (pinned).
+   With `SEALED_SNAPSHOT` set (AB#383) the packages come from that
+   snapshot.ubuntu.com snapshot, release pocket only; the build writes
+   `packages.lock` (name, version, architecture and archive sha256 of every
+   installed package) next to the image and stops if it differs from
+   `SEALED_PACKAGES_LOCK`. The kernel is the one the lock names, the guest's
+   apt sources are a constant line, and `base_rootfs` in `manifest.json` is
+   the lock's sha256. Unset, the build uses `SEALED_MIRROR` as before.
 4. **Unit** `room-sealed-<name>.service`:
    - `host-net.sh up`: a tap device with a /30, NAT to the internet, own
      iptables chains only.
@@ -95,10 +102,11 @@ Design, threat model, upgrade path and the proof on an SNP host:
 | vCPU count and CPU model | Yes | One VMSA per vCPU |
 | Guest policy (no debug, `0x30000`) | Yes | In the report |
 | Debug access | Yes | `cathedral.debug=0/1` in the command line |
+| systemd credentials from the host (fw_cfg, SMBIOS) | No, refused | `systemd.import_credentials=no` in the measured command line (AB#383): systemd imports no credential the host passes, so a host cannot add a unit or network config that way |
 | Files the kit downloads at boot (gVisor, uv, Python, Caddy, the pinned API wheel set) | No, but pinned | The installer refuses a file whose sha256 or sha512 differs from `versions.lock` and `requirements.lock`, which are in the measured initrd |
 | Room images (for example `alpine:3.20`) | No | Pulled at create. The receipt records the image reference and the image id |
 | Hotel name | No | QEMU fw_cfg `opt/cathedral/hotel-name`, checked against `^[a-z0-9][a-z0-9-]{0,58}$`; the guest refuses to start without it. The receipts front puts it in the attested binding (REPORT_DATA covers the binding). Two hotels of one build share one measurement |
-| Host IP, guest IP, guest MAC | Yes | `SEALED_HOST_IP` / `SEALED_GUEST_IP` / `SEALED_GUEST_MAC` in `sealed.env`, default 10.215.0.1, 10.215.0.2, 52:54:00:5e:a1:ed (`guest-constants.sh`). One /30 per guest, so several guests fit one host; the installer refuses a /30 another interface or sealed hotel on the host uses, and a move of a running guest's link. A hotel with its own values has its own measurement, the same at every rebuild of one kit; `manifest.json` names the IP pair (`link`) when it is not the default. Hotels on the defaults share one measurement per build |
+| Host IP, guest IP, guest MAC | No | `SEALED_HOST_IP` / `SEALED_GUEST_IP` / `SEALED_GUEST_MAC` in `sealed.env`, default 10.215.0.1, 10.215.0.2, 52:54:00:5e:a1:ed (`guest-constants.sh`). One /30 per guest, so several guests fit one host; the installer refuses a /30 another interface or sealed hotel on the host uses, and a move of a running guest's link. The pair goes to the guest in QEMU fw_cfg `opt/cathedral/link` (AB#432). `sealed-link.sh` (`guest-link.sh`, measured) checks it in the guest with the same `guest-constants.sh` rules, then writes the `.network` file, the uplink guard (host IP) and the listen addresses under `/run`; a missing or bad pair keeps the uplink closed and the hotel down. The guest names its one virtio NIC by driver, so the MAC is only on the QEMU command line. Hotels of one build share one measurement whatever their link |
 | DNS | Yes, as an image constant | `guest-constants.sh`; the same on every host, not read from `sealed.env` |
 | Hotel API key | No | Config hotel: fw_cfg. It authenticates the broker. The host gives it, so the host can call the API too; each create, exec, process start, network change and delete gets a receipt. Miner hotel: never from the host (see "Miner hotel") |
 | Miner hotel settings (`ROOM_MINER`, TLS port, install signers) | Yes | In the guest `room.env`, and the HTTPS port rule in the guest firewall; only when `SEALED_MINER=1` |
@@ -149,6 +157,45 @@ of the owner's Ed25519 public key. The owner keeps the private key.
 openssl genpkey -algorithm ed25519 -out owner.pem          # the owner, on their side
 python3 owner_sign.py --key owner.pem --public --raw-out owner.pub
 ```
+
+### Dedicated guest TUN (AB#938)
+
+For an owner-bound sealed guest that needs TUN, build with
+`SEALED_HOTEL_TENANCY=dedicated` and `SEALED_ROOM_ALLOW_TUN=1`.
+These settings enter the measured `room.env`; the installer passes them to
+both the loopback API and the receipt front. The build also loads the guest
+kernel's `tun` module. Shared builds default to TUN off.
+
+Launch with `SEALED_OWNER_PUBKEY_FILE` as above. If the configured dedicated
+guest has no valid owner binding in its SNP report, the front refuses startup,
+including on an unsealed host. It cannot silently fall back to shared tenancy.
+Creates still need the owner's signature. TUN exposes only `/dev/net/tun`
+with `NET_ADMIN`. Dedicated builds also bind-mount `/dev/sev-guest` into rooms
+(when the device exists; opt out with `ROOM_EXPOSE_SEV_GUEST=0`) and set
+`ROOM_RUNSC_FLAGS` to `--character-device-policy=prefer-emulated` so the open
+goes through the gofer. Shared builds stay `emulated-only` and never mount
+`/dev/sev-guest`. Docker `--device` alone is not enough under runsc: the sentry
+puts a stub on `/dev` and opens fail with `ENXIO`.
+
+This dedicates the sealed guest to one owner, not the physical server. It is
+not a rollout or availability claim. Use separate capacity without customer
+work; approve and pin the new measurement before live testing. Acceptance
+must verify the owner-bound attestation, unsigned-create rejection, TUN/UDP,
+renewal and shared-pool refusal on that exact build.
+
+#### Open owner gate (AB#962)
+
+`SEALED_OWNER_GATE=open` (with `SEALED_HOTEL_TENANCY=dedicated`) builds a
+dedicated guest that may launch without `SEALED_OWNER_PUBKEY_FILE`. It adds
+`CATHEDRAL_OWNER_GATE=open` to the measured `room.env`, so it changes the
+measurement; the host cannot set it through fw_cfg, HOST_DATA or its own
+environment. Launched without a key, HOST_DATA is the shared-form manifest
+digest, no create needs an owner signature, and the binding says
+`"tenancy": "dedicated"` and `"owner_gate": "open"`. Who may place work there
+is then the broker reservation's job, not the guest's. `verify_receipts.py`
+reports it under `attestation.tenancy` and fails `--owner-pubkey` against it.
+An owner key supplied at launch turns the owner gate on as on a `required`
+build. Unset or `required` builds exactly as before.
 
 ### The trust chain
 
@@ -363,8 +410,13 @@ A dedicated machine's create receipts also carry `owner_request_sha256`,
 ### Not covered yet
 
 - **Image approval.** The verifier proves which measurement signed the
-  receipts. It does not prove that this measurement is an approved image.
-  A signed policy release that lists approved measurements is a later step.
+  receipts. `--approved-list FILE --approved-list-schema v1 --hotel <id>`
+  (AB#968) checks that Cathedral's signed list v1 names this hotel with the
+  report's chip and measurement. That is Cathedral's word, not proof that
+  the build matches the source. List v1 has no policy, tenancy, HOST_DATA or
+  release id, so those are not checked against it and `--require-release`
+  fails; list v2 with reproducible release entries (plan PR 5) and
+  `--release-file` are not built yet.
 - A new boot makes a new key and a new chain. A restart of
   `room-sealed-receipts.service` inside the guest also makes a new key and a
   new binding.
@@ -379,7 +431,14 @@ A dedicated machine's create receipts also carry `owner_request_sha256`,
   attestation saved at the time (`verify_receipts.py --save`).
 - Broker to guest traffic is plain HTTP on the tap on a config hotel (see
   above). A miner hotel serves HTTPS from the guest; the broker pin is still open.
-- The verifier has no minimum TCB and does not pin the AMD ARK by default.
+- The verifier does not pin the AMD ARK by default and has no minimum TCB
+  unless you give one: `--min-tcb genoa:bl=12,tee=0,snp=30,ucode=88` (with
+  `--ark-sha256`) checks every component of the current, reported, committed
+  and launch TCB, refuses a processor the floor does not name, a report
+  before version 3 and a VMPL other than 0 (AB#968). `--expected-chip-id`
+  pins the chip. A policy that allows a migration agent (bit 18) always
+  fails. The floor does not prove OEM platform firmware fixes beyond the SPL
+  bytes.
 - The broker's own records (placement, queue) are not signed.
 
 ## Miner hotel
@@ -588,13 +647,16 @@ hotels starting together cannot both take one port.
 
 `SEALED_ROOM_GUEST_INGRESS=1` makes the front create the ingress TLS key in
 the guest and name its SPKI sha256 in the binding (`guest_ingress`). Add
-`SEALED_INGRESS_ZONE` (the broker's `acme_dns` zone, for example
-`hotels.cathedral.computer`) and `SEALED_INGRESS_BROKER_URL` (the broker's
+`SEALED_INGRESS_ZONE` (the broker's `acme_dns` zone; the planned zone is
+`hotels.cathedralusercontent.com`, not live yet) and `SEALED_INGRESS_BROKER_URL` (the broker's
 https origin) and the guest also serves on that key:
 
 - `build-guest.sh` writes `ROOM_INGRESS_ZONE`, `ROOM_INGRESS_BROKER_URL`,
-  `ROOM_INGRESS_TLS_LISTEN` (`<guest ip>:SEALED_INGRESS_TLS_PORT`),
-  `ROOM_INGRESS_PUBLIC_PORT` and `ROOM_ACME_DIRECTORY` (default Let's Encrypt)
+  `ROOM_INGRESS_TLS_LISTEN` (`${SEALED_LINK_GUEST_IP}:SEALED_INGRESS_TLS_PORT`, the guest IP
+  from the fw_cfg link at boot, so not a per-hotel value in the image),
+  `ROOM_INGRESS_PUBLIC_PORT` (`${SEALED_LINK_INGRESS_PUBLIC_PORT}`: `SEALED_INGRESS_PUBLIC_PORT`
+  through fw_cfg `opt/cathedral/ingress-public-port`, since two ingress hotels on one host
+  forward two public ports) and `ROOM_ACME_DIRECTORY` (default Let's Encrypt)
   into the measured room.env, and adds a guest nft accept for
   `SEALED_INGRESS_TLS_PORT` on the uplink from any source, like the miner
   port. Without a zone neither is written: room.env and the firewall are byte
@@ -637,7 +699,8 @@ the front) makes a new key, so each orders a new certificate: Let's Encrypt allo
 names per week, so a hotel that restarts more often than that waits for the
 limit (the old URLs serve the self-issued certificate meanwhile). Every
 hotel in the zone also shares Let's Encrypt's 50 certificates per week for the
-registered domain (cathedral.computer for hotels.cathedral.computer). A
+registered domain (cathedralusercontent.com for the planned
+hotels.cathedralusercontent.com). A
 certificate that expires without a renewal turns expose off again (503) until
 the next one arrives. Point
 `SEALED_ACME_DIRECTORY` at Let's Encrypt staging for trials.
@@ -646,6 +709,29 @@ Still open: a live run after the re-seal (https to a room port answered with
 the key the binding names, the expose receipt verified); WebSocket and
 streamed answers on Preview URLs; the broker's `acme_dns` config and the DNS
 records on the live zone.
+
+## Premade VM slot signer (AB 1033)
+
+`SEALED_ROOM_VM_SIGNER=1` turns on two bearer routes on the front, for shared,
+non-miner hotels only (`build-guest.sh` refuses the others):
+
+- `POST /room/vm-slot-key {"slot_id": "slot-<12 hex>"}` makes an Ed25519 slot
+  key in memory and answers it with a `cathedral.vm.slot-key/v1` statement
+  signed by the receipt key. The same slot id gets the same bytes.
+- `POST /room/vm-assign` with `slot_id`, `identity_b64`, `assignment_id` and
+  `authorized_keys_b64`: the slot key signs its one assignment, the slot drops
+  its reference to the key, and the answer is `{proof_b64, proof_sha256}`, a
+  `cathedral.vm.slot-proof/v1` that `scripts/vm_slot_proof_ref.py` verifies
+  offline. The same four inputs get the same bytes; others get `409
+  already_assigned`.
+
+Slots live in the front's memory only: after a restart every slot is `404
+slot_unknown`. At start the front checks its own launch with the verifier's
+rule (`verify_receipts.sealed_policy_problem`) and refuses to sign (`403
+vm_signer_refused` with a `reason`) on a debug or migration policy, a debug
+build, a miner, a dedicated hotel, or a binding the proof cannot carry. Rooms
+still serve. Off adds nothing to the measured room.env; on appends the one line
+`ROOM_VM_SIGNER=1`, so it changes the measurement at that build.
 
 ## Remove
 

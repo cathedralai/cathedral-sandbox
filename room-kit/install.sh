@@ -29,6 +29,21 @@ PROFILE_FILE="$KIT/profiles/${API_PROFILE}.sh"
 source "$KIT/lib/receipts_mode.sh"
 receipts_miner_check
 
+# AB#938: dedicated TUN must retain the owner-verifying receipt front.
+case "${CATHEDRAL_HOTEL_TENANCY:-shared}" in shared|dedicated) ;; *) echo "invalid CATHEDRAL_HOTEL_TENANCY" >&2; exit 1 ;; esac
+case "${ROOM_ALLOW_TUN:-0}" in 0|1) ;; *) echo "ROOM_ALLOW_TUN must be 0 or 1" >&2; exit 1 ;; esac
+if [ "${ROOM_ALLOW_TUN:-0}" = 1 ] && [ "${CATHEDRAL_HOTEL_TENANCY:-shared}" != dedicated ]; then
+  echo "ROOM_ALLOW_TUN requires dedicated tenancy" >&2; exit 1
+fi
+# AB#962: only the measured room.env sets the gate; open needs dedicated tenancy.
+case "${CATHEDRAL_OWNER_GATE:-required}" in required|open) ;; *) echo "CATHEDRAL_OWNER_GATE must be required or open" >&2; exit 1 ;; esac
+if [ "${CATHEDRAL_OWNER_GATE:-required}" = open ] && [ "${CATHEDRAL_HOTEL_TENANCY:-shared}" != dedicated ]; then
+  echo "CATHEDRAL_OWNER_GATE=open requires dedicated tenancy" >&2; exit 1
+fi
+if [ "${CATHEDRAL_HOTEL_TENANCY:-shared}" = dedicated ] && [ "${ROOM_RECEIPTS:-1}" != 1 ]; then
+  echo "dedicated tenancy requires ROOM_RECEIPTS=1" >&2; exit 1
+fi
+
 # ROOM_DESTDIR prefixes every host path the installer writes. It is empty on a
 # hotel; the behaviour tests set it to a temporary directory and fake the host.
 ROOM_ETC=${ROOM_DESTDIR:-}/etc/pool-room
@@ -104,7 +119,7 @@ python3 "$KIT/assess.py" --data-dir "$ROOM_DATA_DIR" --room-socket "$SOCK" --out
 log "assess: $ROOM_ETC/machine.json"
 
 # Resolved copy of the config (values only, no comments) for units and health.
-ROOM_KEYS="ROOM_TLS ROOM_REGISTRY_MIRRORS ROOM_ID ROOM_HOSTNAME ROOM_ACME_EMAIL ROOM_CUSTOMER ROOM_REGION API_PROFILE ROOM_API_PORT ROOM_HEALTH_PORT ROOM_PUBLIC_PORT ROOM_DATA_DIR ROOM_DATA_DEVICE ROOM_DATA_IMG ROOM_DATA_SIZE_GB ROOM_IMAGE_GC ROOM_IMAGE_GC_HIGH_PCT ROOM_IMAGE_GC_LOW_PCT ROOM_IMAGE_GC_MIN_IDLE_MIN ROOM_IMAGE_PIN_MAX_PCT ROOM_BRIDGE ROOM_BRIDGE_CIDR ROOM_DNS ROOM_RUNSC_FLAGS ROOM_ALLOW_DIND ROOM_CREATES_PER_MINUTE ROOM_GC_PARALLELISM ROOM_DIND_DOCKERD_ARGS ROOM_DIND_ENV ROOM_BRIDGE_PORT_CAP ROOM_NETS ROOM_NETS_POOL ROOM_NET_SIZE ROOM_NET_BRIDGE_PREFIX SHAPE_VCPU SHAPE_MEM_GIB SHAPE_DISK_GIB RESERVE_RAM_PCT RESERVE_THREADS DISK_MAX_FILL_PCT CPU_OVERCOMMIT MEM_OVERCOMMIT DISK_OVERCOMMIT ROOM_MAX_SLOTS ROOM_QUOTA_VCPU ROOM_RECEIPTS ROOM_RECEIPTS_LISTEN ROOM_HOTEL_NAME ROOM_EGRESS ROOM_WORKSPACES ROOM_SECRETS_PERSIST ROOM_SECRETS_PER_OWNER ROOM_ESCAPE ROOM_ESCAPE_ALLOW_PLAINTEXT ROOM_SEALED_SECRETS ROOM_SEALED_EXEC ROOM_GUEST_INGRESS ROOM_WORKSPACES_SOURCE"
+ROOM_KEYS="CATHEDRAL_HOTEL_TENANCY ROOM_ALLOW_TUN ROOM_TLS ROOM_REGISTRY_MIRRORS ROOM_ID ROOM_HOSTNAME ROOM_ACME_EMAIL ROOM_CUSTOMER ROOM_REGION API_PROFILE ROOM_API_PORT ROOM_HEALTH_PORT ROOM_PUBLIC_PORT ROOM_DATA_DIR ROOM_DATA_DEVICE ROOM_DATA_IMG ROOM_DATA_SIZE_GB ROOM_IMAGE_GC ROOM_IMAGE_GC_HIGH_PCT ROOM_IMAGE_GC_LOW_PCT ROOM_IMAGE_GC_MIN_IDLE_MIN ROOM_IMAGE_PIN_MAX_PCT ROOM_BRIDGE ROOM_BRIDGE_CIDR ROOM_DNS ROOM_RUNSC_FLAGS ROOM_ALLOW_DIND ROOM_CREATES_PER_MINUTE ROOM_GC_PARALLELISM ROOM_DIND_DOCKERD_ARGS ROOM_DIND_ENV ROOM_BRIDGE_PORT_CAP ROOM_NETS ROOM_NETS_POOL ROOM_NET_SIZE ROOM_NET_BRIDGE_PREFIX SHAPE_VCPU SHAPE_MEM_GIB SHAPE_DISK_GIB RESERVE_RAM_PCT RESERVE_THREADS DISK_MAX_FILL_PCT CPU_OVERCOMMIT MEM_OVERCOMMIT DISK_OVERCOMMIT ROOM_MAX_SLOTS ROOM_QUOTA_VCPU ROOM_RECEIPTS ROOM_RECEIPTS_LISTEN ROOM_HOTEL_NAME ROOM_EGRESS ROOM_WORKSPACES ROOM_SECRETS_PERSIST ROOM_SECRETS_PER_OWNER ROOM_ESCAPE ROOM_ESCAPE_ALLOW_PLAINTEXT ROOM_SEALED_SECRETS ROOM_IN_ROOM_ATTEST ROOM_SEALED_EXEC ROOM_GUEST_INGRESS ROOM_WORKSPACES_SOURCE ROOM_VOLUMES ROOM_VOLUME_REGISTRY_URL ROOM_VOLUME_GATEWAY_URL ROOM_VOLUME_REGISTRY_KEYS ROOM_VOLUME_COMMIT_SECONDS"
 write_room_env() {
   for k in $ROOM_KEYS; do printf '%s="%s"\n' "$k" "${!k:-}"; done > "$ROOM_ETC/room.env"
   chmod 0644 "$ROOM_ETC/room.env"
@@ -211,10 +226,24 @@ install -m 0644 "$KIT/room_ingress.py" "$ROOM_OPT/bin/room_ingress.py"
 install -m 0644 "$KIT/room_acme.py" "$ROOM_OPT/bin/room_acme.py"
 install -m 0755 "$KIT/room_egress.py" "$ROOM_OPT/bin/room_egress.py"
 install -m 0755 "$KIT/room_image_gc.py" "$ROOM_OPT/bin/room_image_gc.py"
+if [ "${ROOM_VM_SIGNER:-0}" = 1 ]; then
+  # Premade VM slot signer (AB 1033): the kit modules the front loads beside itself. Off: none is installed.
+  install -m 0644 "$KIT/verify_receipts.py" "$ROOM_OPT/bin/verify_receipts.py"
+  install -m 0644 "$KIT/vm/vm_measure.py" "$ROOM_OPT/bin/vm_measure.py"
+  install -m 0644 "$KIT/vm/vm_mailbox.py" "$ROOM_OPT/bin/vm_mailbox.py"
+fi
 
 # ---------------------------------------------------------------- 5. Caddy (pinned, sha512)
 fetch "$CADDY_URL" sha512 "$CADDY_SHA512" "$ROOM_OPT/cache/caddy-$CADDY_VERSION.tar.gz"
 tar --no-same-owner -xzf "$ROOM_OPT/cache/caddy-$CADDY_VERSION.tar.gz" -C "$ROOM_OPT/bin" caddy
+if [ "${ROOM_VOLUMES:-0}" = 1 ]; then
+# Synced volumes (AB#789): pinned restic for the guest volume agent. Off: nothing is fetched.
+fetch "$RESTIC_URL" sha256 "$RESTIC_SHA256" "$ROOM_OPT/cache/restic-$RESTIC_VERSION.bz2"
+# The kit's own python decompresses (no bzip2 package needed in a sealed guest).
+"$ROOM_OPT/venv/bin/python" -c 'import bz2, shutil, sys; shutil.copyfileobj(bz2.open(sys.argv[1]), open(sys.argv[2], "wb"))' \
+  "$ROOM_OPT/cache/restic-$RESTIC_VERSION.bz2" "$ROOM_OPT/bin/restic.new"
+chmod 0755 "$ROOM_OPT/bin/restic.new" && mv "$ROOM_OPT/bin/restic.new" "$ROOM_OPT/bin/restic"
+fi
 chown -R root:root "$ROOM_OPT/bin" "$ROOM_OPT/src" "$ROOM_OPT/gvisor-$GVISOR_RELEASE"
 
 # ---------------------------------------------------------------- 6. service user
@@ -322,6 +351,15 @@ if [ "${ROOM_SEALED_SECRETS:-0}" = 1 ]; then
   mkdir -p "${ROOM_DESTDIR:-}/etc/tmpfiles.d"
   printf 'd /run/room-secrets 0700 poolroom poolroom -\n' > "${ROOM_DESTDIR:-}/etc/tmpfiles.d/pool-room-secrets.conf"
   systemd-tmpfiles --create "${ROOM_DESTDIR:-}/etc/tmpfiles.d/pool-room-secrets.conf"
+fi
+if [ "${ROOM_IN_ROOM_ATTEST:-0}" = 1 ] && [ "${CATHEDRAL_HOTEL_TENANCY:-shared}" = dedicated ]; then
+  # In-room report call (AB#1001, docs/IN_ROOM_REPORT_CALL.md): one directory per room,
+  # made by the API at create and mounted read-only at /run/cathedral; the receipts
+  # front (root) writes attest.sock into it. Dedicated hotels only: any other tenancy
+  # ignores the key. /run is tmpfs, so tmpfiles makes the root again at every boot.
+  mkdir -p "${ROOM_DESTDIR:-}/etc/tmpfiles.d"
+  printf 'd /run/room-attest 0700 poolroom poolroom -\n' > "${ROOM_DESTDIR:-}/etc/tmpfiles.d/pool-room-attest.conf"
+  systemd-tmpfiles --create "${ROOM_DESTDIR:-}/etc/tmpfiles.d/pool-room-attest.conf"
 fi
 # Assess again now that the volume is mounted: the first pass saw the parent
 # file system, and the disk leg of the sizing differed between a first
@@ -543,6 +581,12 @@ After=$ROOM_ID.service $ROOM_ID-health.service
 [Service]
 Environment=ROOM_RECEIPTS_LISTEN=$ROOM_RECEIPTS_LISTEN ROOM_HOTEL_NAME=$ROOM_HOTEL_NAME ROOM_API_PORT=$ROOM_API_PORT ROOM_HEALTH_PORT=$ROOM_HEALTH_PORT ROOM_DOCKER_SOCK=$SOCK ROOM_API_KEY_PATH=$ROOM_ETC/api.key ROOM_RECEIPTS_DIR=/run/room-receipts ROOM_ESCAPE=${ROOM_ESCAPE:-0} ROOM_ESCAPE_ALLOW_PLAINTEXT=${ROOM_ESCAPE_ALLOW_PLAINTEXT:-0}
 EOF
+if [ "${CATHEDRAL_HOTEL_TENANCY:-shared}" = dedicated ]; then
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=CATHEDRAL_HOTEL_TENANCY=dedicated ROOM_ALLOW_TUN=${ROOM_ALLOW_TUN:-0}
+EOF
+[ "${CATHEDRAL_OWNER_GATE:-required}" != open ] || echo "Environment=CATHEDRAL_OWNER_GATE=open" >> "$UNIT_DIR/$ROOM_ID-receipts.service"
+fi
 if [ "${ROOM_MINER:-0}" = 1 ]; then
 # Miner hotel: HTTPS on a key the front makes; api.key is the guest-internal key;
 # the hotel key comes only through POST /room/hotel-key signed by one of these.
@@ -558,11 +602,35 @@ cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
 Environment=ROOM_SEALED_SECRETS=1 ROOM_SEALED_SECRETS_DIR=/run/room-secrets
 EOF
 fi
+if [ "${ROOM_IN_ROOM_ATTEST:-0}" = 1 ] && [ "${CATHEDRAL_HOTEL_TENANCY:-shared}" = dedicated ]; then
+# In-room report call (AB#1001): the front writes <dir>/<room>/attest.sock into the
+# directory the API makes. Dedicated hotels only; elsewhere the unit is as before.
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=ROOM_IN_ROOM_ATTEST=1 ROOM_ROOM_ATTEST_DIR=/run/room-attest
+EOF
+fi
 if [ "${ROOM_SEALED_EXEC:-0}" = 1 ]; then
 # Customer-sealed commands (AB#417): the front opens execs sealed to its per-boot
 # key and seals each answer back. Off: the unit is as before.
 cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
 Environment=ROOM_SEALED_EXEC=1
+EOF
+fi
+if [ "${ROOM_VM_SIGNER:-0}" = 1 ]; then
+# Premade VM slot signer (AB 1033): POST /room/vm-slot-key and /room/vm-assign.
+# Off: the unit is as before.
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=ROOM_VM_SIGNER=1
+EOF
+fi
+if [ "${ROOM_VOLUMES:-0}" = 1 ]; then
+# Synced volumes (AB#789): the front runs the guest volume agent (pinned restic) against
+# the API registry and the storage gateway; restore checks the chain against these
+# registry keys. Off: the unit is as before.
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=ROOM_VOLUMES=1 ROOM_VOLUME_RESTIC=$ROOM_OPT/bin/restic ROOM_VOLUME_CACHE_DIR=/run/room-volume-cache ROOM_VOLUME_WORKSPACES=${ROOM_WORKSPACES_SOURCE:-/srv/sealed-data/workspaces}
+Environment=ROOM_VOLUME_REGISTRY_URL=$ROOM_VOLUME_REGISTRY_URL ROOM_VOLUME_GATEWAY_URL=$ROOM_VOLUME_GATEWAY_URL ROOM_VOLUME_REGISTRY_KEYS=$ROOM_VOLUME_REGISTRY_KEYS
+Environment=ROOM_VOLUME_COMMIT_SECONDS=${ROOM_VOLUME_COMMIT_SECONDS:-}
 EOF
 fi
 if [ "${ROOM_GUEST_INGRESS:-0}" = 1 ]; then

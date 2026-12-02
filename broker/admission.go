@@ -99,6 +99,10 @@ type admission struct {
 	// firmware sets it at SNP launch, so a new value means a new launch
 	// (lend.go). Empty when the report carries all zeros there.
 	reportID string
+	// policy and launchTCB (LAUNCH_TCB, 0x1F0, 16 hex) of the admitted
+	// report: a fresh report must carry the same (fresh_attest.go).
+	policy    uint64
+	launchTCB string
 	// amd is the AMD chain result (product, ark_sha256, tcb) of the binding
 	// amdBinding; nil when the chain was not checked.
 	amd        map[string]any
@@ -197,7 +201,7 @@ func (b *broker) needsAttestation(h *hotel) bool {
 // admitted reports whether h passed admission. Health is h.ok, checked by
 // admissibleFree; this is the attestation part. Caller holds b.mu.
 func (b *broker) admitted(h *hotel, now time.Time) bool {
-	if strictAttestation(h) && len(b.cfg.SealedMeasurements) == 0 {
+	if strictAttestation(h) && len(b.sealedMeasurements()) == 0 {
 		return false
 	}
 	// Older state may hold a hotel that joined unsealed (before AB#776).
@@ -210,6 +214,9 @@ func (b *broker) admitted(h *hotel, now time.Time) bool {
 	}
 	if h.installNeeded() {
 		return false // the guest has no hotel key yet: every keyed call would answer 401
+	}
+	if b.escapeLaunchRetiredLocked(h.cfg.ID, h.adm.reportID) {
+		return false // escape-destroy retired this launch: no create lands on it (escape_destroy.go)
 	}
 	if !b.needsAttestation(h) {
 		return true
@@ -250,6 +257,9 @@ func (b *broker) admissionDoc(h *hotel, now time.Time) map[string]any {
 	if inst := h.installDoc(); inst != nil {
 		d["hotel_key_install"] = inst
 	}
+	if fr := b.freshDoc(h, now); fr != nil {
+		d["fresh"] = fr // miner hotels: the fresh attestation gate of new rooms (fresh_attest.go)
+	}
 	if !h.adm.attestedAt.IsZero() {
 		d["attested_at"] = h.adm.attestedAt.UTC().Format(time.RFC3339)
 		d["measurement"] = h.adm.measurement
@@ -281,7 +291,7 @@ type attestFetchErr struct{ error }
 
 // checkAttestation fetches and checks h's attestation. It does not lock.
 func (b *broker) checkAttestation(ctx context.Context, h *hotel) (admission, error) {
-	if strictAttestation(h) && len(b.cfg.SealedMeasurements) == 0 {
+	if strictAttestation(h) && len(b.sealedMeasurements()) == 0 {
 		return admission{}, errors.New(strictKind(h) + " needs a nonempty sealed_measurements allowlist")
 	}
 	var att struct {
@@ -293,9 +303,17 @@ func (b *broker) checkAttestation(ctx context.Context, h *hotel) (admission, err
 	if err != nil || status != 200 || json.Unmarshal(raw, &att) != nil {
 		return admission{}, attestFetchErr{errors.New("the hotel did not answer GET /room/attestation")}
 	}
-	res, err := verifyAttestation(att.Binding, att.BindingSHA, att.Report, b.cfg.SealedMeasurements, b.cfg.SealedHostData)
+	res, err := verifyAttestation(att.Binding, att.BindingSHA, att.Report, b.sealedMeasurements(), b.sealedHostData())
 	if err != nil {
 		return res, err
+	}
+	// Dedicated customer Q3: optional membership in the published signed sealed-hotels list.
+	if b.cfg.SignedMeasurementsAdmission {
+		b.refreshSignedMeasurements()
+		ok, why := measurementAllowed(h.cfg.ID, res.measurement, b.sealedMeasurements(), true)
+		if !ok {
+			return admission{}, fmt.Errorf("signed measurements: %s", why)
+		}
 	}
 	// Every guest TLS hotel (a miner, or "guest_tls"): the binding must name
 	// the key this broker pinned, and say the hotel key was installed.
@@ -362,7 +380,7 @@ func verifyMinerTLSBinding(rawBinding []byte, peerSPKI string) error {
 // verifyMinerBootstrap checks a keyless HTTPS attestation before the broker
 // constructs any client that holds the hotel key.
 func (b *broker) verifyMinerBootstrap(ctx context.Context, raw []byte, peerSPKI string) error {
-	if len(b.cfg.SealedMeasurements) == 0 {
+	if len(b.sealedMeasurements()) == 0 {
 		return errors.New("a guest TLS hotel needs a nonempty sealed_measurements allowlist")
 	}
 	var att struct {
@@ -373,7 +391,7 @@ func (b *broker) verifyMinerBootstrap(ctx context.Context, raw []byte, peerSPKI 
 	if json.Unmarshal(raw, &att) != nil {
 		return errors.New("guest attestation is not JSON")
 	}
-	if _, err := verifyAttestation(att.Binding, att.BindingSHA, att.Report, b.cfg.SealedMeasurements, b.cfg.SealedHostData); err != nil {
+	if _, err := verifyAttestation(att.Binding, att.BindingSHA, att.Report, b.sealedMeasurements(), b.sealedHostData()); err != nil {
 		return err
 	}
 	if err := verifyMinerTLSBinding(att.Binding, peerSPKI); err != nil {
@@ -403,6 +421,11 @@ func checkGenoaTCBFloor(reportB64 string, amd map[string]any, snpFloor, microcod
 	}
 	if product == "Milan" {
 		return nil // these floors are specific to the Genoa guidance in AMD-SB-3059 and AMD-SB-3061
+	}
+	if product == "Turin" {
+		// Turin has its own TCB layout (SNP at byte 3) and no published floor
+		// values here, so it fails closed rather than skip like Milan (AB#938).
+		return errors.New("SNP firmware floor: no Turin floor is defined; a Turin report is refused while a Genoa floor is set")
 	}
 	if product != "Genoa" {
 		return errors.New("SNP firmware floor: unsupported AMD processor generation")
@@ -498,7 +521,7 @@ func verifyAttestation(rawBinding []byte, bindingSHA, reportB64 string, measurem
 		receiptKey = raw
 	}
 	return admission{measurement: measurement, bindingSHA: bsha, chipID: chip[:16], chipFull: chip, receiptKey: receiptKey,
-		reportID: snpReportID(report)}, nil
+		reportID: snpReportID(report), policy: policy, launchTCB: hex.EncodeToString(report[0x1F0:0x1F8])}, nil
 }
 
 // snpReportID is the REPORT_ID of an SEV-SNP attestation report as hex, or
@@ -545,6 +568,9 @@ func (b *broker) chipHolder(h *hotel, chip string, now time.Time) *hotel {
 func (b *broker) noteAttestation(h *hotel, res admission, err error, now time.Time) error {
 	was := b.admitted(h, now)
 	h.adm.checkedAt = now
+	if err == nil {
+		err = b.noteEscapeLaunch(h, res, now) // a retired fresh slot launch never passes again
+	}
 	if err == nil && res.chipFull != "" {
 		if o := b.chipHolder(h, res.chipFull, now); o != nil {
 			err = errChipInUse{other: o.cfg.ID, chip: res.chipID}
@@ -585,8 +611,13 @@ func (b *broker) syncAdmission(ctx context.Context, h *hotel, healthOK bool) {
 	if !due {
 		return
 	}
+	gen := b.admGen.Load()
 	res, err := b.checkAttestation(ctx, h)
 	b.mu.Lock()
-	b.noteAttestation(h, res, err, time.Now())
+	// A reload changed the admission lists while this check ran with the
+	// old ones: drop it; checkedAt was cleared, so the next tick checks again.
+	if b.admGen.Load() == gen {
+		b.noteAttestation(h, res, err, time.Now())
+	}
 	b.mu.Unlock()
 }

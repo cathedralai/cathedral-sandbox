@@ -38,6 +38,32 @@ import (
 
 // ---------------------------------------------------------------- hotel choice
 
+var chipIDHex = regexp.MustCompile(`(?i)^[0-9a-f]{128}$`)
+
+// preferChip, when preferChipID is set and at least one weighted hotel matches
+// that CHIP_ID, zeroes the weight of every non-matching hotel (soft prefer).
+func preferChip(hotels []*hotel, weight []float64, total float64, preferChipID string) float64 {
+	if preferChipID == "" || total <= 0 {
+		return total
+	}
+	matchTotal := 0.0
+	for i, h := range hotels {
+		if weight[i] > 0 && strings.EqualFold(h.adm.chipFull, preferChipID) {
+			matchTotal += weight[i]
+		}
+	}
+	if matchTotal <= 0 {
+		return total
+	}
+	for i, h := range hotels {
+		if weight[i] > 0 && !strings.EqualFold(h.adm.chipFull, preferChipID) {
+			total -= weight[i]
+			weight[i] = 0
+		}
+	}
+	return matchTotal
+}
+
 // placement limits where a create can go.
 type placement struct {
 	ids     map[string]bool   // empty: any hotel
@@ -75,6 +101,13 @@ type placement struct {
 	// matches, whatever the guest policy says, so no retry, fallback or
 	// queue move can reach one either.
 	ownHostsOnly bool
+	// preferChipID / requireChipID (dedicated customer Q10): soft (or hard) match on
+	// the hotel's admitted SNP CHIP_ID (128 hex).
+	preferChipID  string
+	requireChipID bool
+	// fresh: an AB#683 fresh create (escape_fresh_create.go). only is then
+	// its assigned hotel; the create is sent there once or not at all.
+	fresh *freshCreate
 	// diskGiB: the create's resources.disk_gib (0: the hotel default). Above
 	// the base disk it must fit a hotel's disk budget (disk.go).
 	diskGiB int
@@ -87,9 +120,17 @@ type placement struct {
 	// AB#862). A create still waiting for a hotel create slot at this time
 	// ends with 503 create_timeout; one already sent to a hotel is not cut.
 	deadline time.Time
+	// dedicated, dedicatedGen: the validated X-Cathedral-Dedicated-Hotel
+	// marker (pin_only.go). A pin_only hotel matches only this hotel at this
+	// generation, on every pick, retry, queue move and recheck.
+	dedicated    string
+	dedicatedGen uint64
 }
 
 func (pl placement) selects(h *hotel) bool {
+	if h.held() {
+		return false // a custom guest holds the host: no pick, retry or prefetch (custom_guest_hold.go)
+	}
 	if h.cfg.MinerHotkey != "" && !pl.policy.minerOptIn(h) {
 		return false
 	}
@@ -107,6 +148,9 @@ func (pl placement) selects(h *hotel) bool {
 	}
 	if r := h.reservedFor(); r != "" && r != pl.guest {
 		return false
+	}
+	if pin, gen := h.pinState(); (pin || h.quarantined()) && (pl.dedicated != h.cfg.ID || pl.dedicatedGen != gen) {
+		return false // a shared create never reaches a pin_only hotel (pin_only.go)
 	}
 	if l := h.lentFrom(); l != "" && (l == pl.guest || pl.noLent) {
 		return false
@@ -144,7 +188,7 @@ func (pl placement) allows(h *hotel) bool {
 }
 
 // apply removes the broker fields from a create body and sets the hotel
-// snapshot id.
+// snapshot id. network_capability is left for the hotel (TUN / CapAdd).
 func (pl placement) apply(payload map[string]any) {
 	delete(payload, "hotels")
 	delete(payload, "hotel_labels")
@@ -152,6 +196,8 @@ func (pl placement) apply(payload map[string]any) {
 	delete(payload, "sealed")
 	delete(payload, "placement")
 	delete(payload, "own_hosts_only")
+	delete(payload, "prefer_chip_id")
+	delete(payload, "require_chip_id")
 	if pl.hotelSnap != "" {
 		payload["snapshot_id"] = pl.hotelSnap
 	}
@@ -163,6 +209,9 @@ func (pl placement) apply(payload map[string]any) {
 // noRoom is the answer when pick finds no hotel and no hotel was tried.
 // Caller must NOT hold b.mu; noRoomReason locks.
 func (b *broker) noRoom(pl placement) createResult {
+	if pl.fresh != nil {
+		return freshUnavailable(pl.fresh)
+	}
 	if pl.only != nil && pl.hotelSnap == "" && pl.hotelWorkspace != "" {
 		return createResult{status: 503, header: http.Header{"Retry-After": {"5"}}, doc: errDoc("workspace_hotel_unavailable",
 			"the hotel that holds this workspace has no free room or does not answer; retry later")}
@@ -184,7 +233,7 @@ func (b *broker) noRoomReason(pl placement) createResult {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
-	var matching, down, draining, resting, pending, full, free, capped int
+	var matching, down, draining, silent, resting, pending, full, free, capped int
 	mb := b.minerBudgetNow()
 	for _, h := range b.hotelList() {
 		if !pl.allows(h) {
@@ -196,10 +245,12 @@ func (b *broker) noRoomReason(pl placement) createResult {
 			down++
 		case h.drain():
 			draining++
+		case h.listSilent:
+			silent++ // its room list does not answer (list_silence.go)
 		case now.Before(h.backoffUntil):
 			resting++
-		case !b.admitted(h, now) || b.awaitsRoomCheck(h):
-			pending++
+		case !b.admitted(h, now) || b.awaitsRoomCheck(h) || !b.freshAttestOK(h, now):
+			pending++ // a miner hotel without a fresh pass waits like admission (fresh_attest.go)
 		case b.freeFor(h) > 0 && mb.limit(h) == 0:
 			full++ // a miner cap (placement.go) takes no more rooms here
 			capped++
@@ -209,8 +260,8 @@ func (b *broker) noRoomReason(pl placement) createResult {
 			full++
 		}
 	}
-	unavailable := down + draining + resting + pending
-	reason := map[string]int{"matching": matching, "down": down, "draining": draining, "resting": resting,
+	unavailable := down + draining + silent + resting + pending
+	reason := map[string]int{"matching": matching, "down": down, "draining": draining, "list_silent": silent, "resting": resting,
 		"pending_admission": pending, "full": full}
 	if capped > 0 {
 		reason["miner_capped"] = capped
@@ -232,6 +283,9 @@ func (b *broker) noRoomReason(pl placement) createResult {
 		return answer(503, "hotels_not_admitted", "the selected hotels have not passed admission (health and attestation) yet; retry later")
 	}
 	if unavailable > 0 && full == 0 {
+		if silent > 0 {
+			return answer(503, "hotels_unavailable", "selected hotels are down, draining or not listing their rooms; retry later")
+		}
 		return answer(503, "hotels_unavailable", "selected hotels are down or draining; retry later")
 	}
 	if unavailable > 0 {
@@ -408,6 +462,12 @@ func stringMap(v any, field string) (map[string]string, *apiErr) {
 // answers 400 sealed_only for "sealed": false, 409 for an unknown hotel id
 // and 409 when no hotel matches.
 func (b *broker) parseSelection(g *guestState, payload map[string]any) (placement, *apiErr) {
+	return b.parseSelectionMarked(g, payload, nil)
+}
+
+// parseSelectionMarked is parseSelection for a create that carries a
+// validated dedicated marker (pin_only.go); nil for every other route.
+func (b *broker) parseSelectionMarked(g *guestState, payload map[string]any, mark *dedicatedMark) (placement, *apiErr) {
 	var pl placement
 	// First, so the answer does not depend on the rest of the selection.
 	if v, ok := payload["sealed"].(bool); ok && !v {
@@ -467,8 +527,40 @@ func (b *broker) parseSelection(g *guestState, payload map[string]any) (placemen
 		}
 		pl.ownHostsOnly = own
 	}
+	if v, ok := payload["prefer_chip_id"]; ok && v != nil {
+		chip, ok := v.(string)
+		if !ok || !chipIDHex.MatchString(chip) {
+			return pl, &apiErr{400, "invalid_prefer_chip_id", "prefer_chip_id must be 128 hex digits"}
+		}
+		pl.preferChipID = strings.ToLower(chip)
+	}
+	if v, ok := payload["require_chip_id"]; ok && v != nil {
+		req, ok := v.(bool)
+		if !ok {
+			return pl, &apiErr{400, "invalid_require_chip_id", "require_chip_id must be true or false"}
+		}
+		pl.requireChipID = req
+	}
+	if pl.requireChipID && pl.preferChipID == "" {
+		return pl, &apiErr{400, "require_chip_id_needs_prefer", "require_chip_id needs prefer_chip_id"}
+	}
 	_, pl.registryAuth = createRegistryAuth(payload)
+	if mark != nil {
+		pl.dedicated, pl.dedicatedGen = mark.hotel, mark.gen
+	}
 	b.scope(g, &pl)
+	if pl.requireChipID {
+		matched := false
+		for _, h := range b.hotelList() {
+			if pl.selects(h) && strings.EqualFold(h.adm.chipFull, pl.preferChipID) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return pl, &apiErr{409, "chip_id_unavailable", "no matching hotel for prefer_chip_id"}
+		}
+	}
 	for _, h := range b.hotelList() {
 		if pl.selects(h) {
 			return pl, nil
@@ -515,17 +607,17 @@ func (b *broker) fallbackFor(pl placement) (placement, bool) {
 
 // placementFor reads the hotel choice of a create and, for a fork or a
 // workspace, finds the hotel that holds it.
-func (b *broker) placementFor(ctx context.Context, g *guestState, payload map[string]any) (placement, *apiErr) {
-	pl, e := b.snapshotPlacement(ctx, g, payload)
+func (b *broker) placementFor(ctx context.Context, g *guestState, payload map[string]any, mark *dedicatedMark) (placement, *apiErr) {
+	pl, e := b.snapshotPlacement(ctx, g, payload, mark)
 	if e != nil {
 		return pl, e
 	}
 	return b.workspacePlacement(ctx, g, payload, pl)
 }
 
-func (b *broker) snapshotPlacement(ctx context.Context, g *guestState, payload map[string]any) (placement, *apiErr) {
+func (b *broker) snapshotPlacement(ctx context.Context, g *guestState, payload map[string]any, mark *dedicatedMark) (placement, *apiErr) {
 	ref, _ := payload["snapshot_id"].(string)
-	pl, e := b.parseSelection(g, payload)
+	pl, e := b.parseSelectionMarked(g, payload, mark)
 	if e != nil && !(ref != "" && (e.code == "no_matching_hotel" || e.code == "hotel_lent")) {
 		return pl, e
 	}
@@ -553,14 +645,18 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 			continue
 		}
 		free := b.freeFor(h)
-		if free < 0 || !h.ok || h.drain() || !b.admitted(h, time.Now()) {
+		if now := time.Now(); free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
 			free = 0
 		}
 		labels := h.labels()
 		if labels == nil {
 			labels = map[string]string{}
 		}
-		out = append(out, map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "up": h.ok, "drain": h.drain(), "free_rooms": free, "down_since": downSince(h)})
+		row := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent, "free_rooms": free, "down_since": downSince(h)}
+		if h.pinOnly() {
+			row["pin_only"] = true // listed for its owner; takes only marked dedicated creates (pin_only.go)
+		}
+		out = append(out, row)
 	}
 	b.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"hotels": out})
@@ -862,6 +958,17 @@ type prefetchJob struct {
 	Hotels  map[string]*prefetchHotel `json:"hotels"`
 }
 
+// pulling reports whether any hotel of the job is still pulling. Caller holds
+// b.prefetch.mu.
+func (j *prefetchJob) pulling() bool {
+	for _, st := range j.Hotels {
+		if st.State == "pulling" {
+			return true
+		}
+	}
+	return false
+}
+
 type prefetchJobs struct {
 	mu   sync.Mutex
 	jobs map[string]*prefetchJob
@@ -944,6 +1051,7 @@ func (b *broker) handlePrefetch(w http.ResponseWriter, r *http.Request, g *guest
 		for _, ref := range images {
 			st.Images = append(st.Images, map[string]any{"ref": ref, "state": "pulling"})
 		}
+		h.claim() // same hold as pl.selects: a switch to pin_only waits for the pulls (pin_only.go)
 		targets = append(targets, h)
 	}
 	gens := make([]int, len(targets))
@@ -956,8 +1064,8 @@ func (b *broker) handlePrefetch(w http.ResponseWriter, r *http.Request, g *guest
 		b.prefetch.jobs = map[string]*prefetchJob{}
 	}
 	for id, j := range b.prefetch.jobs {
-		if time.Since(j.Created) > prefetchKeep {
-			delete(b.prefetch.jobs, id)
+		if time.Since(j.Created) > prefetchKeep && !j.pulling() {
+			delete(b.prefetch.jobs, id) // a job with a hotel still pulling stays: its pulls hold claims
 		}
 	}
 	b.prefetch.jobs[job.ID] = job
@@ -975,7 +1083,8 @@ func (b *broker) handlePrefetch(w http.ResponseWriter, r *http.Request, g *guest
 // for the whole list ran past its cap on a long list while the hotel kept
 // pulling. gen is h.warmGen when the job started.
 func (b *broker) prefetchOn(h *hotel, job *prefetchJob, auth any, gen int) {
-	g := b.guests[job.guest]
+	defer b.releaseClaim(h) // taken by handlePrefetch with the selection
+	g := b.guestByID(job.guest)
 	sem := make(chan struct{}, prefetchPerHotel)
 	var wg sync.WaitGroup
 	for i, ref := range job.Images {

@@ -31,7 +31,9 @@ while [ $# -gt 0 ]; do
 done
 case "$url" in
   */v1/broker/capacity) cat "$F/capacity.json" ;;
-  */v1/broker/hotels/*) echo "$method $url $data" >> "$F/calls.log"
+  */restart-check) echo "GET restart-check" >> "$F/calls.log"; cat "$F/restart.json"; printf '\n%s' "$(cat "$F/restart.code")" ;;
+  */v1/broker/hotels/*) if [ "$method" = GET ]; then echo "GET hotel" >> "$F/calls.log"; cat "$F/hotel.json"; exit 0; fi
+    echo "$method $url $data" >> "$F/calls.log"
     # patch_codes: one answer per PATCH, in order (000 = timeout); then patch_code; then 200
     code=""; if [ -s "$F/patch_codes" ]; then code=$(head -1 "$F/patch_codes"); sed -i 1d "$F/patch_codes"; fi
     printf '%s' "${code:-$(cat "$F/patch_code" 2>/dev/null || echo 200)}" ;;
@@ -51,11 +53,11 @@ for a in "$@"; do
   case "$a" in -n) nflag=1 ;; root@*) seen=1 ;; esac
 done
 stdin=""; if [ $nflag = 0 ] && [ ! -t 0 ]; then stdin=$(cat); fi
-# FAKE_HOST_EXEC=1: run the install and rollback scripts for real against a fake host tree.
+# FAKE_HOST_EXEC=1: run the install and rollback scripts for real against a fake host tree, with
+# the remote command as given (timeout ... bash -s -- args), as sshd would run it.
 host_exec() {
   echo "ssh $1" >> "$F/calls.log"
-  local i=0; while [ "${rest[$i]}" != -- ]; do i=$((i+1)); done
-  printf '%s' "$stdin" | bash -s -- "${rest[@]:$((i+1))}"
+  printf '%s' "$stdin" | "${rest[@]}"
   exit $?
 }
 case "$args" in
@@ -68,6 +70,8 @@ case "$args" in
   *post_hotel.sh*)
     echo "ssh rooms" >> "$F/calls.log"
     n=$(cat "$F/rooms.txt")
+    # A guest-TLS hotel: the host has no hotel key, as post_hotel.sh answers it.
+    [ "$n" = nokey ] && { echo '{"status": 0, "error": "no guest ip or key file in sealed.env"}'; exit 0; }
     body=$(python3 -c "import base64,json,sys; print(base64.b64encode(json.dumps({'sandboxes': [{}]*int(sys.argv[1])}).encode()).decode())" "$n")
     echo "{\"status\": 200, \"body_b64\": \"$body\"}"; exit 0 ;;
 esac
@@ -87,6 +91,7 @@ esac
 FAKE_GUARD = "#!/bin/bash\necho 'CONST PATH: GREEN 200'\n"
 
 CHECK_OK = (
+    "custom_guest_hold=none\n"
     "current=old booted=old unit=active\n"
     "staged files vs manifest: OK\n"
     f"remeasured={NEW}\n"
@@ -127,6 +132,12 @@ def env(tmp_path):
     (fake / "open.json").write_text(json.dumps({"live_rooms": 0, "max_rooms": 0, "public_open": True}))
     (fake / "pins.txt").write_text("33 True True\n")
     (fake / "rooms.txt").write_text("0")
+    # GET /v1/broker/hotels/<id>: the broker's own view before a guest restart (AB#875)
+    (fake / "hotel.json").write_text(json.dumps({"id": HOTEL, "drain": True, "rooms_in_use": 0}))
+    # GET .../restart-check: absent by default (a broker from before the guard), so the tests above
+    # exercise the hotel document fallback; the guard tests below set it.
+    (fake / "restart.json").write_text(json.dumps({"error": {"code": "hotel_not_found", "message": "no hotel x"}}))
+    (fake / "restart.code").write_text("404")  # what a broker from before the guard answers
     (fake / "check.out").write_text(CHECK_OK)
     (fake / "install.out").write_text("current now new\nRESULT=installed\n")
     (fake / "attestation.json").write_text(attestation())
@@ -138,8 +149,10 @@ def env(tmp_path):
         "ROLL_HOTELS_CONF": str(tmp_path / "hotels.conf"), "ROLL_OPERATOR_KEY_FILE": str(tmp_path / "opkey"),
         "ROLL_GUARD": str(bin_dir / "guard"), "ROLL_FOREGROUND": "1", "ROLL_POLL_SLEEP": "0",
         "ROLL_DRAIN_SETTLE": "0", "ROLL_UNDRAIN_SETTLE": "0", "ROLL_ADMIT_TIMEOUT": "1",
-        "HOME": str(tmp_path),
+        "HOME": str(tmp_path), "CATHEDRAL_SNP_LOCK_DIR": str(tmp_path / "run-lock"),
     })
+    for k in ("CATHEDRAL_SNP_LOCK_FD", "CATHEDRAL_SNP_LOCK_OWNER", "CATHEDRAL_SNP_LOCK_WAIT", "ROOM_DESTDIR"):
+        e.pop(k, None)
     return e, fake, home
 
 
@@ -796,3 +809,444 @@ def test_preflight_reads_a_missing_images_current_as_empty(host):
     assert r.returncode == 1
     assert "host: current= booted=old unit=active" in r.stdout, r.stdout
     no_mutation(fake)
+
+
+
+# AB#875: a guest restart needs the broker's word too. A create queued or in flight at the broker is
+# not in the hotel's room list yet; the install restarts the guest, so it must wait for 0 there.
+@pytest.mark.parametrize("hotel_doc, why", [
+    ({"id": HOTEL, "drain": True, "rooms_in_use": 1}, "broker_rooms_in_use=1"),
+    ({"id": HOTEL, "drain": False, "rooms_in_use": 0}, "hotel_drain=False"),
+    ({"id": HOTEL, "drain": True}, "broker_rooms_in_use=?"),
+    ({"id": HOTEL, "drain": True, "rooms_in_use": True}, "broker_rooms_in_use=?"),
+    ("not json", "hotel_drain=?"),
+])
+def test_install_waits_for_zero_rooms_in_use_at_the_broker(env, hotel_doc, why):
+    e, fake, home = env
+    (fake / "hotel.json").write_text(hotel_doc if isinstance(hotel_doc, str) else json.dumps(hotel_doc))
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert why in r.stdout, r.stdout
+    c = calls(fake)
+    assert "ssh install" not in c, c
+    patches = [x.split()[-2:] for x in c if x.startswith("PATCH")]
+    assert patches == [['{"drain":', 'true}'], ['{"drain":', 'false}']], c  # drained, then undrained
+
+
+def test_install_runs_once_the_broker_reads_zero_in_use(env):
+    e, fake, home = env
+    serve_capacity(fake, [capacity(CUR), capacity(NEW, drain=True)])
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    c = calls(fake)
+    assert c.index("GET hotel") < c.index("ssh install"), c
+    assert "creates in flight included" in r.stdout
+
+
+def test_stuck_install_resume_waits_for_zero_in_use_at_the_broker_before_rollback(env):
+    e, fake, home = env
+    (fake / "capacity.json").write_text(capacity(NEW, drain=True))
+    (fake / "hotel.json").write_text(json.dumps({"id": HOTEL, "drain": True, "rooms_in_use": 1}))
+    (home / "state" / f"{HOTEL}.env").write_text(
+        f"PHASE=stuck_drained\nSTUCK_FROM=installed\nTS=20260101T000000Z\nOLDIMG=old\nCOMMIT=1234567\n"
+        f"PLAN_SHA={plan_sha(home)}\n")
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "broker_rooms_in_use=1" in r.stdout, r.stdout
+    assert "ssh rollback" not in calls(fake)
+    assert patches(fake) == []
+    assert "PHASE=stuck_drained" in (home / "state" / f"{HOTEL}.env").read_text()
+
+
+def test_resume_from_drained_waits_for_zero_in_use_at_the_broker(env):
+    # A roll killed after the drain resumes at PHASE=drained and goes straight to the pre-install gate.
+    e, fake, home = env
+    (fake / "hotel.json").write_text(json.dumps({"id": HOTEL, "drain": True, "rooms_in_use": 1}))
+    (home / "state" / f"{HOTEL}.env").write_text(
+        f"PHASE=drained\nTS=20260101T000000Z\nOLDIMG=old\nCOMMIT=1234567\nPLAN_SHA={plan_sha(home)}\n")
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "broker_rooms_in_use=1" in r.stdout, r.stdout
+    assert "ssh install" not in calls(fake)
+
+
+
+def guard(fake, code, body):
+    (fake / "restart.code").write_text(str(code))
+    (fake / "restart.json").write_text(body if isinstance(body, str) else json.dumps(body))
+
+
+GUARD_OK = {"hotel": HOTEL, "restart_ok": True, "drain": True, "rooms": 0, "reasons": []}
+REFUSED = {"error": {"code": "restart_refused", "message": "x"},
+           "check": {"restart_ok": False, "reasons": ["the room count is not known (no good room list from the hotel)"]}}
+
+
+def test_install_runs_when_the_restart_guard_says_ok(env):
+    e, fake, home = env
+    guard(fake, 200, GUARD_OK)
+    (fake / "hotel.json").write_text(json.dumps({"id": HOTEL, "drain": True, "rooms_in_use": 7}))  # not read
+    serve_capacity(fake, [capacity(CUR), capacity(NEW, drain=True)])
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    c = calls(fake)
+    assert c.index("GET restart-check") < c.index("ssh install"), c
+    assert "GET hotel" not in c
+
+
+@pytest.mark.parametrize("code, body, why", [
+    (409, REFUSED, "room count is not known"),
+    (200, {"restart_ok": False}, "unknown http=200"),
+    (200, "not json", "unknown http=200"),
+    (500, {"error": {"code": "x"}}, "unknown http=500"),
+    (401, {"error": {"code": "unauthorized"}}, "unknown http=401"),
+])
+def test_install_refused_unless_the_guard_says_ok(env, code, body, why):
+    e, fake, home = env
+    guard(fake, code, body)
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert why in r.stdout, r.stdout
+    c = calls(fake)
+    assert "ssh install" not in c and "GET hotel" not in c, c
+
+
+def test_guard_ok_still_needs_zero_rooms_on_the_hotel(env):
+    e, fake, home = env
+    guard(fake, 200, GUARD_OK)
+    (fake / "rooms.txt").write_text("0")
+    serve_capacity(fake, [capacity(CUR), capacity(NEW, drain=True)])
+    # preflight reads rooms=0; make the hotel show a room only after the drain
+    ssh = fake.parent / "bin" / "ssh"
+    ssh.write_text(ssh.read_text().replace('n=$(cat "$F/rooms.txt")',
+        'n=$(cat "$F/rooms.txt"); grep -q "PATCH" "$F/calls.log" 2>/dev/null && n=1'))
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "restart_guard=ok hotel_rooms=1" in r.stdout, r.stdout
+    assert "ssh install" not in calls(fake)
+
+
+def test_rollback_needs_the_guard_too(env):
+    e, fake, home = env
+    guard(fake, 409, REFUSED)
+    (fake / "capacity.json").write_text(capacity(NEW, drain=True))
+    (home / "state" / f"{HOTEL}.env").write_text(
+        f"PHASE=stuck_drained\nSTUCK_FROM=installed\nTS=20260101T000000Z\nOLDIMG=old\nCOMMIT=1234567\n"
+        f"PLAN_SHA={plan_sha(home)}\n")
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "ssh rollback" not in calls(fake)
+    assert "PHASE=stuck_drained" in (home / "state" / f"{HOTEL}.env").read_text()
+
+
+
+def test_old_broker_falls_back_to_the_hotel_document(env):
+    # A broker from before the guard: 404 hotel_not_found for "<hotel>/restart-check", hotel document reads.
+    e, fake, home = env
+    (fake / "hotel.json").write_text(json.dumps({"id": HOTEL, "drain": True, "rooms_in_use": 1}))
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "broker_rooms_in_use=1" in r.stdout and "no restart guard" in r.stdout, r.stdout
+    assert "ssh install" not in calls(fake)
+
+
+@pytest.mark.parametrize("restart_body", [{"error": {"code": "hotel_not_found"}}, "<html>404</html>"])
+def test_unknown_hotel_or_missing_route_refuses_when_the_hotel_document_does_not_read(env, restart_body):
+    e, fake, home = env
+    guard(fake, 404, restart_body)
+    (fake / "hotel.json").write_text(json.dumps({"error": {"code": "hotel_not_found"}}))
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "hotel_drain=None" in r.stdout or "hotel_drain=?" in r.stdout, r.stdout
+    assert "ssh install" not in calls(fake)
+
+
+# ---- Guest-TLS and miner-mode hotels (chi-ur-2 roll, 26 Nov) -----------------------------------------
+# The host cannot ask a guest-TLS hotel's API for its rooms. Only the broker's restart guard can prove
+# it empty; the broker's hotel document (rooms_in_use) is never a substitute (it leaves out rooms the
+# guard counts), and a broker without the guard refuses.
+NOT_DRAINED = {"error": {"code": "restart_refused", "message": "x"},
+               "check": {"restart_ok": False, "count_known": True, "rooms": 0, "reasons": ["the hotel is not drained"]}}
+
+
+@pytest.mark.parametrize("code, body", [
+    (404, {"error": {"code": "hotel_not_found", "message": "no hotel x"}}),  # broker before the guard
+    (404, "404 page not found"),                                              # no guard route at all
+])
+def test_guest_tls_hotel_without_a_restart_guard_refuses_even_at_zero_broker_rooms(env, code, body):
+    e, fake, _ = env
+    (fake / "rooms.txt").write_text("nokey")
+    (fake / "hotel.json").write_text(json.dumps({"id": HOTEL, "drain": True, "rooms_in_use": 0}))
+    guard(fake, code, body)
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "rooms=?" in r.stdout, r.stdout
+    no_mutation(fake)
+
+
+@pytest.mark.parametrize("check", [
+    {"restart_ok": False, "count_known": True, "rooms": 1, "reasons": ["the hotel is not drained", "1 rooms"]},
+    {"restart_ok": False, "count_known": False, "rooms": 0,
+     "reasons": ["the hotel is not drained", "the room count is not known (no good room list from the hotel)"]},
+    {"restart_ok": False, "count_known": True, "rooms": 0, "reasons": ["the hotel is not drained", "1 unreaped"]},
+])
+def test_guest_tls_hotel_refuses_unless_the_guard_proves_zero(env, check):
+    e, fake, _ = env
+    (fake / "rooms.txt").write_text("nokey")
+    guard(fake, 409, {"error": {"code": "restart_refused", "message": "x"}, "check": check})
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "rooms=?" in r.stdout, r.stdout
+    no_mutation(fake)
+
+
+def test_guest_tls_hotel_with_an_unreadable_guard_refuses(env):
+    e, fake, _ = env
+    (fake / "rooms.txt").write_text("nokey")
+    guard(fake, 200, "not json")
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "rooms=?" in r.stdout
+    no_mutation(fake)
+
+
+@pytest.mark.parametrize("before", [NOT_DRAINED, GUARD_OK])
+def test_guest_tls_hotel_rolls_when_the_guard_proves_zero(env, before):
+    e, fake, home = env
+    (fake / "rooms.txt").write_text("nokey")
+    # preflight reads the guard before the drain (not drained is its only reason), the later checks after
+    guard(fake, 409 if before is NOT_DRAINED else 200, before)
+    curl = fake.parent / "bin" / "curl"
+    curl.write_text(curl.read_text().replace(
+        '*/restart-check) echo "GET restart-check" >> "$F/calls.log"; cat "$F/restart.json"; printf \'\\n%s\' "$(cat "$F/restart.code")" ;;',
+        '*/restart-check) echo "GET restart-check" >> "$F/calls.log"; '
+        'if grep -q "PATCH.*true}" "$F/calls.log" 2>/dev/null; then cat "$F/restart.after"; printf \'\\n200\'; '
+        'else cat "$F/restart.json"; printf \'\\n%s\' "$(cat "$F/restart.code")"; fi ;;'))
+    (fake / "restart.after").write_text(json.dumps(GUARD_OK))
+    serve_capacity(fake, [capacity(CUR), capacity(NEW, drain=True)])
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    c = calls(fake)
+    assert "ssh install" in c
+    assert "GET hotel" not in c  # the broker's hotel document is never the room count
+    assert "PHASE=done" in (home / "state" / f"{HOTEL}.env").read_text()
+
+
+# install-sealed.sh refuses to restart a miner-mode guest (SEALED_MINER=1) unless told the hotel was
+# drained through the control plane. The roll passes that only for a miner hotel, after its own drain.
+INSTALL_RECORD_FLAG = """#!/bin/bash
+echo "install restart_with_rooms=${SEALED_RESTART_WITH_ROOMS:-unset}" >> "$FAKE_DIR/calls.log"
+if grep -q '^SEALED_MINER=1' "$2" && [ "${SEALED_RESTART_WITH_ROOMS:-0}" != 1 ]; then
+  echo "sealed: miner hotel: the host holds no hotel key, so live rooms cannot be counted" >&2; exit 1
+fi
+systemctl restart "room-sealed-hotel-x.service"
+echo "[sealed] guest starting; serial log"
+echo "[sealed] measurement matches the build"
+"""
+
+
+@pytest.mark.parametrize("miner,guard_ok,flag", [(True, True, "1"), (False, True, "0")])
+def test_restart_flag_only_for_a_miner_hotel(host, miner, guard_ok, flag):
+    e, fake, home, d, kit = host
+    if guard_ok:
+        guard(fake, 200, GUARD_OK)
+    if miner:
+        for env_file in (d / "sealed.env", Path(str(d).replace("srv-x", "stage")) / HOTEL / "sealed.env"):
+            env_file.write_text(env_file.read_text() + "SEALED_MINER=1\n")
+    (kit / "install.sh").write_text(INSTALL_RECORD_FLAG)
+    (kit / "install.sh").chmod(0o755)
+    curl = fake.parent / "bin" / "curl"
+    curl.write_text(curl.read_text().replace(
+        '*/v1/broker/capacity) cat "$F/capacity.json" ;;',
+        f'*/v1/broker/capacity) [ "$(readlink {d}/images/current)" = old ] && cat "$F/capacity.json" || cat "$F/capacity.new" ;;'))
+    (fake / "capacity.new").write_text(capacity(NEW, drain=True))
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"install restart_with_rooms={flag}" in calls(fake)
+    assert any(x.startswith("systemctl restart") for x in calls(fake))
+    assert "PHASE=done" in (home / "state" / f"{HOTEL}.env").read_text()
+
+
+def test_miner_hotel_gets_no_restart_flag_without_the_guards_ok(host):
+    # A broker without the guard (the fixture's default 404): the installer keeps its own refusal,
+    # so the guest is never restarted on the strength of a weaker count.
+    e, fake, home, d, kit = host
+    for env_file in (d / "sealed.env", Path(str(d).replace("srv-x", "stage")) / HOTEL / "sealed.env"):
+        env_file.write_text(env_file.read_text() + "SEALED_MINER=1\n")
+    (kit / "install.sh").write_text(INSTALL_RECORD_FLAG)
+    (kit / "install.sh").chmod(0o755)
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    c = calls(fake)
+    assert "install restart_with_rooms=0" in c, c
+    assert not any(x.startswith("systemctl restart") for x in c), c
+    assert "PHASE=rolled_back" in (home / "state" / f"{HOTEL}.env").read_text()
+
+
+# ---- AB#1008 PR 2: the host lock and the custom guest hold marker (spec r9 5.3, 5.10, 14.1) -----------
+LAUNCH = "cg-0123456789ab"
+HOST_LOCK_LIB = ROOT / "room-kit" / "sealed" / "host-lock.sh"
+INSTALL_OK = """#!/bin/bash
+systemctl restart "room-sealed-hotel-x.service"
+echo "[sealed] guest starting; serial log"
+echo "[sealed] measurement matches the build"
+"""
+LOCK_SYSTEMCTL = """#!/bin/bash
+echo "systemctl $* record=$(cat "$CATHEDRAL_SNP_LOCK_DIR/cathedral-snp-host.owner" 2>/dev/null || echo none)" >> "$FAKE_DIR/calls.log"
+[ "$1" = is-active ] && { echo active; exit 0; }
+exit 0
+"""
+needs_flock = pytest.mark.skipif(not __import__("shutil").which("flock") or not Path("/proc/self/status").exists(),
+                                 reason="needs util-linux flock and /proc (Linux), as on the hosts")
+
+
+def hold_marker(d, state="held", launch=LAUNCH):
+    (d / "custom-guest.hold").write_text(json.dumps({"launch_id": launch, "state": state}) + "\n")
+
+
+def admit_new_when_installed(fake, d):
+    curl = fake.parent / "bin" / "curl"
+    curl.write_text(curl.read_text().replace(
+        '*/v1/broker/capacity) cat "$F/capacity.json" ;;',
+        f'*/v1/broker/capacity) [ "$(readlink {d}/images/current)" = old ] && cat "$F/capacity.json" || cat "$F/capacity.new" ;;'))
+    (fake / "capacity.new").write_text(capacity(NEW, drain=True))
+
+
+def logging_flock(e, fake):
+    import shutil
+    p = Path(e["PATH"].split(":")[0]) / "flock"
+    p.write_text(f'#!/bin/bash\necho "flock $*" >> "$FAKE_DIR/calls.log"\nexec {shutil.which("flock")} "$@"\n')
+    p.chmod(0o755)
+
+
+def resume_drained(home):
+    (home / "state" / f"{HOTEL}.env").write_text(
+        f"PHASE=drained\nTS=20260101T000000Z\nOLDIMG=old\nCOMMIT=1234567\nPLAN_SHA={plan_sha(home)}\n")
+
+
+@needs_flock
+def test_roll_call_graph_runs_under_one_lock_from_host_install_to_write_units(host, tmp_path):
+    # roll host_install -> install.sh -> install-sealed.sh -> write-units.sh (spec 5.3, 14.1), all real
+    # except install-sealed.sh's SNP-host sections (assess, packages, build, start), which are cut.
+    import shutil
+    e, fake, home, d, kit = host
+    shutil.copy2(ROOT / "room-kit" / "install.sh", kit / "install.sh")
+    shutil.copytree(ROOT / "room-kit" / "sealed", kit / "sealed")
+    text = (kit / "sealed" / "install-sealed.sh").read_text()
+    head = text[:text.index("# ---------------------------------------------------------------- 1. assess")]
+    lock = text[text.index("# >>> host lock"):text.index("# <<< host lock")]
+    unit = text[text.index("# ---------------------------------------------------------------- 4. unit"):
+                text.index("# ---------------------------------------------------------------- 5. start and check")]
+    (kit / "sealed" / "install-sealed.sh").write_text(head + lock + unit + INSTALL_OK.split("\n", 1)[1])
+    bin_dir = Path(e["PATH"].split(":")[0])
+    (bin_dir / "systemctl").write_text(LOCK_SYSTEMCTL)
+    (bin_dir / "id").write_text('#!/bin/bash\ncase "${1:-}" in -u) echo 0 ;; *) exit 0 ;; esac\n')
+    (bin_dir / "id").chmod(0o755)
+    logging_flock(e, fake)
+    units = tmp_path / "fake-root"
+    e["ROOM_DESTDIR"] = str(units)
+    admit_new_when_installed(fake, d)
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "RESULT=installed" in r.stdout and "PHASE=done" in (home / "state" / f"{HOTEL}.env").read_text()
+    c = calls(fake)
+    # flock -n 9 is roll.sh's own per-hotel run lock on the operator machine (run_apply); the host lock
+    # is taken once, by the roll's host step, and never again below it.
+    assert [x for x in c if x.startswith("flock")] == ["flock -n 9", "flock -w 60 9"], c
+    enable = [x for x in c if x.startswith("systemctl enable")]
+    assert enable and '"phase": "host_install"' in enable[0] and '"owner": "roll:hotel-x:' in enable[0], c
+    assert f"ExecStartPre=/bin/sh -c '[ ! -e {d}/custom-guest.hold ]" in (
+        units / "etc/systemd/system/room-sealed-hotel-x.service").read_text()
+    assert not (tmp_path / "run-lock" / "cathedral-snp-host.owner").exists()
+
+
+@needs_flock
+@pytest.mark.parametrize("state", ["held", "kit_start"])
+def test_a_held_hotel_gets_result_held_at_every_resume_until_the_marker_goes(host, state):
+    # A roll paused after preflight and its drain, resumed at R11, R12, R13 and R14: RESULT=held every
+    # time, nothing on the host changes and the hotel is never undrained. After R15 it proceeds.
+    e, fake, home, d, kit = host
+    (kit / "install.sh").write_text(INSTALL_OK)
+    (kit / "install.sh").chmod(0o755)
+    hold_marker(d, state)
+    env_before = (d / "sealed.env").read_text()
+    for _ in range(4):
+        resume_drained(home)
+        r = run(e, "apply", HOTEL)
+        assert r.returncode == 1, r.stdout
+        assert f"RESULT=held launch={LAUNCH} state={state}" in r.stdout
+        assert "PHASE=drained" in (home / "state" / f"{HOTEL}.env").read_text()
+        assert os.readlink(d / "images" / "current") == "old"
+        assert (d / "sealed.env").read_text() == env_before and not list(d.glob("sealed.env.bak-*"))
+        c = calls(fake)
+        assert not any(x.startswith("systemctl") for x in c), c
+        assert patches(fake) == [], c
+    (d / "custom-guest.hold").unlink()  # R15
+    admit_new_when_installed(fake, d)
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "RESULT=installed" in r.stdout and "PHASE=done" in (home / "state" / f"{HOTEL}.env").read_text()
+
+
+@needs_flock
+def test_preflight_refuses_a_held_hotel_before_the_drain(host):
+    e, fake, home, d, kit = host
+    e["FAKE_CHECK_EXEC"] = "1"
+    hold_marker(d, "kit_start")
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "host: custom_guest_hold=kit_start launch=" + LAUNCH in r.stdout
+    assert "a custom guest holds hotel-x" in r.stdout
+    no_mutation(fake)
+    (d / "custom-guest.hold").unlink()
+    r = run(e, "apply", HOTEL)
+    assert "host: custom_guest_hold=none" in r.stdout, r.stdout
+
+
+@needs_flock
+def test_a_rollback_of_a_held_hotel_is_refused_and_the_run_stays_stuck(host):
+    e, fake, home, d, kit = host
+    hold_marker(d, "held")
+    (fake / "capacity.json").write_text(capacity(CUR, drain=True))
+    (home / "state" / f"{HOTEL}.env").write_text(
+        f"PHASE=installed\nTS=20260101T000000Z\nOLDIMG=old\nCOMMIT=1234567\nPLAN_SHA={plan_sha(home)}\n")
+    (d / "images" / "current").unlink()
+    (d / "images" / "current").symlink_to("20260101T000000Z")
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert f"RESULT=held launch={LAUNCH}" in r.stdout and "host rollback refused, nothing changed" in r.stdout
+    assert "PHASE=stuck_drained" in (home / "state" / f"{HOTEL}.env").read_text()
+    assert os.readlink(d / "images" / "current") == "20260101T000000Z"
+    assert not any(x.startswith("systemctl") for x in calls(fake))
+    assert patches(fake) == []
+
+
+@needs_flock
+def test_install_stops_with_nothing_changed_while_another_step_holds_the_host_lock(host, tmp_path):
+    e, fake, home, d, kit = host
+    (kit / "install.sh").write_text(INSTALL_OK)
+    (kit / "install.sh").chmod(0o755)
+    e["CATHEDRAL_SNP_LOCK_WAIT"] = "1"
+    holder = subprocess.Popen(["bash", "-c", f"source {HOST_LOCK_LIB}; snp_lock_take custom-guest hold-stop hotel-x "
+                               f"{LAUNCH} 900 || exit 9; echo ready; sleep 60"], env=e, stdout=subprocess.PIPE, text=True,
+                              start_new_session=True)
+    try:
+        assert holder.stdout.readline().strip() == "ready"
+        resume_drained(home)
+        r = run(e, "apply", HOTEL)
+    finally:
+        os.killpg(holder.pid, 9)
+        holder.wait()
+    assert r.returncode == 1
+    assert "RESULT=busy" in r.stdout and "custom_guest_lifecycle_busy" in r.stdout and '"phase": "hold-stop"' in r.stdout
+    assert "PHASE=drained" in (home / "state" / f"{HOTEL}.env").read_text()
+    assert os.readlink(d / "images" / "current") == "old" and not list(d.glob("sealed.env.bak-*"))
+    assert patches(fake) == [] and not any(x.startswith("systemctl") for x in calls(fake))
+
+
+def test_host_steps_run_under_the_roll_deadline():
+    text = ROLL.read_text()
+    assert "HOST_STEP_MAX=3600" in text
+    assert text.count('timeout --kill-after=30s "$HOST_STEP_MAX"') == 2
+    for fn in ("host_install() {", "host_rollback() {", "host_check() {"):
+        body = text[text.index(fn):]
+        assert body.index('cat "$HOST_LOCK_LIB"') < body.index("REMOTE")

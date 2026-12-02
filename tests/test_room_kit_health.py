@@ -181,3 +181,19 @@ def test_health_reports_image_count_and_bytes_without_refs(monkeypatch, tmp_path
     monkeypatch.setattr(health, "run", lambda argv, timeout=60: (1, ""))
     health.images_once()
     assert health._live["images_count"] is None and health._live["images_bytes"] is None
+
+
+def test_health_advertises_the_guest_port_ws_version(monkeypatch, tmp_path) -> None:
+    """The broker refuses the port WebSocket to a hotel whose health lacks this field."""
+    monkeypatch.setenv("ROOM_DOCKER_SOCK", "/nonexistent.sock")
+    health = _load("room_health")
+    files = {
+        "room.env": {"ROOM_DATA_DIR": str(tmp_path)},
+        "machine.json": {"cpu": {"model": "m", "threads": 4}, "memory": {"total_bytes": 2**34}, "kernel": "k",
+                         "os": {}, "tee": None, "assessed_at": "t"},
+        "size.json": {"already_used": {}, "shape": {}, "slots": 1, "limiting": "ram", "slots_by_resource": {}},
+    }
+    monkeypatch.setattr(health, "_cached", lambda path, parse: files[path.name])
+    monkeypatch.setattr(health, "meminfo", lambda: {"MemTotal": 2**34, "MemAvailable": 2**33})  # no /proc off Linux
+    health._live.update(containers=0, containers_at=1.0)
+    assert health.document()["guest_port_ws"] == 1

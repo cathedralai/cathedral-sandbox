@@ -900,7 +900,11 @@ def test_a_tar_changed_in_place_during_the_read_never_starts_a_room(fake, provid
     def flip() -> None:
         with open(path, "r+b") as fh:
             fh.seek(300)
-            fh.write(b"\xff")
+            original = fh.read(1)
+            assert len(original) == 1
+            fh.seek(300)
+            # A fixed 0xff sometimes leaves this random archive byte unchanged.
+            fh.write(bytes([original[0] ^ 1]))
 
     monkeypatch.setattr(sandbox_provider, "_open_snapshot_archive", lambda p: _SlowReader(p, flip))
     runs = len(fake.calls_of("run"))
@@ -1749,12 +1753,16 @@ def test_a_probe_refused_by_a_paused_room_is_not_cached_as_no_timeout_tool(fake,
 
     sid = _source(provider)
     fake.set(exec_model=None)
-    provider.freeze(sid)  # the engine refuses any exec on a paused container, as docker does
+    # Paused at the engine only (as a capture does), so the record is not frozen and the exec reaches the
+    # probe; a customer freeze is refused before it (#704). The engine refuses any exec on a paused
+    # container, as docker does.
+    cid = provider._guests[sid].container_id  # noqa: SLF001
+    provider._client.pause(cid)  # noqa: SLF001
     with pytest.raises(SandboxOpError) as err:
         provider.exec(sid, ExecRequest(cmd=["echo", "x"], timeout_seconds=5))
     assert err.value.code == "sandbox_paused"
     assert provider._guests[sid].timeout_form is None and provider._guests[sid].has_bash is None  # noqa: SLF001
-    provider.thaw(sid)
+    provider._client.unpause(cid)  # noqa: SLF001
     # After the room runs again the probe reads the image: with the fake's default exec it finds a timeout tool.
     result = provider.exec(sid, ExecRequest(cmd=["echo", "x"], timeout_seconds=5))
     assert provider._guests[sid].timeout_form in ("gnu", "busybox") and result.exit_code == 0  # noqa: SLF001

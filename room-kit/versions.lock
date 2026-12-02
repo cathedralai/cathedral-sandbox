@@ -68,7 +68,56 @@ CADDY_SHA512=8220d1f013b6f27510247b2360c9e0ca9f018feebd82515f07635318b34ff9777cc
 # failed with an end reason on GET, wait and list, AB#920). #546 (signed snapshots and forks, AB#604)
 # is room-kit code and rides with the kit commit. Same make-dist.sh; the 5b974b0 tarball rebuilds to
 # its pinned sha fd878735... with the same tool.
-CATHEDRAL_COMMIT=cb80ac4
-CATHEDRAL_TARBALL=dist/cathedral-cb80ac4.tar.gz
-CATHEDRAL_TARBALL_SHA256=62cb22560da9cc6d1958c23d6954a95873619392c08643ea76a2f3d15dc2b305
+# Pinned 2026-11-23 to 5b0e8ae: main after #680 (each exec runs on its request thread, kept API worker threads,
+# AB#877), #681 (wait for the drain only once the command has exited, AB#877) and #679 (SEALED_ROOM_QUOTA_VCPU,
+# AB#857; room-kit code, rides with the kit commit). Same make-dist.sh; the cb80ac4 tarball rebuilds to its pinned
+# sha with the same tool.
+# Pinned 2026-11-23 to 1fa7a80: main after #695 (workspace meta.json, version trees and their directories
+# are synced before the API answers, so a workspace survives a guest restart, AB#598). The only change to
+# cathedral/ since 5b0e8ae. Same make-dist.sh; the 5b0e8ae tarball rebuilds to its pinned sha with the same tool.
+# Pinned 2026-11-23 to 1e79d18: main after #697 (a room's image is probed once at create, so its first
+# command waits for no probe, AB#732). The only change to cathedral/ since 1fa7a80. Same make-dist.sh; the
+# 1fa7a80 tarball rebuilds to its pinned sha 12699cd5... with the same tool.
+# Pinned 2026-11-23 to 82016c3: main after #705 (exec on a frozen room answers 409 sandbox_frozen before any
+# work, AB#948). The only change to cathedral/ since 1e79d18, so the one non-const re-seal carries #697 and #705.
+# Same make-dist.sh; the 1e79d18 tarball rebuilds to its pinned sha 9f4a3d4d... with the same tool.
+# Pinned 2026-11-24 to de28030: main after #707 (the entrypoint log is withheld per room from its first
+# sealed secret or sealed exec; the API records the switch point at POST /v1/sandboxes/<room>/sealed-mark,
+# AB#791). The only change to cathedral/ since 82016c3. room_receipts.py in the same kit calls that mark,
+# so the kit and the API must move together. Same make-dist.sh; the 82016c3 tarball rebuilds to its pinned
+# sha bdbb1359... with the same tool.
+# Pinned 2026-11-24 to e4cd94b: main after #717 (400 for non-object labels on create), #716 (guest volume
+# agent, cathedral/volume_agent.py and volume_gateway.py, AB#789; room_receipts.py imports volume_agent from
+# this tarball, so without this pin ROOM_VOLUMES=1 stays off), #718 (attached volumes committed on a timer with
+# the signed head as receipt, AB#825), #728 (start_commands.json row for the published Desktop image d1a0e45c,
+# AB#709) and #729 (network_capability on create; TUN only on a dedicated hotel with ROOM_ALLOW_TUN=1, which the
+# kit does not set). e4cd94b is the last change to cathedral/ on main. Same make-dist.sh; the de28030 tarball
+# rebuilds to its pinned sha 683b27a1... with the same tool.
+# Pinned 2026-11-24 to e48e0b7: main after #732 (start_commands.json row for the Desktop image aa77f919 built
+# from cathedral-desktop main d8308c70, AB#956 AB#709; the d1a0e45c row stays). The kit installs no other copy of
+# start_commands.json, so hotels allow aa77f919 only once this pin is sealed. The only change to cathedral/ since
+# e4cd94b. Same make-dist.sh; the e4cd94b tarball rebuilds to its pinned sha 595f8ad7... with the same tool.
+# Pinned 2026-11-24 to 286d643: main after #739 (start_commands.json row for the Desktop image 20f01a75 built
+# from cathedral-desktop main 3a7bbe71, AB#709; the aa77f919 and d1a0e45c rows stay). The kit installs no other copy
+# of start_commands.json, so hotels allow 20f01a75 only once this pin is sealed. The only change to cathedral/ since
+# e48e0b7. Same make-dist.sh; the e48e0b7 tarball rebuilds to its pinned sha 47bd8af0... with the same tool.
+# Pinned 2026-11-24 for the guest volume agent (AB#789, fetched only with ROOM_VOLUMES=1): restic 0.19.1,
+# the sha256 of restic_0.19.1_linux_amd64.bz2 from the release's SHA256SUMS (also cathedral/volume_agent.py).
+RESTIC_VERSION=0.19.1
+RESTIC_URL=https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_linux_amd64.bz2
+RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
+# Pinned 2026-11-26 to 79c0cc0: main after #760 (room API makes the per-room report socket directory and mounts
+# it read-only at /run/cathedral on dedicated hotels, AB#1001), #761 and #763. cathedral/ changed only in
+# sandbox_guest.py since 286d643 (#757, #758, #760). Same make-dist.sh; 286d643 rebuilds to its pinned 50df5aea...
+# with the same tool, and 79c0cc0 builds to the same sha twice.
+# Pinned 2026-11-30 to 98dac64: main after #872 (guest port WebSocket dial: cathedral/guest_port_ws.py and the
+# /v1/sandboxes/{id}/ports/{port}/ws route in sandbox_server.py), #874 (live-socket fence, session bound and socket
+# caps in cathedral/; the guest_port_ws field of /room/health is room-kit code) and #875 (the receipts front pumps the
+# port socket over the guest-TLS line; room-kit code). Both room-kit parts ride with the kit commit, not this tarball.
+# Since 79c0cc0 cathedral/ also carries #835 (a comment); pyproject.toml carries #776 and #820 (a dependency floor and
+# build extras; the kit installs dependencies from files/requirements.lock, not pyproject). Same make-dist.sh;
+# 79c0cc0 rebuilds to its pinned 9d3a181e... with the same tool, and 98dac64 builds to the same sha twice.
+CATHEDRAL_COMMIT=98dac64
+CATHEDRAL_TARBALL=dist/cathedral-98dac64.tar.gz
+CATHEDRAL_TARBALL_SHA256=ab863841d752f0b72ee2207d3686862d81cfb44330c86a2485daccac15034dde
 PROBE_IMAGE=alpine:3.20

@@ -8,8 +8,11 @@
 //
 // The ledger sends and reads the allowance with the operator key:
 //
-//	PUT /v1/broker/guests/<id>/allowance  {"issue", "cap", "lease_seconds", "max_ttl_seconds", "max_memory_gib"}
-//	GET /v1/broker/guests/<id>/allowance  the allowance, live rooms and the lease seconds left
+//	PUT /v1/broker/guests/<id>/allowance  {"issue", "cap", "lease_seconds", "max_ttl_seconds", "max_memory_gib", optional "stop", optional "refusal"}
+//	GET /v1/broker/guests/<id>/allowance  the allowance, live rooms, the lease seconds left and the last stop
+//
+// "stop" (AB#948, allowance_stop.go) freezes the guest's running rooms after
+// the PUT answers; it needs cap 0 in the same PUT.
 //
 // A PUT for a guest that is not metered answers 409 guest_not_metered. A PUT
 // stamps ledger_seen_at with the broker's clock and keeps the allowance in
@@ -39,7 +42,10 @@
 //   - 402 allowance_lease_expired when the lease is older than lease_seconds,
 //     or there is none;
 //   - 402 allowance_exhausted when the live rooms plus the new ones would pass
-//     the cap (an extension: when the live rooms pass the cap).
+//     the cap (an extension: when the live rooms pass the cap). When the
+//     stored allowance carries "refusal" (insufficient_balance,
+//     account_suspended or key_disabled), that code answers instead, with a
+//     plain message; unset, as before.
 //
 // Live rooms of a metered guest are its creates in flight, every room the
 // broker still holds for it (rooms being removed included, until the sync
@@ -68,8 +74,12 @@
 // sends ttl_seconds of at most max_ttl_seconds, and a refused one sends
 // nothing, so the room keeps the deadline it has. A room claim (room kit) is
 // refused for a metered guest: it sets a lifetime this gate does not see.
+// A thaw (POST on the room's thaw route) is an admission too, like an
+// extension: refused when the live rooms pass the cap (so at cap 0), the
+// lease is stale or a recount is pending; a refused thaw sends nothing.
 //
-// Nothing here stops or deletes a running room.
+// Nothing here deletes a room. A PUT with "stop" freezes the guest's running
+// rooms (allowance_stop.go); nothing else here stops one.
 package main
 
 import (
@@ -116,6 +126,18 @@ type guestAllowance struct {
 	MaxTTLSeconds int       `json:"max_ttl_seconds"`
 	MaxMemoryGiB  int       `json:"max_memory_gib"`
 	LedgerSeenAt  time.Time `json:"ledger_seen_at"` // broker clock at the PUT
+	// Refusal (optional) is the ledger's reason for a cap refusal: one of
+	// allowanceRefusals. Set, a create, extension or thaw refused for the cap
+	// answers 402 with it instead of allowance_exhausted.
+	Refusal string `json:"refusal,omitempty"`
+}
+
+// allowanceRefusals are the refusal codes an allowance may carry, with the
+// message each answers.
+var allowanceRefusals = map[string]string{
+	"insufficient_balance": "Your Cathedral balance cannot cover a room. Add credit at https://cathedral.computer/console or with Gamma, then retry.",
+	"account_suspended":    "Your Cathedral account is suspended, so this key cannot start or extend rooms. Contact Cathedral support.",
+	"key_disabled":         "This key is disabled. Get a new key from your Cathedral account, then retry.",
 }
 
 // fresh reports whether the lease holds at now. A ledger_seen_at after now
@@ -133,6 +155,9 @@ func (a *guestAllowance) fresh(now time.Time) bool {
 // too; it never opens anything.
 func (a *guestAllowance) usable() bool {
 	if a.Issue < 0 || a.Cap < 0 || a.LeaseSeconds < 0 || a.MaxTTLSeconds < 0 || a.MaxTTLSeconds > maxAllowanceTTLSeconds || a.MaxMemoryGiB < 0 {
+		return false
+	}
+	if _, ok := allowanceRefusals[a.Refusal]; a.Refusal != "" && !ok {
 		return false
 	}
 	return a.LeaseSeconds == 0 || (a.Issue >= 1 && a.MaxTTLSeconds >= 1 && a.MaxMemoryGiB >= 1)
@@ -178,6 +203,9 @@ type allowances struct {
 	// hold is how long a lost create attempt whose reap found no room still
 	// counts (uncertain_create_hold_seconds).
 	hold time.Duration
+	// stops is guest id -> its allowance stop state (allowance_stop.go).
+	// Guarded by broker.mu.
+	stops map[string]*guestStops
 }
 
 func orphanKey(hotelID, batchID string) string { return hotelID + "\x00" + batchID }
@@ -296,6 +324,9 @@ func (b *broker) allowanceRefusalLocked(g *guestState, n int, now time.Time) (*a
 		return &apiErr{402, "allowance_lease_expired", "this key is sold out right now; try again shortly"}, allowanceLeaseRetry
 	}
 	if live := b.meteredLiveLocked(g); live+n > a.Cap {
+		if msg, ok := allowanceRefusals[a.Refusal]; ok {
+			return &apiErr{402, a.Refusal, msg}, 0 // the ledger said why
+		}
 		if a.Cap == 0 {
 			// The ledger sends cap 0 for no credit, a disabled key, a debt or
 			// too many unreadable readings, and the PUT carries no reason, so
@@ -490,6 +521,15 @@ func (b *broker) unresolvedLocked(h *hotel, batchID string) int {
 // answer). A record without a hold (a guest that is not metered) never
 // stays. Caller holds b.mu.
 func (b *broker) holdsLocked(h *hotel, batchID string, ub *unreapedBatch, asked time.Time) bool {
+	if ub.lostHold && (ub.unsettled || asked.Before(ub.holdUntil)) {
+		// Before settleUncertain the attempt count reads zero. The create
+		// deadline holds the record whatever the count says and whatever the
+		// hotel's pin_only flag is now, a fully removed request included: the
+		// hotel may still start a room the broker has not heard of (pin_only.go,
+		// Astra r4 to r6). The allowance charges nothing for it: see
+		// unresolvedLocked.
+		return true
+	}
 	return asked.Before(ub.holdUntil) && b.unresolvedLocked(h, batchID) > 0
 }
 
@@ -577,12 +617,20 @@ func (b *broker) settleUncertain(g *guestState, batchID string, results []create
 		if ub != nil {
 			ub.unsettled = false // uncertain gives these attempts up below, in this b.mu step
 		}
+		if metered && ub != nil && ub.lostHold && !ub.busy && len(b.allow.removed[key]) >= n {
+			delete(h.unreaped, batchID) // every attempt's room was listed and removed: nothing may still start
+			ub = nil
+		}
 		if !metered || len(b.allow.removed[key]) >= n {
 			// Not metered: as before. Metered and every attempt's room listed
 			// and removed: nothing is left to count.
 			if ub == nil {
 				delete(b.allow.attempts, key)
 				delete(b.allow.removed, key)
+			} else if metered {
+				// The record stays (cleanup still busy): record that its attempts
+				// are all removed, so it charges the allowance 0, not the default 1.
+				b.allow.attempts[key] = n
 			}
 			continue
 		}
@@ -675,6 +723,27 @@ func (b *broker) meteredExtension(g *guestState) (int, *apiErr, int) {
 	return a.MaxTTLSeconds, nil, 0
 }
 
+// meteredLifetime is meteredExtension for a call that sets one room's
+// lifetime: after the allowance, the room's own use must have been observed
+// lately (unobservedRefusal, list_silence.go). run is the room's usage meter
+// run. A thaw, which sets no lifetime, keeps meteredExtension.
+func (b *broker) meteredLifetime(g *guestState, run string) (int, *apiErr, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	metered, a := b.meteredLocked(g)
+	if !metered {
+		return 0, nil, 0
+	}
+	now := time.Now()
+	if e, retry := b.allowanceRefusalLocked(g, 0, now); e != nil {
+		return 0, e, retry
+	}
+	if e := b.unobservedRefusal(run, now); e != nil {
+		return 0, e, 0
+	}
+	return a.MaxTTLSeconds, nil, 0
+}
+
 // lifetimeRoute reports whether a room request (tail after the room id, gate
 // its first segment without ";params") resets the room's deadline at the
 // hotel: PATCH on the room, POST heartbeat, POST and PATCH lifetime
@@ -700,13 +769,27 @@ func lifetimeRoute(method, gate, tail string) bool {
 // that sets no lifetime, passes unchanged.
 func (b *broker) meteredRoomRoute(w http.ResponseWriter, r *http.Request, g *guestState, h *hotel, hid, gate, tail string, body []byte) ([]byte, bool) {
 	isClaim := gate == "claim" && !strings.Contains(tail, "/")
-	if !isClaim && !lifetimeRoute(r.Method, gate, tail) {
+	isThaw := thawRoute(r.Method, gate, tail)
+	if !isClaim && !isThaw && !lifetimeRoute(r.Method, gate, tail) {
 		return body, true
 	}
 	b.mu.Lock()
 	metered, _ := b.meteredLocked(g)
+	run := ""
+	if rm := h.rooms[hid]; rm != nil {
+		run = rm.id // the run its sightings use (usageSightingOf)
+	}
 	b.mu.Unlock()
 	if !metered {
+		return body, true
+	}
+	if isThaw {
+		// A thaw restarts a frozen room (an allowance stop or the meter froze
+		// it), so it is admitted like an extension. The body goes unchanged.
+		if _, e, retry := b.meteredExtension(g); e != nil {
+			writeLimitErr(w, e, retry)
+			return nil, false
+		}
 		return body, true
 	}
 	if isClaim {
@@ -741,7 +824,7 @@ func (b *broker) meteredRoomRoute(w http.ResponseWriter, r *http.Request, g *gue
 		}
 		ask = own
 	}
-	maxTTL, e, retry := b.meteredExtension(g)
+	maxTTL, e, retry := b.meteredLifetime(g, run)
 	if e != nil {
 		writeLimitErr(w, e, retry)
 		return nil, false
@@ -749,6 +832,20 @@ func (b *broker) meteredRoomRoute(w http.ResponseWriter, r *http.Request, g *gue
 	doc["ttl_seconds"] = int(math.Min(math.Floor(ask), float64(maxTTL)))
 	out, _ := json.Marshal(doc)
 	return out, true
+}
+
+// thawRoute reports whether a room request is the hotel's thaw route (POST
+// /v1/sandboxes/{id}/thaw). Like lifetimeRoute it matches methods in any case
+// and counts every writing method: the hotel has no other route there.
+func thawRoute(method, gate, tail string) bool {
+	if gate != "thaw" || strings.Contains(tail, "/") {
+		return false
+	}
+	switch strings.ToUpper(method) {
+	case "GET", "HEAD", "OPTIONS", "DELETE":
+		return false
+	}
+	return true
 }
 
 // roomTTLSeconds reads ttl_seconds from the hotel's room document.
@@ -785,7 +882,7 @@ func (b *broker) handleAllowance(w http.ResponseWriter, r *http.Request, id stri
 	case "GET":
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		g := b.guests[id]
+		g := b.guestByID(id)
 		if g == nil {
 			writeErr(w, 404, "guest_not_found", "no guest "+id)
 			return
@@ -805,12 +902,17 @@ func (b *broker) putAllowance(w http.ResponseWriter, r *http.Request, id string)
 		LeaseSeconds  *int   `json:"lease_seconds"`
 		MaxTTLSeconds *int   `json:"max_ttl_seconds"`
 		MaxMemoryGiB  *int   `json:"max_memory_gib"`
+		// Stop freezes the guest's running rooms after the answer
+		// (allowance_stop.go).
+		Stop *allowanceStop `json:"stop"`
+		// Refusal is the code a cap refusal answers (allowanceRefusals).
+		Refusal *string `json:"refusal"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil || dec.More() {
-		writeErr(w, 400, "invalid_json", "body must be one JSON object with issue, cap, lease_seconds, max_ttl_seconds and max_memory_gib, all whole numbers")
+		writeErr(w, 400, "invalid_json", "body must be one JSON object with issue, cap, lease_seconds, max_ttl_seconds and max_memory_gib, all whole numbers, an optional stop {\"reason\"} and an optional refusal")
 		return
 	}
 	bad := ""
@@ -828,14 +930,31 @@ func (b *broker) putAllowance(w http.ResponseWriter, r *http.Request, id string)
 	case *req.MaxMemoryGiB < 1:
 		bad = "max_memory_gib must be 1 or more"
 	}
+	if req.Refusal != nil {
+		if _, ok := allowanceRefusals[*req.Refusal]; !ok {
+			bad = "refusal must be insufficient_balance, account_suspended or key_disabled"
+		}
+	}
 	if bad != "" {
 		writeErr(w, 400, "invalid_allowance", bad)
 		return
 	}
+	if req.Stop != nil {
+		switch {
+		case !stopReasons[req.Stop.Reason]:
+			bad = "stop.reason must be account_suspended or abuse"
+		case *req.Cap != 0:
+			bad = "a stop needs cap 0 in the same allowance"
+		}
+		if bad != "" {
+			writeErr(w, 400, "invalid_stop", bad+"; nothing changed")
+			return
+		}
+	}
 	b.allow.saveMu.Lock()
 	defer b.allow.saveMu.Unlock()
 	b.mu.Lock()
-	g := b.guests[id]
+	g := b.guestByID(id)
 	if g == nil {
 		b.mu.Unlock()
 		writeErr(w, 404, "guest_not_found", "no guest "+id)
@@ -844,6 +963,11 @@ func (b *broker) putAllowance(w http.ResponseWriter, r *http.Request, id string)
 	if !g.limits.Metered {
 		b.mu.Unlock()
 		writeErr(w, 409, "guest_not_metered", "guest "+id+" is not metered: mark it \"metered\": true in the broker config first; nothing changed")
+		return
+	}
+	if req.Stop != nil && g.limits.Postpaid { // never both (loadAllowances); kept as a guard
+		b.mu.Unlock()
+		writeErr(w, 409, "guest_postpaid", "guest "+id+" is postpaid: its rooms are never frozen for balance; nothing changed")
 		return
 	}
 	if b.cfg.StateDir == "" { // a metered guest needs state_dir (loadAllowances); kept as a guard
@@ -858,6 +982,9 @@ func (b *broker) putAllowance(w http.ResponseWriter, r *http.Request, id string)
 	}
 	a := &guestAllowance{Issue: *req.Issue, Cap: *req.Cap, LeaseSeconds: *req.LeaseSeconds,
 		MaxTTLSeconds: *req.MaxTTLSeconds, MaxMemoryGiB: *req.MaxMemoryGiB, LedgerSeenAt: time.Now()}
+	if req.Refusal != nil {
+		a.Refusal = *req.Refusal
+	}
 	next := make(map[string]*guestAllowance, len(b.allow.byGuest)+1)
 	for k, v := range b.allow.byGuest {
 		next[k] = v
@@ -882,8 +1009,17 @@ func (b *broker) putAllowance(w http.ResponseWriter, r *http.Request, id string)
 	}
 	b.mu.Lock()
 	b.allow.byGuest = next
+	var started bool
+	if req.Stop != nil {
+		// After the save: the guest is at cap 0 before any room is frozen,
+		// so nothing it frees can be refilled. The pass runs after the answer.
+		started = b.startStopLocked(g, req.Stop.Reason)
+	}
 	view := b.allowanceViewLocked(g, time.Now())
 	b.mu.Unlock()
+	if req.Stop != nil {
+		view["stop"] = map[string]any{"reason": req.Stop.Reason, "started": started}
+	}
 	writeJSON(w, 200, view)
 }
 
@@ -904,12 +1040,17 @@ func (b *broker) allowanceViewLocked(g *guestState, now time.Time) map[string]an
 	if a.fresh(now) {
 		left = int((time.Duration(a.LeaseSeconds)*time.Second - now.Sub(a.LedgerSeenAt)).Seconds())
 	}
-	return map[string]any{
+	view := map[string]any{
 		"guest": g.cfg.ID, "metered": true, "issue": a.Issue, "cap": a.Cap, "lease_seconds": a.LeaseSeconds,
 		"max_ttl_seconds": a.MaxTTLSeconds, "max_memory_gib": a.MaxMemoryGiB, "ledger_seen_at": seen,
 		"live_rooms": b.meteredLiveLocked(g), "lease_fresh": a.fresh(now), "lease_seconds_left": left,
 		"recount_pending": b.recountPendingLocked(g),
 	}
+	if a.Refusal != "" {
+		view["refusal"] = a.Refusal
+	}
+	b.addStopViewLocked(g, view)
+	return view
 }
 
 // ---------------------------------------------------------------- state_dir
@@ -980,6 +1121,21 @@ var syncAllowanceDir = func(dir string) error {
 // cannot open admission closes that guest and keeps its issue, or that clock
 // value when the issue is not usable. A file that cannot be read stops the
 // broker.
+// checkMeteredGuests holds the allowance rules a config file must meet. Start,
+// live reload and -check-config share it, so a reload cannot install a guest
+// the next start would refuse (AB#946).
+func checkMeteredGuests(c config, guests map[string]*guestState) error {
+	for id, g := range guests {
+		if g.limits.Metered && g.limits.Postpaid {
+			return fmt.Errorf("config: guest %q is both metered and postpaid; a postpaid guest is never gated on its allowance", id)
+		}
+		if g.limits.Metered && c.StateDir == "" {
+			return fmt.Errorf("config: guest %q is metered, which needs state_dir to keep its allowance", id)
+		}
+	}
+	return nil
+}
+
 func (b *broker) loadAllowances() error {
 	b.allow.byGuest = map[string]*guestAllowance{}
 	b.allow.uncertain = map[string]int{}
@@ -997,13 +1153,8 @@ func (b *broker) loadAllowances() error {
 		b.allow.hold = time.Duration(hold) * time.Second
 	}
 	startMs := time.Now().UnixMilli()
-	for id, g := range b.guests {
-		if g.limits.Metered && g.limits.Postpaid {
-			return fmt.Errorf("config: guest %q is both metered and postpaid; a postpaid guest is never gated on its allowance", id)
-		}
-		if g.limits.Metered && b.cfg.StateDir == "" {
-			return fmt.Errorf("config: guest %q is metered, which needs state_dir to keep its allowance", id)
-		}
+	if err := checkMeteredGuests(b.cfg, b.guests); err != nil {
+		return err
 	}
 	if b.cfg.StateDir == "" {
 		return nil
