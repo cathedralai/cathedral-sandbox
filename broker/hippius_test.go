@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -64,6 +65,11 @@ type fakeHippiusS3 struct {
 	mu       sync.Mutex
 	buckets  map[string]map[string]int64
 	pageSize int
+	// requireEncoding refuses a list without encoding-type=url;
+	// ignoreEncoding answers raw keys and no EncodingType, as a gateway that
+	// ignores the parameter would.
+	requireEncoding bool
+	ignoreEncoding  bool
 	// inject answers instead of the fake when it returns true.
 	inject func(w http.ResponseWriter, r *http.Request, n int) bool
 
@@ -71,6 +77,8 @@ type fakeHippiusS3 struct {
 	listTokens []string
 	multiCalls int
 	batches    []int
+	singles    []string
+	bodies     []string
 }
 
 func newFakeHippiusS3(t *testing.T) (*fakeHippiusS3, *httptest.Server) {
@@ -135,6 +143,10 @@ func (f *fakeHippiusS3) serve(w http.ResponseWriter, r *http.Request) {
 		f.list(w, bucket, objs, q)
 	case r.Method == http.MethodPost && key == "" && q.Has("delete"):
 		f.multiDelete(w, r, objs, body)
+	case r.Method == http.MethodDelete && key != "":
+		f.singles = append(f.singles, key)
+		delete(objs, key)
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		fakeS3Error(w, http.StatusBadRequest, "InvalidRequest")
 	}
@@ -144,6 +156,7 @@ type fakeHippiusListResult struct {
 	XMLName               xml.Name        `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListBucketResult"`
 	Name                  string          `xml:"Name"`
 	Prefix                string          `xml:"Prefix"`
+	EncodingType          string          `xml:"EncodingType,omitempty"`
 	KeyCount              int             `xml:"KeyCount"`
 	MaxKeys               int             `xml:"MaxKeys"`
 	IsTruncated           bool            `xml:"IsTruncated"`
@@ -163,6 +176,12 @@ func (f *fakeHippiusS3) list(w http.ResponseWriter, bucket string, objs map[stri
 	}
 	prefix, token := get("prefix"), get("continuation-token")
 	f.listTokens = append(f.listTokens, token)
+	if f.requireEncoding && get("encoding-type") != "url" {
+		f.t.Errorf("ListObjectsV2 without encoding-type=url")
+		fakeS3Error(w, http.StatusBadRequest, "InvalidArgument")
+		return
+	}
+	encode := get("encoding-type") == "url" && !f.ignoreEncoding
 	after := ""
 	if token != "" {
 		raw, err := base64.StdEncoding.DecodeString(token)
@@ -193,6 +212,13 @@ func (f *fakeHippiusS3) list(w http.ResponseWriter, bucket string, objs map[stri
 		res.Contents = append(res.Contents, hippiusObject{Key: k, Size: objs[k]})
 	}
 	res.KeyCount = len(res.Contents)
+	if encode { // as S3 does: Key and Prefix, form-encoded
+		res.EncodingType = "url"
+		res.Prefix = url.QueryEscape(prefix)
+		for i := range res.Contents {
+			res.Contents[i].Key = url.QueryEscape(res.Contents[i].Key)
+		}
+	}
 	out, _ := xml.Marshal(res)
 	w.Header().Set("Content-Type", "application/xml")
 	w.Write(out)
@@ -224,6 +250,7 @@ func (f *fakeHippiusS3) multiDelete(w http.ResponseWriter, r *http.Request, objs
 		f.t.Errorf("DeleteObjects without Quiet")
 	}
 	f.batches = append(f.batches, len(req.Objects))
+	f.bodies = append(f.bodies, string(body))
 	for _, o := range req.Objects {
 		delete(objs, o.Key)
 	}
@@ -538,13 +565,89 @@ func TestHippiusDeletePrefixReadsPerKeyErrors(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/xml")
 		io.WriteString(w, `<DeleteResult><Error><Key>vm/1/k0</Key><Code>AccessDenied</Code></Error>`+
-			`<Error><Key>vm/1/k1</Key><Code>AccessDenied</Code></Error><Error><Key>vm/1/k2</Key><Code>NoSuchKey</Code></Error></DeleteResult>`)
+			`<Error><Key>vm/1/k1</Key><Code>AccessDenied</Code></Error><Error><Key>vm/1/k2</Key><Code>NoSuchKey</Code></Error>`+
+			`<Error><Key>vm/1/k3`+"\uFFFD"+`</Key><Code>NoSuchKey</Code></Error></DeleteResult>`)
 		return true
 	}
 	c := newHippiusTestClient("http://api.invalid", s3.URL)
 	n, err := c.deletePrefix(context.Background(), hippiusTestBucket, "vm/1/")
-	if err == nil || n != 3 || !strings.Contains(err.Error(), "2 of 5 keys not deleted (AccessDenied)") {
-		t.Fatalf("deletePrefix = %d, %v; want 3 and a refusal of 2", n, err)
+	// k2 is gone (asked for). NoSuchKey on a key we did not send (the
+	// gateway read k3 as another key) is a failure, not a success.
+	if err == nil || n != 1 || !strings.Contains(err.Error(), "3 of 5 keys not deleted (AccessDenied)") {
+		t.Fatalf("deletePrefix = %d, %v; want 1 and a refusal of 3", n, err)
+	}
+}
+
+// A tenant's VM key can write a key with U+0001 into its folder. It must
+// still be counted and deleted, and never sent in a DeleteObjects body.
+func TestHippiusControlCharacterKey(t *testing.T) {
+	ctx := context.Background()
+	f, s3 := newFakeHippiusS3(t)
+	f.requireEncoding = true
+	evil := "vm/1/a\x01b"
+	f.put(hippiusTestBucket, evil, 3)
+	f.put(hippiusTestBucket, "vm/1/plain", 4)
+	f.put(hippiusTestBucket, "vm/1/sp ace+plus%25", 5) // form-decoding rules
+	f.put(hippiusTestBucket, "vm/2/keep", 7)
+	c := newHippiusTestClient("http://api.invalid", s3.URL)
+
+	if b, o, err := c.prefixSize(ctx, hippiusTestBucket, "vm/1/"); err != nil || b != 12 || o != 3 {
+		t.Fatalf("prefixSize = %d bytes, %d objects, %v; want 12, 3", b, o, err)
+	}
+	n, err := c.deletePrefix(ctx, hippiusTestBucket, "vm/1/")
+	if err != nil || n != 3 {
+		t.Fatalf("deletePrefix = %d, %v; want 3", n, err)
+	}
+	if !reflect.DeepEqual(f.singles, []string{evil}) {
+		t.Fatalf("single deletes %q, want only the U+0001 key", f.singles)
+	}
+	if len(f.bodies) != 1 || !strings.Contains(f.bodies[0], "<Key>vm/1/plain</Key>") || !strings.Contains(f.bodies[0], "<Key>vm/1/sp ace+plus%25</Key>") {
+		t.Fatalf("DeleteObjects bodies %q", f.bodies)
+	}
+	for _, b := range f.bodies {
+		if strings.ContainsAny(b, "\x01\uFFFD") || strings.Contains(b, "&#x1;") || strings.Contains(b, "<Key>vm/1/a") {
+			t.Fatalf("an XML-unsafe key reached a DeleteObjects body: %q", b)
+		}
+	}
+	if left := f.keys(hippiusTestBucket); !reflect.DeepEqual(left, []string{"vm/2/keep"}) {
+		t.Fatalf("left %q", left)
+	}
+	if n, err := c.deletePrefix(ctx, hippiusTestBucket, "vm/1/"); err != nil || n != 0 {
+		t.Fatalf("second deletePrefix = %d, %v", n, err)
+	}
+}
+
+// A gateway that ignores encoding-type answers raw keys and no EncodingType.
+// Decoding them anyway would turn "a+b" into "a b" and delete nothing.
+func TestHippiusListKeepsRawKeysWithoutEncodingEcho(t *testing.T) {
+	f, s3 := newFakeHippiusS3(t)
+	f.ignoreEncoding = true
+	f.put(hippiusTestBucket, "vm/1/a+b", 1)
+	f.put(hippiusTestBucket, "vm/1/x%41y", 2)
+	c := newHippiusTestClient("http://api.invalid", s3.URL)
+	if b, o, err := c.prefixSize(context.Background(), hippiusTestBucket, "vm/1/"); err != nil || b != 3 || o != 2 {
+		t.Fatalf("prefixSize = %d, %d, %v", b, o, err)
+	}
+	if n, err := c.deletePrefix(context.Background(), hippiusTestBucket, "vm/1/"); err != nil || n != 2 || len(f.keys(hippiusTestBucket)) != 0 {
+		t.Fatalf("deletePrefix = %d, %v; left %q", n, err, f.keys(hippiusTestBucket))
+	}
+}
+
+// S3 answers DeleteObjects for a key it does not have as deleted. A delete
+// that went to another key must not pass as done.
+func TestHippiusDeletePrefixFailsWhenObjectsRemain(t *testing.T) {
+	f, s3 := newFakeHippiusS3(t)
+	f.put(hippiusTestBucket, "vm/1/stays", 1)
+	f.inject = func(w http.ResponseWriter, r *http.Request, _ int) bool {
+		if r.Method == http.MethodPost {
+			io.WriteString(w, `<DeleteResult></DeleteResult>`) // "done", nothing deleted
+			return true
+		}
+		return false
+	}
+	c := newHippiusTestClient("http://api.invalid", s3.URL)
+	if _, err := c.deletePrefix(context.Background(), hippiusTestBucket, "vm/1/"); err == nil || !strings.Contains(err.Error(), "1 objects still listed") {
+		t.Fatalf("deletePrefix: %v, want objects still listed", err)
 	}
 }
 
@@ -623,7 +726,8 @@ func TestHippiusListSubTokens(t *testing.T) {
 		}
 		io.WriteString(w, `[{"id":"a","name":"cvm-v1-100","access_key_id":"hip_a","status":"active","expires_at":"2026-12-04T00:00:00Z","buckets":[],"created_at":"x","last4":"1234"},`+
 			`{"id":"b","name":"cvm-v2-100","status":"active","buckets":[],"created_at":"x","last4":"1"},`+
-			`{"id":"c","name":"cvm-v1-200","status":"active","buckets":[],"created_at":"x","last4":"1"}]`)
+			`{"id":"c","name":"cvm-v1-200","status":"active","buckets":[],"created_at":"x","last4":"1"},`+
+			`{"id":"d","name":"cvm-v10-300","status":"active","buckets":[],"created_at":"x","last4":"1"}]`)
 	}))
 	defer api.Close()
 	c := newHippiusTestClient(api.URL, "http://s3.invalid")
@@ -631,6 +735,11 @@ func TestHippiusListSubTokens(t *testing.T) {
 	want := []hippiusSubToken{{ID: "a", Name: "cvm-v1-100", Status: "active", ExpiresAt: "2026-12-04T00:00:00Z"}, {ID: "c", Name: "cvm-v1-200", Status: "active"}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("listSubTokens = %+v, %v", got, err)
+	}
+	for _, bad := range []string{"", "cvm-v1", "cvm v1-"} {
+		if _, err := c.listSubTokens(context.Background(), bad); err == nil {
+			t.Errorf("listSubTokens(%q) accepted", bad)
+		}
 	}
 }
 
@@ -694,7 +803,7 @@ func TestHippiusBucketCreateAndExists(t *testing.T) {
 func TestHippiusRetries(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("API 503 then 201", func(t *testing.T) {
+	t.Run("API 503 then 200 on a list", func(t *testing.T) {
 		calls := 0
 		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls++
@@ -704,13 +813,29 @@ func TestHippiusRetries(t *testing.T) {
 				io.WriteString(w, `{"code":"s3-gateway-unavailable","detail":"slow"}`)
 				return
 			}
-			w.WriteHeader(http.StatusCreated)
-			fmt.Fprintf(w, `{"accessKeyId":"hip_x","secret":"y","id":%q}`, hippiusTestTokenID)
+			io.WriteString(w, `[]`)
 		}))
 		defer api.Close()
 		c := newHippiusTestClient(api.URL, "http://s3.invalid")
-		if _, _, _, err := c.createSubToken(ctx, "n", hippiusTestBucket, "vm/1/", []string{"203.0.113.7"}, time.Now().Add(time.Hour)); err != nil || calls != 3 {
+		if _, err := c.listSubTokens(ctx, "cvm-"); err != nil || calls != 3 {
 			t.Fatalf("err %v after %d calls, want success after 3", err, calls)
+		}
+	})
+
+	t.Run("sub-token create 5xx not retried", func(t *testing.T) {
+		// A 502 may come after Hippius minted the token: a second create
+		// would leave the first one live and unrecorded.
+		calls := 0
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusBadGateway)
+			io.WriteString(w, `{"code":"s3-scope-sync-failed"}`)
+		}))
+		defer api.Close()
+		c := newHippiusTestClient(api.URL, "http://s3.invalid")
+		_, _, _, err := c.createSubToken(ctx, "n", hippiusTestBucket, "vm/1/", []string{"203.0.113.7"}, time.Now().Add(time.Hour))
+		if err == nil || calls != 1 || !strings.Contains(err.Error(), "status 502 (s3-scope-sync-failed)") {
+			t.Fatalf("err %v after %d calls, want status 502 after 1", err, calls)
 		}
 	})
 
@@ -956,9 +1081,9 @@ func TestHippiusNoSecretsInLogsOrErrors(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth, n := seen(r)
 		switch {
-		case r.URL.Path == "/api/objectstore/sub-tokens/" && n == 1:
-			echoJSON(w, http.StatusServiceUnavailable, auth) // retried and logged
-		case r.URL.Path == "/api/objectstore/sub-tokens/" && n == 2:
+		case r.Method == http.MethodPost && r.URL.Path == "/api/objectstore/sub-tokens/" && n == 1:
+			echoJSON(w, http.StatusServiceUnavailable, auth) // not retried: an error
+		case r.Method == http.MethodPost && r.URL.Path == "/api/objectstore/sub-tokens/" && n == 2:
 			w.WriteHeader(http.StatusCreated)
 			fmt.Fprintf(w, `{"accessKeyId":"hip_sub","secret":%q,"id":%q}`, subSecret, hippiusTestTokenID)
 		case strings.HasSuffix(r.URL.Path, "/revoke/"):
@@ -992,11 +1117,13 @@ func TestHippiusNoSecretsInLogsOrErrors(t *testing.T) {
 	}
 	ips := []string{"203.0.113.7"}
 	exp := time.Now().Add(time.Hour)
-	_, _, gotSecret, err := c.createSubToken(ctx, "n", hippiusTestBucket, "vm/1/", ips, exp) // 503, then 201
+	_, _, _, err := c.createSubToken(ctx, "n", hippiusTestBucket, "vm/1/", ips, exp) // 503
+	collect(err)
+	_, _, gotSecret, err := c.createSubToken(ctx, "n", hippiusTestBucket, "vm/1/", ips, exp) // 201
 	if err != nil || gotSecret != subSecret {
 		t.Fatalf("createSubToken: %v", err)
 	}
-	_, _, _, err = c.createSubToken(ctx, "n", hippiusTestBucket, "vm/1/", ips, exp)
+	_, _, _, err = c.createSubToken(ctx, "n", hippiusTestBucket, "vm/1/", ips, exp) // 400
 	collect(err)
 	collect(c.revokeSubToken(ctx, hippiusTestTokenID))
 	collect(c.createBucket(ctx, "cathedral-vm-pool-9"))
@@ -1011,8 +1138,8 @@ func TestHippiusNoSecretsInLogsOrErrors(t *testing.T) {
 
 	// Positive controls: the calls failed, retries logged, and the servers
 	// really did see (and echo) signed requests.
-	if len(errs) != 7 {
-		t.Fatalf("want 7 errors, got %d: %v", len(errs), errs)
+	if len(errs) != 8 {
+		t.Fatalf("want 8 errors, got %d: %v", len(errs), errs)
 	}
 	if !strings.Contains(logBuf.String(), "retrying") {
 		t.Fatalf("no retry was logged; the test proves nothing")
@@ -1037,7 +1164,7 @@ func TestHippiusNoSecretsInLogsOrErrors(t *testing.T) {
 	for i, e := range errs {
 		surfaces[fmt.Sprintf("error %d", i)] = e.Error()
 	}
-	surfaces["printed client"] = fmt.Sprintf("%v %+v %#v %s", c, c, c, c)
+	surfaces["printed client"] = fmt.Sprintf("%v %+v %#v %s %v %+v %#v", c, c, c, c, *c, *c, *c)
 	surfaces["printed credential"] = fmt.Sprintf("%v %+v %#v %s %v", c.cred, c.cred, c.cred, c.cred, &c.cred)
 	surfaces["printed minted secret"] = fmt.Sprintf("%v %+v %#v %s %q %x %d", gotSecret, gotSecret, gotSecret, gotSecret, gotSecret, gotSecret, gotSecret)
 	credJSON, _ := json.Marshal(c.cred)

@@ -33,11 +33,21 @@
 // SignatureDoesNotMatch body carries the string to sign and the signature.
 //
 // Retries: at most hippiusMaxAttempts tries in all, with backoff of 1 s then
-// 4 s, or Retry-After up to 10 s. A 5xx answer is retried (503 SlowDown
-// included; 501 NotImplemented is not, no retry fixes it). A call that got no
-// answer is retried only when repeating it is harmless: never a sub-token
-// create, whose lost answer may hide a minted token (the caller finds it with
-// listSubTokens and revokes it). A 4xx is returned at once.
+// 4 s, or Retry-After up to 10 s, and only for a call that is harmless to
+// repeat. Such a call is retried on a 5xx (503 SlowDown included; 501
+// NotImplemented is not, no retry fixes it) or on no answer. A sub-token
+// create is never retried: a 5xx or a lost answer may still have minted a
+// token, which the caller finds with listSubTokens and revokes. A 4xx is
+// returned at once.
+//
+// Keys a tenant wrote: a VM's key can put any key under its folder,
+// including XML-illegal characters such as U+0001. Lists ask for
+// encoding-type=url and decode keys only when the answer says it encoded
+// them. A key that is not XML-safe never goes into a DeleteObjects body
+// (encoding/xml would write U+FFFD, a different key); it is deleted with its
+// own DELETE. deletePrefix ends by listing the folder again and fails if
+// anything is left, so a delete the gateway took for another key never
+// passes as done.
 //
 // Settled by step 0 (STEP0-RESULTS.md, 2 Dec):
 //   - actions ["read", "write"] give put, get, head, list and delete in the
@@ -57,6 +67,9 @@
 //     (rotate answers 409 for a revoked token).
 //   - Buckets are made through the API, as step 0 made them; that needs an
 //     active master token on the account.
+//   - encoding-type=url: boto3 sends it on every list, and step 0's lists
+//     worked, but no key needing it was tried. If Hippius ignored it, a key
+//     with U+0001 makes the list unreadable: an error, never a silent pass.
 package main
 
 import (
@@ -83,6 +96,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -155,8 +169,9 @@ type hippiusClient struct {
 }
 
 // Format prints the endpoints only. fmt does not reach the methods of an
-// unexported field, so the client redacts for its credential.
-func (c *hippiusClient) Format(f fmt.State, _ rune) {
+// unexported field, so the client redacts for its credential. A value
+// receiver covers both the client and a pointer to it.
+func (c hippiusClient) Format(f fmt.State, _ rune) {
 	fmt.Fprintf(f, "hippiusClient{api: %s, s3: %s, region: %s}", c.apiBase, c.s3Base, c.region)
 }
 
@@ -313,9 +328,13 @@ type hippiusSubToken struct {
 
 // listSubTokens answers the active sub-tokens whose name starts with
 // namePrefix: the way to find a token minted by a create whose answer was
-// lost.
+// lost. namePrefix must end in "-", so "cvm-vm-1-" never matches the tokens
+// of "cvm-vm-10-" (VM ids are fixed-length hex, vms.go vmIDRE).
 func (c *hippiusClient) listSubTokens(ctx context.Context, namePrefix string) ([]hippiusSubToken, error) {
 	const op = "API sub-token list"
+	if !strings.HasSuffix(namePrefix, "-") || !hippiusNameRe.MatchString(namePrefix) {
+		return nil, fmt.Errorf("hippius %s: name prefix %q must end in '-'", op, namePrefix)
+	}
 	ans, err := c.apiCall(ctx, op, http.MethodGet, "/api/objectstore/sub-tokens/?status=active", nil, true)
 	if err != nil {
 		return nil, err
@@ -398,7 +417,7 @@ func (c *hippiusClient) bucketExists(ctx context.Context, name string) (bool, er
 	if !hippiusBucketRe.MatchString(name) {
 		return false, fmt.Errorf("hippius %s: bad bucket name %q", op, name)
 	}
-	ans, err := c.s3Call(ctx, op, http.MethodHead, name, nil, nil, nil)
+	ans, err := c.s3Call(ctx, op, http.MethodHead, name, "", nil, nil, nil)
 	if err != nil {
 		return false, err
 	}
@@ -439,9 +458,11 @@ func (c *hippiusClient) prefixSize(ctx context.Context, bucket, prefix string) (
 // deletePrefix deletes every object under prefix, one listed page at a time
 // in DeleteObjects batches of up to 1,000 keys. Run again after a failure, it
 // deletes what is left; on an empty folder it answers 0. It never takes "".
+// It answers success only once the folder lists empty.
 func (c *hippiusClient) deletePrefix(ctx context.Context, bucket, prefix string) (objectsDeleted int, err error) {
+	const op = "S3 delete prefix"
 	if err := checkHippiusFolder(bucket, prefix); err != nil {
-		return 0, fmt.Errorf("hippius S3 delete prefix: %w", err)
+		return 0, fmt.Errorf("hippius %s: %w", op, err)
 	}
 	err = c.listPrefix(ctx, bucket, prefix, func(objs []hippiusObject) error {
 		for start := 0; start < len(objs); start += hippiusDeleteBatch {
@@ -458,7 +479,22 @@ func (c *hippiusClient) deletePrefix(ctx context.Context, bucket, prefix string)
 		}
 		return nil
 	})
-	return objectsDeleted, err
+	if err != nil {
+		return objectsDeleted, err
+	}
+	// A delete answered as done but not done (a key the gateway read as
+	// another key) shows here, not as a silent success.
+	left := 0
+	if err := c.listPrefix(ctx, bucket, prefix, func(objs []hippiusObject) error {
+		left += len(objs)
+		return nil
+	}); err != nil {
+		return objectsDeleted, err
+	}
+	if left > 0 {
+		return objectsDeleted, fmt.Errorf("hippius %s: %d objects still listed after the delete", op, left)
+	}
+	return objectsDeleted, nil
 }
 
 // listPrefix walks ListObjectsV2 pages and hands each page to each.
@@ -466,11 +502,13 @@ func (c *hippiusClient) listPrefix(ctx context.Context, bucket, prefix string, e
 	const op = "S3 ListObjectsV2"
 	token := ""
 	for {
-		q := url.Values{"list-type": {"2"}, "prefix": {prefix}, "max-keys": {strconv.Itoa(hippiusDeleteBatch)}}
+		// encoding-type=url: a key with an XML-illegal character (a tenant
+		// can write one) would make the raw answer unreadable.
+		q := url.Values{"list-type": {"2"}, "prefix": {prefix}, "max-keys": {strconv.Itoa(hippiusDeleteBatch)}, "encoding-type": {"url"}}
 		if token != "" {
 			q.Set("continuation-token", token)
 		}
-		ans, err := c.s3Call(ctx, op, http.MethodGet, bucket, q, nil, nil)
+		ans, err := c.s3Call(ctx, op, http.MethodGet, bucket, "", q, nil, nil)
 		if err != nil {
 			return err
 		}
@@ -478,6 +516,8 @@ func (c *hippiusClient) listPrefix(ctx context.Context, bucket, prefix string, e
 			return c.statusErr(op, ans.status, s3ErrorCode(ans.body))
 		}
 		var page struct {
+			EncodingType          string          `xml:"EncodingType"`
+			Prefix                *string         `xml:"Prefix"`
 			IsTruncated           bool            `xml:"IsTruncated"`
 			NextContinuationToken string          `xml:"NextContinuationToken"`
 			Contents              []hippiusObject `xml:"Contents"`
@@ -485,8 +525,34 @@ func (c *hippiusClient) listPrefix(ctx context.Context, bucket, prefix string, e
 		if xml.Unmarshal(ans.body, &page) != nil {
 			return fmt.Errorf("hippius %s: unreadable answer", op)
 		}
+		// Decode only when the answer says it encoded (as botocore does):
+		// decoding a raw "a+b" gives "a b", another key. Same rules as
+		// botocore's unquote_plus. The continuation token is never encoded.
+		switch page.EncodingType {
+		case "url":
+			for i := range page.Contents {
+				k, err := url.QueryUnescape(page.Contents[i].Key)
+				if err != nil {
+					return fmt.Errorf("hippius %s: undecodable key in the answer", op)
+				}
+				page.Contents[i].Key = k
+			}
+			if page.Prefix != nil {
+				p, err := url.QueryUnescape(*page.Prefix)
+				if err != nil {
+					return fmt.Errorf("hippius %s: undecodable prefix in the answer", op)
+				}
+				page.Prefix = &p
+			}
+		case "":
+		default:
+			return fmt.Errorf("hippius %s: unknown encoding in the answer", op)
+		}
 		// A gateway that ignored the prefix would hand back other VMs'
 		// folders, and deletePrefix would delete them.
+		if page.Prefix != nil && *page.Prefix != prefix {
+			return fmt.Errorf("hippius %s: the answer is for another prefix; stopped", op)
+		}
 		for _, o := range page.Contents {
 			if !strings.HasPrefix(o.Key, prefix) {
 				return fmt.Errorf("hippius %s: the answer holds a key outside the prefix; stopped", op)
@@ -515,10 +581,71 @@ type hippiusDeleteKey struct {
 	Key string `xml:"Key"`
 }
 
-// deleteKeys deletes up to 1,000 keys and answers how many went. Hippius
-// answers 200 even when it refuses every key (step 0): the per-key Errors
-// decide.
+// deleteKeys deletes up to 1,000 keys and answers how many went. XML-safe
+// keys go in one DeleteObjects call; any other key gets its own DELETE.
 func (c *hippiusClient) deleteKeys(ctx context.Context, bucket string, keys []string) (int, error) {
+	var batch, single []string
+	for _, k := range keys {
+		if hippiusXMLSafe(k) {
+			batch = append(batch, k)
+		} else {
+			single = append(single, k)
+		}
+	}
+	n, err := c.deleteBatch(ctx, bucket, batch)
+	if err != nil {
+		return n, err
+	}
+	for _, k := range single {
+		gone, err := c.deleteOne(ctx, bucket, k)
+		if err != nil {
+			return n, err
+		}
+		if gone {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// hippiusXMLSafe says encoding/xml writes s as itself: valid UTF-8 and only
+// XML 1.0 characters. Anything else it writes as U+FFFD, a different key.
+func hippiusXMLSafe(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		ok := r == 0x09 || r == 0x0A || r == 0x0D ||
+			(r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF)
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// deleteOne deletes one key with DELETE /bucket/key (path-escaped in
+// s3Call). It answers true when the key was deleted, false when it was
+// already gone.
+func (c *hippiusClient) deleteOne(ctx context.Context, bucket, key string) (bool, error) {
+	const op = "S3 DeleteObject"
+	ans, err := c.s3Call(ctx, op, http.MethodDelete, bucket, key, nil, nil, nil)
+	if err != nil {
+		return false, err
+	}
+	switch ans.status {
+	case http.StatusNoContent, http.StatusOK:
+		return true, nil
+	case http.StatusNotFound: // this exact key, already gone
+		return false, nil
+	}
+	return false, c.statusErr(op, ans.status, s3ErrorCode(ans.body))
+}
+
+// deleteBatch sends DeleteObjects for XML-safe keys. Hippius answers 200
+// even when it refuses every key (step 0): the per-key Errors decide, and
+// NoSuchKey means gone only for a key we asked for.
+func (c *hippiusClient) deleteBatch(ctx context.Context, bucket string, keys []string) (int, error) {
 	const op = "S3 DeleteObjects"
 	if len(keys) == 0 {
 		return 0, nil
@@ -536,7 +663,7 @@ func (c *hippiusClient) deleteKeys(ctx context.Context, bucket string, keys []st
 	// S3 needs Content-MD5 (or a checksum header) on DeleteObjects.
 	h.Set("Content-MD5", base64.StdEncoding.EncodeToString(sum[:]))
 	h.Set("Content-Type", "application/xml")
-	ans, err := c.s3Call(ctx, op, http.MethodPost, bucket, url.Values{"delete": {""}}, body, h)
+	ans, err := c.s3Call(ctx, op, http.MethodPost, bucket, "", url.Values{"delete": {""}}, body, h)
 	if err != nil {
 		return 0, err
 	}
@@ -545,15 +672,21 @@ func (c *hippiusClient) deleteKeys(ctx context.Context, bucket string, keys []st
 	}
 	var res struct {
 		Errors []struct {
+			Key  string `xml:"Key"`
 			Code string `xml:"Code"`
 		} `xml:"Error"`
 	}
 	if xml.Unmarshal(ans.body, &res) != nil {
 		return 0, fmt.Errorf("hippius %s: unreadable answer", op)
 	}
-	failed, firstCode := 0, ""
+	asked := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		asked[k] = true
+	}
+	failed, gone, firstCode := 0, 0, ""
 	for _, e := range res.Errors {
-		if e.Code == "NoSuchKey" { // already gone
+		if e.Code == "NoSuchKey" && asked[e.Key] {
+			gone++
 			continue
 		}
 		if failed == 0 {
@@ -561,14 +694,15 @@ func (c *hippiusClient) deleteKeys(ctx context.Context, bucket string, keys []st
 		}
 		failed++
 	}
+	deleted := max(len(keys)-failed-gone, 0)
 	if failed > 0 {
 		msg := fmt.Sprintf("hippius %s: %d of %d keys not deleted", op, failed, len(keys))
 		if firstCode != "" {
 			msg += " (" + firstCode + ")"
 		}
-		return len(keys) - failed, errors.New(msg)
+		return deleted, errors.New(msg)
 	}
-	return len(keys), nil
+	return deleted, nil
 }
 
 func checkHippiusFolder(bucket, prefix string) error {
@@ -614,17 +748,21 @@ func (c *hippiusClient) apiCall(ctx context.Context, op, method, path string, bo
 	})
 }
 
-// s3Call sends one path-style bucket call, signed afresh on every try. Every
-// S3 call here is safe to repeat.
-func (c *hippiusClient) s3Call(ctx context.Context, op, method, bucket string, query url.Values, body []byte, header http.Header) (hippiusAnswer, error) {
+// s3Call sends one path-style call on a bucket, or on one key when key is
+// set, signed afresh on every try. Every S3 call here is safe to repeat.
+func (c *hippiusClient) s3Call(ctx context.Context, op, method, bucket, key string, query url.Values, body []byte, header http.Header) (hippiusAnswer, error) {
 	return c.do(ctx, op, c.s3Timeout, true, func(ctx context.Context) (*http.Request, error) {
 		u, err := url.Parse(c.s3Base)
 		if err != nil {
 			return nil, err
 		}
 		u.Path = "/" + bucket
+		if key != "" {
+			u.Path += "/" + key
+		}
 		// The wire path and query are the canonical ones, so what S3
-		// verifies is what was signed.
+		// verifies is what was signed: every byte of the key but
+		// A-Z a-z 0-9 - _ . ~ / is percent-escaped.
 		u.RawPath = s3URIEncode(u.Path, false)
 		u.RawQuery = s3CanonicalQuery(query)
 		req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
@@ -660,7 +798,7 @@ func (c *hippiusClient) do(ctx context.Context, op string, timeout time.Duration
 			if !idempotent || attempt >= c.maxAttempts {
 				return hippiusAnswer{}, fmt.Errorf("hippius %s: %s", op, why)
 			}
-		case ans.status >= 500 && ans.status != http.StatusNotImplemented && attempt < c.maxAttempts:
+		case idempotent && ans.status >= 500 && ans.status != http.StatusNotImplemented && attempt < c.maxAttempts:
 			code := s3ErrorCode(ans.body)
 			if code == "" {
 				code = apiErrorCode(ans.body)
