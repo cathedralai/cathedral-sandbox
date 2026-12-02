@@ -141,6 +141,8 @@ func (h *claimHistory) add(r claimRecord) error {
 	switch r.Kind {
 	case "won":
 		h.won(r)
+	case "granted":
+		h.granted(r)
 	case "outcome":
 		var o claimOutcomeRecord
 		if json.Unmarshal(r.Body, &o) != nil {
@@ -241,8 +243,26 @@ func (h *claimHistory) won(r claimRecord) {
 		log.Printf("ready rooms: claim journal record %d: a won with no usable mapping; its room is not mapped", r.Seq)
 		return
 	}
+	expires, _ := parseHotelTime(w.Run.ExpiresAt)
 	h.byRun[w.Run.RunID] = claimMapping{bid: w.Winner.Room, guest: w.Guest, m: roomMapping{run: w.Run.RunID,
-		customerLabels: w.CustomerLabels, wonAt: at, vcpu: w.Run.VCPU, memGiB: w.Run.MemoryGiB}}
+		customerLabels: w.CustomerLabels, wonAt: at, vcpu: w.Run.VCPU, memGiB: w.Run.MemoryGiB,
+		grant: at.Add(time.Duration(w.Run.LifetimeSeconds) * time.Second), lifetime: w.Run.LifetimeSeconds, expires: expires}}
+}
+
+// granted takes a granted record: the latest grant of a mapped run holds
+// (design 8.5), shorter or longer, whether or not its call was sent.
+func (h *claimHistory) granted(r claimRecord) {
+	var g claimGrantedRecord
+	if json.Unmarshal(r.Body, &g) != nil || g.Deadline <= 0 {
+		log.Printf("ready rooms: claim journal record %d: a granted that does not parse; ignored", r.Seq)
+		return
+	}
+	cm, ok := h.byRun[g.RunID]
+	if !ok || !h.trusted {
+		return
+	}
+	cm.m.grant, cm.m.lifetime = time.UnixMilli(g.Deadline), g.LifetimeSeconds
+	h.byRun[g.RunID] = cm
 }
 
 // outcome takes an outcome, or a revoked's outcome for run.

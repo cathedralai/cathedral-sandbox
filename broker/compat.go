@@ -1015,6 +1015,19 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatStat(w, r, rm) })
 	case tail == "lifetime" && (r.Method == "POST" || r.Method == "PATCH"):
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+		// A claimed room's lifetime change takes the room's turn first and
+		// holds it until its answer (claims_deadline.go).
+		var life *claimLifetime
+		if claimed {
+			l, err := b.beginLifetime(r.Context(), rm)
+			if err != nil {
+				e := b.lifetimeRefusal(rm)
+				compatErr(w, e.status, e.code, e.msg, 0)
+				return
+			}
+			life = l
+			defer life.end()
+		}
 		var req map[string]any
 		_ = json.Unmarshal(raw, &req)
 		ttl := 3600.0
@@ -1047,8 +1060,16 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		if maxTTL > 0 && ttl > float64(maxTTL) {
 			ttl = float64(maxTTL)
 		}
+		hbTimeout := 30 * time.Second
+		if life != nil {
+			life.grant(int(ttl)) // written and awaited before the call
+			hbTimeout = claimLifetimeTimeout
+		}
 		hb, _ := json.Marshal(map[string]any{"ttl_seconds": int(ttl)})
-		status, hdr, out, err := rm.h.do(r.Context(), "POST", "/v1/sandboxes/"+url.PathEscape(rm.hid)+"/heartbeat", nil, hb, 30*time.Second)
+		status, hdr, out, err := rm.h.do(r.Context(), "POST", "/v1/sandboxes/"+url.PathEscape(rm.hid)+"/heartbeat", nil, hb, hbTimeout)
+		if life != nil {
+			life.answered(status, out, err)
+		}
 		if claimed && b.fenced(rm, answeredAt(err)) {
 			compatErr(w, 409, "sandbox_deleting", "this sandbox is being deleted", 0)
 			return

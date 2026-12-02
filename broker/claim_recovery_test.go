@@ -161,7 +161,7 @@ func (rr *recoveryRig) install(hid, run string) {
 		b.mu.Unlock()
 		rr.t.Fatalf("room %s not in the room map", hid)
 	}
-	b.mapRoomLocked(h, rm, "g1", roomMapping{run: run, customerLabels: jobA, wonAt: time.Now(), vcpu: 1, memGiB: 4})
+	b.mapRoomLocked(h, rm, "g1", testMapping(run, jobA, time.Now(), rr.pc.roomExpires(hid)))
 	b.mu.Unlock()
 	rr.pc.sync("a")
 	mustFlush(rr.t, b.usageMeter)
