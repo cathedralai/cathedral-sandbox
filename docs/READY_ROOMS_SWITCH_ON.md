@@ -16,7 +16,7 @@ Scope of the first step:
 - [ ] Hotels carry the receipts front with the claim route (room-kit, #553, merged 16 Nov). Settle it per hotel from the attested `binding.software.room_kit` before the roll. No kit roll is expected; if a hotel's kit predates #553 it gets no pool rooms (no verified receipt key), it does not break.
 - [ ] Memory: not a gate at this size. An idle pool room is about 35 MiB (broker/pool.go `poolIdleRoomMiB`, measured 11 Nov: 3,100 idle rooms in about 108 GiB), so 2 ready rooms pin about 70 MiB per hotel. A claimed room is the customer's and may grow to its 4 GiB limit, as a cold node-22 room may. The pool also caps itself per hotel at the smaller of 20% of slots and 5% of memory at 35 MiB a room.
 - [ ] Known open items accepted for this step (see "Known limits").
-- [ ] P1 from #898 (no admission re-check after the claim slot wait) noted: a claim queues only when a hotel already has 40 claims in flight, which cannot happen while every hotel's target is 40 or less. Re-read before raising any target above 40.
+- [ ] P1 from #898 (no admission re-check after the claim slot wait) noted: a claim queues only when a hotel already has 40 claims in flight (claimInFlightMax). A target does not cap that (refill goes on during claims, and a claiming room leaves the ready count), but in this step the one guest that claims has max_rooms 30, so its claims in flight stay under 40. Re-read before raising that guest's max_rooms to 40 or more, or adding a guest with ready_rooms.
 
 ## Steps
 
@@ -38,7 +38,7 @@ c) Image warmth: no change. The pool makes rooms only on hotels where node-22's 
 
 ### 2. Roll (restart) the broker
 
-Spock's roll 2. After it, read `GET /v1/broker/ready-rooms` (operator key) with targets still 0: the journal state must be `complete`, and per hotel it shows `pool_creates`, `bound`, `bound_by_memory`, `free_slots` and `cold_keys`. Expect nc-sealed-2 and nc-sealed-3 eligible with node-22 warm; nc-sealed refused as reserved for a guest; nc-sealed-4 taking no room. Stop if any other hotel shows `pool_creates: true`.
+Spock's roll 2. After it, read `GET /v1/broker/ready-rooms` (operator key) with targets still 0. Confirm only two things: the journal state is `complete`, and nc-sealed (reserved for a guest) and nc-sealed-4 (drained, takes no room) show `pool_creates: false`. With every target at 0 this read cannot show image warmth: `cold_keys` lists only keys with a target above 0 (broker/pool.go, poolColdKeysLocked), so it is empty everywhere. Warmth is checked after the PUT (step 4, the stop rule).
 
 ### 3. Targets (live, no restart)
 
@@ -51,7 +51,7 @@ Written to `state_dir/ready-rooms.json` before it applies, so it survives restar
 
 ### 4. Check
 
-- `GET /v1/broker/ready-rooms`: `ready` reaches 2 on nc-sealed-2 and on nc-sealed-3, and 0 elsewhere.
+- **Stop rule, first:** `GET /v1/broker/ready-rooms` right after the PUT and again as rooms arrive. Per hotel, read `ready`, `creating` and `cold_keys`. Expect `ready` to reach 2 on nc-sealed-2 and on nc-sealed-3. If any other hotel shows a ready or creating pool room, PUT the target back to 0 at once (rollback step 2) and stop.
 - One compat create of the node-22 shape from the guest: 201, and the room is a claimed pool room (claims on the hotel go up by one, ready refills to 2).
 - One create from another guest, and one `room-1x4` create from the guest: both cold, as today.
 - The usage meter: the claimed room's run bills from the claim, with no pool time.
