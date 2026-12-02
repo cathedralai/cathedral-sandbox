@@ -1100,6 +1100,9 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 	if !poolVM {
 		s.resvObserveDelete(id, account, delDoc["existed"] != false, s.now().Unix())
 	}
+	// 4b. A Hippius folder: entry deleting, every token revoked under 30 s; the
+	// storage loop empties the folder. Never fails the delete (storage spec 4.5).
+	s.storageOnDelete(id)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

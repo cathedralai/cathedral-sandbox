@@ -468,7 +468,10 @@ func (s *vmStore) resvRemoveRecord(id string, rec *vmRecord) {
 	if err := s.saveLocked(); err != nil {
 		s.recs[id] = cur
 		log.Printf("vms: %s not saved after the release of %s: %v", vmsFile, id, err)
+		return
 	}
+	// A Hippius folder goes with it now, not at the next start (storage spec 4.5).
+	s.markStorageDeletingLocked(id)
 }
 
 // resvRetryPending retries every queued decision; a published one is dropped.

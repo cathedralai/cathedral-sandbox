@@ -32,9 +32,18 @@ func loadEvictTest(t *testing.T, dir string, count int, evict bool) *evictTest {
 // loadEvictTestJ is loadEvictTest with vm_reservation_journal as given.
 func loadEvictTestJ(t *testing.T, dir string, count int, evict, journal bool) *evictTest {
 	t.Helper()
+	return loadEvictTestWith(t, dir, count, evict, journal, nil)
+}
+
+// loadEvictTestWith is loadEvictTestJ with edit run on the config before it is written.
+func loadEvictTestWith(t *testing.T, dir string, count int, evict, journal bool, edit func(*config)) *evictTest {
+	t.Helper()
 	c := poolConfig(t, dir, count)
 	c.VMPoolEvict = evict
 	c.VMReservationJournal = journal
+	if edit != nil {
+		edit(&c)
+	}
 	et := &evictTest{poolTest: loadPoolTest(t, writeConfig(t, c), dir)}
 	base := et.host.answer
 	et.host.answer = func(args []string) ([]byte, int, error) {
