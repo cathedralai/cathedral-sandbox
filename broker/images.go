@@ -233,7 +233,7 @@ func (b *broker) noRoomReason(pl placement) createResult {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
-	var matching, down, draining, resting, pending, full, free, capped int
+	var matching, down, draining, silent, resting, pending, full, free, capped int
 	mb := b.minerBudgetNow()
 	for _, h := range b.hotelList() {
 		if !pl.allows(h) {
@@ -245,6 +245,8 @@ func (b *broker) noRoomReason(pl placement) createResult {
 			down++
 		case h.drain():
 			draining++
+		case h.listSilent:
+			silent++ // its room list does not answer (list_silence.go)
 		case now.Before(h.backoffUntil):
 			resting++
 		case !b.admitted(h, now) || b.awaitsRoomCheck(h) || !b.freshAttestOK(h, now):
@@ -258,8 +260,8 @@ func (b *broker) noRoomReason(pl placement) createResult {
 			full++
 		}
 	}
-	unavailable := down + draining + resting + pending
-	reason := map[string]int{"matching": matching, "down": down, "draining": draining, "resting": resting,
+	unavailable := down + draining + silent + resting + pending
+	reason := map[string]int{"matching": matching, "down": down, "draining": draining, "list_silent": silent, "resting": resting,
 		"pending_admission": pending, "full": full}
 	if capped > 0 {
 		reason["miner_capped"] = capped
@@ -281,6 +283,9 @@ func (b *broker) noRoomReason(pl placement) createResult {
 		return answer(503, "hotels_not_admitted", "the selected hotels have not passed admission (health and attestation) yet; retry later")
 	}
 	if unavailable > 0 && full == 0 {
+		if silent > 0 {
+			return answer(503, "hotels_unavailable", "selected hotels are down, draining or not listing their rooms; retry later")
+		}
 		return answer(503, "hotels_unavailable", "selected hotels are down or draining; retry later")
 	}
 	if unavailable > 0 {
@@ -640,14 +645,14 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 			continue
 		}
 		free := b.freeFor(h)
-		if now := time.Now(); free < 0 || !h.ok || h.drain() || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
+		if now := time.Now(); free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
 			free = 0
 		}
 		labels := h.labels()
 		if labels == nil {
 			labels = map[string]string{}
 		}
-		row := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "up": h.ok, "drain": h.drain(), "free_rooms": free, "down_since": downSince(h)}
+		row := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent, "free_rooms": free, "down_since": downSince(h)}
 		if h.pinOnly() {
 			row["pin_only"] = true // listed for its owner; takes only marked dedicated creates (pin_only.go)
 		}

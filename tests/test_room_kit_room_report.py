@@ -121,7 +121,14 @@ def sock(root: Path, room: str = ROOM) -> str:
 def post(path: str, body, conn: UnixHTTPConnection | None = None):
     c = conn or UnixHTTPConnection(path)
     raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-    c.request("POST", "/v1/report", body=raw, headers={"Content-Type": "application/json"})
+    try:
+        c.request("POST", "/v1/report", body=raw, headers={"Content-Type": "application/json"})
+    except (BrokenPipeError, ConnectionResetError):
+        # The front refuses a body over ROOM_REPORT_BODY_MAX on its Content-Length alone: it writes
+        # the 413 and closes without reading the body, so the rest of this write can race that close.
+        # The answer is already in this socket; read it. Any other request still fails here.
+        if len(raw) <= rr.ROOM_REPORT_BODY_MAX:
+            raise
     r = c.getresponse()
     out = r.read()
     return r.status, dict(r.getheaders()), (json.loads(out) if out else None)

@@ -32,24 +32,35 @@ What it counts:
   survives), and its last started run has a close record (launch_unresolved, set by vm_ctl.py).
   Unknown unit state, an unreadable control group and unreadable history all hold: the ledger
   never frees what it cannot prove. A start takes the room again under the capacity lock.
+- Extra SNP guests: an SNP guest that is neither a kit nor a VM (the SN94 miner guest,
+  cathedral-sn94-miner-guest.service) counts only when the operator declares it in the host file
+  (extra_snp_guests, below). A declared guest counts its memory, its vCPUs and one ASID in the
+  commit while systemd says its unit is enabled or active: an enabled guest that is stopped for
+  maintenance comes back, so it keeps its room, as a stopped kit does. Only a unit proven both
+  disabled and inactive counts nothing. Unknown unit state keeps its room. It owns an ASID (the
+  live check) only while its unit is active. A guest that is not declared is never guessed: its
+  ASID stays asid_unaccounted.
 - A kit unit, env file or record that cannot be read refuses every VM create and start
-  (resource kit_unaccounted): the ledger never guesses a size.
+  (resource kit_unaccounted): the ledger never guesses a size. So does an extra_snp_guests entry
+  that does not parse, and a host file that is not JSON.
 
 Rules (spec section 9 table), on create (commit) and start (live):
-- memory: create and start, kits + the VMs that hold compute + this VM once, each plus
-  GUEST_OVERHEAD_MIB, plus the 32 GiB reserve (install-sealed.sh) <= MemTotal. Start also needs
-  MemAvailable >= mem + overhead + reserve. An enabled VM is committed before QEMU allocates, so
-  two starts in a row cannot both pass on memory the first has not taken yet.
+- memory: create and start, kits + the VMs that hold compute + the extra guests that hold + this
+  VM once, each plus GUEST_OVERHEAD_MIB, plus the 32 GiB reserve (install-sealed.sh) <= MemTotal.
+  Start also needs MemAvailable >= mem + overhead + reserve. An enabled VM is committed before
+  QEMU allocates, so two starts in a row cannot both pass on memory the first has not taken yet.
 - disk, per file system (by device): avail minus the remaining growth of every sparse file on it
   (logical size minus allocated: VM disks, kit scratch.raw and data.raw) minus the new VM's full
   size >= the reserve. Start: the same without the new VM.
 - SNP ASIDs: create and start, one per kit (running or not, so a stopped kit can always restart)
-  plus one per VM that holds compute plus this VM <= misc.capacity sev_es. An ASID is held by a
-  QEMU process, so a VM whose process has not exited still holds its slot, and one whose launcher
-  runs but has not allocated is already counted. Start then reads misc.current last: more in use
-  than running kits plus VMs that hold compute means an ASID owned outside the ledger, or one a
-  stopped guest has not given back (resource asid_unaccounted).
-- vCPU: create and start, kits + the VMs that hold compute + this VM <= threads - 4 (ratio 1.0).
+  plus one per VM that holds compute plus one per extra guest that holds plus this VM <=
+  misc.capacity sev_es. An ASID is held by a QEMU process, so a VM whose process has not exited
+  still holds its slot, and one whose launcher runs but has not allocated is already counted.
+  Start then reads misc.current last: more in use than running kits plus active extra guests
+  plus VMs that hold compute means an ASID owned outside the ledger, or one a stopped guest has
+  not given back (resource asid_unaccounted).
+- vCPU: create and start, kits + the VMs that hold compute + the extra guests that hold + this VM
+  <= threads - 4 (ratio 1.0).
 - A kit install (assess-kit) is refused on vCPUs or ASIDs only when it raises that commit: a
   like-for-like roll of a kit is never refused by a limit the host was already over.
 
@@ -63,6 +74,14 @@ Off by default: admission runs only while the VM host switch /etc/cathedral/snp-
 exists (VM spec r2 section 12). It is also the VM3 host config, so without it no VM can be created
 and install-sealed.sh behaves as before. Turn it on only while no kit install is running: an
 install that started before has no record and no install lock.
+
+The host file's optional extra_snp_guests key declares the SNP guests outside the kits and VMs
+(vm_ctl.py, vm_gates.py and launch-vm.py ignore it):
+  "extra_snp_guests": [{"unit": "cathedral-sn94-miner-guest.service", "mem_gib": 8, "vcpus": 4}]
+unit: a plain .service name (lowercase letters, digits, '.', '_', '-'), listed once, and not a
+room-sealed- or cathedral-vm- unit (those are counted as kits and VMs already). mem_gib and vcpus:
+positive integers, the guest's QEMU -m and -smp. An entry holds exactly these three keys.
+
 The custom-guest refusal (a dedicated custom-guest host never takes a VM) always runs on create.
 
 VM_CAPACITY_ROOT (default /) prefixes the host paths above, for tests.
@@ -101,6 +120,10 @@ RESOURCES = ("memory", "disk", "asid", "asid_unaccounted", "vcpu", "kit_unaccoun
              "custom_guest_host")
 
 SWITCH = "etc/cathedral/snp-vm-host.json"
+EXTRA_GUESTS_KEY = "extra_snp_guests"  # in the host file SWITCH (the module docstring)
+EXTRA_GUEST_FIELDS = {"unit", "mem_gib", "vcpus"}
+EXTRA_UNIT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,90}\.service$")
+COUNTED_UNIT_PREFIXES = ("room-sealed-", "cathedral-vm-")  # kits and VMs, counted on their own
 LOCK = "run/lock/cathedral-snp-capacity.lock"
 KIT_RECORDS = "var/lib/cathedral-snp/kits"
 CUSTOM_GUEST_ALLOW = "etc/cathedral/custom-guest.allow"
@@ -419,6 +442,61 @@ def vm_list() -> tuple[list[VM], list[dict]]:
         except (OSError, UnicodeDecodeError, ValueError) as e:
             bad.append({"vm": d.name, "detail": str(e) if isinstance(e, ValueError) else type(e).__name__})
     return vms, bad
+
+
+# ---- extra SNP guests ------------------------------------------------------------------
+
+@dataclass
+class ExtraGuest:
+    """An SNP guest the operator declared in the host file that is neither a kit nor a VM."""
+    unit: str
+    vcpus: int
+    mem_gib: int
+    active: bool = False  # systemd says the unit is active: its QEMU can own an ASID
+    # Counted in the commit. True until snapshot(states=True) proves the unit disabled and inactive.
+    holds: bool = True
+
+
+def extra_guest(entry: object) -> ExtraGuest:
+    if not isinstance(entry, dict) or set(entry) != EXTRA_GUEST_FIELDS:
+        raise ValueError("an entry must hold exactly unit, mem_gib and vcpus")
+    unit = entry["unit"]
+    if not isinstance(unit, str) or not EXTRA_UNIT_RE.fullmatch(unit):
+        raise ValueError(f"unit {unit!r} is not a plain .service name")
+    if unit.startswith(COUNTED_UNIT_PREFIXES):
+        raise ValueError(f"{unit} is a kit or VM unit, which the ledger counts already")
+    for key in ("mem_gib", "vcpus"):
+        if type(entry[key]) is not int or entry[key] < 1:
+            raise ValueError(f"{unit}: {key} is not a positive integer")
+    return ExtraGuest(unit=unit, vcpus=entry["vcpus"], mem_gib=entry["mem_gib"])
+
+
+def extra_guests() -> tuple[list[ExtraGuest], list[dict]]:
+    """The host file's extra_snp_guests. No host file or no key declares none. A host file that is
+    not a JSON object, or an entry that does not parse, is unaccounted: it is never skipped."""
+    path = hp(SWITCH)
+    where = f"{path} {EXTRA_GUESTS_KEY}"
+    try:
+        doc = json.loads(path.read_text())
+    except FileNotFoundError:
+        return [], []
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        detail = "not JSON" if isinstance(e, ValueError) else f"unreadable: {type(e).__name__}"
+        return [], [{"record": where, "name": "", "detail": f"the host file is {detail}"}]
+    entries = doc.get(EXTRA_GUESTS_KEY, []) if isinstance(doc, dict) else None
+    if not isinstance(entries, list):
+        return [], [{"record": where, "name": "", "detail": "not a list in a JSON object"}]
+    guests, bad = [], []
+    for i, entry in enumerate(entries):
+        try:
+            g = extra_guest(entry)
+            if any(other.unit == g.unit for other in guests):
+                raise ValueError(f"{g.unit} is listed twice")
+        except ValueError as e:
+            bad.append({"record": where, "name": "", "detail": f"entry {i}: {e}"})
+            continue
+        guests.append(g)
+    return guests, bad
 
 
 # ---- systemd -----------------------------------------------------------------------------
@@ -964,6 +1042,7 @@ class Ledger:
     vm_unaccounted: list[dict]
     host: Host
     overhead_kib: int = field(default_factory=lambda: GUEST_OVERHEAD_MIB * KIB_PER_MIB)
+    extras: list[ExtraGuest] = field(default_factory=list)
 
     def sparse_files(self) -> list[Sparse]:
         files = []
@@ -1012,16 +1091,22 @@ class Ledger:
         """The VMs that hold compute, without the VM named skip (a start counts itself once)."""
         return [v for v in self.vms if v.holds and v.name != skip]
 
+    def held_extras(self) -> list[ExtraGuest]:
+        """The declared extra SNP guests that are not proven disabled and inactive."""
+        return [e for e in self.extras if e.holds]
+
     def mem_commit_kib(self, skip: str | None = None) -> int:
         kits = sum(k.mem_gib * KIB_PER_GIB + self.overhead_kib for k in self.kits)
         vms = sum(v.mem_gib * KIB_PER_GIB + self.overhead_kib for v in self.holding(skip))
-        return kits + vms + MEM_RESERVE_GIB * KIB_PER_GIB
+        extras = sum(e.mem_gib * KIB_PER_GIB + self.overhead_kib for e in self.held_extras())
+        return kits + vms + extras + MEM_RESERVE_GIB * KIB_PER_GIB
 
     def cpu_commit(self, skip: str | None = None) -> int:
-        return sum(k.vcpus for k in self.kits) + sum(v.vcpus for v in self.holding(skip))
+        return (sum(k.vcpus for k in self.kits) + sum(v.vcpus for v in self.holding(skip))
+                + sum(e.vcpus for e in self.held_extras()))
 
     def asid_commit(self, skip: str | None = None) -> int:
-        return len(self.kits) + len(self.holding(skip))
+        return len(self.kits) + len(self.holding(skip)) + len(self.held_extras())
 
     def refuse_compute(self, vcpus: int, mem_gib: int, skip: str | None = None) -> None:
         """The commit rules for one VM of this size on top of what is held: memory, ASIDs, vCPUs."""
@@ -1030,18 +1115,19 @@ class Ledger:
         if h.mem_total_kib is None:
             raise CapacityRefusal("memory", "MemTotal unreadable")
         if need > h.mem_total_kib:
-            raise CapacityRefusal("memory", f"kits, VMs, overhead and reserve with this VM need {gib(need, KIB_PER_GIB)}"
-                                            f" of MemTotal {gib(h.mem_total_kib, KIB_PER_GIB)}")
+            raise CapacityRefusal("memory", f"kits, VMs, extra SNP guests, overhead and reserve with this VM need"
+                                            f" {gib(need, KIB_PER_GIB)} of MemTotal {gib(h.mem_total_kib, KIB_PER_GIB)}")
         held = len(self.holding(skip))
         asids = self.asid_commit(skip) + 1
         if asids > h.asid_capacity:
-            raise CapacityRefusal("asid", f"{len(self.kits)} kit(s) and {held + 1} VM(s) need {asids}"
-                                          f" SNP ASIDs, misc.capacity sev_es is {h.asid_capacity}")
+            raise CapacityRefusal("asid", f"{len(self.kits)} kit(s), {len(self.held_extras())} extra SNP guest(s)"
+                                          f" and {held + 1} VM(s) need {asids} SNP ASIDs, misc.capacity sev_es"
+                                          f" is {h.asid_capacity}")
         if h.threads is None:
             raise CapacityRefusal("vcpu", "/proc/cpuinfo unreadable")
         cpus = self.cpu_commit(skip) + vcpus
         if cpus > h.threads - HOST_THREADS:
-            raise CapacityRefusal("vcpu", f"kits and VMs with this VM need {cpus} vCPUs, the limit is"
+            raise CapacityRefusal("vcpu", f"kits, VMs and extra SNP guests with this VM need {cpus} vCPUs, the limit is"
                                           f" {h.threads} threads less {HOST_THREADS}")
 
     def refuse_unaccounted(self, skip_kit: str | None = None) -> None:
@@ -1064,13 +1150,19 @@ def snapshot(states: bool = False) -> Ledger:
         else:
             merged[k.name] = k
     vms, bad_vms = vm_list()
-    led = Ledger(kits=list(merged.values()), unaccounted=bad + bad_records, vms=vms, vm_unaccounted=bad_vms,
-                 host=host_facts())
+    extras, bad_extras = extra_guests()
+    led = Ledger(kits=list(merged.values()), unaccounted=bad + bad_records + bad_extras, vms=vms,
+                 vm_unaccounted=bad_vms, host=host_facts(), extras=extras)
     if states:
         for k in led.kits:
             # Unknown counts as stopped: a stopped kit keeps its ASID reserved, the larger count.
             st = unit_state(k.unit) if k.unit else None
             k.active = bool(st and st[0])
+        for e in led.extras:
+            # Only proven disabled and inactive frees its room; only proven active owns an ASID.
+            st = unit_state(e.unit)
+            e.active = bool(st and st[0])
+            e.holds = st is None or st[0] or st[1]
         for v in led.vms:
             # Unknown counts as live for the others: it may hold memory and an ASID.
             st = unit_state(f"cathedral-vm-{v.name}.service")
@@ -1129,9 +1221,11 @@ ASID_LOOK_WAIT = float(os.environ.get("VM_ASID_LOOK_WAIT", "0.5"))
 
 def asid_owners(led: Ledger, skip: str) -> int:
     """How many guests can own an ASID right now: a kit that runs, a kit with an open install and
-    no unit yet (install-sealed.sh writes and starts it outside the capacity lock), and a VM that
-    holds compute. A stopped kit keeps a slot in the commit and owns none."""
-    return sum(k.active or k.unit is None for k in led.kits) + len(led.holding(skip=skip))
+    no unit yet (install-sealed.sh writes and starts it outside the capacity lock), a declared
+    extra SNP guest whose unit is active, and a VM that holds compute. A stopped kit keeps a slot
+    in the commit and owns none. An SNP guest the host file does not declare is never an owner."""
+    return (sum(k.active or k.unit is None for k in led.kits) + sum(e.active for e in led.extras)
+            + len(led.holding(skip=skip)))
 
 
 def refuse_unaccounted_asids(led: Ledger, name: str) -> None:
@@ -1154,7 +1248,8 @@ def refuse_unaccounted_asids(led: Ledger, name: str) -> None:
         if current <= owners:
             return
     raise CapacityRefusal("asid_unaccounted", f"{current} SNP ASIDs are in use and the ledger counts"
-                                              f" {owners} running kit(s) and VM(s) that can own one")
+                                              f" {owners} running kit(s), declared extra SNP guest(s) and"
+                                              f" VM(s) that can own one")
 
 
 # ---- custom-guest hosts (dedicated spec r9 5.1, 5.2) ---------------------------------------------
@@ -1295,10 +1390,11 @@ def assess_kit(env_path: str, data_reset: bool = False, install_id: str | None =
         # at its size always goes through, whatever the host already carries.
         cpus, asids = led.cpu_commit(), led.asid_commit()
         if asids > asids_before and asids > h.asid_capacity:
-            raise CapacityRefusal("asid", f"kits and the VMs that hold compute need {asids} SNP ASIDs,"
-                                          f" misc.capacity sev_es is {h.asid_capacity}")
+            raise CapacityRefusal("asid", f"kits and the VMs and extra SNP guests that hold compute need {asids}"
+                                          f" SNP ASIDs, misc.capacity sev_es is {h.asid_capacity}")
         if cpus > cpus_before and (h.threads is None or cpus > h.threads - HOST_THREADS):
-            raise CapacityRefusal("vcpu", f"kits and the VMs that hold compute need {cpus} vCPUs, the limit is"
+            raise CapacityRefusal("vcpu", f"kits and the VMs and extra SNP guests that hold compute need {cpus}"
+                                          f" vCPUs, the limit is"
                                           f" {h.threads} threads less {HOST_THREADS}")
         write_atomic(record_path(new.name, install_id),
                      json.dumps(kit_record(mine, install_id), sort_keys=True) + "\n")
@@ -1351,8 +1447,10 @@ def report(broker: dict[str, int] | None = None) -> dict:
     """Everything the ledger sees, the VM share left after the kits, and the broker config check."""
     led = snapshot(states=True)
     h = led.host
+    # The VM share is what is left after the kits and the extra SNP guests that hold.
     kits_mem = sum(k.mem_gib * KIB_PER_GIB + led.overhead_kib for k in led.kits)
-    kits_cpu = sum(k.vcpus for k in led.kits)
+    kits_mem += sum(e.mem_gib * KIB_PER_GIB + led.overhead_kib for e in led.held_extras())
+    kits_cpu = sum(k.vcpus for k in led.kits) + sum(e.vcpus for e in led.held_extras())
     by_dev: dict[int, list[Sparse]] = {}
     for f in led.sparse_files():
         by_dev.setdefault(device_of(f.path), []).append(f)
@@ -1385,7 +1483,7 @@ def report(broker: dict[str, int] | None = None) -> dict:
         "vcpus": None if h.threads is None else h.threads - HOST_THREADS - kits_cpu,
         "mem_gib": None if h.mem_total_kib is None
         else (h.mem_total_kib - MEM_RESERVE_GIB * KIB_PER_GIB - kits_mem) // KIB_PER_GIB,
-        "asids": h.asid_capacity - len(led.kits),
+        "asids": h.asid_capacity - len(led.kits) - len(led.held_extras()),
         "disk_gib": vm_disk_share,
     }
     out = {
@@ -1400,6 +1498,8 @@ def report(broker: dict[str, int] | None = None) -> dict:
                   "active": k.active,
                   # Open install records: a confirmed install of the kit drops them all.
                   "open_installs": [f.stem.rpartition(".")[2] for f in open_records(k.name)]} for k in led.kits],
+        "extra_snp_guests": [{"unit": e.unit, "vcpus": e.vcpus, "mem_gib": e.mem_gib, "active": e.active,
+                              "holds_compute": e.holds} for e in led.extras],
         "unaccounted": led.unaccounted + led.vm_unaccounted,
         "vms": [{"name": v.name, "vcpus": v.vcpus, "mem_gib": v.mem_gib, "disk_gib": v.disk_gib,
                  "active": v.active, "enabled": v.enabled, "holds_compute": v.holds} for v in led.vms],

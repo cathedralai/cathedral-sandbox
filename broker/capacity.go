@@ -206,11 +206,40 @@ func (b *broker) admissibleFree(h *hotel, now time.Time) int {
 	return b.admissibleFreeIn(h, now, mb)
 }
 
+// reportedFree and reportedFreeIn are what the capacity reads publish as free
+// rooms (the catalog, its totals, the hotel list): admissibleFree, and 0 when
+// the hotel's disk admission refuses even the smallest room, the base disk
+// (diskFits with baseRoomDiskGiB, the rule pickIn runs for a base create). So a
+// hotel with a disk_extra_gib budget, even 0, is never full here: a base room
+// always fits it. Only a hotel with disk_admit_used_pct at or over its line is.
+// No room_data_used_pct reading yet keeps admissibleFree as it was. The placer, the pool keeper and the "sold out of disk" probe keep
+// admissibleFreeIn: they apply diskFits with the create's own disk, and a
+// smaller or unchecked room must still find a hotel the default room cannot.
+// Caller holds b.mu.
+func (b *broker) reportedFree(h *hotel, now time.Time) int {
+	var mb *minerBudget
+	if h.cfg.MinerHotkey != "" {
+		mb = b.minerBudgetNow()
+	}
+	return b.reportedFreeIn(h, now, mb)
+}
+
+func (b *broker) reportedFreeIn(h *hotel, now time.Time, mb *minerBudget) int {
+	f := b.admissibleFreeIn(h, now, mb)
+	if f > 0 && h.roomDataPct != nil && !b.diskFits(h, baseRoomDiskGiB) {
+		return 0
+	}
+	return f
+}
+
 // admissibleFreeIn is admissibleFree with the miner caps (placement.go) read
 // once by the caller; mb nil is no cap. Caller holds b.mu.
 func (b *broker) admissibleFreeIn(h *hotel, now time.Time, mb *minerBudget) int {
 	if !h.ok || h.leaving || h.drain() || now.Before(h.backoffUntil) || !b.admitted(h, now) || b.awaitsRoomCheck(h) {
 		return 0
+	}
+	if h.listSilent {
+		return 0 // its rooms cannot be metered while its list does not answer (list_silence.go)
 	}
 	if !b.freshAttestOK(h, now) {
 		return 0 // a miner hotel without a fresh pass takes no new room (fresh_attest.go)
@@ -260,8 +289,8 @@ func (b *broker) capacityDoc(e capacityEntry, now time.Time, mb *minerBudget) ma
 		reserved = r
 	}
 	d := map[string]any{
-		"id": h.cfg.ID, "class": hotelClass(h), "labels": labels, "up": h.ok, "drain": h.drain(),
-		"free_rooms": b.admissibleFreeIn(h, now, mb), "source": e.source, "down_since": downSince(h),
+		"id": h.cfg.ID, "class": hotelClass(h), "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent,
+		"free_rooms": b.reportedFreeIn(h, now, mb), "source": e.source, "down_since": downSince(h),
 		"reserved_for": reserved, "slots": h.slots, "admission": b.admissionDoc(h, now),
 		// last_ok_at: the last good /room/health answer. health_late: rooms
 		// answer but health is slow; the hotel is still up and placed (AB#869).
@@ -292,11 +321,14 @@ type classTotals struct {
 	Hotels    int `json:"hotels"`
 	Joined    int `json:"joined"`
 	Up        int `json:"up"`
-	Placeable int `json:"placeable"` // free_rooms > 0 is not needed: up, admitted, not draining or resting
+	Placeable int `json:"placeable"` // free_rooms > 0 is not needed: up, admitted, not draining, resting or list silent
 	Pending   int `json:"pending_admission"`
 	Draining  int `json:"draining"`
-	Slots     int `json:"slots"`
-	FreeRooms int `json:"free_rooms"`
+	// ListSilent: up, but its room list does not answer, so it takes no
+	// new room (list_silence.go).
+	ListSilent int `json:"list_silent"`
+	Slots      int `json:"slots"`
+	FreeRooms  int `json:"free_rooms"`
 }
 
 // addTotals adds h to the class totals. It takes h's free rooms from mb, so
@@ -319,11 +351,13 @@ func (b *broker) addTotals(t map[string]*classTotals, e capacityEntry, now time.
 		c.Draining++
 	case h.ok && (!b.admitted(h, now) || b.awaitsRoomCheck(h) || !b.freshAttestOK(h, now)):
 		c.Pending++
+	case h.ok && h.listSilent:
+		c.ListSilent++
 	case h.ok && !now.Before(h.backoffUntil):
 		c.Placeable++
 	}
 	c.Slots += h.slots
-	f := b.admissibleFreeIn(h, now, mb)
+	f := b.reportedFreeIn(h, now, mb)
 	mb.consume(h, f)
 	c.FreeRooms += f
 }
@@ -351,7 +385,12 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 				lent = l
 			}
 			d["lent_from"] = lent
+			// rooms_in_use: rooms held plus creates in flight, as the hotel
+			// admin view shows it; the capacity sweeper's low-use test reads it
+			// (sweeper spec PR 9). Operator view only.
+			d["rooms_in_use"] = e.h.used()
 			diskDoc(e.h, d) // disk budget (disk.go, AB#831)
+			b.diskFullDoc(e.h, d)
 			out = append(out, d)
 			b.addTotals(totals, e, now, sum)
 			continue
@@ -371,6 +410,7 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			d["reservation_generation"] = gen
 		}
 		guestDiskDoc(e.h, d)
+		b.diskFullDoc(e.h, d)
 		out = append(out, d)
 	}
 	heldOut := b.freshHeldOutCount(now)

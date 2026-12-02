@@ -54,8 +54,15 @@ var (
 
 var errNoExecStore = errors.New("no state_dir")
 
-// nativeExecDrain is how long a stopping broker waits for running execs.
-var nativeExecDrain = 60 * time.Second
+// nativeExecDrain is the most a stopping broker waits for running execs that
+// the next broker could not re-attach (see drainNativeExecs). An exec the
+// hotel front confirms it holds is not waited for at all. Variables so tests
+// can use small values.
+var (
+	nativeExecDrain     = 60 * time.Second
+	nativeExecDrainPoll = 250 * time.Millisecond // between two re-attach checks of one exec
+	nativeExecProbeWait = 2 * time.Second        // one re-attach check
+)
 
 // Re-attach (AB#756). Variables so tests can use small values.
 const (
@@ -85,6 +92,7 @@ type nativeExec struct {
 	Handle  string `json:"hotel_handle,omitempty"`
 	Timeout int    `json:"timeout_seconds,omitempty"`
 	done    chan struct{}
+	starter bool // started by this process: its goroutine holds the hotel call (not a resumed exec)
 	cancel  context.CancelFunc
 	ctx     context.Context // ends on DELETE or on broker stop (resumed execs only)
 }
@@ -109,6 +117,11 @@ func newNativeExecs() *nativeExecs {
 
 // stopNativeResume ends the re-attach loops; their execs stay running on disk.
 func (b *broker) stopNativeResume() { b.nexec.stopFunc() }
+
+// stopping is closed when the broker starts to stop. Long waits that a client
+// simply repeats (polls, the live event stream) end on it, so they do not hold
+// srv.Shutdown for its whole grace.
+func (b *broker) stopping() <-chan struct{} { return b.nexec.stop.Done() }
 
 // loadNativeExecs reads the saved execs. A command that was running when the
 // file was written is re-attached by resumeNativeExecs when it has a hotel
@@ -406,7 +419,7 @@ func (b *broker) nativeExecStart(w http.ResponseWriter, g *guestState, rm *room,
 	// The handle is ours, never the caller's spill_token: two execs can share a
 	// token, and a minted token would turn on the hotel's spill buffer.
 	ex := &nativeExec{ID: newUUID(), Guest: g.cfg.ID, Room: bid, State: "running", Started: time.Now(), done: make(chan struct{}), cancel: cancel,
-		Handle: strings.ReplaceAll(newUUID(), "-", ""), Timeout: timeout}
+		Handle: strings.ReplaceAll(newUUID(), "-", ""), Timeout: timeout, starter: true}
 	n := b.nexec
 	n.mu.Lock()
 	n.pruneLocked(time.Now())
@@ -499,6 +512,9 @@ func (b *broker) nativeExecPoll(w http.ResponseWriter, r *http.Request, g *guest
 		case <-ex.done:
 		case <-time.After(time.Duration(wait) * time.Second):
 		case <-r.Context().Done():
+		case <-b.stopping():
+			// The broker is stopping: answer now with the state as it is, so this
+			// poll does not hold srv.Shutdown for its whole wait. The caller polls again.
 		}
 	}
 	n.mu.Lock()
@@ -514,17 +530,80 @@ func (b *broker) nativeExecPoll(w http.ResponseWriter, r *http.Request, g *guest
 	writeJSON(w, 200, out)
 }
 
-// drainNativeExecs waits for running execs, up to d, then saves. Execs still
-// running afterwards are saved running with their hotel handle, and the next
-// broker re-attaches them. Re-attach loops end at stopNativeResume, before this.
+// drainNativeExecs waits for running execs, then saves. An exec the hotel's
+// front confirms it holds (the same answer a re-attach reads: X-Room-Exec-State
+// running or done) is not waited for: it is saved running with its handle and
+// the next broker re-attaches it, so the stop does not wait on customer work
+// that survives it. An exec the front does not confirm (a front without
+// re-attach, an exec it could not track, a start not yet at the hotel, an
+// unreachable hotel) is waited for, up to d, because only this process can
+// deliver its answer. Each is checked again every nativeExecDrainPoll, so a
+// start that is still on its way turns confirmed within milliseconds.
+// Re-attach loops end at stopNativeResume, before this.
 func (b *broker) drainNativeExecs(d time.Duration) {
-	idle := make(chan struct{})
-	go func() { b.nexec.wg.Wait(); close(idle) }()
-	select {
-	case <-idle:
-	case <-time.After(d):
+	n := b.nexec
+	n.mu.Lock()
+	var waits []*nativeExec
+	for _, ex := range n.execs {
+		if ex.starter && ex.State == "running" {
+			waits = append(waits, ex)
+		}
 	}
+	n.mu.Unlock()
+	deadline := time.Now().Add(d)
+	var wg sync.WaitGroup
+	for _, ex := range waits {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b.waitExecSafe(ex, deadline)
+		}()
+	}
+	wg.Wait()
 	_ = b.saveNativeExecs()
+}
+
+// waitExecSafe returns when ex ended, when the hotel front holds it for a
+// re-attach, or at the deadline.
+func (b *broker) waitExecSafe(ex *nativeExec, deadline time.Time) {
+	for {
+		select {
+		case <-ex.done:
+			return
+		default:
+		}
+		left := time.Until(deadline)
+		if left <= 0 || b.execReattachable(ex, min(left, nativeExecProbeWait)) {
+			return
+		}
+		t := time.NewTimer(min(left, nativeExecDrainPoll))
+		select {
+		case <-ex.done:
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// execReattachable reports whether the hotel's front answers a result read for
+// ex's handle with its state header, which is what resumeNativeExec acts on.
+// Any other answer (404 exec_unknown, an old front's 4xx, an error, no answer)
+// is not a confirmation. The read does not wait and changes nothing.
+func (b *broker) execReattachable(ex *nativeExec, timeout time.Duration) bool {
+	h, path, q := b.nativeExecResultPath(ex)
+	if h == nil || ex.Handle == "" {
+		return false
+	}
+	q.Set("wait", "0")
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_, hdr, _, err := h.doHeaders(ctx, h.cfg.API, "GET", path, q, nil, timeout, nil)
+	if err != nil {
+		return false
+	}
+	st := hdr.Get(nativeExecStateHeader)
+	return st == "running" || st == "done"
 }
 
 // routeNativeExec handles the exec start and poll tails; it reports whether it took the request.
