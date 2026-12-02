@@ -1,4 +1,4 @@
-# Plan r2: Omarchy desktop, every size, under 1 s, every customer (2 Dec 2026)
+# Plan r3: a desktop in every size (Sway first, Omarchy in the background), under 1 s, every customer (2 Dec 2026)
 
 **Rule, from Fred (2 Dec), verbatim:** "sell to every single customer sandboxes of 3 different sizes, or whatever size we have defined now, that open in under a second, that run on omarchy with full desktop use ... omarchy should be our base image". Done "in concert with spock and toby for reviews". "research rea dand plan first".
 
@@ -9,21 +9,29 @@
 
 Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unverified; [D] decision needed, and from whom.
 
-## 1. Verdict on Omarchy as the base image
+## 1. Verdict on the desktop
 
-- **Already tried: a measured no-go.** AB#758, closed 18 Nov: Hyprland 0.55.2 crashed at start (`CBackend::create() failed!`) in 3 of 3 sealed rooms on nc-sealed-3, because rooms have no graphics device [M, n=3]. The decision then was to keep Omarchy out of the catalog, and that a GPU or VM route needs separate approval. Nothing has changed: shared hotels run rooms under gVisor with emulated devices only (`sandbox_guest.py:3093-3098`) [V].
-- **Three ways forward:**
+**Fred, 2 Dec, verbatim:** "we should focus her first and keep omarchy in background" (on the Sway result below). Sway is the lead option. Omarchy (Hyprland) continues as a background check.
+
+- **Correction (2 Dec):** Omarchy does not need a GPU. Hyprland needs a display device (a DRM node), and gVisor has no DRM support, so it still cannot run in a gVisor room. Full report: `omarchy-no-gpu-check.md`; evidence: `omarchy-no-gpu-evidence/` [M, n=1 each, a colima ARM64 VM on the Mac, not our x86 hotels; Arch amd64 runs were Rosetta-emulated, so their CPU numbers are inflated]:
+  - No DRM node, Hyprland 0.55.2 and 0.57.2, runc and runsc: `Cannot open backend: no allocator available`, then `CBackend::create() failed!`, exit 134. That is the AB#758 crash. Hyprland's headless backend does not remove the need for the node.
+  - A vkms node (a software display device from a stock kernel module) under runc: Hyprland with Omarchy's own config draws on llvmpipe, VNC frame, keyboard and pointer pass. Native ARM64: idle 0.1% CPU, about 194 MB for Hyprland, about 330 MB with Xwayland and wayvnc; moving a window 139% CPU default, 79% with Omarchy's CPU-rendering settings.
+  - The same node passed into runsc: visible, but opening it fails with ENXIO.
+  - The only gVisor route found: a Hyprland fork from the Android ports, nested in another compositor, about 4,400 lines of patches pinned to 0.56.1. Not built.
+  - Sway 1.10.1, headless backend, pixman software renderer, under runsc, with no devices: works (option S below).
+- **Four ways forward:**
 
 | Option | What | Status | Cost |
 |---|---|---|---|
-| O | Arch with Omarchy's packages and configs, plus Hyprland with an unofficial software-render patch (timsonner/aquamarine-swrender) | Never tested in a container or under gVisor [U] | We carry the patch. The screen is drawn on the customer's vCPU. Idle RAM about 2.3 GB on a bare-metal PC [M, n=1, not ours] against a 4 GiB room. Arch blocks system-wide pip. A multi-GB image to prefetch. |
+| **S (lead)** | Sway (wlroots headless backend, pixman renderer) plus wayvnc, styled with Omarchy's look and keys where they port | Works under gVisor with no device [M, n=1, ARM64 test VM]: socket 0.52 s, first VNC frame 1.25 s cold; keyboard and pointer over VNC pass; reconnect pass. Idle: sway 47 MB, wayvnc 202 MB RSS, foot 21 MB, 0% CPU. Window drag: sway 6.7% + wayvnc 6.9% CPU, 24 fps to the client | Not Hyprland: no Hyprland animations or blur. Untested on x86, in a sealed room, with Chromium, at n of at least 5. |
+| O (background) | Arch with Omarchy's packages and configs, plus Hyprland. Needs a DRM node in the room | Blocked under gVisor: no DRM support, a passed-in node fails with ENXIO [M]. Works in a VM with vkms [M, runc stand-in; Omarchy's own CI boots it in a no-GPU VM] | Only on the VM lane (V), or by carrying the 4,400-line Android fork. Moving a window costs about 6x Sway's CPU (79% vs 13.6%) [M, n=1 each, different runs]. Arch blocks system-wide pip. A multi-GB image. |
 | V | Omarchy as it ships, in a sealed VM with a virtual GPU | The VM lane and a pre-made VM pool exist, but only on the operator key and the API path [V prior-work] | Not the direct path today. Needs the separate approval from AB#758. Under 1 s needs a pre-booted VM per size: today's pool is 1 VM at 2x4, and a VM create took 44.8 s on 2 Dec [M, Spock]. |
 | F | Today's proven desktop (Debian, X11, TigerVNC, Chromium), restyled to look like Omarchy | Works in rooms. On the direct path: room up in 1.3 s, first frame 70 s, because of the quick tunnel (AB#956, chi-ur) [M, n=1] | Not Omarchy underneath. computerd and the desktop helpers stay X11 and keep working. |
 
-- **Recommendation:** measure O first (M-O, section 4), one bench day.
-  - If patched Hyprland starts under gVisor and idles under about 1.5 GB: build O.
-  - If not: sell F now and treat V as a later premium tier.
-  - **[D Fred] after M-O.**
+- **Recommendation (r3, per Fred):** measure S first (M-S, section 4).
+  - If Sway runs in a sealed room on x86 with Chromium usable: build S.
+  - O stays a background check. F is the fallback if S fails in a sealed room. V is a later premium tier.
+  - **[D Fred] after M-S.**
 - The Android builds are ARM64 proot ports: lighter to download, not to run. They don't apply to our x86 hotels [V spec r2 links].
 
 ## 2. What is built (summary; full table in prior-work.md)
@@ -56,7 +64,7 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 | 1 | Finish the claim stack: fix the HOLDs on #897 to #900, merge down, Reviewbot PASS | me, Reviewbot | none |
 | 2 | Merge and roll the broker with ready rooms off | Toby | Toby's word |
 | 3 | M1 bench (claim to first command), M-O and M-F, on nc-miner-test (/srv/sealed-hotel-4, ours, 4 vCPU / 16 GiB, stopped), after nc-sealed-4 has drained and stopped. Spock cleared the headroom for that (2 Dec). nc-sealed-4 itself is not available: it is draining on Toby's word for his 8 vCPU / 12 GiB VM. The viewer leg needs chi-ur, the only hotel with the port WebSocket. The bench image is built by CI on a test branch, never on a host. | me | Toby: restart nc-miner-test, and the chi-ur viewer test |
-| 4 | Fred picks O, F or V | Fred | M-O result |
+| 4 | Fred picks S, F, O or V | Fred | M-S result |
 | 5 | Spec: a pool room boots the desktop (hotel pool create with a start command, the allowlist) and the network after claim (the browser and agents need egress) | me, Spock review | 2 to 3 Reviewbot rounds |
 | 6 | Spec and PRs: the browser viewer on the direct path (a short-lived viewer ticket on the broker, a noVNC page, VNC over the port WebSocket). ctcli local proxy first | me, Reviewbot | review |
 | 7 | Build the chosen image, one digest. Pinned templates per size | me | Fred: "build it" |
@@ -66,8 +74,9 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 
 ## 4. Measure first (no production; bench only)
 
-- **M-O (option O) and M-F (option F), the same list for both, at 1x4 and 2x8:**
-  - O only: does patched Hyprland start under gVisor in the SNP guest?
+- **M-S first (option S), then M-F as the fallback; M-O only in the background. The same list, at 1x4 and 2x8:**
+  - S first, before any hotel: x86 under runsc, n of at least 5 cold starts, Chromium (Wayland, software) opens and scrolls a page.
+  - O only: does Hyprland start under gVisor in the SNP guest?
   - Idle: CPU, and touched GiB per idle desktop room measured from the host side (memfd, not inside the guest).
   - Under use: CPU and frame time while scrolling Chromium, dragging a window, and during VNC encode (wayvnc for O, TigerVNC for F).
   - Viewer: first frame and input latency over the port WebSocket.
@@ -79,7 +88,7 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 ## 5. Decisions
 
 - **Fred:**
-  - O, F or V after M-O;
+  - S, F, O or V after M-S;
   - "build it";
   - prices per size;
   - the self-serve caps;
@@ -94,4 +103,4 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
   - network after claim (deny_all for life versus a desktop that browses and agents that call APIs).
 - **Toby (raised by the review):** every image update needs a hotel roll, because of the per-digest allowlist.
 
-_r2 (2 Dec): Spock's review r1 is folded in (REVIEW-spock-r1.md items 1 to 8); Spock passed r2 with no further findings. #902 merged at e12abde2b5 with 120 s. Bench hotel updated per Spock's headroom check._
+_r3 (2 Dec): Fred's direction to lead with Sway, and the no-GPU check (`omarchy-no-gpu-check.md`), are folded into sections 1 and 4. r2 (2 Dec): Spock's review r1 is folded in (REVIEW-spock-r1.md items 1 to 8); Spock passed r2 with no further findings. #902 merged at e12abde2b5 with 120 s. Bench hotel updated per Spock's headroom check._
