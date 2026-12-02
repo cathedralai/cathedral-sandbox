@@ -1,0 +1,4 @@
+{
+  "vm_id": "vm-0123456789ab",
+  "body": "{\"access_key_id\":\"hip_EXAMPLEKEYID0001\",\"bucket\":\"cathedral-vm-pool-1\",\"endpoint\":\"https://s3.hippius.com\",\"expires_at\":\"2026-12-09T12:00:00Z\",\"prefix\":\"vm/vm-0123456789ab/\",\"region\":\"decentralized\",\"schema\":\"cathedral.vm.storage/v1\",\"secret_access_key\":\"example-secret-key-not-real-0000\",\"seq\":1,\"vm_id\":\"vm-0123456789ab\"}"
+}

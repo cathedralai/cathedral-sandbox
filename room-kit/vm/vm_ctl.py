@@ -110,7 +110,7 @@ KEY_TYPES = (
 NET = ipaddress.IPv4Network("10.216.0.0/16")
 SLOTS = NET.num_addresses // 4
 COMMANDS = ("create", "authorize", "start", "stop", "reboot", "delete", "status", "list", "enforce",
-            "cancel", "history", "rebundle", "rewrap", "terminal-evidence", "assign", "capacity")
+            "cancel", "history", "rebundle", "rewrap", "terminal-evidence", "assign", "storage", "capacity")
 STOP_WAIT = int(os.environ.get("VM_STOP_WAIT", "60"))
 MAILBOX_BYTES = vm_mailbox.MAILBOX_BYTES
 # rewrap reads a torn offer (spec r3 7.5 Read) again this many times, this far apart, under that
@@ -1959,6 +1959,41 @@ def cmd_assign(args: list[str], body: bytes | None) -> dict:
             "host_key_sha256": ack["host_key_sha256"], "ack_b64": base64.b64encode(ack["body"]).decode()}
 
 
+# ---- storage (Hippius-backed VMs, AB 1145, spec 4.2) ----------------------------------------
+
+def cmd_storage(args: list[str], body: bytes | None) -> dict:
+    """Put the storage record (broker-built canonical JSON, at most 4096 bytes, on stdin) into
+    mailbox slot 6, in any VM state. Every check runs before the VM lock and before a byte is
+    written; no refusal carries the body, which holds a secret key. The same body again writes
+    nothing; another body with a seq at or below the stored one is refused. Launch never touches
+    slot 6, so the record outlives a stop and start."""
+    opts = parse_opts(args, set(), 1)
+    name = check_name(opts["_"][0])
+    if body is None:
+        body = sys.stdin.buffer.read(vm_mailbox.RECORD_MAX[vm_mailbox.KIND_STORAGE] + 1)
+    try:
+        doc = vm_mailbox.parse_storage_body(body)
+    except vm_mailbox.Refusal as e:
+        raise Refusal("invalid_storage", str(e)) from None
+    if doc["vm_id"] != name:
+        raise Refusal("storage_vm_mismatch", "vm_id is not the VM named on the command line")
+    d = vm_dir(name)
+    with Lock(d / ".lock"):
+        user = read_env(d / "vm.env")["VM_USER"]
+        if not (d / "mailbox.raw").exists():
+            raise Refusal("no_mailbox", f"VM {name} has no mailbox", 3)
+        fd = mailbox_open(d, user, write=True)
+        try:
+            written = vm_mailbox.write_storage_record(fd, body)
+        except vm_mailbox.StaleSeq as e:
+            raise Refusal("storage_seq_stale", str(e), 3) from None
+        except vm_mailbox.Refusal as e:
+            raise Refusal("invalid_storage", str(e)) from None
+        finally:
+            os.close(fd)
+    return {"name": name, "seq": doc["seq"], "written": True}
+
+
 def wait_ack(d: Path, user: str) -> dict:
     """The first ack the guest writes to slot 5 within ASSIGN_ACK_WAIT. The launcher zeroed slot 5
     when this launch began, so an ack here is this launch's (hygiene: the proof is REPORT_ID)."""
@@ -2312,7 +2347,8 @@ def from_broker() -> tuple[list[str], str | bytes | None]:
 
     stdin is read only for the three commands that take a document: create (the customer key),
     rewrap (the answer: one byte more than vm_mailbox.ANSWER_MAX, so a longer one is refused,
-    never cut) and assign (the assign record body, the same way)."""
+    never cut), assign (the assign record body, the same way) and storage (the storage record
+    body, 4096 + 1 bytes)."""
     raw = os.environ.get("SSH_ORIGINAL_COMMAND")
     if raw is None:
         raise Refusal("usage", "--from-broker needs SSH_ORIGINAL_COMMAND")
@@ -2331,6 +2367,8 @@ def from_broker() -> tuple[list[str], str | bytes | None]:
         return args, sys.stdin.buffer.read(vm_mailbox.ANSWER_MAX + 1)
     if args[0] == "assign":
         return args, sys.stdin.buffer.read(vm_mailbox.RECORD_MAX[vm_mailbox.KIND_ASSIGN] + 1)
+    if args[0] == "storage":
+        return args, sys.stdin.buffer.read(vm_mailbox.RECORD_MAX[vm_mailbox.KIND_STORAGE] + 1)
     return args, None
 
 
@@ -2357,6 +2395,8 @@ def main(argv: list[str]) -> int:
             out(cmd_rewrap(rest, key_text))
         elif cmd == "assign":
             out(cmd_assign(rest, key_text))
+        elif cmd == "storage":
+            out(cmd_storage(rest, key_text))
         elif cmd == "capacity":
             doc = cmd_capacity(rest)
             out(doc)
