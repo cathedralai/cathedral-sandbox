@@ -959,6 +959,42 @@ async def resolve_ipv4(name: str, port: int) -> list[str]:
 HOP_HEADERS = frozenset({b"connection", b"keep-alive", b"proxy-connection", b"proxy-authorization", b"te", b"upgrade"})
 
 
+_HEAD_CONTROL = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
+_HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+CREDENTIAL_METHODS = frozenset({b"GET", b"HEAD", b"POST", b"PUT", b"PATCH", b"DELETE", b"OPTIONS"})
+
+
+def credential_head_refusal(head: bytes, name: str) -> str | None:
+    """Why this request head must not get a credential, or None.
+
+    A request that gets a credential must be plain, so that this proxy and
+    the upstream read the same head: CRLF line ends only, no control bytes,
+    no folded lines, token header names, one Host equal to the bound name,
+    an origin-form target, a known method."""
+    if not head.endswith(b"\r\n\r\n"):
+        return "malformed request head"
+    body = head[:-4]
+    if _HEAD_CONTROL.search(body.replace(b"\r\n", b"")):
+        return "control byte in request head"
+    lines = body.split(b"\r\n")
+    parts = lines[0].split(b" ")
+    if len(parts) != 3 or parts[0] not in CREDENTIAL_METHODS or not parts[1].startswith(b"/") \
+            or parts[1].startswith(b"//") or parts[2] not in (b"HTTP/1.1", b"HTTP/1.0"):
+        return "request line not allowed with a credential"
+    hosts = []
+    for ln in lines[1:]:
+        if not ln or ln[:1] in (b" ", b"\t") or b":" not in ln:
+            return "malformed header line"
+        key, value = ln.split(b":", 1)
+        if not _HEADER_NAME.fullmatch(key):
+            return "malformed header name"
+        if key.lower() == b"host":
+            hosts.append(value.strip(b" \t").decode("ascii", "replace").lower())
+    if name.endswith(".") or len(hosts) != 1 or hosts[0] not in (name, name + ":80"):
+        return "Host header must name the bound host once"
+    return None
+
+
 def add_credential(head: bytes, header: str, value: str) -> bytes:
     """The request head with *header* set to *value*.
 
@@ -1060,6 +1096,10 @@ class Proxy:
                 value = self.secrets.get(self.table.owner_of(ip), secret) if self.secrets else None
                 if value is None:
                     writer.write(http_error(502, "Bad Gateway", f"credential {secret} is not set on this hotel"))
+                    return
+                refusal = credential_head_refusal(first, name)
+                if refusal is not None:
+                    writer.write(http_error(400, "Bad Request", refusal))
                     return
                 first = add_credential(first, header, value)
                 up_port = self.tls_port
