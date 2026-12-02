@@ -16,6 +16,8 @@ module and `room-kit/vm`.
 | `cmd/cathedral-vm-attest` | Packed as `/run/cathedral/bin/cathedral-attest`. |
 | `internal/vmclaim` | The premade VM's guest service (`cathedral-vm assign-wait`, AB 1033): claim fence, key install, ack. Pure Go. |
 | `cmd/cathedral-vm` | `sudo cathedral-vm recovery show`, and `assign-wait` (v2 VMs only). `slots prune` is a follow-up. |
+| `internal/vmstorage` | Hippius storage in the guest (AB#1147): reads the storage record (mailbox kind 6, `record.go`; outside `vmassign`, whose bytes the initrd pins), makes the crypt key once, writes `rclone.conf`, moves local `/storage` into the mount. Pure Go. |
+| `cmd/cathedral-storage` | `cathedral-storage sync` (its timer, every 30 s) and `sudo cathedral-storage export-key`; the three units are in `units/`. Not in any image yet. |
 | `room-kit/vm/build-vm-initrd.py` | The VM initrd recipe and its checks. |
 | `scripts/build_vm_initrd_tools.py` | The static C tools build. |
 

@@ -723,6 +723,27 @@ func (b *broker) meteredExtension(g *guestState) (int, *apiErr, int) {
 	return a.MaxTTLSeconds, nil, 0
 }
 
+// meteredLifetime is meteredExtension for a call that sets one room's
+// lifetime: after the allowance, the room's own use must have been observed
+// lately (unobservedRefusal, list_silence.go). run is the room's usage meter
+// run. A thaw, which sets no lifetime, keeps meteredExtension.
+func (b *broker) meteredLifetime(g *guestState, run string) (int, *apiErr, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	metered, a := b.meteredLocked(g)
+	if !metered {
+		return 0, nil, 0
+	}
+	now := time.Now()
+	if e, retry := b.allowanceRefusalLocked(g, 0, now); e != nil {
+		return 0, e, retry
+	}
+	if e := b.unobservedRefusal(run, now); e != nil {
+		return 0, e, 0
+	}
+	return a.MaxTTLSeconds, nil, 0
+}
+
 // lifetimeRoute reports whether a room request (tail after the room id, gate
 // its first segment without ";params") resets the room's deadline at the
 // hotel: PATCH on the room, POST heartbeat, POST and PATCH lifetime
@@ -754,6 +775,10 @@ func (b *broker) meteredRoomRoute(w http.ResponseWriter, r *http.Request, g *gue
 	}
 	b.mu.Lock()
 	metered, _ := b.meteredLocked(g)
+	run := ""
+	if rm := h.rooms[hid]; rm != nil {
+		run = rm.id // the run its sightings use (usageSightingOf)
+	}
 	b.mu.Unlock()
 	if !metered {
 		return body, true
@@ -799,7 +824,7 @@ func (b *broker) meteredRoomRoute(w http.ResponseWriter, r *http.Request, g *gue
 		}
 		ask = own
 	}
-	maxTTL, e, retry := b.meteredExtension(g)
+	maxTTL, e, retry := b.meteredLifetime(g, run)
 	if e != nil {
 		writeLimitErr(w, e, retry)
 		return nil, false

@@ -886,8 +886,9 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		}
 		// A metered guest: the extension is a new admission, checked after
 		// the body is read and the hotel lookup is done, right before the
-		// heartbeat goes out (allowance.go).
-		maxTTL, e, retry := b.meteredExtension(g)
+		// heartbeat goes out (allowance.go), and the room's use must have
+		// been observed lately (list_silence.go).
+		maxTTL, e, retry := b.meteredLifetime(g, rm.id)
 		if e != nil {
 			compatErr(w, e.status, e.code, e.msg, retry)
 			return
@@ -1088,6 +1089,7 @@ func (b *broker) compatExecPoll(w http.ResponseWriter, r *http.Request, roomUUID
 		case <-ex.done:
 		case <-time.After(time.Duration(wait) * time.Second):
 		case <-r.Context().Done():
+		case <-b.stopping(): // answer with the state as it is; the caller polls again
 		}
 	}
 	b.compat.mu.Lock()

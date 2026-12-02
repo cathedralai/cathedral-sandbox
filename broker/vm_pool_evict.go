@@ -214,7 +214,7 @@ func (s *vmStore) poolEvictPickLocked(want string, vcpus, mem, disk int, holder 
 				free++
 			}
 		}
-		needC, needM, needD, needP := usedC+heldC+vcpus-h.MaxVCPUs, usedM+heldM+mem-h.MaxMemGiB, usedD+heldD+disk-h.MaxDiskGiB, holds+1-free
+		needC, needM, needD, needP := usedC+heldC+vcpus-h.MaxVCPUs, usedM+heldM+mem-s.memCapLocked(hid, h), usedD+heldD+disk-h.MaxDiskGiB, holds+1-free
 		l := lack
 		var cands []*vmPoolRec
 		for id, pr := range s.poolRecs {
