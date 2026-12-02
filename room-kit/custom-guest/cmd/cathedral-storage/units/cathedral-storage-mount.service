@@ -1,0 +1,20 @@
+# The VM's Hippius folder at /storage, encrypted on the VM (AB#1147). It starts only once the
+# sync has written rclone.conf, so a local VM never runs it. It never gives up: while Hippius is
+# down or the key is dead (403 InvalidAccessKeyId or 400 ExpiredToken) it restarts every 30 s.
+# --allow-other: root mounts it, and the VM user must read and write it.
+[Unit]
+Description=Cathedral storage: the Hippius folder at /storage (rclone crypt)
+ConditionPathExists=/etc/cathedral-storage/rclone.conf
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/rclone mount storage: /storage --config /etc/cathedral-storage/rclone.conf --cache-dir /var/cache/cathedral-storage --uid 1000 --gid 1000 --allow-other --vfs-cache-mode writes --vfs-cache-max-size 4G --dir-cache-time 30s
+ExecStopPost=-/usr/bin/umount -l /storage
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
