@@ -457,3 +457,28 @@ func TestDiskAdmitByUseConfigChecked(t *testing.T) {
 		}
 	}
 }
+
+// disk_full on the capacity rows follows the placer's own diskFits for a
+// default-size room, and is null with no reading (a reader says unknown).
+func TestCapacityRowsSayDiskFullFromTheAdmissionRule(t *testing.T) {
+	tc := newChain(t)
+	setAdmitByUse(tc, "a", 80, pctp(79.9)) // under its line: takes rooms
+	setAdmitByUse(tc, "b", 80, pctp(80))   // at its line: refuses every room
+	setAdmitByUse(tc, "c", 80, nil)        // no reading yet
+	status, doc := tc.call(t, "key1", "GET", "/v1/broker/capacity", nil)
+	if status != 200 {
+		t.Fatalf("capacity: %d %v", status, doc)
+	}
+	got := map[string]any{}
+	for _, x := range doc["hotels"].([]any) {
+		d := x.(map[string]any)
+		v, ok := d["disk_full"]
+		if !ok {
+			t.Fatalf("hotel %v has no disk_full key", d["id"])
+		}
+		got[d["id"].(string)] = v
+	}
+	if got["a"] != false || got["b"] != true || got["c"] != nil {
+		t.Fatalf("disk_full a=%v b=%v c=%v, want false true nil", got["a"], got["b"], got["c"])
+	}
+}
