@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -214,5 +215,50 @@ func TestVMDeleteFinishesWhenTheHostDeletedTheVM(t *testing.T) {
 	}
 	if st, _ := tb.call(t, "operator-key", "GET", "/v1/broker/vms/"+id, nil); st != 404 {
 		t.Fatalf("get = %d, want 404 after the delete", st)
+	}
+}
+
+// The history answer must be a whole closed v2 record: a stopped_at alone is
+// not evidence of a close, and the delete stays refused.
+func TestVMDeleteNotFoundWithUnusableHistoryStaysRefused(t *testing.T) {
+	tb := newVMTestBroker(t, true)
+	id := startedVM(t, tb)
+	tb.host.answer = func(args []string) ([]byte, int, error) {
+		switch args[0] {
+		case "cancel":
+			return hostGoneNotFound(args)
+		case "history":
+			return []byte(`{"generation":` + args[2] + `,"closed":false,"stopped_at":` + hostGoneStoppedAt + `}` + "\n"), 0, nil
+		case "delete":
+			return hostGoneDeleted(args)
+		}
+		return []byte(`{"ok":true}` + "\n"), 0, nil
+	}
+	st, doc := tb.call(t, "operator-key", "DELETE", "/v1/broker/vms/"+id, map[string]any{"confirm": id})
+	if st != 502 || vmPoolErrCode(doc) != "vm_host_refused" {
+		t.Fatalf("delete = %d %v, want 502 vm_host_refused", st, doc)
+	}
+	if got := countCalls(tb.host, "delete"); got != 0 {
+		t.Fatalf("delete calls = %d, want 0", got)
+	}
+}
+
+// A history call whose outcome is unknown answers unknown, not refused: the
+// delete records it as such (LastError) and retries.
+func TestVMDeleteNotFoundWithUnreachableHistoryIsUnknown(t *testing.T) {
+	tb := newVMTestBroker(t, true)
+	id := startedVM(t, tb)
+	tb.host.answer = func(args []string) ([]byte, int, error) {
+		switch args[0] {
+		case "cancel":
+			return hostGoneNotFound(args)
+		case "history":
+			return nil, 255, errors.New("ssh exit 255")
+		}
+		return []byte(`{"ok":true}` + "\n"), 0, nil
+	}
+	st, doc := tb.call(t, "operator-key", "DELETE", "/v1/broker/vms/"+id, map[string]any{"confirm": id})
+	if st != 502 || vmPoolErrCode(doc) != "vm_host_unreachable" {
+		t.Fatalf("delete = %d %v, want 502 vm_host_unreachable", st, doc)
 	}
 }
