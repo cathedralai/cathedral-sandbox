@@ -42,6 +42,9 @@ type resvOACapture struct {
 
 // resvOpenAttestLoop ticks and runs a host pass when its interval has elapsed.
 func (s *vmStore) resvOpenAttestLoop(ctx context.Context) {
+	if trialSkips("VM reservation open attest") {
+		return
+	}
 	if s.resv == nil || s.oa == nil {
 		return
 	}

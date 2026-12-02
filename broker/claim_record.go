@@ -540,6 +540,9 @@ func (b *broker) cancelClaim(c *claimWin) {
 // cancel (answerClaimWin, first reading not durable) has left the pool's
 // records and keeps the one try.
 func (b *broker) deleteCancelledClaim(h *hotel, hid string) {
+	if trialSkips("cancelled-claim delete") {
+		return
+	}
 	status, _, _, err := h.do(waitForConnUntilDeadline(context.Background()), "DELETE", "/v1/sandboxes/"+url.PathEscape(hid), nil, nil, poolDeleteTimeout)
 	if err != nil || (status != 204 && status != 200 && status != 404) {
 		retried := false

@@ -550,6 +550,9 @@ func (s *vmStore) storageFirstPostLocked(id string, ordered int, hosts []string)
 
 // storageLoop runs a tick at start and then every 10 minutes (spec 4.6).
 func (s *vmStore) storageLoop(ctx context.Context) {
+	if trialSkips("Hippius storage loop") {
+		return
+	}
 	s.mu.Lock()
 	every := s.st.loopEvery
 	s.mu.Unlock()

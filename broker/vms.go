@@ -355,7 +355,11 @@ func (b *broker) loadVMs() error {
 		s.hosts[h.ID] = h
 		s.order = append(s.order, h.ID)
 	}
-	warmVMChannels(b.cfg.VMHosts) // only hosts with ssh_control_master; in the background
+	if trialMode.Load() {
+		s.exec = trialVMExecutor{} // no ssh at all, not even a channel warm-up (trial.go)
+	} else {
+		warmVMChannels(b.cfg.VMHosts) // only hosts with ssh_control_master; in the background
+	}
 	raw, err := os.ReadFile(filepath.Join(s.dir, vmsFile))
 	switch {
 	case os.IsNotExist(err):

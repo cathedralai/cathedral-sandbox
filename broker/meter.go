@@ -230,6 +230,9 @@ func (b *broker) freezeAllRooms(ctx context.Context, g *guestState) freezeOutcom
 // success, else the hotel's error code (or "unavailable" when the hotel did
 // not answer).
 func freezeRoom(ctx context.Context, h *hotel, g *guestState, hid string) string {
+	if trialSkips("allowance freeze") {
+		return "unavailable"
+	}
 	status, _, body, err := h.doGuest(ctx, g, "POST", "/v1/sandboxes/"+url.PathEscape(hid)+"/freeze", nil, nil, 30*time.Second)
 	if err != nil {
 		return "unavailable"

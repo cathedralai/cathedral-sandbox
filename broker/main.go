@@ -1146,6 +1146,9 @@ type answerRead struct {
 // bytes back; the caller calls it once it no longer holds the body.
 func (h *hotel) doHeadersMax(ctx context.Context, base, method, path string, query url.Values, body []byte, timeout time.Duration, extra http.Header, lim answerRead) (int, http.Header, []byte, func(), error) {
 	noop := func() {}
+	if err := trialHotelCall(h.cfg.ID, method, path); err != nil {
+		return 0, nil, nil, noop, err
+	}
 	if err := h.keyedCallErr(base); err != nil {
 		return 0, nil, nil, noop, err
 	}
@@ -1961,6 +1964,9 @@ func (b *broker) reaped(h *hotel, batchID string, ub *unreapedBatch) {
 // reapPass lists the rooms of one create request on h and deletes those the
 // request did not receive. True when the list and every delete succeeded.
 func (b *broker) reapPass(h *hotel, guestID, batchID string, keep map[string]bool, timeout time.Duration) bool {
+	if trialSkips("orphan reap") {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	q := url.Values{}
@@ -3782,7 +3788,16 @@ func (b *broker) stream(w http.ResponseWriter, r *http.Request, g *guestState, s
 func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	if p == "/healthz" {
+		if trialMode.Load() { // the swap verdict requires "trial": true (trial.go)
+			writeJSON(w, 200, map[string]any{"status": "ok", "trial": true, "trial_refused": trialState.refused.Load()})
+			return
+		}
 		writeJSON(w, 200, map[string]string{"status": "ok"})
+		return
+	}
+	if trialMode.Load() && r.Method != "GET" && r.Method != "HEAD" {
+		// The swap trial only reads (healthz, hotels, quota): no request may start a write.
+		writeErr(w, 503, "trial_mode", "a trial broker serves reads only")
 		return
 	}
 	if (p == "/v1/broker/hotels" && r.Method != "GET") || strings.HasPrefix(p, "/v1/broker/hotels/") {
@@ -4005,7 +4020,9 @@ func main() {
 	cfgPath := flag.String("config", "/etc/thin-broker/config.json", "private config file")
 	printDigest := flag.Bool("print-catalog-digest", false, "print the compiled-in catalog digest and exit; reads no config (AB#546 swap check)")
 	checkOnly := flag.Bool("check-config", false, "check the config file as a start would and exit 0 (ok) or 1; touches no state and calls no hotel (AB#946)")
+	trial := flag.Bool("trial", false, "swap trial: write nothing outside the state dir (no hotel writes, no ssh, no Cloudflare, writing loops not started); loopback listen only (trial.go)")
 	flag.Parse()
+	trialMode.Store(*trial) // before the config loads: loadVMs picks the VM runner by it
 	if *checkOnly {
 		if err := checkConfigFile(*cfgPath); err != nil {
 			log.Fatal(err)
@@ -4025,6 +4042,12 @@ func main() {
 	}
 	if strings.TrimSpace(b.cfg.Listen) == "" {
 		log.Fatal("config: listen is required (an empty listen would bind :http on every interface)")
+	}
+	if trialMode.Load() {
+		if err := trialListenOK(b.cfg.Listen); err != nil {
+			log.Fatal(err)
+		}
+		log.Print(trialLogLine)
 	}
 	ctx, stopLoops := context.WithCancel(context.Background())
 	b.loopsCtx.Store(&ctx) // hotels added by a live reload stop with the rest at SIGTERM

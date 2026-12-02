@@ -939,6 +939,9 @@ func (s *vmStore) reconcileRuns(ctx context.Context, id string) {
 // receipt gets one through host cancel, and pending history is retried,
 // tombstoned VMs included.
 func (s *vmStore) replay(ctx context.Context) {
+	if trialSkips("VM history replay") {
+		return
+	}
 	s.mu.Lock()
 	ids := make([]string, 0, len(s.recs))
 	for id := range s.recs {

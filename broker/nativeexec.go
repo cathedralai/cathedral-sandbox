@@ -724,6 +724,9 @@ func (b *broker) ackNativeExec(ex *nativeExec) {
 // resumeNativeExecs starts one re-attach loop per running exec loaded from the
 // file. Call it once, after the hotels are loaded.
 func (b *broker) resumeNativeExecs() {
+	if trialSkips("native exec resume") {
+		return
+	}
 	n := b.nexec
 	n.mu.Lock()
 	list := n.resume

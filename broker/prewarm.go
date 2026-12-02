@@ -45,6 +45,9 @@ func (b *broker) prewarms(h *hotel) bool {
 // An image is skipped while h's scratch is at or over the guest prefetch line
 // (prewarmSkipsFullDisk).
 func (b *broker) prewarmHotel(h *hotel) {
+	if trialSkips("catalog prewarm") {
+		return
+	}
 	b.mu.Lock()
 	gen := h.warmGen
 	pin, resGen := h.pinState()
@@ -326,6 +329,9 @@ func (b *broker) hotelHolds(h *hotel, g *guestState, ref string) bool {
 // may no longer use h, and pulls nothing while h's disk is full. Refs that
 // needed a login are not replayed: the login is never kept.
 func (b *broker) replayGuestPrefetch(h *hotel) {
+	if trialSkips("guest prefetch replay") {
+		return
+	}
 	b.mu.Lock()
 	gen := h.warmGen
 	pin, resGen := h.pinState()
