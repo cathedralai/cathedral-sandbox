@@ -36,9 +36,6 @@ const (
 	baseRoomDiskGiB       = 10   // the disk every hotel slot assumes; rooms at or under it never count
 	diskFullPct           = 80.0 // room_data_used_pct at which a hotel takes no more big-disk rooms
 	diskSoldOutRetryAfter = 60   // seconds; disk frees only as rooms end
-	// defaultRoomDiskGiB is the disk a sealed room gets when the create names none
-	// (the API's DEFAULT_DISK_GIB): the room disk_full is judged for.
-	defaultRoomDiskGiB = 50
 )
 
 // noDiskCheck as a placement's diskGiB skips the disk check (withoutDisk).
@@ -172,7 +169,9 @@ func diskDoc(h *hotel, d map[string]any) {
 }
 
 // diskFullDoc adds disk_full to a capacity row: whether h's disk admission
-// refuses a default-size room now (the same diskFits the placer runs). null
+// refuses even the smallest room, the base disk (the same diskFits the placer
+// runs for a base create). A hotel with a disk_extra_gib budget, even 0, always
+// fits a base room, so only a hotel at or over disk_admit_used_pct is full. null
 // when h has no room_data_used_pct reading yet, so a reader says unknown, never
 // fine. Caller holds b.mu.
 func (b *broker) diskFullDoc(h *hotel, d map[string]any) {
@@ -180,5 +179,5 @@ func (b *broker) diskFullDoc(h *hotel, d map[string]any) {
 		d["disk_full"] = nil
 		return
 	}
-	d["disk_full"] = !b.diskFits(h, defaultRoomDiskGiB)
+	d["disk_full"] = !b.diskFits(h, baseRoomDiskGiB)
 }

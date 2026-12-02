@@ -458,27 +458,41 @@ func TestDiskAdmitByUseConfigChecked(t *testing.T) {
 	}
 }
 
-// disk_full on the capacity rows follows the placer's own diskFits for a
-// default-size room, and is null with no reading (a reader says unknown).
+// disk_full on the capacity rows follows the placer's diskFits for the smallest
+// room (the base disk), and is null with no reading (a reader says unknown). Live
+// shapes: budget hotels with disk_extra_gib 0 are never full; admit-by-use hotels
+// are full at or over their line.
 func TestCapacityRowsSayDiskFullFromTheAdmissionRule(t *testing.T) {
 	tc := newChain(t)
-	setAdmitByUse(tc, "a", 80, pctp(79.9)) // under its line: takes rooms
-	setAdmitByUse(tc, "b", 80, pctp(80))   // at its line: refuses every room
-	setAdmitByUse(tc, "c", 80, nil)        // no reading yet
+	setAdmitByUse(tc, "a", 86, pctp(50)) // under its line: takes rooms
+	setAdmitByUse(tc, "b", 86, pctp(90)) // over its line: refuses every room
+	setAdmitByUse(tc, "c", 80, nil)      // no reading yet
 	status, doc := tc.call(t, "key1", "GET", "/v1/broker/capacity", nil)
 	if status != 200 {
 		t.Fatalf("capacity: %d %v", status, doc)
 	}
-	got := map[string]any{}
-	for _, x := range doc["hotels"].([]any) {
-		d := x.(map[string]any)
-		v, ok := d["disk_full"]
-		if !ok {
-			t.Fatalf("hotel %v has no disk_full key", d["id"])
+	read := func(doc map[string]any) map[string]any {
+		got := map[string]any{}
+		for _, x := range doc["hotels"].([]any) {
+			d := x.(map[string]any)
+			v, ok := d["disk_full"]
+			if !ok {
+				t.Fatalf("hotel %v has no disk_full key", d["id"])
+			}
+			got[d["id"].(string)] = v
 		}
-		got[d["id"].(string)] = v
+		return got
 	}
+	got := read(doc)
 	if got["a"] != false || got["b"] != true || got["c"] != nil {
 		t.Fatalf("disk_full a=%v b=%v c=%v, want false true nil", got["a"], got["b"], got["c"])
+	}
+	// Reserved and escape hotels: disk_extra_gib 0 with a reading is NOT full.
+	setHotel(tc, "a", func(h *hotel) {
+		h.cfg.DiskAdmitUsedPct, h.cfg.DiskExtraGiB, h.roomsUnchecked, h.roomDataPct = nil, intp(0), false, pctp(95)
+	})
+	_, doc = tc.call(t, "key1", "GET", "/v1/broker/capacity", nil)
+	if got := read(doc); got["a"] != false {
+		t.Fatalf("disk_full a=%v for disk_extra_gib 0 with a reading, want false", got["a"])
 	}
 }

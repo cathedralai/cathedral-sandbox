@@ -495,7 +495,7 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   over those hotels only. Each hotel also has `disk_used_pct` (how full its
   data volume is; null: no reading yet) and `disk_admit_used_pct` (the fill
   at which it takes no more rooms; null: not set) and `disk_full` (true: the
-  disk admission refuses a default 50 GiB room now; false: it takes one; null:
+  disk admission refuses even a base 10 GiB room now; false: it takes one; null:
   no reading yet, so unknown). `free_rooms` does not count disk. The disk
   budget fields stay operator only.
 
