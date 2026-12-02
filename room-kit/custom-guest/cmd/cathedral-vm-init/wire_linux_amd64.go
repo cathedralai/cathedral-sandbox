@@ -20,8 +20,10 @@ const (
 	resizeName  = "usr/lib/cathedral/resize2fs"
 	attestName  = "usr/lib/cathedral/cathedral-vm-attest"
 	vmToolName  = "usr/lib/cathedral/cathedral-vm"
+	storageName = "usr/lib/cathedral/cathedral-storage"
 	attestAs    = "cathedral-attest"
 	vmToolAs    = "cathedral-vm"
+	storageAs   = "cathedral-storage"
 	newRootPath = "" // vmroot's default, /newroot
 )
 
@@ -45,15 +47,16 @@ func newRootAdapter(m manifest) rootAdapter {
 		}
 		*dst = vmroot.Tool{Path: t.Path, SHA256: t.SHA256}
 	}
-	// The two tools the customer runs are bound from the initrd, which is measured. Their pins must
+	// The three tools the customer runs are bound from the initrd, which is measured. Their pins must
 	// still be in the manifest, so a closure that drops one is refused here.
-	for _, name := range []string{attestName, vmToolName} {
+	for _, name := range []string{attestName, vmToolName, storageName} {
 		if _, ok := m.Executables[name]; !ok {
 			a.err = errors.New("initrd manifest pins no " + name)
 			return a
 		}
 	}
-	a.binds = []vmroot.Bind{{Source: "/" + attestName, Name: attestAs}, {Source: "/" + vmToolName, Name: vmToolAs}}
+	a.binds = []vmroot.Bind{{Source: "/" + attestName, Name: attestAs}, {Source: "/" + vmToolName, Name: vmToolAs},
+		{Source: "/" + storageName, Name: storageAs}}
 	return a
 }
 

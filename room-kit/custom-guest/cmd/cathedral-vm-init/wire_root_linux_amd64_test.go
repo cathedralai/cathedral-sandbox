@@ -80,16 +80,16 @@ func pinnedCopy(t *testing.T, name string) vmroot.Tool {
 
 // image is the world of one test: a base image with its verity root hash, three backing files.
 type image struct {
-	t                                 *testing.T
-	dir                               string
-	base, root, mailbox               string
-	dataBytes                         int64
-	rootHash                          string
-	identity                          []byte
-	cmdline                           string
-	names                             vmdisk.Names
-	release                           string
-	attest, vmTool, mounts, newrootAt string
+	t                                          *testing.T
+	dir                                        string
+	base, root, mailbox                        string
+	dataBytes                                  int64
+	rootHash                                   string
+	identity                                   []byte
+	cmdline                                    string
+	names                                      vmdisk.Names
+	release                                    string
+	attest, vmTool, storage, mounts, newrootAt string
 }
 
 func newImage(t *testing.T) *image {
@@ -147,14 +147,15 @@ func newImage(t *testing.T) *image {
 	os.MkdirAll(im.mounts, 0o755)
 	os.WriteFile(im.mounts+"/modules.dep", []byte("x\n"), 0o644)
 	os.MkdirAll("/usr/lib/cathedral", 0o755)
-	im.attest, im.vmTool = "/"+attestName, "/"+vmToolName
-	for _, p := range []string{im.attest, im.vmTool} {
+	im.attest, im.vmTool, im.storage = "/"+attestName, "/"+vmToolName, "/"+storageName
+	for _, p := range []string{im.attest, im.vmTool, im.storage} {
 		os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755)
 	}
 	t.Cleanup(func() {
 		os.RemoveAll(im.mounts)
 		os.Remove(im.attest)
 		os.Remove(im.vmTool)
+		os.Remove(im.storage)
 	})
 	return im
 }
@@ -196,7 +197,7 @@ func (h *hybrid) Disk(ctx context.Context, cfg vmdisk.Config) (vmdisk.Outcome, e
 }
 func (h *hybrid) Root() Root {
 	m := manifest{KernelRelease: h.im.release, Executables: map[string]string{}}
-	for _, n := range []string{verityName, resizeName, attestName, vmToolName} {
+	for _, n := range []string{verityName, resizeName, attestName, vmToolName, storageName} {
 		if n != h.dropPin {
 			m.Executables[n] = strings.Repeat("a", 64)
 		}

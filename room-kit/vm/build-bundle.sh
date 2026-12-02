@@ -247,6 +247,14 @@ EOF
   # systemd-resolved's postinst keeps the build host's resolv.conf here.
   rm -f "$R/etc/.resolv.conf.systemd-resolved.bak"
   in_root systemctl enable -q ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service
+  # Hippius storage (AB#1142 step 3): the units of cmd/cathedral-storage. The program is the
+  # measured initrd's, bound at /run/cathedral/bin by the init, like cathedral-vm. Each unit waits
+  # for its file (the mount for rclone.conf; sync for the mailbox), so a VM without storage idles.
+  local u
+  for u in cathedral-storage-mount.service cathedral-storage-sync.service cathedral-storage-sync.timer; do
+    install -m 0644 "$KIT/custom-guest/cmd/cathedral-storage/units/$u" "$R/etc/systemd/system/$u"
+  done
+  in_root systemctl enable -q cathedral-storage-mount.service cathedral-storage-sync.timer
   # sshd runs as ssh.service, not socket-activated. openssh's postinst enabled ssh.socket, which
   # links it into sockets.target.wants/ and ssh.service.requires/, and a mask removes neither: a
   # service that requires a masked unit is dropped from the boot with no console line (B5, port
