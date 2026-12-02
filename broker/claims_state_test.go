@@ -35,6 +35,9 @@ type mappedHotel struct {
 	delFail map[string]int  // room id -> the status its delete answers
 	hidden  map[string]bool // room ids the room list leaves out, as a list built before the room landed
 	start   time.Time
+	// receiptsGate, when set, holds every receipts read until it is closed
+	// or the reader gives up (a hotel that does not answer).
+	receiptsGate chan struct{}
 }
 
 func (m *mappedHotel) createdAt(id string) time.Time {
@@ -152,12 +155,40 @@ func (m *mappedHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(200, doc)
+	case room && tail == "receipts" && r.Method == "GET" && m.gate() != nil:
+		select {
+		case <-m.gate():
+		case <-r.Context().Done():
+			m.record(r) // the read the broker gave up on
+			return
+		}
+		m.f.ServeHTTP(w, r)
+	case p == "/v1/sandboxes" && r.Method == "POST":
+		// The hotel answers a create 202 (createOne takes 200 or 202; the
+		// pool takes 201 too), so a customer's cold create runs here.
+		m.f.ServeHTTP(accepted{w}, r)
 	case room && tail == "" && r.Method == "DELETE" && m.failsDelete(id) != 0:
 		m.record(r)
 		reply(m.failsDelete(id), map[string]any{"error": "delete failed"})
 	default:
 		m.f.ServeHTTP(w, r)
 	}
+}
+
+// accepted writes a 201 as 202.
+type accepted struct{ http.ResponseWriter }
+
+func (a accepted) WriteHeader(status int) {
+	if status == 201 {
+		status = 202
+	}
+	a.ResponseWriter.WriteHeader(status)
+}
+
+func (m *mappedHotel) gate() chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.receiptsGate
 }
 
 func (m *mappedHotel) failsDelete(id string) int {
@@ -171,9 +202,18 @@ func (m *mappedHotel) failsDelete(id string) int {
 // sbx-1 to sbx-<rooms>.
 func newMappedChain(t *testing.T, rooms int) (*poolChain, *mappedHotel) {
 	t.Helper()
+	return newMappedChainWith(t, rooms, nil)
+}
+
+// newMappedChainWith is newMappedChain with mutate applied to its config.
+func newMappedChainWith(t *testing.T, rooms int, mutate func(c *config)) (*poolChain, *mappedHotel) {
+	t.Helper()
 	pc := newPoolChain(t, []string{"a"}, func(c *config) {
 		c.Guests = append(c.Guests, guestConfig{ID: "g2", KeySHA256: sha("key2")})
 		c.MeterKeySHA256 = sha("meter-key")
+		if mutate != nil {
+			mutate(c)
+		}
 	})
 	mh := &mappedHotel{f: pc.hotels["a"], created: map[string]time.Time{}, frozen: map[string]bool{}, delFail: map[string]int{}, hidden: map[string]bool{}, start: time.Now()}
 	srv := httptest.NewServer(mh)
