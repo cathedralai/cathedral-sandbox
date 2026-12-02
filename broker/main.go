@@ -1713,17 +1713,17 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			rm.state, rm.since = stFailed, tDone
 			// A 4xx usually means the request is wrong, not the hotel:
 			// resting the hotel would turn one guest's bad input into a 503
-			// for the next create of every guest. A 401 is the exception: the
-			// hotel rejects the broker's own key, so it is broken for every
-			// guest and must rest. So is a 403 without an error code (a proxy
-			// in front of the hotel refusing the broker) and https_required
-			// (the broker reaches the wrong port). A 403 with any other code
-			// is the front refusing this one create (an owner gate, a launch
-			// mismatch, an Escape create on a hotel without Escape): the
-			// guest's error. A rest takes the hotel out of every guest's
-			// placement and every ready-room claim for hotelFailBackoff; on
-			// 2 Dec 2026 failed creates rested nc-sealed-2 and nc-sealed-3
-			// together and three creates in 60 s got 503 hotels_unavailable.
+			// for the next create of every guest. 401 and 403 are the
+			// exception: the hotel rejects the broker's own key (or a proxy in
+			// front of it refuses the broker), so it is broken for every guest
+			// and must rest; a 4xx ends the create at this hotel with no
+			// failover, so without the rest the next creates would land on it
+			// too. Only a 403 the front is known to answer for this one create
+			// (perRequestRefusal) leaves the hotel unrested. A rest takes the
+			// hotel out of every guest's placement and every ready-room claim
+			// for hotelFailBackoff; on 2 Dec 2026 failed creates rested
+			// nc-sealed-2 and nc-sealed-3 together and three creates in 60 s
+			// got 503 hotels_unavailable.
 			// image_pull_failed (502) is the guest's error only when the
 			// registry says the image is missing or denied; a hotel that
 			// cannot reach the registry (DNS, network, rate limit, disk) is
@@ -1736,8 +1736,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			if err == nil {
 				code = errCodeOf(out)
 			}
-			requestRefused := status == 403 && code != "" && code != "https_required"
-			if err != nil || (status >= 500 && !guestImage) || status == 401 || (status == 403 && !requestRefused) {
+			if err != nil || (status >= 500 && !guestImage) || status == 401 || (status == 403 && !perRequestRefusal(code)) {
 				h.failed++
 				why := "got no answer: " + fmt.Sprint(err)
 				if err == nil {
@@ -2047,6 +2046,22 @@ func tunablesApplied(doc map[string]any) bool {
 
 // hotelFailBackoff rests a hotel after a failed room start.
 const hotelFailBackoff = 10 * time.Second
+
+// perRequestRefusal reports a 403 code the hotel's front answers for one
+// create, not for the hotel, so the hotel is not rested for it. An allow
+// list: any other 403, coded or not, rests the hotel, because a front that
+// refused every create with a code the broker does not know would otherwise
+// take every guest's create at the first hotel, with no failover.
+//   - owner_signature_*: the owner gate of a dedicated machine
+//     (room-kit/room_receipts.py owner_gate and launch_gate; LAUNCH_MISMATCH
+//     is owner_signature_launch_mismatch). The broker never rested for these.
+//   - escape_fresh_disabled: a fresh Escape create (X-Escape-Fresh) on a
+//     hotel whose plant is closed (room_receipts.py fresh_create_check). Only
+//     such a create gets it, and it goes to its one hotel (pl.only), so no
+//     other create is turned away by not resting.
+func perRequestRefusal(code string) bool {
+	return strings.HasPrefix(code, "owner_signature_") || code == "escape_fresh_disabled"
+}
 
 // restHotelLocked rests h for d after create answer why to guest g. A resting
 // hotel takes no create and no ready-room claim from any guest, so the start

@@ -48,10 +48,11 @@ func restOf(tc *testChain, id string) (resting bool, failed int) {
 	return time.Now().Before(h.backoffUntil), h.failed
 }
 
-// A 403 with an error code is the front refusing that one create: the guest
-// gets it, and the hotel stays in every other guest's placement. A 401 (the
-// hotel refuses the broker's key), a 403 without a code (a proxy) and
-// https_required (the wrong port) are about the hotel and rest it.
+// A 403 on the allow list (perRequestRefusal) is the front refusing that one
+// create: the guest gets it, and the hotel stays in every other guest's
+// placement. A 401, a 403 without a code, and a 403 with any code not on the
+// list (https_required, or one the broker does not know) rest the hotel: a
+// front refusing every create that way must not take every guest's create.
 func TestOnlyHotelFaultsRestTheHotel(t *testing.T) {
 	rh := &refusingHotel{}
 	tc := r6Chain(t, "", rh.wrap)
@@ -60,7 +61,7 @@ func TestOnlyHotelFaultsRestTheHotel(t *testing.T) {
 	}
 	clear := func() { setHotel(tc, "b", func(h *hotel) { h.backoffUntil, h.failed = time.Time{}, 0 }) }
 
-	for _, refusal := range []string{"escape_fresh_disabled", "owner_signature_required", "vm_signer_refused"} {
+	for _, refusal := range []string{"escape_fresh_disabled", "owner_signature_required", "owner_signature_launch_mismatch"} {
 		rh.set(403, map[string]any{"error": map[string]any{"code": refusal, "message": "refused"}})
 		if status, doc := create(); status != 403 || errCode(doc) != refusal {
 			t.Fatalf("403 %s: the guest got %d %v", refusal, status, doc)
@@ -83,6 +84,7 @@ func TestOnlyHotelFaultsRestTheHotel(t *testing.T) {
 		{"401", 401, map[string]any{"error": "unauthorized"}},
 		{"403 without a code", 403, map[string]any{"error": "forbidden"}},
 		{"403 https_required", 403, map[string]any{"error": map[string]any{"code": "https_required", "message": "wrong port"}}},
+		{"403 with an unknown code", 403, map[string]any{"error": map[string]any{"code": "a_refusal_the_broker_does_not_know", "message": "no"}}},
 		{"500", 500, map[string]any{"error": map[string]any{"code": "internal", "message": "boom"}}},
 	} {
 		clear()
