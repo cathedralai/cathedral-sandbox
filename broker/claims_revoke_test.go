@@ -1521,6 +1521,59 @@ func TestFencedSnapshotIsDeletedAtTheHotel(t *testing.T) {
 	}
 }
 
+// The hotel's snapshot answer arrives only after the revoke cancelled the
+// room's calls (the hotel sees the room's delete first), as the hotel
+// finishes a capture whatever the broker does: the call is not cancelled, so
+// the answer is read, withheld (409) and the snapshot deleted at the hotel.
+func TestSnapshotInFlightAcrossTheCancelsIsDeleted(t *testing.T) {
+	fastRevoke(t)
+	pc, mh, _ := newRevokeChain(t, 1, nil)
+	mapClaimed(pc, "sbx-1", jobA)
+	reached, cancelsDone := make(chan struct{}, 1), make(chan struct{})
+	var once sync.Once
+	mh.setIntercept(func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.Method == "DELETE" && r.URL.Path == "/v1/sandboxes/sbx-1":
+			once.Do(func() { close(cancelsDone) }) // finishRevoke sends it after the cancels
+			return false
+		case r.Method == "POST" && r.URL.Path == "/v1/sandboxes/sbx-1/snapshot":
+			_, _ = io.Copy(io.Discard, r.Body)
+			reached <- struct{}{}
+			select { // the capture runs on, broker gone or not
+			case <-cancelsDone:
+			case <-time.After(10 * time.Second):
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(202)
+			_, _ = w.Write([]byte(`{"operation_id":"op-1","status":"succeeded","result":{"snapshot_id":"snap-1"}}`))
+			return true
+		case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/snapshots/"):
+			mh.record(r)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"deleted":true}`))
+			return true
+		}
+		return false
+	})
+	del := make(chan revReply, 1)
+	go func() {
+		<-reached
+		del <- revCall(pc, "DELETE", "/v1/sandboxes/a.sbx-1", false, nil)
+	}()
+	got := revCall(pc, "POST", "/v1/sandboxes/a.sbx-1/snapshot", false, map[string]any{})
+	if got.status != 409 || got.code() != "sandbox_deleting" {
+		t.Fatalf("a snapshot answered after the revoke's cancels: %d %s, want 409 sandbox_deleting", got.status, got.body)
+	}
+	if d := <-del; d.status != 204 {
+		t.Fatalf("delete: %d %s", d.status, d.body)
+	}
+	want := []string{"/v1/snapshots/snap-1 g1"}
+	waitFor(t, "the snapshot answered after the cancels deleted at the hotel", func() bool { return len(snapshotDeletes(pc)) > 0 })
+	if d := snapshotDeletes(pc); !reflect.DeepEqual(d, want) {
+		t.Fatalf("snapshot deletes %q, want %q", d, want)
+	}
+}
+
 // A snapshot answered before revoked_at is the client's: written with its
 // id, and never deleted, also after the room's cleanup is done.
 func TestUnfencedSnapshotIsKept(t *testing.T) {

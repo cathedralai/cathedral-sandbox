@@ -723,7 +723,8 @@ func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*
 // roomSnapshot: POST /v1/sandboxes/<room>/snapshot goes to the room's hotel.
 // sid is the hotel's id of the snapshot a 2xx answer names, "" if none: a
 // claimed room's answer the fence withholds deletes it (claims_revoke.go).
-func (b *broker) roomSnapshot(w http.ResponseWriter, r *http.Request, g *guestState, h *hotel, hid string, body []byte) (sid string) {
+// ctx is the hotel call's context (handleRoom says why it is not r's).
+func (b *broker) roomSnapshot(w http.ResponseWriter, r *http.Request, ctx context.Context, g *guestState, h *hotel, hid string, body []byte) (sid string) {
 	payload := map[string]any{}
 	if len(body) > 0 && json.Unmarshal(body, &payload) != nil {
 		writeErr(w, 400, "invalid_json", "request body is not JSON")
@@ -739,7 +740,7 @@ func (b *broker) roomSnapshot(w http.ResponseWriter, r *http.Request, g *guestSt
 		payload["name"] = snapshotName(g, name)
 	}
 	out, _ := json.Marshal(payload)
-	status, hdr, resp, err := h.do(r.Context(), "POST", "/v1/sandboxes/"+url.PathEscape(hid)+"/snapshot", nil, out, 10*time.Minute)
+	status, hdr, resp, err := h.do(ctx, "POST", "/v1/sandboxes/"+url.PathEscape(hid)+"/snapshot", nil, out, 10*time.Minute)
 	if err != nil {
 		writeHotelErr(w, h, err)
 		return ""
