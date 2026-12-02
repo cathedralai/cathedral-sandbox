@@ -598,6 +598,10 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 	err := b.saveRuntimeHotelsLocked()
 	if err == nil {
 		h.leaving = false
+		// Only now that the join stands and before its sync loop starts: a
+		// revoked claimed room of this hotel, replayed while the hotel was
+		// away, is held revoked and its cleanup starts (claims_state.go).
+		b.installRevocationsLocked()
 	}
 	b.mu.Unlock()
 	if err != nil {
@@ -958,6 +962,11 @@ func (b *broker) loadRuntimeHotels() error {
 	if err := b.loadRuntimeHotelList(); err != nil {
 		return err
 	}
+	// loadBroker installed the replayed revocations before these hotels were
+	// in the set; theirs are installed here, before any sync (claims_state.go).
+	b.mu.Lock()
+	b.installRevocationsLocked()
+	b.mu.Unlock()
 	if err := b.loadProbation(); err != nil {
 		// Fail closed: the restored miner hotels stay on probation (fresh).
 		log.Printf("miner probation state not loaded: %v", err)

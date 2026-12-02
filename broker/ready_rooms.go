@@ -23,8 +23,10 @@ package main
 // A claimed room that does not win (superseded, refused, unproven, or
 // abandoned when the client went away or a delete by label caught the create
 // before its won) is never the customer's: it has no mapping, stays set
-// aside in the pool (never handed out again, never deleted by the pool
-// manager) and is deleted through the front in the background.
+// aside in the pool (never handed out again) and is deleted through the
+// front in the background. A delete the front refuses (409 room_busy while
+// the claim still runs there) makes the room stale, and the pool manager
+// deletes it once the front lets it.
 //
 // Placement (design 6.6): the hotels the create could use cold (scope,
 // limitsAllow, admissibleFreeIn) that hold a ready room of the key, the one
@@ -591,13 +593,15 @@ func (b *broker) claimWinOf(t *claimTake, attempt string, attempts []claimAttemp
 // loseClaim ends a claim attempt that did not win (design 2.2 step 7): the
 // room stays set aside. It is deleted through the front in the background
 // only when this attempt may have claimed it or the front says the room is
-// done: no answer, an answer not proven, pool_room_stale (a restarted front,
-// design 3) or pool_claim_failed. Any other refusal (pool_room_claimed:
-// another sandbox's room) leaves it set aside, untouched. A restarted front,
-// or a receipt under another binding, makes every ready room of the hotel
-// stale and the hotel is attested again.
+// done: no answer, an answer not proven, room_busy, pool_room_stale (a
+// restarted front, design 3) or pool_claim_failed. room_busy is the resend's
+// answer when the first send still runs at the front after its connection
+// broke: that claim holds the room's token and ends for this attempt. Any
+// other refusal (pool_room_claimed: another sandbox's room) leaves it set
+// aside, untouched. A restarted front, or a receipt under another binding,
+// makes every ready room of the hotel stale and the hotel is attested again.
 func (b *broker) loseClaim(t *claimTake, attempt string, res claimAttemptResult) {
-	del := res.code == "" || res.code == "pool_room_stale" || res.code == "pool_claim_failed"
+	del := res.code == "" || res.code == "room_busy" || res.code == "pool_room_stale" || res.code == "pool_claim_failed"
 	log.Printf("ready rooms: claim attempt %s on hotel %s room %s lost: %v; deleted: %v", attempt, t.h.cfg.ID, t.hid, res.err, del)
 	b.mu.Lock()
 	if ph := b.pool.hotels[t.h.cfg.ID]; ph != nil {
@@ -629,8 +633,10 @@ func (b *broker) abandonClaim(t *claimTake, attempt, why string) {
 	b.deleteClaimRoomLater(t.h, t.hid)
 }
 
-// deleteClaimRoomLater deletes a claim room through the front once, in the
-// background (design 2.2 step 9).
+// deleteClaimRoomLater deletes a claim room through the front in the
+// background (design 2.2 step 9). A delete the front refuses, such as 409
+// room_busy while the claim still runs there, goes to the pool manager,
+// which tries again (deleteCancelledClaim).
 func (b *broker) deleteClaimRoomLater(h *hotel, hid string) {
 	b.claimDeletes.Add(1)
 	go func() {

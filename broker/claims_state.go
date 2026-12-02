@@ -211,8 +211,13 @@ func (p *readyRooms) replayRevocations(h *claimHistory) {
 // customer's revoked room (the fence, a repeated delete, its cap slot), its
 // customer run ended at end_at if the meter still holds it open (the cutoff
 // across a crash), and its cleanup worker started. The hotel hides a room it
-// accepted the delete of, so no list would bring it back. Caller holds b.mu
-// or is the only goroutine (loadBroker).
+// accepted the delete of, so no list would bring it back. A revocation whose
+// hotel is not in the set stays in revokedLive: a hotel that joined at
+// runtime is added only after the first call (loadRuntimeHotels), or joins
+// again later, and replayRevocations already took its mapping out, so this
+// entry is the room's only obligation. loadRuntimeHotels and a join call this
+// again before the hotel's first sync (hotels.go). Caller holds b.mu or is
+// the only goroutine (loadBroker).
 func (b *broker) installRevocationsLocked() {
 	p := b.pool
 	if p == nil {
@@ -225,7 +230,8 @@ func (b *broker) installRevocationsLocked() {
 		hotelID, hid, _ := cutRoomID(l.cm.bid)
 		h := b.hotelByID(hotelID)
 		if h == nil {
-			log.Printf("ready rooms: revoked room %s: hotel %s is not configured; its obligation waits for it", l.cm.bid, hotelID)
+			log.Printf("ready rooms: revoked room %s: hotel %s is not in the hotel set; its obligation waits for it", l.cm.bid, hotelID)
+			p.revokedLive = append(p.revokedLive, l)
 			continue
 		}
 		rm := h.rooms[hid]
