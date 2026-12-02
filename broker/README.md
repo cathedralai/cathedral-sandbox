@@ -494,8 +494,10 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   first, plus `guest` with `max_rooms` and `active_rooms`, and `classes`
   over those hotels only. Each hotel also has `disk_used_pct` (how full its
   data volume is; null: no reading yet) and `disk_admit_used_pct` (the fill
-  at which it takes no more rooms; null: not set). The disk budget fields
-  stay operator only.
+  at which it takes no more rooms; null: not set) and `disk_full` (true: the
+  disk admission refuses even a base 10 GiB room now; false: it takes one; null:
+  no reading yet, so unknown). `free_rooms` does not count disk. The disk
+  budget fields stay operator only.
 
 `free_rooms` comes from the function the placer uses (`admissibleFree`: 0
 when the hotel is down, draining, resting after a failure, at

@@ -360,6 +360,7 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			}
 			d["lent_from"] = lent
 			diskDoc(e.h, d) // disk budget (disk.go, AB#831)
+			b.diskFullDoc(e.h, d)
 			out = append(out, d)
 			b.addTotals(totals, e, now, sum)
 			continue
@@ -379,6 +380,7 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			d["reservation_generation"] = gen
 		}
 		guestDiskDoc(e.h, d)
+		b.diskFullDoc(e.h, d)
 		out = append(out, d)
 	}
 	heldOut := b.freshHeldOutCount(now)
