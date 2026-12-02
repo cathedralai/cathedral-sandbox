@@ -34,6 +34,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -435,22 +436,29 @@ func (b *broker) claimWinOf(t *claimTake, attempt string, attempts []claimAttemp
 }
 
 // loseClaim ends a claim attempt that did not win (design 2.2 step 7): the
-// room stays set aside and is deleted through the front in the background.
-// A front that answered pool_room_stale restarted (design 3): every ready
-// room of its hotel is stale and the hotel is attested again.
+// room stays set aside. It is deleted through the front in the background
+// only when this attempt may have claimed it or the front says the room is
+// done: no answer, an answer not proven, pool_room_stale (a restarted front,
+// design 3) or pool_claim_failed. Any other refusal (pool_room_claimed:
+// another sandbox's room) leaves it set aside, untouched. A restarted front,
+// or a receipt under another binding, makes every ready room of the hotel
+// stale and the hotel is attested again.
 func (b *broker) loseClaim(t *claimTake, attempt string, res claimAttemptResult) {
-	log.Printf("ready rooms: claim attempt %s on hotel %s room %s lost: %v; the room is deleted", attempt, t.h.cfg.ID, t.hid, res.err)
+	del := res.code == "" || res.code == "pool_room_stale" || res.code == "pool_claim_failed"
+	log.Printf("ready rooms: claim attempt %s on hotel %s room %s lost: %v; deleted: %v", attempt, t.h.cfg.ID, t.hid, res.err, del)
 	b.mu.Lock()
 	if ph := b.pool.hotels[t.h.cfg.ID]; ph != nil {
 		if pr := ph.rooms[t.hid]; pr != nil {
 			pr.why = "lost claim attempt " + attempt
 		}
-		if res.code == "pool_room_stale" {
+		if res.code == "pool_room_stale" || errors.Is(res.err, errPoolReceiptBinding) {
 			b.poolBindingMovedLocked(t.h, ph)
 		}
 	}
 	b.mu.Unlock()
-	b.deleteClaimRoomLater(t.h, t.hid)
+	if del {
+		b.deleteClaimRoomLater(t.h, t.hid)
+	}
 }
 
 // abandonClaim gives up a proven claim before its won (design 2.4): an

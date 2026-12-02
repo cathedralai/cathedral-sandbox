@@ -528,12 +528,15 @@ func TestHandOffRunsTodaysCreate(t *testing.T) {
 		if n := len(cc.claimedRooms("a")) + len(cc.claimedRooms("b")); n != 2 {
 			t.Fatalf("%d claim attempts, want 2", n)
 		}
+		cc.b.claimDeletes.Wait()
 		for _, id := range []string{"a", "b"} {
 			if g := cc.ownerOf(id, "sbx-1"); g == "g1" {
 				t.Fatalf("hotel %s: the failed claim's room is mapped to g1", id)
 			}
+			if !cc.onHotel(id, "sbx-1") {
+				t.Fatalf("hotel %s: a room the front refused (not this request's claim) was deleted", id)
+			}
 		}
-		cc.b.claimDeletes.Wait()
 		var cold *room
 		cc.b.mu.Lock()
 		cold = cc.b.byUUID[run]
