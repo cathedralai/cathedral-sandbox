@@ -59,6 +59,11 @@ change: a boot without its token refuses every start. Only a host reboot or
   a rebuild of the same upstream version is a new build.
 - `canary_vms`: test VMs that may start on a build that is not verified yet. Never list a customer
   VM. Empty outside an upgrade.
+- `extra_snp_guests` (optional, read only by `vm_capacity.py`): the SNP guests on the host that
+  are neither sealed kits nor VMs, such as
+  `{"unit": "cathedral-sn94-miner-guest.service", "mem_gib": 8, "vcpus": 4}`. The capacity ledger
+  counts each one's memory, vCPUs and ASID while its unit is active. Without it, the guest's ASID
+  refuses every VM start (`asid_unaccounted`). See `room-kit/vm/README.md`, Host admission.
 
 The file also holds the keys that the launcher and `vm-ctl.sh` read. The gates read only
 `bundles`, `verified` and `canary_vms`, and they ignore every other key. Keep the file at mode

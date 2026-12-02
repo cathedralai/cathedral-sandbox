@@ -140,6 +140,13 @@ class Host:
         (self.root / "etc" / "cathedral").mkdir(parents=True, exist_ok=True)
         (self.root / "etc" / "cathedral" / "snp-vm-host.json").write_text('{"bundles": []}\n')
 
+    def declare_extra_guests(self, *entries, raw: str | None = None):
+        """The host file with extra_snp_guests, where vm_capacity.py reads it (VM_CAPACITY_ROOT)."""
+        d = self.root / "etc" / "cathedral"
+        d.mkdir(parents=True, exist_ok=True)
+        text = json.dumps({"bundles": [], "extra_snp_guests": list(entries)}) if raw is None else raw
+        (d / "snp-vm-host.json").write_text(text)
+
     def set_unit(self, unit: str, active: bool, enabled: bool | None = None):
         state = json.loads(self.state.read_text()) if self.state.exists() else {}
         state[unit] = {"active": active, "enabled": active if enabled is None else enabled}
@@ -1451,6 +1458,140 @@ def test_a_kit_install_in_flight_can_own_an_asid_before_its_unit_is_read(host, c
     cap.check_start("vm1")
     host.facts(asids=4, current=2)
     assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+
+
+# ---------------------------------------------------------------- extra SNP guests (host file)
+
+MINER = "cathedral-sn94-miner-guest.service"
+
+
+def test_frankfurt_a_declared_miner_guest_owns_its_asid_and_the_start_goes_through(host, cap):
+    # 2 Dec 07:26Z: 5 running kits and the SN94 miner guest held 6 of 9 SNP ASIDs. The miner is not
+    # a room-sealed unit, so the ledger counted 5 owners and refused every VM start.
+    host.facts(asids=9, current=6)
+    for name in ("nc-sealed", "nc-sealed-2", "nc-sealed-3", "nc-sealed-4", "nc-signer-1"):
+        host.kit(name, mem=8, vcpus=4, active=True)
+    host.set_unit(MINER, active=True)
+    host.vm("vm1", proven_stopped=True)
+    with pytest.raises(cap.CapacityRefusal) as e:
+        cap.check_start("vm1")
+    assert e.value.resource == "asid_unaccounted"
+    assert "6 SNP ASIDs are in use and the ledger counts 5 " in e.value.detail
+    host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
+    cap.check_start("vm1")  # 5 kits + the miner + this VM = 7 of 9
+    assert cap.asid_owners(cap.snapshot(states=True), "vm1") == 6
+
+
+def test_a_declared_extra_guest_counts_only_while_its_unit_is_active(host, cap):
+    host.facts(asids=2, current=0)
+    host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
+    host.vm("vm1", proven_stopped=True)
+    host.set_unit(MINER, active=False, enabled=True)  # enabled but inactive: counts nothing
+    led = cap.snapshot(states=True)
+    assert (led.asid_commit(), led.cpu_commit()) == (0, 0)
+    host.facts(asids=1, current=0)
+    cap.check_start("vm1")  # only this VM's ASID
+    host.set_unit(MINER, active=True)
+    host.facts(asids=1, current=1)
+    assert refused(cap, cap.check_start, "vm1") == "asid"  # the miner + this VM = 2 of 1
+    host.facts(asids=2, current=1)
+    cap.check_start("vm1")
+    # Inactive, yet an ASID is still in use: an inactive guest owns none, so it stays unaccounted.
+    host.set_unit(MINER, active=False)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+
+
+def test_a_declared_guest_in_an_unknown_state_keeps_its_room_and_owns_no_asid(host, cap):
+    host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
+    host.vm("vm1", proven_stopped=True)
+    state = json.loads(host.state.read_text())
+    state[MINER] = {"active": True, "enabled": True, "active_state": "maintenance"}  # not a state systemd prints
+    host.state.write_text(json.dumps(state))
+    host.facts(asids=1, current=0)
+    assert refused(cap, cap.check_start, "vm1") == "asid"  # counted in the commit
+    host.facts(asids=2, current=1)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"  # but never an owner
+    host.facts(asids=2, current=0)
+    cap.check_start("vm1")
+
+
+def test_an_undeclared_extra_guest_is_still_refused_beside_a_declared_one(host, cap):
+    host.facts(asids=8, current=3)  # the kit, the declared miner and one guest nobody declared
+    host.kit("alpha", active=True)
+    host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
+    host.set_unit(MINER, active=True)
+    host.set_unit("other-snp-guest.service", active=True)  # runs, but the host file does not name it
+    host.vm("vm1", proven_stopped=True)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+    host.facts(asids=8, current=2)
+    cap.check_start("vm1")
+
+
+@pytest.mark.parametrize("raw", [
+    {"unit": "miner", "mem_gib": 8, "vcpus": 4},  # not a .service
+    {"unit": "Miner.service", "mem_gib": 8, "vcpus": 4},
+    {"unit": "../miner.service", "mem_gib": 8, "vcpus": 4},
+    {"unit": "room-sealed-alpha.service", "mem_gib": 8, "vcpus": 4},  # a kit unit, counted already
+    {"unit": "room-sealed-other.service", "mem_gib": 8, "vcpus": 4},
+    {"unit": "cathedral-vm-vm1.service", "mem_gib": 8, "vcpus": 4},  # a VM unit
+    {"unit": MINER, "mem_gib": 0, "vcpus": 4},
+    {"unit": MINER, "mem_gib": 8, "vcpus": -1},
+    {"unit": MINER, "mem_gib": "8", "vcpus": 4},
+    {"unit": MINER, "mem_gib": 8.0, "vcpus": 4},
+    {"unit": MINER, "mem_gib": 8, "vcpus": True},
+    {"unit": MINER, "mem_gib": 8},
+    {"unit": MINER, "mem_gib": 8, "vcpus": 4, "note": "x"},
+    "duplicate",
+    "not a list",
+    "not JSON",
+])
+def test_a_bad_extra_guest_entry_refuses_every_create_start_and_kit_install(host, cap, raw):
+    env = host.kit("alpha", active=True)
+    host.vm("vm1", proven_stopped=True)
+    host.facts(asids=16, current=1)
+    good = {"unit": MINER, "mem_gib": 8, "vcpus": 4}
+    if raw == "duplicate":
+        host.declare_extra_guests(good, good)
+    elif raw == "not a list":
+        host.declare_extra_guests(raw=json.dumps({"bundles": [], "extra_snp_guests": good}))
+    elif raw == "not JSON":
+        host.declare_extra_guests(raw='{"bundles": [],')
+    else:
+        host.declare_extra_guests(good if raw["unit"] != MINER else {**good, "unit": "spare.service"}, raw)
+    assert refused(cap, cap.check_create, 1, 1, 4, host.vms / "vm2") == "kit_unaccounted"
+    assert refused(cap, cap.check_start, "vm1") == "kit_unaccounted"
+    assert refused(cap, cap.assess_kit, str(env)) == "kit_unaccounted"
+    assert [b["record"] for b in cap.report()["unaccounted"]] == [
+        f"{host.root / 'etc' / 'cathedral' / 'snp-vm-host.json'} extra_snp_guests"]
+    host.declare_extra_guests(good)
+    cap.check_start("vm1")
+
+
+def test_no_host_file_or_no_key_declares_no_extra_guest(host, cap):
+    host.vm("vm1", proven_stopped=True)
+    assert cap.extra_guests() == ([], [])
+    host.switch_on()  # {"bundles": []}
+    assert cap.extra_guests() == ([], [])
+    cap.check_start("vm1")
+
+
+def test_memory_and_vcpus_include_a_declared_extra_guest_while_it_runs(host, cap):
+    # Room for exactly the reserve, the miner (8 GiB + overhead) and one 4 GiB VM; 4 + 2 vCPUs.
+    host.facts(mem_total_gib=32 + (8 + 1) + (4 + 1), threads=4 + 4 + 2, asids=16)
+    host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
+    host.set_unit(MINER, active=True)
+    cap.check_create(2, 4, 4, host.vms / "vm1")
+    assert refused(cap, cap.check_create, 2, 5, 4, host.vms / "vm1") == "memory"
+    assert refused(cap, cap.check_create, 3, 4, 4, host.vms / "vm1") == "vcpu"
+    out = cap.report()
+    assert out["extra_snp_guests"] == [{"unit": MINER, "vcpus": 4, "mem_gib": 8, "active": True,
+                                        "holds_compute": True}]
+    assert out["commit"] == {"mem_mib": (32 + 9) * 1024, "vcpus": 4, "asids": 1}
+    # VM share: 10 - 4 - 4 vCPUs; 46 - 32 - 9 GiB; 16 - 1 ASIDs.
+    assert (out["vm_share"]["vcpus"], out["vm_share"]["mem_gib"], out["vm_share"]["asids"]) == (2, 5, 15)
+    host.set_unit(MINER, active=False)  # stopped: its memory and vCPUs are free
+    cap.check_create(6, 13, 4, host.vms / "vm1")
+    assert cap.report()["commit"] == {"mem_mib": 32 * 1024, "vcpus": 0, "asids": 0}
 
 
 def test_the_kit_assess_command_line_reads_vm_history_so_stopped_vms_do_not_block_a_roll(host):

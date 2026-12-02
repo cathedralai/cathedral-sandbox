@@ -207,19 +207,31 @@ and `install-sealed.sh` behaves as before).
   removed. A roll that is not confirmed puts the volume back; it is then charged the larger of
   its own growth and the replacement's size while that install's record stays.
 - **VMs:** every `vm.env`, in any state.
+- **Extra SNP guests:** an SNP guest that is neither a kit nor a VM (the SN94 miner guest)
+  counts only when the host file declares it:
+  `"extra_snp_guests": [{"unit": "cathedral-sn94-miner-guest.service", "mem_gib": 8, "vcpus": 4}]`.
+  `unit` is a plain `.service` name (lowercase letters, digits, `.`, `_`, `-`), listed once, and
+  not a `room-sealed-` or `cathedral-vm-` unit; `mem_gib` and `vcpus` are positive integers, the
+  guest's QEMU `-m` and `-smp`; an entry holds exactly these three keys. A declared guest counts
+  its memory (plus the overhead), its vCPUs and one ASID while systemd says its unit is active;
+  proven inactive it counts nothing; an unknown unit state keeps its room in the commit and owns
+  no ASID. An entry that does not parse, or a host file that is not JSON, refuses every create,
+  start and kit install (`kit_unaccounted`). A guest the file does not declare is never guessed:
+  its ASID still refuses every start (`asid_unaccounted`). The other VM tools ignore the key.
 - **create** (commit), exit 5 on the first resource that does not fit:
-  - `memory`: kits + VMs + this VM, each plus `VM_GUEST_OVERHEAD_MIB` (default 1024), plus a
-    32 GiB reserve, at most `MemTotal`;
+  - `memory`: kits + VMs + declared extra guests + this VM, each plus `VM_GUEST_OVERHEAD_MIB`
+    (default 1024), plus a 32 GiB reserve, at most `MemTotal`;
   - `disk`: on this VM's file system, `df` avail less the remaining growth of every sparse file on
     it (VM disks, kit `scratch.raw` and `data.raw`: full size less allocated) less this VM's full
     size, at least the reserve (the largest `SEALED_MIN_HOST_FREE_GIB` of a kit on that file
     system, and `VM_MIN_HOST_FREE_GIB`, default 64);
-  - `asid`: one per kit, running or not, one per VM, and this one, at most `misc.capacity sev_es`;
-  - `vcpu`: kits + VMs + this VM at most threads less 4.
+  - `asid`: one per kit, running or not, one per VM, one per declared extra guest, and this one,
+    at most `misc.capacity sev_es`;
+  - `vcpu`: kits + VMs + declared extra guests + this VM at most threads less 4.
 - **start** (live): `MemAvailable` at least the VM, its overhead and the reserve; the disk rule
-  without adding the VM again; ASIDs in use (`misc.current sev_es`, or the running kits and the
-  VMs that run or are enabled, whichever is more) plus one per stopped kit plus one, at most the
-  capacity. A start of a running VM is not checked again. The check runs before the history start
+  without adding the VM again; the commit rules above; and `misc.current sev_es` at most the
+  running kits, the active declared extra guests and the VMs that hold compute (else
+  `asid_unaccounted`: an ASID the ledger does not count). A start of a running VM is not checked again. The check runs before the history start
   line, so a refused start bills nothing.
 - **Custom-guest hosts:** create always refuses (resource `custom_guest_host`) on a host with
   `/etc/cathedral/custom-guest.allow`, a `custom-guest.hold` marker in a kit's `SEALED_DIR` or in
