@@ -32,7 +32,8 @@ LOCK_TOOL=$KIT/sealed/packages_lock.py
 # bundle's and its modules are bind-mounted from the measured initrd. No cloud-init and no
 # qemu-guest-agent (spec r2 7.3, 6.5). systemd-networkd reads the file the init writes from
 # the link; sshd takes the host keys the init makes at first boot.
-BASE_PKGS=systemd,systemd-sysv,systemd-resolved,systemd-timesyncd,udev,kmod,dbus,iproute2,iputils-ping,netbase,openssh-server,sudo,ca-certificates,curl,gnupg,less,vim-tiny,procps,psmisc,util-linux,passwd,e2fsprogs,tzdata,locales,bash-completion,apt-utils,lsb-release
+# rclone and fuse3 are the Hippius storage mount (AB#1142 step 3, spec 5); both come from universe.
+BASE_PKGS=systemd,systemd-sysv,systemd-resolved,systemd-timesyncd,udev,kmod,dbus,iproute2,iputils-ping,netbase,openssh-server,sudo,ca-certificates,curl,gnupg,less,vim-tiny,procps,psmisc,util-linux,passwd,e2fsprogs,tzdata,locales,bash-completion,apt-utils,lsb-release,rclone,fuse3
 # Stock Ubuntu kernel, the package the kit boots (build-guest.sh PKGS). Only its vmlinuz
 # and module tree leave this root.
 KERNEL_PKGS=linux-image-virtual
