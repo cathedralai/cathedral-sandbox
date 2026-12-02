@@ -27,8 +27,9 @@ import (
 	"time"
 )
 
-// claimFront is a hotel's receipts front with R's claim route. A claim and a
-// delete of the same room run one at a time, as R's room token makes them.
+// claimFront is a hotel's receipts front with R's claim route. A claim or a
+// delete of a room whose token another request holds is refused at once with
+// 409 room_busy, never waited on, as R's Ledger.enter refuses it.
 type claimFront struct {
 	f       *fakePoolHotel
 	mu      sync.Mutex
@@ -36,9 +37,11 @@ type claimFront struct {
 	claimed map[string]frontClaim // stored answers, for the same id claiming again
 	hold    map[string]chan struct{}
 	refuse  map[string]string // room: the 409 code its claim gets
+	drop    map[string]bool   // room: its next claim's connection breaks unanswered and the claim goes on
 	delay   time.Duration     // every claim takes this long at the front
 	claims  []string          // every claim body's room, in order
 	paths   []string          // every request, "METHOD path"
+	busy    []string          // every 409 room_busy, "METHOD path"
 }
 
 type frontClaim struct {
@@ -48,7 +51,31 @@ type frontClaim struct {
 }
 
 func newClaimFront(f *fakePoolHotel) *claimFront {
-	return &claimFront{f: f, locks: map[string]*sync.Mutex{}, claimed: map[string]frontClaim{}, hold: map[string]chan struct{}{}, refuse: map[string]string{}}
+	return &claimFront{f: f, locks: map[string]*sync.Mutex{}, claimed: map[string]frontClaim{}, hold: map[string]chan struct{}{}, refuse: map[string]string{}, drop: map[string]bool{}}
+}
+
+// roomBusy is R's refusal of a request for a room whose token another
+// request holds (room_receipts.py Ledger.enter).
+func (c *claimFront) roomBusy(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	c.busy = append(c.busy, r.Method+" "+r.URL.Path)
+	c.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+	_, _ = w.Write(mustMarshal(map[string]any{"error": map[string]any{"code": "room_busy", "message": "this room is running another request"}}))
+}
+
+// busySeen counts the room_busy refusals of requests starting with prefix.
+func (c *claimFront) busySeen(prefix string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, p := range c.busy {
+		if strings.HasPrefix(p, prefix) {
+			n++
+		}
+	}
+	return n
 }
 
 func (c *claimFront) roomLock(id string) *sync.Mutex {
@@ -109,7 +136,10 @@ func (c *claimFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"exit_code":0,"stdout":"ok\n","stderr":"","timed_out":false}`))
 	case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/sandboxes/") && tail == "":
 		l := c.roomLock(id)
-		l.Lock()
+		if !l.TryLock() {
+			c.roomBusy(w, r)
+			return
+		}
 		defer l.Unlock()
 		c.f.ServeHTTP(w, r)
 	default:
@@ -120,7 +150,11 @@ func (c *claimFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // claim is R's handle_claim: the exact body, claim_check, the lifetime call,
 // the signed claim receipt, 200 with X-Room-Receipt.
 func (c *claimFront) claim(w http.ResponseWriter, r *http.Request, room string) {
+	gone := false // the connection broke: the claim goes on, its answer goes nowhere
 	reply := func(status int, body []byte, receipt []byte) {
+		if gone {
+			return
+		}
 		if receipt != nil {
 			w.Header().Set("X-Room-Receipt", base64.URLEncoding.EncodeToString(receipt))
 		}
@@ -141,12 +175,26 @@ func (c *claimFront) claim(w http.ResponseWriter, r *http.Request, room string) 
 		return
 	}
 	l := c.roomLock(room)
-	l.Lock()
+	if !l.TryLock() {
+		c.roomBusy(w, r)
+		return
+	}
 	defer l.Unlock()
 	c.mu.Lock()
 	c.claims = append(c.claims, room)
-	held, hold, code, delay := c.claimed[room], c.hold[room], c.refuse[room], c.delay
+	held, hold, code, delay, drop := c.claimed[room], c.hold[room], c.refuse[room], c.delay, c.drop[room]
+	delete(c.drop, room)
 	c.mu.Unlock()
+	if drop {
+		// R's handler runs on after its client is gone and keeps the room's
+		// token until the claim ends.
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+		gone = true
+	}
 	if held.cid != "" {
 		if held.cid == cid {
 			reply(200, held.answer, held.receipt)
@@ -1064,7 +1112,11 @@ func TestSupersededAttemptsLateSuccessIsDeleted(t *testing.T) {
 	if r.status != 201 {
 		t.Fatalf("answer %d %s", r.status, r.body)
 	}
-	waitFor(t, "the late success's room deleted", func() bool { cc.b.claimDeletes.Wait(); return first != "" && !cc.onHotel(first, "sbx-1") })
+	<-hold // the first attempt's claim ends at its front
+	cc.b.claimDeletes.Wait()
+	if first == "" || !cc.deleteStaleNow(first, "sbx-1") {
+		t.Fatalf("the late success's room on hotel %q is still there", first)
+	}
 	if g := cc.ownerOf(first, "sbx-1"); g == "g1" {
 		t.Fatal("the superseded room is g1's")
 	}
@@ -1072,6 +1124,125 @@ func TestSupersededAttemptsLateSuccessIsDeleted(t *testing.T) {
 		if run != roomIDOf(r) {
 			t.Fatalf("run %s billable; only the winner %s may be", run, roomIDOf(r))
 		}
+	}
+}
+
+// deleteStaleNow runs hotel id's pool steps, each with the next delete of
+// its stale rooms due at once, until room hid is gone from the hotel or 5 s
+// pass, and reports whether it is gone.
+func (cc *claimChain) deleteStaleNow(id, hid string) bool {
+	for end := time.Now().Add(5 * time.Second); cc.onHotel(id, hid) && time.Now().Before(end); {
+		cc.b.mu.Lock()
+		for _, pr := range cc.b.pool.hotel(id).rooms {
+			if pr.state == poolStale {
+				pr.retryAt = time.Time{}
+			}
+		}
+		cc.b.mu.Unlock()
+		cc.step(id)
+		time.Sleep(20 * time.Millisecond)
+	}
+	return !cc.onHotel(id, hid)
+}
+
+// closeOnCleanup closes ch at the end of the test unless it is closed: a
+// held claim never keeps the front's server from closing.
+func closeOnCleanup(t *testing.T, ch chan struct{}) func() {
+	var o sync.Once
+	f := func() { o.Do(func() { close(ch) }) }
+	t.Cleanup(f)
+	return f
+}
+
+// The attempt gives up while its claim still runs at the front, and the
+// front refuses the room's delete with 409 room_busy, as R does while the
+// claim holds the room's token. The room is not forgotten: it is held as
+// stale for the pool manager, which deletes it once the claim has ended.
+func TestLostClaimRoomBusyIsDeletedLater(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	old := claimAttemptDeadline
+	claimAttemptDeadline = 300 * time.Millisecond
+	t.Cleanup(func() { claimAttemptDeadline = old })
+	fr := cc.fronts["a"]
+	hold := make(chan struct{})
+	release := closeOnCleanup(t, hold)
+	fr.hold["sbx-1"] = hold
+	r := cc.create(context.Background(), "key1", "K", claimCreateBody("a"))
+	if r.status != 201 || cc.ownerOf("a", "sbx-1") == "g1" {
+		t.Fatalf("answer %d %s, owner of the claimed room %q; want a cold 201", r.status, r.body, cc.ownerOf("a", "sbx-1"))
+	}
+	cc.b.claimDeletes.Wait()
+	if n := fr.busySeen("DELETE /v1/sandboxes/sbx-1"); n == 0 {
+		t.Fatal("the lost room's delete was never refused room_busy: the case did not run")
+	}
+	cc.b.mu.Lock()
+	pr := cc.b.pool.hotel("a").rooms["sbx-1"]
+	state, next := poolRoomState("gone from the pool"), time.Duration(0)
+	if pr != nil {
+		state, next = pr.state, time.Until(pr.retryAt)
+	}
+	cc.b.mu.Unlock()
+	if state != poolStale || next > poolRetryFirst {
+		t.Fatalf("after room_busy the lost room is %q, next delete in %s; want stale, tried again within %s", state, next, poolRetryFirst)
+	}
+	release() // the claim ends at the front, for the lost attempt
+	if !cc.deleteStaleNow("a", "sbx-1") {
+		t.Fatal("the lost claim room is still on the hotel after the pool manager's retries")
+	}
+	if cc.ownerOf("a", "sbx-1") == "g1" {
+		t.Fatal("the lost claim room became g1's")
+	}
+}
+
+// The claim's connection breaks after the front took the claim; the resend
+// finds the room's token held by that same claim and gets 409 room_busy. The
+// claim still ends at the front for this attempt, so the room is deleted,
+// never only set aside.
+func TestClaimResendRoomBusyDeletesTheRoom(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	fr := cc.fronts["a"]
+	hold := make(chan struct{})
+	release := closeOnCleanup(t, hold)
+	fr.drop["sbx-1"], fr.hold["sbx-1"] = true, hold
+	r := cc.create(context.Background(), "key1", "K", claimCreateBody("a"))
+	if r.status != 201 || cc.ownerOf("a", "sbx-1") == "g1" {
+		t.Fatalf("answer %d %s, owner of the claimed room %q; want a cold 201", r.status, r.body, cc.ownerOf("a", "sbx-1"))
+	}
+	if n := fr.busySeen("POST /v1/sandboxes/sbx-1/claim"); n == 0 {
+		t.Fatal("the resend was never refused room_busy: the case did not run")
+	}
+	cc.b.claimDeletes.Wait()
+	release() // the first send's claim ends at the front, for this attempt
+	if !cc.deleteStaleNow("a", "sbx-1") {
+		t.Fatal("the room claimed for the lost attempt is still on the hotel")
+	}
+}
+
+// The claimed run's first reading is not durable in time: the client gets
+// 503 and the run is billed nothing, also with usage_meter_min_second on,
+// which rounds a billable ended reading up to 1 s.
+func TestFirstReadingNotDurableBillsNothing(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, func(c *config) { c.UsageMeterMinSecond = true })
+	old := claimWonWait
+	claimWonWait = time.Second
+	t.Cleanup(func() { claimWonWait = old })
+	arm, release := holdUsageWrites(t, cc.b)
+	arm()
+	r := cc.create(context.Background(), "key1", "K", claimCreateBody("a"))
+	release()
+	if r.status != 503 {
+		t.Fatalf("answer %d %s, want 503", r.status, r.body)
+	}
+	fr := cc.fronts["a"]
+	fr.mu.Lock()
+	run := fr.claimed["sbx-1"].cid
+	fr.mu.Unlock()
+	rs := cc.readingsNow()
+	if run == "" || len(readingsOf(rs, run)) == 0 {
+		t.Fatalf("no reading of the claimed run %q: the case did not run", run)
+	}
+	if n := billedSeconds(rs, run); n > 0 {
+		t.Fatalf("the 503's run %s is billed %d s; want 0: %+v", run, n, readingsOf(rs, run))
 	}
 }
 

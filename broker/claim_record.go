@@ -395,6 +395,12 @@ func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimR
 		log.Printf("ready rooms: claim %s of guest %s: first reading not durable: %v; the claim is cancelled", c.attemptID, g.cfg.ID, err)
 		b.mu.Lock()
 		rm.state, rm.since, rm.vanished = stDeleting, time.Now(), time.Now()
+		// The customer gets a 503, so the run turns not billable before it
+		// ends: usage_meter_min_second rounds only a billable ended reading
+		// up to 1 s, and this room was never the customer's to pay for.
+		s := usageSightingOf(c.h, rm, c.doc["resources"])
+		s.billable = false
+		b.usageMeter.seen(s, now)
 		b.usageMeter.end(c.attemptID, time.Now(), false)
 		b.mu.Unlock()
 		b.cancelClaim(c)
@@ -476,14 +482,38 @@ func (b *broker) cancelClaim(c *claimWin) {
 	}
 }
 
-// deleteCancelledClaim deletes the claimed room hid on h through the front,
-// which accepts a delete in every state, once. A room it could not delete
-// keeps its claim receipt and is set aside at the next restart; it is never
-// handed out again and never billed (it has no mapping).
+// deleteCancelledClaim deletes the claimed room hid on h through the front.
+// It is never billed meanwhile (it has no mapping).
+//
+// One try is not enough. The front refuses a delete at once, never waiting,
+// with 409 room_busy while another request holds the room's token
+// (room_receipts.py Ledger.enter), and a claim this broker gave up on still
+// holds it at the front for up to CLAIM_WAIT_SECONDS (10 s), its lifetime
+// call, plus its signing; then it ends for this attempt with the customer's
+// lifetime. So a refused or failed delete hands the room to the pool manager
+// as stale: poolDelete tries again 5 s later, then 10, 20 and 40 s, then
+// every minute, until the hotel answers 204, 200 or 404 (404 at the latest
+// once the room's own hotel lifetime is over). A room mapped before its
+// cancel (answerClaimWin, first reading not durable) has left the pool's
+// records and keeps the one try.
 func (b *broker) deleteCancelledClaim(h *hotel, hid string) {
 	status, _, _, err := h.do(waitForConnUntilDeadline(context.Background()), "DELETE", "/v1/sandboxes/"+url.PathEscape(hid), nil, nil, poolDeleteTimeout)
 	if err != nil || (status != 204 && status != 200 && status != 404) {
-		log.Printf("ready rooms: hotel %s: delete of cancelled claim room %s: status %d err %v", h.cfg.ID, hid, status, err)
+		retried := false
+		b.mu.Lock()
+		if b.pool != nil {
+			if ph := b.pool.hotels[h.cfg.ID]; ph != nil {
+				// Taken rooms are proven (ready before the take); poolDelete
+				// deletes only proven stale rooms.
+				if pr := ph.rooms[hid]; pr != nil && pr.state == poolQuarantined && pr.proven {
+					pr.state, pr.why, pr.tries = poolStale, pr.why+"; its delete is tried again", 1
+					pr.retryAt = time.Now().Add(poolRetry(pr.tries))
+					retried = true
+				}
+			}
+		}
+		b.mu.Unlock()
+		log.Printf("ready rooms: hotel %s: delete of cancelled claim room %s: status %d err %v; tried again by the pool manager: %v", h.cfg.ID, hid, status, err, retried)
 		return
 	}
 	b.mu.Lock()

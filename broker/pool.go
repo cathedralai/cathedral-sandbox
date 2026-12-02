@@ -45,7 +45,9 @@
 //	ready        receipt 1 verified under the current binding (design 6.5)
 //	stale        proven never claimed and leaving: its binding changed, it is
 //	             retired (20 min left), over target, or its create had no
-//	             verified pool receipt. Never ready again; deleted.
+//	             verified pool receipt. Also a claim room this process lost
+//	             or cancelled whose front delete was refused (room_busy,
+//	             ready_rooms.go). Never ready again; deleted.
 //	unverified   a pool-labelled room this process did not make or prove (a
 //	             broker restart, a lost create answer): its receipts are read
 //	             through the front, at most 20 a second per hotel and at most
