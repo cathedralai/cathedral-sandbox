@@ -21,10 +21,23 @@ Sealed (schema cathedral_sealed_hotel_binding_v1). Checks, in order:
      from AMD KDS (kdsintf.amd.com) and cached; VCEK hwID and TCB extensions
      equal the report; the report's ECDSA P-384 signature verifies with the VCEK.
      Optional --ark-sha256 pins the ARK certificate; repeat it to accept
-     any of several roots (one per product: Milan, Genoa, ...).
+     any of several roots (one per product: Milan, Genoa, Turin).
      Optional --min-genoa-snp-spl checks the current, reported, committed and
      launch SNP TCB components after the AMD chain; it cannot prove the OEM
-     PI, mitigation bit or full microcode patch in AMD-SB-3059/3061.
+     PI, mitigation bit or full microcode patch in AMD-SB-3059/3061. It is
+     not applied to Milan and refuses Turin (use --min-tcb turin:... instead).
+     Optional --min-tcb GEN:bl=N,tee=N,snp=N,ucode=N (AB#968, repeat per
+     generation; genoa, or turin with an additional required fmc=N component)
+     checks every component of the current, reported, committed and launch
+     TCB; a newer SNP byte does not make up for an older microcode byte, and
+     a processor the floor does not name fails. Under a floor the report must
+     be version 3 or later (CPUID fields) and from VMPL 0. It does not go
+     with --min-genoa-snp-spl. --min-tcb list (the floor of approved list v2)
+     is refused until list v2 is published (plan PR 5). Optional
+     --expected-chip-id HEX pins the report's chip id. Both need the AMD
+     chain and --ark-sha256 (no --skip-amd). The output says tcb_floor: the
+     floor, the generation and every TCB read, or "not checked".
+     Always: a policy that allows a migration agent (bit 18) fails.
   4. receipts: each statement names this binding and the sealed hotel receipt
      schema, receipt_sha256 = sha256(canonical(statement)), the Ed25519
      signature verifies with the binding's receipt key, and the chain links
@@ -51,6 +64,16 @@ Sealed (schema cathedral_sealed_hotel_binding_v1). Checks, in order:
      carries an owner signature that verifies with the key. Pair it with
      --expected-measurement: the measurement is what proves the guest runs
      the build whose front refuses creates the owner did not sign.
+     A binding with host_data_version 2 (AB#963, a machine launched for one
+     bootstrap create) is checked against
+     sha256("cathedral-dedicated-v2\0" || manifest_sha256 || key || bootstrap_sha256),
+     and each successful create receipt must carry launch_bootstrap true and
+     launch_create_sha256 equal to the binding's bootstrap_sha256.
+     --bootstrap-sha256 <hex> (needs --owner-pubkey) fails unless the binding
+     is v2 with exactly that digest; without it a v1 machine also passes.
+     A binding with "owner_gate": "open" (AB#962, a dedicated build measured
+     open and launched with no owner key) runs no owner gate: the output names
+     it under attestation.tenancy, and --owner-pubkey fails against it.
   9. sandbox link (AB#389): a create receipt that carries cathedral_sandbox_id
      must carry a lower-case UUID. The output maps each room to the Cathedral
      sandbox id its successful create receipt signed. --cathedral-sandbox <id>
@@ -109,7 +132,7 @@ caller expects, in eight checks. The AMD certificates come from the file (amd_ce
 --ark-sha256, which run mode requires. Any missing input is a FAIL, never a guess.
 Run mode takes --oneshot, --recipe, --context or --no-context, --run-id, --input-sha256, --input-file,
 --output-file, --expected-measurement, --allowed-measurements, --ark-sha256, --product,
---min-genoa-snp-spl and --require-sealed (which
+--min-genoa-snp-spl, --min-tcb, --expected-chip-id and --require-sealed (which
 changes nothing: run mode always requires an SEV-SNP attestation). These flags are usage errors with exit 2:
 --receipts, --attestation, --broker, --origin, --key-file, --operator-key-file, --hotel, --sandbox,
 --receipt-header, --cathedral-sandbox, --save, --owner-pubkey, --tls-spki-sha256, --require-tls and --kds-cache,
@@ -121,7 +144,9 @@ list-mode checks; run mode does not do them.
 --product: a report with CPUID fields (version 3 on) names its own product. A family with no layout fails whatever
 --product says, and a --product that names another product than the report fails. Only a version 2 report, which
 has no CPUID fields, takes the product from --product; there nothing in the report can contradict the name, and
-Milan and Genoa share the layout. A report of version 0 or 1, or of a version above 5, fails whatever --product
+Milan and Genoa share the layout. A version 2 report takes only Milan or Genoa: Turin (family 0x1A, models 0x00 to
+0x11) writes version 3 on and has its own TCB layout (FMC, bootloader, TEE, SNP, microcode in bytes 0 to 3 and 7)
+and an 8-byte hwID. A report of version 0 or 1, or of a version above 5, fails whatever --product
 says ("the report is version N, which has no layout here"); the flag is read for no version but 2. List mode
 reads the product the same way.
 List mode reads the receipts file, each receipt header and the attestation file under the same raw-text limits as
@@ -171,8 +196,15 @@ canonicalises it (names lower case, merged, sorted). The context is bound by its
 The output adds "run": the outputs, the exit code (confirmed only when exec_response_b64 hashes to the signed
 result; otherwise "not confirmed", and the verdict does not change), what the file shows, and what it does not.
 
-Not checked here (by design, today): that the measurement is an approved image.
-Image approval is a signed policy release; that is a later step.
+Approved list (AB#968): --approved-list FILE --approved-list-schema v1 --hotel ID [--approved-list-pins FILE]
+[--at T] [--previous-release N --previous-digest sha256:HEX] checks the signed cathedral_sealed_hotels_v1 release
+with verify_sealed_hotels.py (next to this file; pinned keys, windows, 24 h age, unknown fields refused), then
+requires the binding's hotel to equal --hotel and the list to name that hotel with the report's chip id and
+measurement. It needs --ark-sha256 (no --skip-amd), a report of version 3 or later and VMPL 0. List v1 carries no
+policy, tenancy or manifest_sha256, so the output names those as not checked; every v1 entry is legacy, so
+--require-release fails. --approved-list-schema v2 is refused until list v2 is published (plan PR 5). Fresh
+report mode takes the same flags (with --hotel) and also names tenancy and the debug cmdline as not checked.
+The output says approved_list: release, digest, schema and release_id, or "not checked".
 
 Usage:
   verify_receipts.py --attestation att.json --receipts chain.json [--receipt-header B64 ...]
@@ -180,9 +212,35 @@ Usage:
   verify_receipts.py --broker ... --operator-key-file OP --hotel <id>   # receipts from earlier boots
   verify_receipts.py --origin https://<miner ip>:<port> --require-sealed [--expected-measurement M]
   add --owner-pubkey B64 --expected-measurement HEX for a dedicated machine
+  verify_receipts.py --fresh-report answer.json --report-data-hex HEX128 --ark-sha256 HEX [--kds-cache DIR]
   verify_receipts.py --oneshot run.json --recipe recipe.json (--context ctx.json | --no-context) \\
       --ark-sha256 HEX --expected-measurement HEX [--run-id UUID] [--input-sha256 PATH=HEX | --input-file PATH=FILE] \\
       [--output-file PATH=FILE]
+
+Fresh report mode (--fresh-report FILE --report-data-hex HEX, AB#947) checks one answer of POST /room/attest:
+the report's REPORT_DATA is exactly the 64 bytes given, debug is off in the policy, and the report signature
+verifies under the AMD chain (KDS or --kds-cache, pinned by --ark-sha256, which this mode requires). Nothing
+else in the answer is read: its binding_sha256 and measurement members are unsigned. The output names the
+signed fields (measurement, chip id, REPORT_ID, policy, launch and reported TCB) for the caller to compare
+with what it admitted. It refuses a policy with the migration agent bit (18). It takes only --ark-sha256,
+--kds-cache, --product, --min-tcb and --expected-chip-id (checked as in list mode); any other flag is exit 2.
+
+Room report mode (--room-report FILE --nonce HEX128 --hotel ID --sandbox-id ID [--incarnation HEX64]
+--ark-sha256 HEX and --expected-measurement HEX or --approved-list FILE, AB#1001) checks one in-room SNP report
+answer (docs/IN_ROOM_REPORT_CALL.md). The file is a JSON object: statement (schema cathedral.room.report/v1,
+hotel, binding_sha256, sandbox_id, incarnation, caller_report_data_hex, requested_at), statement_sig_b64 (base64
+Ed25519 signature of the room's receipt key over canonical(statement); the signature encoding of a receipt),
+optional statement_sha256, report_b64 (the fresh report), cert_chain (DER base64 vcek, ask, ark, or null for a KDS
+fetch), create_receipt (the room's signed create receipt) and attestation (GET /room/attestation as served).
+REPORT_DATA = SHA-512(b"cathedral.room.report/v1\0" || canonical(statement)). Every check must pass: the boot
+report (AMD chain, binding commitment, --expected-measurement, --approved-list); the statement (exact members,
+this binding and hotel, caller_report_data_hex equal to --nonce, signature under the binding's receipt key);
+the expected hotel, room and incarnation come from these flags, never from the file, and must equal the
+binding, the statement and the create receipt; the create receipt (same key and binding, a successful create of the room, receipt_sha256 equal to
+incarnation); the fresh report (REPORT_DATA is the formula, AMD chain, measurement equal to the binding's, chip id
+equal to the boot report's, REPORT_ID nonzero and equal to the boot report's: the same launch). It takes only
+--nonce, --hotel, --sandbox-id, --incarnation, --ark-sha256, --kds-cache, --product, --min-tcb, --expected-chip-id, --expected-measurement and
+--approved-list with --hotel and its options.
 
 When receipts name a binding_sha256 other than the live attestation, pass --broker and
 --operator-key-file so GET /v1/broker/bindings/<sha> can load each archived binding.
@@ -224,6 +282,13 @@ INSTALL_PURPOSE = "hotel-key-install"
 HEX64 = re.compile(r"[0-9a-f]{64}")
 ORIGIN_MAX_BYTES = 64 * 1024
 DEDICATED_HOST_DATA_DOMAIN = b"cathedral-dedicated-v1\0"
+# In-room SNP report (docs/IN_ROOM_REPORT_CALL.md). room_receipts.py makes the same bytes; this file shares no
+# code with it (a customer runs this one alone), so tests/test_verify_receipts_room_report.py pins both.
+ROOM_REPORT_SCHEMA = "cathedral.room.report/v1"
+ROOM_REPORT_DOMAIN = b"cathedral.room.report/v1\0"
+ROOM_REPORT_MEMBERS = ("schema", "hotel", "binding_sha256", "sandbox_id", "incarnation", "caller_report_data_hex",
+                       "requested_at")
+DEDICATED_V2_HOST_DATA_DOMAIN = b"cathedral-dedicated-v2\0"
 SANDBOX_LINK_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")  # room_receipts.py
 ONESHOT_BUNDLE_SCHEMA = "cathedral_oneshot_bundle_v1"
 ONESHOT_RECIPE_SCHEMA = "cathedral_oneshot_recipe_v1"
@@ -338,6 +403,7 @@ def parse_report(r: bytes) -> dict:
         "reported_tcb": r[0x180:0x188],
         "cpuid_fam": r[0x188] if version >= 3 else None,
         "cpuid_mod": r[0x189] if version >= 3 else None,
+        "cpuid_step": r[0x18A] if version >= 3 else None,
         "chip_id": r[0x1A0:0x1E0],
         "sig_r": int.from_bytes(r[0x2A0:0x2A0 + 72], "little"),
         "sig_s": int.from_bytes(r[0x2E8:0x2E8 + 72], "little"),
@@ -357,14 +423,186 @@ def product(rep: dict, override: str | None) -> str:
         raise Fail(f"the report is version {version}, which has no layout here")
     if version == 2:
         if override is not None:
+            # Turin firmware writes version 3 or later, so a version 2 report is never Turin.
+            need(override in ("Genoa", "Milan"), "only Milan and Genoa TCB layouts are handled")
             return override
         raise Fail(f"cannot tell the product from cpuid family {fam} model {mod}; pass --product")
-    if fam != 0x19:
+    if fam == 0x19:
+        shown = "Genoa" if mod is not None and mod >= 0x10 else "Milan"
+    elif fam == 0x1A and mod is not None and mod <= 0x11:
+        shown = "Turin"  # same model range as cathedral/verify/snp.py _snp_generation
+    else:
         raise Fail(f"the report names cpuid family {fam} model {mod}, which has no layout here")
-    shown = "Genoa" if mod is not None and mod >= 0x10 else "Milan"
     if override is not None and override != shown:
         raise Fail(f"--product {override}: the report names the product {shown}")
     return shown
+
+
+# --min-tcb (AB#968, AB#1004). Keep the existing Genoa range and Turin product() map; do not infer layouts
+# from the family alone. Unsupported processors fail rather than passing unchecked.
+TCB_GENERATIONS = {"genoa": (0x19, range(0x10, 0x20)), "turin": (0x1A, range(0x00, 0x12))}
+# Byte offsets in TCB_VERSION, AMD 56860 rev 1.59 section 2.3 tables 4/5. Turin includes FMC and moves
+# bootloader/TEE/SNP. These match verify_amd()'s VCEK SPL checks, including the archived chi-ur-2 report.
+TCB_COMPONENTS = {
+    "genoa": {"bl": 0, "tee": 1, "snp": 6, "ucode": 7},
+    "turin": {"fmc": 0, "bl": 1, "tee": 2, "snp": 3, "ucode": 7},
+}
+TCB_COMPONENT_NAMES = {"fmc": "FMC", "bl": "boot loader", "tee": "TEE", "snp": "SNP firmware", "ucode": "microcode"}
+TCB_OFFSETS = (("current", 0x38), ("reported", 0x180), ("committed", 0x1E0), ("launch", 0x1F0))
+MIN_TCB_HELP = "genoa:bl=N,tee=N,snp=N,ucode=N or turin:fmc=N,bl=N,tee=N,snp=N,ucode=N"
+MIGRATION_AGENT_BIT = 1 << 18
+DEBUG_POLICY_BIT = 1 << 19
+CHIP_ID_RE = re.compile(r"[0-9a-f]{128}")
+
+
+def sealed_policy_problem(policy: int, kernel_cmdline: str) -> str | None:
+    """Why a sealed front's own launch must not be trusted, or None.
+
+    The one rule for the verifier (verify_attestation) and for the front's self-check before it
+    makes VM slot keys (room_receipts.VmSigner): the SNP policy allows debug (bit 19) or a
+    migration agent (bit 18), or the measured kernel cmdline has cathedral.debug=1. A debug build
+    has the same SNP policy but gives the host root SSH into the guest.
+    """
+    if policy & DEBUG_POLICY_BIT:
+        return "guest policy allows debug"
+    if policy & MIGRATION_AGENT_BIT:
+        return "guest policy allows a migration agent (bit 18)"
+    if "cathedral.debug=1" in (kernel_cmdline or "").split():
+        return "debug build: the host can log in to this guest"
+    return None
+
+
+def parse_min_tcb(specs: list[str]) -> dict[str, dict[str, int]]:
+    """--min-tcb values to {generation: {component: minimum}}. Every component must be named. Raises ValueError."""
+    floors: dict[str, dict[str, int]] = {}
+    for spec in specs:
+        if spec.strip().lower() == "list":
+            raise ValueError("--min-tcb list takes the floor from approved list v2, which is not published yet "
+                             "(plan PR 5); give the floor as " + MIN_TCB_HELP)
+        generation, colon, body = spec.strip().lower().partition(":")
+        if not colon or not body:
+            raise ValueError(f"--min-tcb {spec!r}: expected {MIN_TCB_HELP}")
+        if generation not in TCB_GENERATIONS:
+            raise ValueError(f"--min-tcb {spec!r}: unknown generation {generation!r} "
+                             f"(known: {', '.join(sorted(TCB_GENERATIONS))})")
+        if generation in floors:
+            raise ValueError(f"--min-tcb names {generation} twice")
+        components = TCB_COMPONENTS[generation]
+        floor: dict[str, int] = {}
+        for part in body.split(","):
+            name, eq, value = (x.strip() for x in part.partition("="))
+            if not eq or name not in components or name in floor or not re.fullmatch(r"[0-9]{1,3}", value):
+                raise ValueError(f"--min-tcb {spec!r}: expected {MIN_TCB_HELP}")
+            if int(value) > 255:
+                raise ValueError(f"--min-tcb {spec!r}: {name} must be from 0 to 255")
+            floor[name] = int(value)
+        missing = [name for name in components if name not in floor]
+        if missing:
+            raise ValueError(f"--min-tcb {spec!r}: name every component ({', '.join(missing)} missing)")
+        floors[generation] = floor
+    return floors
+
+
+def check_vmpl_and_version(report: bytes, rep: dict, why: str) -> int:
+    """The validator's rule under a floor or a list: VMPL 0, and a report version with CPUID fields."""
+    vmpl = int.from_bytes(report[0x30:0x34], "little")
+    need(vmpl == 0, f"{why}: the report is from VMPL {vmpl}, not VMPL 0")
+    need(rep["version"] >= 3, f"{why}: report version {rep['version']} has no CPUID fields, so the generation is "
+                              "unknown")
+    return vmpl
+
+
+def check_tcb_floor(report: bytes, rep: dict, floors: dict[str, dict[str, int]]) -> dict:
+    """The floor on a report whose AMD chain is verified: VMPL 0, CPUID fields present, a named generation, and
+    every component of the current, reported, committed and launch TCB at or above it. A newer SNP byte does not
+    make up for an older microcode byte."""
+    vmpl = check_vmpl_and_version(report, rep, "TCB floor")
+    family, model = rep["cpuid_fam"], rep["cpuid_mod"]
+    cpuid = f"family 0x{family:02x} model 0x{model:02x}"
+    generation = next((name for name, (fam, models) in TCB_GENERATIONS.items()
+                       if family == fam and model in models), None)
+    need(generation is not None and generation in floors,
+         f"TCB floor: the processor (CPUID {cpuid}) is not a generation --min-tcb names")
+    floor = floors[generation]
+    components = TCB_COMPONENTS[generation]
+    tcbs = {}
+    for tcb_name, offset in TCB_OFFSETS:
+        tcb = report[offset:offset + 8]
+        tcbs[tcb_name] = {name: tcb[index] for name, index in components.items()}
+        for name, index in components.items():
+            need(tcb[index] >= floor[name], f"TCB floor: {tcb_name} TCB {TCB_COMPONENT_NAMES[name]} {tcb[index]} "
+                                            f"is below {floor[name]} ({generation})")
+    return {"generation": generation, "cpuid": cpuid, "floor": floor, "vmpl": vmpl,
+            "report_version": rep["version"], "tcbs": tcbs}
+
+
+def check_report_pins(report: bytes, rep: dict, min_tcb: dict | None, expected_chip_id: str | None) -> dict:
+    """--expected-chip-id and --min-tcb on a report whose AMD chain is verified. Returns the output members."""
+    out: dict = {}
+    if expected_chip_id is not None:
+        need(rep["chip_id"].hex() == expected_chip_id, "report chip id differs from --expected-chip-id")
+        out["expected_chip_id"] = "matched"
+    if min_tcb:
+        out["tcb_floor"] = check_tcb_floor(report, rep, min_tcb)
+    return out
+
+
+def load_sealed_hotels():
+    """verify_sealed_hotels.py from this folder, so the list is checked by the same code a customer runs alone."""
+    import importlib.util
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify_sealed_hotels.py")
+    need(os.path.exists(path), "approved list: --approved-list needs verify_sealed_hotels.py next to this file")
+    spec = importlib.util.spec_from_file_location("cathedral_verify_sealed_hotels", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_approved_list(opts: dict, report: bytes, rep: dict, binding: dict | None) -> dict:
+    """--approved-list (AB#968): the signed list, checked with verify_sealed_hotels.py's rules (pinned keys,
+    windows, 24 h age, unknown fields refused, --at, --previous-release and --previous-digest), must list this
+    hotel with the report's chip and measurement. Only list v1 exists: it carries no policy, tenancy or
+    manifest_sha256, so those are named as not checked, and every entry is legacy (no release_id)."""
+    from datetime import UTC, datetime
+
+    vsh = load_sealed_hotels()
+    hotel = opts["hotel"]
+    if binding is not None:
+        need(binding.get("hotel") == hotel,
+             f"approved list: the binding names hotel {binding.get('hotel')!r}, not --hotel {hotel!r}")
+    check_vmpl_and_version(report, rep, "approved list")
+    try:
+        with open(opts["path"], "rb") as f:
+            data = f.read(vsh.MAX_BYTES + 1)
+        if opts["pins"]:
+            with open(opts["pins"], "rb") as f:
+                pins = vsh.load_pins(vsh.strict_json(f.read(vsh.MAX_BYTES + 1), "pin file"))
+        else:
+            pins = vsh.load_pins({"schema": vsh.PINS_SCHEMA, "keys": vsh.PINNED_KEYS})
+        now = datetime.now(UTC).replace(microsecond=0)
+        at = vsh.utc_time(opts["at"], "--at") if opts["at"] else None
+        listed = vsh.verify(data, pins, now, at)
+        vsh.check_previous(listed, opts["previous_release"], opts["previous_digest"])
+    except OSError as exc:
+        raise Fail(f"approved list: cannot read {exc.filename}") from exc
+    except vsh.Refused as exc:
+        raise Fail(f"approved list: {exc}") from exc
+    need(not opts["require_release"],
+         "approved list: --require-release refuses legacy entries, and every list v1 entry is legacy (no "
+         "release_id; list v2 with release entries is plan PR 5)")
+    entry = listed["hotels"].get(hotel)
+    need(entry is not None, f"approved list: hotel {hotel} is not listed in release {listed['release']}")
+    need(rep["chip_id"].hex() == entry["chip_id"],
+         f"approved list: the report chip id is not the chip listed for hotel {hotel}")
+    need(rep["measurement"] in entry["measurements"],
+         f"approved list: the measurement is not listed for hotel {hotel}")
+    not_checked = ["policy, tenancy and host_data: list v1 has no policy, tenancy or manifest_sha256"]
+    if binding is None:
+        not_checked.append("tenancy and the debug cmdline: a fresh report has no binding")
+    return {"release": listed["release"], "digest": listed["digest"], "schema": "v1",
+            "release_id": "none (not reproducible)", "hotel": hotel, "key_id": listed["key_id"],
+            "checked_at": listed["checked_at"], "not_checked": not_checked}
 
 
 def fetch(url: str, cache: str, name: str) -> bytes:
@@ -401,12 +639,51 @@ def load_bundle_certs(certs: dict) -> tuple[x509.Certificate, x509.Certificate, 
         raise Fail("the AMD certificates are not base64 DER certificates (vcek, ask, ark)") from exc
 
 
+def verify_certificate_status(ark, ask, vcek, crl_der: bytes) -> dict:
+    """Current-time checks for a live admission, not retrospective receipt verification.
+
+    AMD KDS publishes the ARK-signed CRL for ASK revocation. VCEK TCB
+    acceptability is enforced separately by the caller's approved firmware floor.
+    The clock belongs to the trusted verifier, never the report or guest.
+    """
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    for name, cert in (("ARK", ark), ("ASK", ask), ("VCEK", vcek)):
+        need(cert.not_valid_before_utc <= now < cert.not_valid_after_utc,
+             f"{name} certificate is not currently valid")
+    need(ark.issuer == ark.subject and ask.issuer == ark.subject and vcek.issuer == ask.subject,
+         "AMD certificate issuer names do not form ARK -> ASK -> VCEK")
+    need(len(crl_der) <= 1024 * 1024, "AMD CRL exceeds 1 MiB")
+    crl = x509.load_der_x509_crl(crl_der)
+    need(crl.issuer == ark.subject, "AMD CRL issuer is not the pinned ARK")
+    need(crl.is_signature_valid(ark.public_key()), "AMD CRL signature is not valid under the pinned ARK")
+    # A partial or delta CRL cannot establish absence from the full revocation list.
+    for extension in crl.extensions:
+        need(not extension.critical and not isinstance(extension.value, (
+            x509.DeltaCRLIndicator, x509.IssuingDistributionPoint)),
+             "AMD CRL has unsupported critical, delta or scoped extensions")
+    need(crl.next_update_utc is not None and crl.last_update_utc <= now < crl.next_update_utc,
+         "AMD CRL is not current (thisUpdate/nextUpdate)")
+    need(crl.get_revoked_certificate_by_serial_number(ask.serial_number) is None,
+         "ASK certificate is revoked by the AMD ARK")
+    return {"checked_at": now.isoformat(), "crl_next_update": crl.next_update_utc.isoformat(),
+            "ask_revocation": "not revoked", "certificates": "currently valid"}
+
+
 def verify_amd(report: bytes, rep: dict, prod: str, cache: str, ark_sha256: str | list[str] | None,
-               certs: dict | None = None) -> dict:
+               certs: dict | None = None, *, current_certificates: bool = False,
+               ark_crl: bytes | None = None) -> dict:
     """The AMD chain. certs (base64 DER vcek, ask, ark) replace the KDS fetch; every other check is the same."""
     tcb = rep["reported_tcb"]
-    need(prod in ("Genoa", "Milan"), "only Milan and Genoa TCB layouts are handled")
-    bl, tee, snp, ucode = tcb[0], tcb[1], tcb[6], tcb[7]
+    need(prod in ("Genoa", "Milan", "Turin"), "only Milan, Genoa and Turin TCB layouts are handled")
+    turin = prod == "Turin"
+    # TCB_VERSION (SEV-SNP ABI 56860): Milan and Genoa are bootloader, TEE, reserved x4, SNP, microcode.
+    # Turin is FMC, bootloader, TEE, SNP, reserved x3, microcode.
+    if turin:
+        fmc, bl, tee, snp, ucode = tcb[0], tcb[1], tcb[2], tcb[3], tcb[7]
+    else:
+        fmc, bl, tee, snp, ucode = None, tcb[0], tcb[1], tcb[6], tcb[7]
     if certs is None:
         chain_pem = fetch(f"{KDS}/{prod}/cert_chain", cache, f"{prod}-cert_chain.pem")
         loaded = x509.load_pem_x509_certificates(chain_pem)
@@ -424,14 +701,36 @@ def verify_amd(report: bytes, rep: dict, prod: str, cache: str, ark_sha256: str 
         pins = [ark_sha256] if isinstance(ark_sha256, str) else ark_sha256
         need(ark_fp in {p.lower() for p in pins}, f"ARK sha256 {ark_fp} differs from the pinned value")
     chip = rep["chip_id"].hex()
+    if turin:
+        # A Turin CHIP_ID is 8 bytes and the rest is zero; KDS names the VCEK by those 8 bytes (KDS spec 57230).
+        need(rep["chip_id"][8:] == bytes(56), "a Turin report chip id must be 8 bytes followed by zeros")
+        hwid_want, kds_id = rep["chip_id"][:8], chip[:16]
+        spl_query = f"fmcSPL={fmc}&blSPL={bl}&teeSPL={tee}&snpSPL={snp}&ucodeSPL={ucode}"
+    else:
+        hwid_want, kds_id = rep["chip_id"], chip
+        spl_query = f"blSPL={bl}&teeSPL={tee}&snpSPL={snp}&ucodeSPL={ucode}"
     if vcek is None:
-        vcek_url = f"{KDS}/{prod}/{chip}?blSPL={bl}&teeSPL={tee}&snpSPL={snp}&ucodeSPL={ucode}"
+        vcek_url = f"{KDS}/{prod}/{kds_id}?{spl_query}"
         vcek = x509.load_der_x509_certificate(fetch(vcek_url, cache, f"vcek-{chip[:16]}-{tcb.hex()}.der"))
     pss_verify(ask, vcek)
+    status = None
+    if current_certificates:
+        need(bool(ark_sha256), "current certificate checks require a pinned ARK")
+        if ark_crl is None:
+            # Unlike the certificate cache, revocation data must not be cached forever.
+            # Offline callers can supply a signed CRL; the same time checks still apply.
+            with urllib.request.urlopen(f"{KDS}/{prod}/crl", timeout=30) as response:
+                ark_crl = response.read(1024 * 1024 + 1)
+        status = verify_certificate_status(ark, ask, vcek, ark_crl)
     hwid = vcek.extensions.get_extension_for_oid(x509.ObjectIdentifier("1.3.6.1.4.1.3704.1.4")).value.value
-    need(hwid[-64:] == rep["chip_id"], "VCEK hwID differs from the report chip id")
-    for oid, val, name in (("1.3.6.1.4.1.3704.1.3.1", bl, "bootloader"), ("1.3.6.1.4.1.3704.1.3.2", tee, "tee"),
-                           ("1.3.6.1.4.1.3704.1.3.3", snp, "snp"), ("1.3.6.1.4.1.3704.1.3.8", ucode, "microcode")):
+    # A Turin hwID is the raw 8 bytes, or those behind an OCTET STRING header (04 08).
+    need(hwid[-len(hwid_want):] == hwid_want and (not turin or len(hwid) in (8, 10)),
+         "VCEK hwID differs from the report chip id")
+    spls = [("1.3.6.1.4.1.3704.1.3.1", bl, "bootloader"), ("1.3.6.1.4.1.3704.1.3.2", tee, "tee"),
+            ("1.3.6.1.4.1.3704.1.3.3", snp, "snp"), ("1.3.6.1.4.1.3704.1.3.8", ucode, "microcode")]
+    if turin:
+        spls.insert(0, ("1.3.6.1.4.1.3704.1.3.9", fmc, "fmc"))
+    for oid, val, name in spls:
         need(ext_int(vcek, oid) == val, f"VCEK {name} SPL differs from the report")
     need(rep["signature_algo"] == 1, "report signature algorithm is not ECDSA P-384 SHA-384")
     sig = encode_dss_signature(rep["sig_r"], rep["sig_s"])
@@ -439,7 +738,171 @@ def verify_amd(report: bytes, rep: dict, prod: str, cache: str, ark_sha256: str 
         vcek.public_key().verify(sig, report[:SIGNED_LEN], ec.ECDSA(hashes.SHA384()))
     except InvalidSignature as exc:
         raise Fail("report signature does not verify with the VCEK") from exc
-    return {"product": prod, "ark_sha256": ark_fp, "tcb": {"bootloader": bl, "tee": tee, "snp": snp, "microcode": ucode}}
+    out_tcb = {"bootloader": bl, "tee": tee, "snp": snp, "microcode": ucode}
+    if turin:
+        out_tcb = {"fmc": fmc, **out_tcb}
+    result = {"product": prod, "ark_sha256": ark_fp, "tcb": out_tcb}
+    if status is not None:
+        result["certificate_status"] = status
+    return result
+
+
+def verify_fresh_report(answer, report_data_hex: str, prod: str | None, cache: str,
+                        ark_sha256: str | list[str] | None, min_tcb: dict | None = None,
+                        expected_chip_id: str | None = None, approved_list: dict | None = None,
+                        certs: dict | None = None, *, current_certificates: bool = False,
+                        ark_crl: bytes | None = None) -> dict:
+    """One POST /room/attest answer: REPORT_DATA is the caller's, debug is off, the AMD chain signs the report.
+
+    Only the signed report is read. The answer's other members (binding_sha256, measurement) are the hotel's
+    word and are ignored; the caller compares the signed fields this returns with what it admitted."""
+    need(isinstance(answer, dict), "the fresh report answer is not a JSON object")
+    raw = answer.get("report_b64")
+    need(isinstance(raw, str) and raw != "", "the fresh report answer has no report_b64")
+    try:
+        report = base64.b64decode(raw, validate=True)
+    except ValueError as exc:
+        raise Fail("the fresh report's report_b64 is not base64") from exc
+    rep = parse_report(report)
+    need(re.fullmatch(r"[0-9a-fA-F]{128}", report_data_hex or "") is not None,
+         "--report-data-hex must be 128 hex characters (64 bytes)")
+    need(rep["report_data"] == bytes.fromhex(report_data_hex), "REPORT_DATA is not the value sent")
+    need(not rep["policy"] & (1 << 19), "guest policy allows debug")
+    need(not rep["policy"] & MIGRATION_AGENT_BIT, "guest policy allows a migration agent (bit 18)")
+    need(bool(ark_sha256), "a fresh report needs --ark-sha256: an unpinned chain proves nothing")
+    amd = verify_amd(report, rep, product(rep, prod), cache, ark_sha256, certs,
+                     current_certificates=current_certificates, ark_crl=ark_crl)
+    pins = check_report_pins(report, rep, min_tcb, expected_chip_id)
+    listed = check_approved_list(approved_list, report, rep, None) if approved_list else "not checked"
+    return {"fresh_report": {"report_data_hex": rep["report_data"].hex(), "measurement": rep["measurement"],
+                             "chip_id": rep["chip_id"].hex(), "report_id": report[0x140:0x160].hex(),
+                             "policy": hex(rep["policy"]), "launch_tcb": report[0x1F0:0x1F8].hex(),
+                             "reported_tcb": rep["reported_tcb"].hex(), "report_version": rep["version"]},
+            "attestation": {"amd": amd}, "tcb_floor": pins.pop("tcb_floor", "not checked"), "approved_list": listed,
+            **pins}
+
+
+def room_report_data(statement: dict) -> bytes:
+    """REPORT_DATA of an in-room report: SHA-512 over the domain and the canonical signed statement."""
+    return hashlib.sha512(ROOM_REPORT_DOMAIN + canonical(statement)).digest()
+
+
+def _ed25519_verify(key: Ed25519PublicKey, signature_b64, message: bytes, what: str) -> None:
+    need(isinstance(signature_b64, str), f"{what}: no signature string")
+    try:
+        key.verify(base64.b64decode(signature_b64, validate=True), message)
+    except (InvalidSignature, ValueError) as exc:
+        raise Fail(f"{what}: signature does not verify with the binding's receipt key") from exc
+
+
+def _check_room_statement(statement) -> None:
+    need(isinstance(statement, dict), "the statement is not an object")
+    need(statement.get("schema") == ROOM_REPORT_SCHEMA, f"the statement schema is not {ROOM_REPORT_SCHEMA}")
+    need(set(statement) == set(ROOM_REPORT_MEMBERS),
+         "the statement does not have exactly " + ", ".join(ROOM_REPORT_MEMBERS))
+    for name in ("hotel", "sandbox_id"):
+        need(isinstance(statement[name], str) and statement[name] != "", f"the statement {name} is not a string")
+    for name, size in (("binding_sha256", 64), ("incarnation", 64), ("caller_report_data_hex", 128)):
+        need(isinstance(statement[name], str) and re.fullmatch(f"[0-9a-f]{{{size}}}", statement[name]) is not None,
+             f"the statement {name} is not {size} lower-case hex characters")
+    need(_is_int(statement["requested_at"]) and statement["requested_at"] >= 0,
+         "the statement requested_at is not a non-negative integer")
+
+
+def verify_room_report(answer, nonce: str, hotel: str, sandbox_id: str, incarnation: str | None, prod: str | None,
+                       cache: str, ark_sha256: str | list[str] | None,
+                       expected_measurement: list[str] | None = None, min_tcb: dict | None = None,
+                       expected_chip_id: str | None = None, approved_list: dict | None = None) -> dict:
+    """One in-room report answer (docs/IN_ROOM_REPORT_CALL.md): a statement the room's receipt key signed, a fresh
+    SNP report whose REPORT_DATA commits to it, the room's create receipt and the boot attestation. It shows the
+    code that signed the statement runs in the room named in it, on the chip and launch of the boot report.
+
+    hotel, sandbox_id and incarnation (optional) are the caller's own expectation, never read from the file."""
+    need(isinstance(answer, dict), "the room report answer is not a JSON object")
+    need(isinstance(nonce, str) and re.fullmatch(r"[0-9a-fA-F]{128}", nonce) is not None,
+         "--nonce must be 128 hex characters (64 bytes)")
+    nonce = nonce.lower()
+    need(isinstance(hotel, str) and hotel != "" and isinstance(sandbox_id, str) and sandbox_id != "",
+         "--hotel and --sandbox-id are required")
+    need(incarnation is None or re.fullmatch(r"[0-9a-f]{64}", incarnation) is not None,
+         "--incarnation must be 64 lower-case hex characters")
+    need(bool(ark_sha256), "a room report needs --ark-sha256: an unpinned chain proves nothing")
+    # Without a trusted build, any SNP guest can put its own receipt key in a binding and sign a statement
+    # naming any hotel and room: the checks below then show only that the answer is self-consistent.
+    measurements = [expected_measurement] if isinstance(expected_measurement, str) else list(expected_measurement or [])
+    need(any(isinstance(m, str) and m.strip() for m in measurements) or bool(approved_list),
+         "a room report needs a trusted build: --expected-measurement or --approved-list")
+    att, statement, create = answer.get("attestation"), answer.get("statement"), answer.get("create_receipt")
+    # 1. The boot attestation: AMD chain, binding commitment, measurement, optional pins and approved list.
+    check_attestation_shape(att)
+    need(not is_hotel_level(att), "the boot attestation is a level 1 binding: it has no SNP report")
+    binding, bsha = att["binding"], att["binding_sha256"]
+    boot_out = verify_attestation(att, expected_measurement, prod, cache, ark_sha256, False,
+                                  min_tcb=min_tcb, expected_chip_id=expected_chip_id)
+    boot_report = base64.b64decode(att["report_b64"])
+    boot_rep = parse_report(boot_report)
+    if approved_list:
+        boot_out["approved_list"] = check_approved_list(approved_list, boot_report, boot_rep, binding)
+    # 2. The statement: exact shape, this binding, this caller's nonce, signed by the binding's receipt key.
+    _check_room_statement(statement)
+    need(statement["binding_sha256"] == bsha, "the statement names another binding than the boot attestation")
+    need(binding.get("hotel") == hotel, f"the boot binding names hotel {binding.get('hotel')!r}, not --hotel {hotel!r}")
+    need(statement["hotel"] == hotel, f"the statement names hotel {statement['hotel']!r}, not --hotel {hotel!r}")
+    need(statement["sandbox_id"] == sandbox_id,
+         f"the statement names room {statement['sandbox_id']!r}, not --sandbox-id {sandbox_id!r}")
+    need(incarnation is None or statement["incarnation"] == incarnation,
+         "the statement names another incarnation than --incarnation")
+    need(statement["caller_report_data_hex"] == nonce, "the statement does not carry the nonce sent")
+    key = Ed25519PublicKey.from_public_bytes(base64.b64decode(binding["receipt_key_ed25519_b64"]))
+    _ed25519_verify(key, answer.get("statement_sig_b64"), canonical(statement), "the statement")
+    if "statement_sha256" in answer:
+        need(answer["statement_sha256"] == sha(canonical(statement)), "statement_sha256 is not the statement's hash")
+    # 3. The room's create receipt: same key, same binding, the incarnation and room the statement names.
+    need(isinstance(create, dict) and isinstance(create.get("statement"), dict), "the create receipt is not a "
+         "receipt with a statement")
+    cst = create["statement"]
+    need(cst.get("schema") == SEALED_RECEIPT_SCHEMA, f"the create receipt is not a {SEALED_RECEIPT_SCHEMA} statement")
+    need(cst.get("binding_sha256") == bsha, "the create receipt names another binding")
+    need(cst.get("action") == "create" and _is_int(cst.get("status")) and 200 <= cst["status"] < 300,
+         "the create receipt is not a successful create")
+    need(create.get("receipt_sha256") == sha(canonical(cst)), "the create receipt's receipt_sha256 mismatch")
+    _ed25519_verify(key, create.get("signature_b64"), canonical(cst), "the create receipt")
+    need(create["receipt_sha256"] == statement["incarnation"],
+         "the create receipt is not the incarnation the statement names")
+    need(cst.get("sandbox_id") == statement["sandbox_id"], "the create receipt is for another room than the statement")
+    need(cst["sandbox_id"] == sandbox_id, "the create receipt is for another room than --sandbox-id")
+    need(cst.get("hotel") == hotel, "the create receipt names another hotel than --hotel")
+    # 4. The fresh report: its REPORT_DATA is the formula over the signed statement, so the room's key vouched
+    # for this report; then the AMD chain, and the same launch and chip as the boot report.
+    raw = answer.get("report_b64")
+    need(isinstance(raw, str) and raw != "", "the room report answer has no report_b64")
+    try:
+        fresh_report = base64.b64decode(raw, validate=True)
+    except ValueError as exc:
+        raise Fail("the fresh report's report_b64 is not base64") from exc
+    fresh_rep = parse_report(fresh_report)
+    expected_data = room_report_data(statement)
+    need(fresh_rep["report_data"] == expected_data, "fresh REPORT_DATA is not the formula over the signed statement")
+    chain = answer.get("cert_chain")
+    need(chain is None or isinstance(chain, dict), "cert_chain is neither null nor an object")
+    fresh = verify_fresh_report({"report_b64": raw}, expected_data.hex(), prod, cache, ark_sha256, min_tcb,
+                                expected_chip_id, None, chain)
+    need(fresh["fresh_report"]["measurement"] == binding["measurement"],
+         "fresh report measurement differs from the binding's")
+    need(fresh_rep["chip_id"] == boot_rep["chip_id"], "fresh report chip id differs from the boot report's")
+    report_id, boot_report_id = fresh_report[0x140:0x160], boot_report[0x140:0x160]
+    need(report_id != bytes(32), "fresh report REPORT_ID is zero")
+    need(report_id == boot_report_id, "fresh report REPORT_ID differs from the boot report's: another launch")
+    return {"room_report": {"hotel": statement["hotel"], "expected": {"hotel": hotel, "sandbox_id": sandbox_id,
+                                                                      "incarnation": incarnation or "not given"}, "sandbox_id": statement["sandbox_id"],
+                            "incarnation": statement["incarnation"], "binding_sha256": bsha,
+                            "requested_at": statement["requested_at"], "caller_report_data_hex": nonce,
+                            "statement_sha256": sha(canonical(statement)),
+                            "report_data_hex": expected_data.hex()},
+            "boot_attestation": boot_out, "fresh_report": fresh["fresh_report"],
+            "fresh_amd": fresh["attestation"]["amd"], "tcb_floor": fresh["tcb_floor"],
+            "checked": "boot report, AMD chain and binding; statement and create receipt signatures under the "
+                       "binding's receipt key; fresh report chain, REPORT_DATA formula, measurement, chip and launch"}
 
 
 def is_hotel_level(att: dict) -> bool:
@@ -463,7 +926,8 @@ def verify_hotel_attestation(att: dict) -> dict:
 
 def verify_attestation(att: dict, expected_measurement: str | list[str] | None, prod: str | None, cache: str,
                        ark_sha256: str | list[str] | None, skip_amd: bool, certs: dict | None = None,
-                       min_genoa_snp_spl: int = 0) -> dict:
+                       min_genoa_snp_spl: int = 0, min_tcb: dict | None = None,
+                       expected_chip_id: str | None = None) -> dict:
     binding = att["binding"]
     bsha = sha(canonical(binding))
     need(bsha == att["binding_sha256"], "binding_sha256 does not match the binding")
@@ -475,11 +939,10 @@ def verify_attestation(att: dict, expected_measurement: str | list[str] | None, 
     need(rep["reported_tcb"].hex() == binding["reported_tcb"], "report TCB differs from the binding")
     need(rep["host_data"] == binding["host_data"], "report HOST_DATA differs from the binding")
     need(hex(rep["policy"]) == binding["policy"], "report policy differs from the binding")
-    need(not rep["policy"] & (1 << 19), "guest policy allows debug")
-    # A debug build has the same SNP policy but gives the host root SSH into
-    # the guest. The flag is on the measured kernel cmdline.
+    # Debug, a migration agent, or a debug build (cathedral.debug=1 on the measured kernel cmdline).
     cmdline = binding.get("kernel_cmdline") or ""
-    need("cathedral.debug=1" not in cmdline.split(), "debug build: the host can log in to this guest")
+    problem = sealed_policy_problem(rep["policy"], cmdline)
+    need(problem is None, problem)
     if expected_measurement:
         allowed = [expected_measurement] if isinstance(expected_measurement, str) else list(expected_measurement)
         allowed = [m.lower() for m in allowed]
@@ -492,6 +955,9 @@ def verify_attestation(att: dict, expected_measurement: str | list[str] | None, 
            "kernel_cmdline": cmdline}
     if not skip_amd:
         out["amd"] = verify_amd(report, rep, product(rep, prod), cache, ark_sha256, certs)
+    if min_tcb or expected_chip_id is not None:
+        need(not skip_amd and bool(ark_sha256), "--min-tcb and --expected-chip-id need the AMD chain and --ark-sha256")
+        out.update(check_report_pins(report, rep, min_tcb, expected_chip_id))
     if min_genoa_snp_spl:
         need(not skip_amd and out["amd"]["product"] in ("Genoa", "Milan"),
              "Genoa SNP floor requires a verified AMD processor generation")
@@ -682,7 +1148,7 @@ def owner_key_bytes(owner_b64: str) -> bytes:
     return key
 
 
-def verify_owner(att: dict, owner: bytes) -> dict:
+def verify_owner(att: dict, owner: bytes, bootstrap: str | None = None) -> dict:
     """The binding and the chip-signed HOST_DATA name this owner (check 8).
 
     Run after verify_attestation, which checks the report against the
@@ -691,6 +1157,8 @@ def verify_owner(att: dict, owner: bytes) -> dict:
     binding = att["binding"]
     need(binding.get("tenancy") == "dedicated",
          f"the binding says tenancy {binding.get('tenancy')!r}, not \"dedicated\": other customers may share this machine")
+    need("owner_gate" not in binding,
+         f"the binding says owner_gate {binding.get('owner_gate')!r}: this machine runs no owner gate and names no owner")
     try:
         named = base64.b64decode(binding.get("owner_ed25519_b64") or "", validate=True)
     except ValueError as exc:
@@ -703,14 +1171,42 @@ def verify_owner(att: dict, owner: bytes) -> dict:
     except ValueError as exc:
         raise Fail("the binding's manifest_sha256 is not hex") from exc
     rep = parse_report(base64.b64decode(att["report_b64"]))
-    want = hashlib.sha256(DEDICATED_HOST_DATA_DOMAIN + manifest_raw + owner).hexdigest()
-    need(rep["host_data"] == want, "report HOST_DATA does not commit to this owner key and manifest")
+    version = binding.get("host_data_version", 1)
+    need(version in (1, 2), f"the binding's host_data_version {version!r} is not one this verifier knows")
+    if version == 1:
+        need("bootstrap_sha256" not in binding, "a v1 binding names a bootstrap_sha256")
+        need(bootstrap is None, "--bootstrap-sha256 was asked for, but the binding has no bootstrap (host_data_version 1)")
+        want = hashlib.sha256(DEDICATED_HOST_DATA_DOMAIN + manifest_raw + owner).hexdigest()
+        need(rep["host_data"] == want, "report HOST_DATA does not commit to this owner key and manifest")
+        return {"tenancy": "dedicated", "owner_ed25519_b64": base64.b64encode(owner).decode(),
+                "manifest_sha256": manifest, "host_data": rep["host_data"], "host_data_version": 1}
+    named_boot = binding.get("bootstrap_sha256")
+    need(isinstance(named_boot, str) and re.fullmatch(r"[0-9a-f]{64}", named_boot) is not None,
+         "a v2 binding has no 64-hex bootstrap_sha256")
+    need(bootstrap is None or named_boot == bootstrap, "the binding names another bootstrap_sha256")
+    want = hashlib.sha256(DEDICATED_V2_HOST_DATA_DOMAIN + manifest_raw + owner + bytes.fromhex(named_boot)).hexdigest()
+    need(rep["host_data"] == want, "report HOST_DATA does not commit to this owner key, manifest and bootstrap")
     return {"tenancy": "dedicated", "owner_ed25519_b64": base64.b64encode(owner).decode(),
-            "manifest_sha256": manifest, "host_data": rep["host_data"]}
+            "manifest_sha256": manifest, "host_data": rep["host_data"], "host_data_version": 2,
+            "bootstrap_sha256": named_boot}
 
 
-def owner_signed_creates(receipts: list[dict], owner: bytes) -> int:
-    """Every successful create receipt carries a valid owner signature (check 8)."""
+def verify_owner_gate(att: dict) -> dict | None:
+    """AB#962: a dedicated binding launched open says so; None when it does not."""
+    binding = att["binding"]
+    if "owner_gate" not in binding:
+        return None
+    need(binding["owner_gate"] == "open", f"the binding's owner_gate {binding['owner_gate']!r} is not \"open\"")
+    need(binding.get("tenancy") == "dedicated", "an owner_gate \"open\" binding does not say tenancy \"dedicated\"")
+    need(not {"owner_ed25519_b64", "bootstrap_sha256", "host_data_version"} & set(binding),
+         "an owner_gate \"open\" binding also names an owner")
+    return {"tenancy": "dedicated", "owner_gate": "open", "host_data": binding.get("host_data"),
+            "note": "no owner gate: any create the broker routes here runs; isolation rests on the broker reservation"}
+
+
+def owner_signed_creates(receipts: list[dict], owner: bytes, bootstrap: str | None = None) -> int:
+    """Every successful create receipt carries a valid owner signature (check 8),
+    and, on a v2 machine (``bootstrap``, the binding's digest), is the bootstrap."""
     key = Ed25519PublicKey.from_public_bytes(owner)
     n = 0
     for rc in receipts:
@@ -725,6 +1221,9 @@ def owner_signed_creates(receipts: list[dict], owner: bytes) -> int:
             key.verify(base64.b64decode(sig, validate=True), f"cathedral-owner-create-v1\n{ts}\n{digest}".encode())
         except (InvalidSignature, ValueError) as exc:
             raise Fail(f"receipt {seq}: the owner signature does not verify") from exc
+        if bootstrap is not None:
+            need(st.get("launch_bootstrap") is True and st.get("launch_create_sha256") == bootstrap,
+                 f"receipt {seq}: a create on a bootstrap machine that is not the bootstrap create")
         n += 1
     return n
 
@@ -2057,7 +2556,8 @@ def verify_oneshot(bundle, recipe: dict, trust: dict, caller: dict) -> dict:
          "check 1: the file holds no AMD certificates (amd_certs)")
     try:
         attestation_out = verify_attestation(att, trust["measurements"], trust.get("product"), "", trust["ark_sha256"],
-                                             False, certs, trust.get("min_genoa_snp_spl", 0))
+                                             False, certs, trust.get("min_genoa_snp_spl", 0),
+                                             min_tcb=trust.get("min_tcb"), expected_chip_id=trust.get("expected_chip_id"))
         chain_out = verify_receipts(att, receipts, None)
         edges = check_snapshot_edges(receipts)
         if edges is not None:
@@ -2372,7 +2872,11 @@ def run_mode(a) -> int:
         caller = {"context": context, "run_id": a.run_id, "input_hashes": hashes, "output_bytes": held}
         out = verify_oneshot(bundle, recipe, {"measurements": list(dict.fromkeys(measurements)),
                                               "ark_sha256": a.ark_sha256, "product": a.product,
-                                              "min_genoa_snp_spl": a.min_genoa_snp_spl or 0}, caller)
+                                              "min_genoa_snp_spl": a.min_genoa_snp_spl or 0,
+                                              "min_tcb": a.min_tcb_floors, "expected_chip_id": a.expected_chip_id},
+                             caller)
+        if a.min_tcb_floors:
+            out["tcb_floor"] = out["attestation"].pop("tcb_floor")
         print(json.dumps(out, indent=1))
         return 0
     except (KeyError, TypeError, AttributeError, IndexError, ValueError, OverflowError, RecursionError):
@@ -2414,13 +2918,32 @@ def main() -> int:
                     help="pin the AMD ARK certificate (sha256 of its DER); repeat to accept any of several")
     ap.add_argument("--min-genoa-snp-spl", type=int, metavar="N",
                     help="require Genoa current/reported/committed/launch SNP TCB components >= N (e.g. 30 for AMD-SB-3059); requires AMD chain")
-    ap.add_argument("--product", help="Milan or Genoa (default: from the report)")
+    ap.add_argument("--min-tcb", action="append", default=[], metavar="SPEC",
+                    help="TCB floor per generation: " + MIN_TCB_HELP + " (repeat per generation). "
+                         "Every component of the current, reported, committed and launch TCB must "
+                         "reach it, and a processor the floor does not name fails; needs --ark-sha256 (AB#968)")
+    ap.add_argument("--expected-chip-id", metavar="HEX",
+                    help="the report's chip id (128 hex) must equal it; needs --ark-sha256 (AB#968)")
+    ap.add_argument("--approved-list", metavar="FILE",
+                    help="the signed approved list: it must list --hotel with this chip and measurement; needs "
+                         "--approved-list-schema, --hotel and --ark-sha256 (AB#968)")
+    ap.add_argument("--approved-list-schema", choices=("v1", "v2"), help="the schema of --approved-list (required)")
+    ap.add_argument("--approved-list-pins", metavar="FILE",
+                    help="with --approved-list: a pin file (cathedral_sealed_hotels_pins_v1) instead of the built-in pins")
+    ap.add_argument("--at", help="with --approved-list: historical check time, UTC YYYY-MM-DDTHH:MM:SSZ")
+    ap.add_argument("--previous-release", type=int, help="with --approved-list: refuse a release below this one")
+    ap.add_argument("--previous-digest", help="with --approved-list: sha256:<64 hex> of --previous-release")
+    ap.add_argument("--require-release", action="store_true",
+                    help="with --approved-list: refuse a legacy entry (every list v1 entry is legacy)")
+    ap.add_argument("--product", help="Milan, Genoa or Turin (default: from the report)")
     ap.add_argument("--kds-cache", help="list mode: where fetched AMD certificates are cached "
                                         "(default ~/.cache/amd-kds)")
     ap.add_argument("--skip-amd", action="store_true", help="skip the AMD chain (offline smoke test only)")
     ap.add_argument("--require-sealed", action="store_true",
                     help="fail unless the hotel answers an SEV-SNP binding (run mode accepts it: it always asks for one)")
     ap.add_argument("--owner-pubkey", help="base64 Ed25519 public key: fail unless this is a dedicated machine of this owner")
+    ap.add_argument("--bootstrap-sha256", help="with --owner-pubkey: fail unless the machine was launched for "
+                                               "this bootstrap create digest (HOST_DATA v2, AB#963)")
     ap.add_argument("--save", help="with --broker: write the fetched attestation and receipts here")
     ap.add_argument("--tls-spki-sha256", help="SPKI sha256 of the TLS peer that served the attestation; "
                                               "fails unless the binding names this key")
@@ -2431,7 +2954,107 @@ def main() -> int:
                                      "and check the TLS peer and the install key")
     ap.add_argument("--cathedral-sandbox", help="a Cathedral sandbox id (UUID): fail unless a successful create "
                                                 "receipt names it")
+    ap.add_argument("--fresh-report", help="fresh report mode: an answer of POST /room/attest to check (AB#947)")
+    ap.add_argument("--report-data-hex", help="fresh report mode: the 64 bytes (128 hex) sent as REPORT_DATA")
+    ap.add_argument("--room-report", help="in-room report mode: an in-room SNP report answer to check")
+    ap.add_argument("--sandbox-id", help="in-room report mode: the room you expect (required)")
+    ap.add_argument("--incarnation", help="in-room report mode: the create receipt's receipt_sha256 you expect "
+                                          "(optional, 64 hex)")
+    ap.add_argument("--nonce", help="in-room report mode: the 64 bytes (128 hex) the room asked to be signed")
     a = ap.parse_args()
+    try:
+        a.min_tcb_floors = parse_min_tcb(a.min_tcb)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if a.expected_chip_id is not None:
+        a.expected_chip_id = a.expected_chip_id.strip().lower()
+        if not CHIP_ID_RE.fullmatch(a.expected_chip_id):
+            ap.error("--expected-chip-id must be the 64-byte SNP chip id as 128 hex characters")
+    if a.min_tcb and a.min_genoa_snp_spl is not None:
+        ap.error("--min-tcb and --min-genoa-snp-spl do not go together; --min-tcb names the SNP floor itself")
+    if (a.min_tcb or a.expected_chip_id is not None) and (a.skip_amd or not a.ark_sha256):
+        # A floor or chip read from a report no pinned chain signed proves nothing.
+        ap.error("--min-tcb and --expected-chip-id need the AMD chain and --ark-sha256 (no --skip-amd)")
+    list_only = [flag for flag, value in (
+        ("--approved-list-schema", a.approved_list_schema), ("--approved-list-pins", a.approved_list_pins),
+        ("--at", a.at), ("--previous-release", a.previous_release), ("--previous-digest", a.previous_digest),
+        ("--require-release", a.require_release)) if value is not None and value is not False]
+    if a.approved_list is None and list_only:
+        ap.error(f"{', '.join(list_only)} only go with --approved-list")
+    a.list_opts = None
+    if a.approved_list is not None and not a.oneshot:
+        if a.approved_list_schema is None:
+            ap.error("--approved-list needs --approved-list-schema v1 or v2")
+        if a.approved_list_schema == "v2":
+            ap.error("--approved-list-schema v2: list v2 not published yet (plan PR 5)")
+        if not a.hotel:
+            ap.error("--approved-list needs --hotel: the list is checked for that hotel")
+        if a.skip_amd or not a.ark_sha256:
+            ap.error("--approved-list needs the AMD chain and --ark-sha256 (no --skip-amd)")
+        a.list_opts = {"path": a.approved_list, "pins": a.approved_list_pins, "at": a.at,
+                       "previous_release": a.previous_release, "previous_digest": a.previous_digest,
+                       "require_release": a.require_release, "hotel": a.hotel}
+    if a.room_report is not None or a.nonce is not None or a.sandbox_id is not None or a.incarnation is not None:
+        allowed = ("room_report", "nonce", "sandbox_id", "incarnation", "ark_sha256", "kds_cache", "product", "min_tcb", "min_tcb_floors",
+                   "expected_chip_id", "expected_measurement", "approved_list", "approved_list_schema",
+                   "approved_list_pins", "at", "previous_release", "previous_digest", "require_release", "hotel",
+                   "list_opts")
+        clash = [flag for flag, value in vars(a).items()
+                 if flag not in allowed and value is not None and value is not False and value != []]
+        if clash:
+            ap.error("--room-report takes only --nonce, --hotel, --sandbox-id, --incarnation, --ark-sha256, --kds-cache, --product, --min-tcb, "
+                     "--expected-chip-id, --expected-measurement and --approved-list with --hotel and its "
+                     "options; not " + ", ".join("--" + f.replace("_", "-") for f in clash))
+        if not a.room_report or a.nonce is None or not a.hotel or not a.sandbox_id:
+            ap.error("--room-report FILE, --nonce HEX, --hotel ID and --sandbox-id ID go together")
+        try:
+            out = verify_room_report(read_document(a.room_report, "room report answer"), a.nonce, a.hotel,
+                                     a.sandbox_id, a.incarnation, a.product,
+                                     a.kds_cache or os.path.expanduser("~/.cache/amd-kds"), a.ark_sha256,
+                                     a.expected_measurement, a.min_tcb_floors, a.expected_chip_id, a.list_opts)
+        except Fail as exc:
+            print(json.dumps({"verdict": "FAIL", "reason": str(exc)}))
+            return 1
+        except InvalidSignature:  # a certificate of cert_chain, or of the KDS cache, not signed by its issuer
+            print(json.dumps({"verdict": "FAIL", "reason": "an AMD certificate is not signed by the one above it "
+                                                           "in the chain"}))
+            return 1
+        except (KeyError, TypeError, AttributeError, IndexError, ValueError) as exc:
+            print(json.dumps({"verdict": "FAIL", "reason": f"internal error: {type(exc).__name__}"}))
+            return 1
+        print(json.dumps({"verdict": "PASS", **out}, indent=1))
+        return 0
+    if a.fresh_report is not None or a.report_data_hex is not None:
+        # Fresh report mode reads the signed report and nothing else: every other flag would be a check
+        # the caller believes ran.
+        clash = [flag for flag, value in vars(a).items()
+                 if flag not in ("fresh_report", "report_data_hex", "ark_sha256", "kds_cache", "product", "min_tcb",
+                                 "min_tcb_floors", "expected_chip_id", "approved_list", "approved_list_schema",
+                                 "approved_list_pins", "at", "previous_release", "previous_digest",
+                                 "require_release", "hotel", "list_opts")
+                 and value is not None and value is not False and value != []]
+        if clash:
+            ap.error("--fresh-report takes only --report-data-hex, --ark-sha256, --kds-cache, --product, --min-tcb, "
+                     "--expected-chip-id and --approved-list with --hotel and its options; not "
+                     + ", ".join("--" + f.replace("_", "-") for f in clash))
+        if a.hotel is not None and a.approved_list is None:
+            ap.error("--fresh-report takes --hotel only with --approved-list")
+        if not a.fresh_report or a.report_data_hex is None:
+            ap.error("--fresh-report FILE and --report-data-hex HEX go together")
+        try:
+            out = verify_fresh_report(read_document(a.fresh_report, "fresh report answer"), a.report_data_hex,
+                                      a.product, a.kds_cache or os.path.expanduser("~/.cache/amd-kds"),
+                                      a.ark_sha256, a.min_tcb_floors, a.expected_chip_id, a.list_opts)
+        except Fail as exc:
+            print(json.dumps({"verdict": "FAIL", "reason": str(exc)}))
+            return 1
+        except (KeyError, TypeError, AttributeError, IndexError) as exc:
+            print(json.dumps({"verdict": "FAIL", "reason": f"internal error: {type(exc).__name__}"}))
+            return 1
+        print(json.dumps({"verdict": "PASS", **out}, indent=1))
+        return 0
+    if a.bootstrap_sha256 is not None and (not a.owner_pubkey or not re.fullmatch(r"[0-9a-f]{64}", a.bootstrap_sha256)):
+        ap.error("--bootstrap-sha256 needs --owner-pubkey and 64 lowercase hex digits")
     if a.min_genoa_snp_spl is not None and not 1 <= a.min_genoa_snp_spl <= 255:
         ap.error("--min-genoa-snp-spl must be an integer from 1 to 255")
     if a.oneshot:
@@ -2441,11 +3064,14 @@ def main() -> int:
         # an empty string, or a value equal to an old default, is still a flag the caller passed.
         clash = [flag for flag, value in (
             ("--receipts", a.receipts), ("--attestation", a.attestation), ("--broker", a.broker),
-            ("--origin", a.origin), ("--owner-pubkey", a.owner_pubkey), ("--tls-spki-sha256", a.tls_spki_sha256),
+            ("--origin", a.origin), ("--owner-pubkey", a.owner_pubkey), ("--bootstrap-sha256", a.bootstrap_sha256), ("--tls-spki-sha256", a.tls_spki_sha256),
             ("--require-tls", a.require_tls), ("--kds-cache", a.kds_cache), ("--sandbox", a.sandbox),
             ("--hotel", a.hotel), ("--operator-key-file", a.operator_key_file), ("--save", a.save),
             ("--receipt-header", a.receipt_header), ("--cathedral-sandbox", a.cathedral_sandbox),
-            ("--key-file", a.key_file), ("--ingress-spki-sha256", a.ingress_spki_sha256))
+            ("--key-file", a.key_file), ("--ingress-spki-sha256", a.ingress_spki_sha256),
+            ("--approved-list", a.approved_list), ("--approved-list-schema", a.approved_list_schema),
+            ("--approved-list-pins", a.approved_list_pins), ("--at", a.at), ("--previous-release", a.previous_release),
+            ("--previous-digest", a.previous_digest), ("--require-release", a.require_release))
             if value is not None and value is not False and value != []]
         if clash:
             ap.error(f"--oneshot checks one file; it takes no {', '.join(clash)}")
@@ -2516,7 +3142,8 @@ def main() -> int:
         check_receipt_shapes(receipts)
         owner = owner_key_bytes(a.owner_pubkey) if a.owner_pubkey else None
         sealed_asked = (a.require_sealed or a.expected_measurement or a.ark_sha256 or a.product
-                        or a.min_genoa_snp_spl or owner)
+                        or a.min_genoa_snp_spl or owner or a.min_tcb or a.expected_chip_id is not None
+                        or a.approved_list is not None)
         if is_hotel_level(att) and sealed_asked:
             # A sealed guest whose TSM is missing runs level 1 under the same
             # hotel name. Asking for a measurement means asking for SNP.
@@ -2543,7 +3170,12 @@ def main() -> int:
         else:
             attestation_out = verify_attestation(att, a.expected_measurement, a.product, a.kds_cache,
                                                  a.ark_sha256, a.skip_amd,
-                                                 min_genoa_snp_spl=a.min_genoa_snp_spl or 0)
+                                                 min_genoa_snp_spl=a.min_genoa_snp_spl or 0,
+                                                 min_tcb=a.min_tcb_floors, expected_chip_id=a.expected_chip_id)
+            if a.list_opts:
+                live_report = base64.b64decode(att["report_b64"])
+                attestation_out["approved_list"] = check_approved_list(a.list_opts, live_report,
+                                                                       parse_report(live_report), att["binding"])
             guest_tls = verify_guest_tls(att, peer_spki, require=bool(a.require_tls or a.origin))
             if guest_tls is not None:
                 if a.origin:
@@ -2555,9 +3187,13 @@ def main() -> int:
                 if isinstance(att["binding"]["guest_ingress"].get("zone"), str):
                     guest_ingress["zone"] = att["binding"]["guest_ingress"]["zone"]
                 attestation_out["guest_ingress"] = guest_ingress
+            open_gate = verify_owner_gate(att)
+            if open_gate is not None:
+                attestation_out["tenancy"] = open_gate
             if owner is not None:
-                attestation_out["owner"] = verify_owner(att, owner)
-                attestation_out["owner"]["signed_creates"] = owner_signed_creates(live_receipts, owner)
+                attestation_out["owner"] = verify_owner(att, owner, a.bootstrap_sha256)
+                attestation_out["owner"]["signed_creates"] = owner_signed_creates(
+                    live_receipts, owner, attestation_out["owner"].get("bootstrap_sha256"))
             chain_out = verify_receipts(att, live_receipts, chain_head)
         for bsha in sorted(stale_shas):
             att_old = fetch_archived_binding(a.broker, operator_key, bsha)
@@ -2565,7 +3201,8 @@ def main() -> int:
             if not archived_out.get("attestation_proven"):
                 unproven_archives.append(bsha)
             if owner is not None:
-                owner_signed_creates(groups[bsha], owner)
+                owner_signed_creates(groups[bsha], owner, att_old["binding"].get("bootstrap_sha256")
+                                     if att_old["binding"].get("host_data_version") == 2 else None)
             part = verify_receipts(att_old, groups[bsha], None)
             part["binding_sha256"] = bsha
             archive_chains.append(part)
@@ -2616,6 +3253,13 @@ def main() -> int:
                "policy_timeline": policy_timeline(receipts), "room_tunables": room_tunables(receipts),
                "room_links": room_links(receipts), "verdict": verdict,
                "checked": checked}
+        if "amd" in attestation_out:
+            # Only a report under a verified AMD chain can carry a floor; level 1 and --skip-amd output is unchanged.
+            out["tcb_floor"] = attestation_out.pop("tcb_floor", "not checked")
+            out["approved_list"] = attestation_out.pop("approved_list", "not checked")
+            if archive_chains and (a.min_tcb or a.expected_chip_id is not None or a.list_opts):
+                checked += "; the TCB floor, chip id and approved list checks cover the live binding only"
+                out["checked"] = checked
         not_proven = []
         if sealed_archive:
             not_proven.append(

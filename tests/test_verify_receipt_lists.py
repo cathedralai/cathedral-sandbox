@@ -1195,12 +1195,17 @@ def _list_mode_with_report(tmp_path: Path, product_args: tuple, version: int = 2
 
 
 INSTRUCTION = "cannot tell the product from cpuid family None model None; pass --product"
-NO_LAYOUT_1A = "the report names cpuid family 26 model 1, which has no layout here"
+NO_LAYOUT_1A = "the report names cpuid family 26 model 18, which has no layout here"
 SCENARIOS = [
     # (name, version, family, model, product args, expected: None for PASS, else the reason)
-    ("v3 family 0x1a, --product Milan", 3, 0x1A, 0x01, ("--product", "Milan"), NO_LAYOUT_1A),
-    ("v3 family 0x1a, --product Genoa", 3, 0x1A, 0x01, ("--product", "Genoa"), NO_LAYOUT_1A),
-    ("v3 family 0x1a, no flag", 3, 0x1A, 0x01, (), NO_LAYOUT_1A),
+    # family 0x1A models 0x00 to 0x11 are Turin (AB#938); model 0x12 is past that range
+    ("v3 family 0x1a model 0x12, --product Milan", 3, 0x1A, 0x12, ("--product", "Milan"), NO_LAYOUT_1A),
+    ("v3 family 0x1a model 0x12, --product Genoa", 3, 0x1A, 0x12, ("--product", "Genoa"), NO_LAYOUT_1A),
+    ("v3 family 0x1a model 0x12, no flag", 3, 0x1A, 0x12, (), NO_LAYOUT_1A),
+    ("v3 Turin, --product Milan", 3, 0x1A, 0x01, ("--product", "Milan"),
+     "--product Milan: the report names the product Turin"),
+    ("v3 Turin, --product Genoa", 3, 0x1A, 0x01, ("--product", "Genoa"),
+     "--product Genoa: the report names the product Turin"),
     ("v3 Milan, --product Genoa", 3, 0x19, 0x01, ("--product", "Genoa"),
      "--product Genoa: the report names the product Milan"),
     ("v3 Milan, --product Milan", 3, 0x19, 0x01, ("--product", "Milan"), None),
@@ -1221,6 +1226,7 @@ SCENARIOS = [
     ("v2, --product Milan", 2, 0x19, 0x01, ("--product", "Milan"), None),
     ("v2, --product Genoa", 2, 0x19, 0x01, ("--product", "Genoa"), None),      # nothing in a v2 report can contradict it
     ("v2, --product Rome", 2, 0x19, 0x01, ("--product", "Rome"), "only Milan and Genoa TCB layouts are handled"),
+    ("v2, --product Turin", 2, 0x19, 0x01, ("--product", "Turin"), "only Milan and Genoa TCB layouts are handled"),
     ("v2, no flag", 2, 0x19, 0x01, (), INSTRUCTION),
 ]
 
@@ -1629,16 +1635,50 @@ def _bulk(count: int, rooms: int) -> list[dict]:
     return receipts
 
 
-@pytest.mark.parametrize("count, rooms", [(30000, 1), (30000, 30000)], ids=["one-room", "many-rooms"])
-def test_room_numbering_takes_time_in_proportion_to_the_receipts(count, rooms) -> None:
-    import time
+def _numbering_line_work(vr, receipts):
+    """Bound Python work, not elapsed time on a shared CI runner.
 
+    Count every verifier line, including helper functions and comprehensions.
+    Abort excessive work during the call so a quadratic regression fails fast.
+    Native sorting remains covered by the existing large-chain checks.
+    """
+    lines = 0
+    limit = 200 * len(receipts)
+    filename = vr.room_numbering.__code__.co_filename
+
+    def trace(frame, event, arg):
+        nonlocal lines
+        if frame.f_code.co_filename != filename:
+            return None
+        if event == "line":
+            lines += 1
+            assert lines <= limit, f"room numbering exceeded {limit} verifier line steps"
+        return trace
+
+    previous = sys.gettrace()
+    try:
+        sys.settrace(trace)
+        out = vr.room_numbering(receipts)
+    finally:
+        sys.settrace(previous)
+    return out, lines
+
+
+@pytest.mark.parametrize("many_rooms", [False, True], ids=["one-room", "many-rooms"])
+def test_room_numbering_work_is_in_proportion_to_the_receipts(many_rooms) -> None:
     vr = _load_checker()
-    receipts = _bulk(count, rooms)
-    started = time.perf_counter()
-    out = vr.room_numbering(receipts)
-    assert time.perf_counter() - started < 5.0
-    assert len(out["rooms"]) == rooms
+    work = []
+    for count in (3000, 30000):
+        rooms = count if many_rooms else 1
+        out, lines = _numbering_line_work(vr, _bulk(count, rooms))
+        assert len(out["rooms"]) == rooms
+        assert sum(room["receipts"] for room in out["rooms"].values()) == count
+        assert out["warnings"] == []
+        assert lines > count  # Confirm instrumentation actually ran.
+        work.append(lines)
+    # Ten times as many receipts may use a little more than ten times the work,
+    # but must not approach the hundredfold growth of a nested scan.
+    assert work[1] <= 12 * work[0], work
 
 
 def test_a_chain_of_many_receipts_is_checked_in_proportion_to_their_number(tmp_path) -> None:

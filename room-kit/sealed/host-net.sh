@@ -14,6 +14,11 @@
 # Preview URL ingress (SEALED_GUEST_INGRESS=1, AB#423): one more PREROUTING
 # forward, SEALED_INGRESS_PUBLIC_PORT (default 443) to the guest's ingress port
 # SEALED_INGRESS_TLS_PORT (default 8443). The guest holds the TLS key.
+# It also lets the guest open TCP to the broker URL's own address on its port
+# (SEALED_INGRESS_BROKER_URL, default port 443) when that address is one of this
+# host's, and nothing else on the host: when the broker runs on this host, the
+# broker name resolves here, and the guest's DNS-01 PUT for its certificate
+# (room_acme.py) must reach it. Other host addresses (bridges, tailscale) stay shut.
 set -euo pipefail
 # shellcheck disable=SC1090
 source "${2:?sealed.env}"
@@ -32,6 +37,19 @@ PUBLIC_PORT=${SEALED_MINER_PUBLIC_PORT:-9443}
 INGRESS=${SEALED_GUEST_INGRESS:-0}
 INGRESS_TLS_PORT=${SEALED_INGRESS_TLS_PORT:-8443}
 INGRESS_PUBLIC_PORT=${SEALED_INGRESS_PUBLIC_PORT:-443}
+BROKER_PORT=$(sed -nE 's#^https://[^/:]+:([0-9]{1,5})/?$#\1#p' <<< "${SEALED_INGRESS_BROKER_URL:-}")
+BROKER_PORT=${BROKER_PORT:-443}
+BROKER_HOST=$(sed -nE 's#^https://([^/:]+)(:[0-9]{1,5})?/?$#\1#p' <<< "${SEALED_INGRESS_BROKER_URL:-}")
+# The broker's IPv4 addresses that belong to this host (empty when the broker is elsewhere).
+broker_local_addrs() {
+  [ -n "$BROKER_HOST" ] || return 0
+  local mine a
+  mine=" $(ip -4 -o addr show | awk '{sub(/\/.*/, "", $4); printf "%s ", $4}') "
+  for a in $(getent ahostsv4 "$BROKER_HOST" 2>/dev/null | awk '{print $1}' | sort -u); do
+    [[ "$mine" == *" $a "* ]] && echo "$a"
+  done
+  return 0
+}
 INGRESS_DNAT=(-p tcp --dport "$INGRESS_PUBLIC_PORT" -m addrtype --dst-type LOCAL -m comment --comment "$TAG" -j DNAT --to-destination "$SEALED_GUEST_IP:$INGRESS_TLS_PORT")
 # Two more FWD rules per way in (answers out, new connections in).
 RULES=5
@@ -112,12 +130,13 @@ dnat() {
 # - a /30 another interface holds or overlaps (two guests on one connected
 #   route: the broker reaches the wrong one or none),
 # - a /30 another sealed hotel unit on this host is set to use (stopped or not),
+# - a tap name (SEALED_TAP) another sealed hotel unit on this host is set to use,
 # - a move of this hotel's own link while its guest runs (its tap holds another
 #   address): the running guest would lose its NAT. Drain, stop the unit (its
 #   stop removes the old link; "check" leaves a stopped guest's link down),
 #   retarget any broker tunnel, then install.
 link_clash() {
-  local net dev cidr a p unit env other
+  local net dev cidr a p unit env other other_tap
   net=$(( $(sealed_ip_int "$SEALED_HOST_IP") - 1 ))
   while read -r _ dev _ cidr _; do
     a=$(sealed_ip_int "${cidr%/*}") || continue
@@ -138,7 +157,13 @@ link_clash() {
     [ -f "$unit" ] && [ "$unit" != "${ROOM_DESTDIR:-}/etc/systemd/system/room-sealed-$SEALED_NAME.service" ] || continue
     env=$(sed -n 's/^ExecStart=[^ ]*\/launch-guest\.sh \([^ ]*\)$/\1/p' "$unit" | head -1)
     [ -n "$env" ] && [ -r "$env" ] && ! [ "$env" -ef "$ENV" ] || continue
-    other=$(bash -c 'set +eu; source "$1" >/dev/null 2>&1; echo "${SEALED_HOST_IP:-10.215.0.1}"' _ "$env")
+    read -r other other_tap < <(bash -c 'set +eu; source "$1" >/dev/null 2>&1; echo "${SEALED_HOST_IP:-10.215.0.1} ${SEALED_TAP:-}"' _ "$env")
+    # Same tap name, any /30 (AB#432): both guests would open one tap device, and this hotel's
+    # "up" would readdress the sibling's link or its "down" would delete it.
+    if [ -n "${other_tap:-}" ] && [ "$other_tap" = "$TAP" ]; then
+      echo "sealed-hotel: $(basename "$unit") is set to tap $other_tap, the same SEALED_TAP as this hotel; give $SEALED_NAME its own SEALED_TAP in sealed.env" >&2
+      return 1
+    fi
     a=$(sealed_ip_int "$other") || continue
     if sealed_cidr_overlap "$net" 30 "$(( a - 1 ))" 30; then
       echo "sealed-hotel: $(basename "$unit") is set to $other/30, which overlaps this hotel's link $SEALED_HOST_IP/30; give $SEALED_NAME its own SEALED_HOST_IP and SEALED_GUEST_IP in sealed.env" >&2
@@ -183,6 +208,11 @@ up)
   iptables -C FORWARD -m comment --comment "$TAG" -j "$FWD" 2>/dev/null || iptables -I FORWARD 1 -m comment --comment "$TAG" -j "$FWD"
   iptables -N "$IN" 2>/dev/null || iptables -F "$IN"
   iptables -A "$IN" -i "$TAP" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+  if [ "$INGRESS" = 1 ]; then
+    for a in $(broker_local_addrs); do
+      iptables -A "$IN" -i "$TAP" -s "$SEALED_GUEST_IP" -d "$a" -p tcp --dport "$BROKER_PORT" -m conntrack --ctstate NEW -j ACCEPT
+    done
+  fi
   iptables -A "$IN" -i "$TAP" -j DROP
   iptables -C INPUT -m comment --comment "$TAG" -j "$IN" 2>/dev/null || iptables -I INPUT 1 -m comment --comment "$TAG" -j "$IN"
   iptables -t nat -C POSTROUTING -s "$SEALED_GUEST_IP/32" ! -o "$TAP" -m comment --comment "$TAG" -j MASQUERADE 2>/dev/null \

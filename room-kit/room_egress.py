@@ -295,7 +295,9 @@ def parse_credentials(raw, policy: "Policy") -> tuple[tuple[str, str, str], ...]
         if not policy.allows_name(host):
             raise ValueError(f"credential host {host} is not in the allowlist")
         header = entry["header"].lower() if isinstance(entry["header"], str) else ""
-        if not HEADER_NAME.match(header) or header in FORBIDDEN_HEADERS or header.startswith("proxy-"):
+        # Compared with "_" read as "-": add_credential drops the room's header under that spelling too.
+        folded = header.replace("_", "-")
+        if not HEADER_NAME.fullmatch(header) or folded in FORBIDDEN_HEADERS or folded.startswith("proxy-"):
             raise ValueError("credential header is not allowed")
         secret = entry["secret"]
         if not isinstance(secret, str) or not SECRET_NAME.match(secret):
@@ -638,16 +640,27 @@ class Table:
 
     def load(self) -> None:
         rooms: list[Room] = []
+        stored: list = []
         if self.state_path and os.path.exists(self.state_path):
             try:
                 with open(self.state_path) as f:
-                    for d in json.load(f):
-                        rooms.append(Room(d["container_id"], d["sandbox_id"], d["ip"], d["mac"], d.get("port"),
-                                          Policy.parse(d["policy"]), d.get("applied_at", time.time()),
-                                          d.get("owner", "")))
-            except (OSError, ValueError, KeyError) as exc:
+                    stored = json.load(f)
+                if not isinstance(stored, list):
+                    raise ValueError("state is not a list")
+            except (OSError, ValueError) as exc:
                 print(f"room-egress: state not loaded: {exc}", file=sys.stderr, flush=True)
-                rooms = []
+                stored = []
+        for d in stored:
+            # One room at a time: a room whose stored policy this build refuses
+            # loses its network alone (no policy, no traffic), not every room
+            # on the hotel.
+            try:
+                rooms.append(Room(d["container_id"], d["sandbox_id"], d["ip"], d["mac"], d.get("port"),
+                                  Policy.parse(d["policy"]), d.get("applied_at", time.time()),
+                                  d.get("owner", "")))
+            except (ValueError, KeyError, TypeError) as exc:
+                room = d.get("sandbox_id") if isinstance(d, dict) else None
+                print(f"room-egress: room {room} not loaded: {exc}", file=sys.stderr, flush=True)
         if rooms:
             # After a room daemon restart the old rooms are gone; their
             # addresses must not carry a policy to new rooms.
@@ -959,6 +972,66 @@ async def resolve_ipv4(name: str, port: int) -> list[str]:
 HOP_HEADERS = frozenset({b"connection", b"keep-alive", b"proxy-connection", b"proxy-authorization", b"te", b"upgrade"})
 
 
+_HEAD_CONTROL = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
+_HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+CREDENTIAL_METHODS = frozenset({b"GET", b"HEAD", b"POST", b"PUT", b"PATCH", b"DELETE", b"OPTIONS"})
+
+
+def credential_head_refusal(head: bytes, name: str) -> str | None:
+    """Why this request head must not get a credential, or None.
+
+    A request that gets a credential must be plain, so that this proxy and
+    the upstream read the same head: CRLF line ends only, no control bytes,
+    no folded lines, token header names, one Host equal to the bound name,
+    an origin-form target, a known method."""
+    if not head.endswith(b"\r\n\r\n"):
+        return "malformed request head"
+    body = head[:-4]
+    if _HEAD_CONTROL.search(body.replace(b"\r\n", b"")):
+        return "control byte in request head"
+    lines = body.split(b"\r\n")
+    parts = lines[0].split(b" ")
+    if len(parts) != 3:
+        return "malformed request line"
+    if parts[0] not in CREDENTIAL_METHODS:
+        return "method not allowed with a credential"
+    if not parts[1].startswith(b"/") or parts[1].startswith(b"//"):
+        return "path must start with a single /"
+    if parts[2] not in (b"HTTP/1.1", b"HTTP/1.0"):
+        return "HTTP version must be 1.1 or 1.0"
+    hosts, lengths, encodings, expects = [], [], [], []
+    for ln in lines[1:]:
+        if not ln or ln[:1] in (b" ", b"\t") or b":" not in ln:
+            return "malformed header line"
+        key, value = ln.split(b":", 1)
+        if not _HEADER_NAME.fullmatch(key):
+            return "malformed header name"
+        key, value = key.lower(), value.strip(b" \t")
+        if key == b"host":
+            hosts.append(value.decode("ascii", "replace").lower())
+        elif key == b"content-length":
+            lengths.append(value)
+        elif key == b"transfer-encoding":
+            encodings.append(value.lower())
+        elif key == b"expect":
+            expects.append(value.lower())
+    if name.endswith(".") or len(hosts) != 1 or hosts[0] not in (name, name + ":80"):
+        return "Host header must name the bound host once"
+    # One body framing that every server reads the same way.
+    if len(lengths) > 1 or (lengths and not lengths[0].isdigit()):
+        return "Content-Length must be one number"
+    if encodings and (lengths or encodings != [b"chunked"] or parts[2] != b"HTTP/1.1"):
+        return "Transfer-Encoding must be chunked alone, on HTTP/1.1, without Content-Length"
+    if expects and expects != [b"100-continue"]:
+        return "Expect must be 100-continue"
+    return None
+
+
+def _header_key(name: bytes) -> bytes:
+    # Some servers read "_" as "-" in a header name, so X_Api_Key can reach them as X-Api-Key.
+    return name.strip().lower().replace(b"_", b"-")
+
+
 def add_credential(head: bytes, header: str, value: str) -> bytes:
     """The request head with *header* set to *value*.
 
@@ -966,8 +1039,8 @@ def add_credential(head: bytes, header: str, value: str) -> bytes:
     upstream closes after one answer (Connection: close), so the next request
     on the connection cannot go up without the credential check."""
     lines = head[:-4].split(b"\r\n") if head.endswith(b"\r\n\r\n") else head.split(b"\r\n")
-    drop = HOP_HEADERS | {header.encode()}
-    kept = [lines[0]] + [ln for ln in lines[1:] if ln and ln.split(b":", 1)[0].strip().lower() not in drop]
+    drop = {_header_key(h) for h in HOP_HEADERS} | {_header_key(header.encode())}
+    kept = [lines[0]] + [ln for ln in lines[1:] if ln and _header_key(ln.split(b":", 1)[0]) not in drop]
     kept += [header.encode() + b": " + value.encode(), b"Connection: close"]
     return b"\r\n".join(kept) + b"\r\n\r\n"
 
@@ -1060,6 +1133,10 @@ class Proxy:
                 value = self.secrets.get(self.table.owner_of(ip), secret) if self.secrets else None
                 if value is None:
                     writer.write(http_error(502, "Bad Gateway", f"credential {secret} is not set on this hotel"))
+                    return
+                refusal = credential_head_refusal(first, name)
+                if refusal is not None:
+                    writer.write(http_error(400, "Bad Request", refusal))
                     return
                 first = add_credential(first, header, value)
                 up_port = self.tls_port

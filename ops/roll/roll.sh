@@ -42,6 +42,12 @@ DRAIN_SETTLE=${ROLL_DRAIN_SETTLE:-5}
 UNDRAIN_SETTLE=${ROLL_UNDRAIN_SETTLE:-20}
 STAGE_TIMEOUT=${ROLL_STAGE_TIMEOUT:-2400}
 STAGE_ROOT=${ROLL_STAGE_ROOT:-/root}   # on the hotel host: stage dirs and kit bundles
+# The host lock protocol and the custom guest hold marker (AB#1008; spec r9 5.3, 5.10). This copy of
+# the kit's host-lock.sh is sent ahead of every host step, so the roll.sh an operator runs carries
+# the guard whatever kit commit is staged. A host step runs under timeout: a killed step frees the
+# lock with its whole process group.
+HOST_LOCK_LIB=$HERE/../../room-kit/sealed/host-lock.sh
+HOST_STEP_MAX=3600   # spec 5.3: roll install 60 min
 PLANS=$ROLL_HOME/plans
 STATE=$ROLL_HOME/state
 LOG=$ROLL_HOME/roll.log
@@ -121,14 +127,103 @@ print(h.get("up"), a.get("state"), a.get("measurement") or "-", h.get("drain"), 
 }
 # Live rooms from the hotel's own API (as install-sealed.sh counts them). Not free_rooms: a drained hotel reports 0.
 rooms() {
-  ssh -n "${SSHO[@]}" "root@$HOST" "$STAGE/post_hotel.sh $D /v1/sandboxes GET < /dev/null" 2>/dev/null | python3 -I -c '
+  # A guest-TLS hotel (AB#817) keeps its hotel key inside the guest only, so the host cannot ask the
+  # hotel API ("no guest ip or key file"). Only the broker's restart guard can prove such a hotel empty
+  # (guard_rooms); the broker's hotel document (rooms_in_use) is not enough: it leaves out rooms the
+  # guard counts (rooms the API holds, failed and unknown lists, unreaped batches).
+  local r
+  r=$(ssh -n "${SSHO[@]}" "root@$HOST" "$STAGE/post_hotel.sh $D /v1/sandboxes GET < /dev/null" 2>/dev/null | python3 -I -c '
 import base64, json, sys
 try:
     d = json.loads(sys.stdin.read().strip().splitlines()[-1])
-    b = json.loads(base64.b64decode(d["body_b64"]))
-    print(len(b.get("sandboxes", [])) if d["status"] == 200 else "?")
+    if d.get("status") == 0 and "no guest ip or key file" in str(d.get("error", "")):
+        print("nokey")
+    else:
+        b = json.loads(base64.b64decode(d["body_b64"]))
+        print(len(b.get("sandboxes", [])) if d["status"] == 200 else "?")
 except Exception:
-    print("?")'
+    print("?")')
+  [ "$r" = nokey ] && r=$(guard_rooms)
+  echo "$r"
+}
+# guard_rooms: "0" when the broker's restart guard proves the hotel holds no room: it says restart_ok,
+# or it refuses for one reason only, "the hotel is not drained" (preflight runs before the drain).
+# Anything else prints "?": a broker without the guard (404), an unknown count, any room or create.
+guard_rooms() {
+  curl -s -m 20 -w '\n%{http_code}' -H "Authorization: Bearer $(opkey)" "$BROKER/v1/broker/hotels/$HOTEL/restart-check" |
+    python3 -I -c '
+import json, sys
+raw = sys.stdin.read().rsplit("\n", 1)
+code = raw[-1].strip() if len(raw) == 2 else ""
+try:
+    d = json.loads(raw[0])
+except Exception:
+    d = None
+ok = False
+if isinstance(d, dict):
+    if code == "200" and d.get("restart_ok") is True:
+        ok = True
+    elif code == "409" and isinstance(d.get("error"), dict) and d["error"].get("code") == "restart_refused":
+        c = d.get("check") if isinstance(d.get("check"), dict) else {}
+        ok = c.get("count_known") is True and c.get("reasons") == ["the hotel is not drained"]
+print("0" if ok else "?")'
+}
+# The broker's own count before a guest restart (AB#875): "<drain> <rooms_in_use>". rooms_in_use
+# includes creates queued or in flight, which the hotel's room list does not show yet.
+broker_busy() {
+  curl -s -m 20 -H "Authorization: Bearer $(opkey)" "$BROKER/v1/broker/hotels/$HOTEL" | python3 -I -c '
+import json, sys
+try:
+    h = json.load(sys.stdin); n = h["rooms_in_use"]
+    print(h.get("drain"), n if isinstance(n, int) and not isinstance(n, bool) else "?")
+except Exception:
+    print("? ?")'
+}
+# The broker's restart guard (AB#875, broker/restart_guard.go): one line, "ok", "refused <reasons>",
+# "absent" (404 that is not a broker error: no guard route), "notfound" (404 hotel_not_found: a broker
+# from before the guard reads "<hotel>/restart-check" as a hotel id, or the hotel is unknown) or
+# "unknown <why>".
+restart_check() {
+  curl -s -m 20 -w '\n%{http_code}' -H "Authorization: Bearer $(opkey)" "$BROKER/v1/broker/hotels/$HOTEL/restart-check" |
+    python3 -I -c '
+import json, sys
+raw = sys.stdin.read().rsplit("\n", 1)
+code = raw[-1].strip() if len(raw) == 2 else ""
+try:
+    d = json.loads(raw[0])
+except Exception:
+    d = None
+err = (d or {}).get("error") if isinstance(d, dict) else None
+if code == "200" and isinstance(d, dict) and d.get("restart_ok") is True:
+    print("ok")
+elif code == "409" and isinstance(err, dict) and err.get("code") == "restart_refused":
+    print("refused " + "; ".join((d.get("check") or {}).get("reasons") or ["no reason given"]))
+elif code == "404" and isinstance(err, dict) and err.get("code") == "hotel_not_found":
+    print("notfound")
+elif code == "404" and not isinstance(err, dict):
+    print("absent")
+else:
+    print("unknown http=" + (code or "none"))'
+}
+# restart_ok [capacity]: a guest restart may run only when the broker's restart guard says ok and the
+# hotel's own room list shows 0 live rooms. A broker from before the guard (notfound while the hotel
+# document still reads, or absent) falls back to that document (drain=true, rooms_in_use=0, creates in
+# flight included); an unknown hotel reads "? ?" there and refuses. A hotel with no room list of its
+# own (guest-TLS) never takes that fallback: rooms() then reads "?" unless the guard proves 0. With
+# "capacity", the capacity view must read drain=True as well (the recovery rollback). Prints why not.
+restart_ok() {
+  local up adm meas dr=True sl fr g bd bn r
+  if [ "${1:-}" = capacity ]; then read -r up adm meas dr sl fr <<< "$(hotel_state)"; fi
+  g=$(restart_check); r=$(rooms)
+  case "$g" in
+    ok) bd=True bn=0 ;;
+    absent|notfound) read -r bd bn <<< "$(broker_busy)"
+      if [ "$dr" = True ] && [ "$bd" = True ] && [ "$bn" = 0 ] && [ "$r" = 0 ]; then return 0; fi
+      echo "drain=$dr hotel_drain=$bd broker_rooms_in_use=$bn hotel_rooms=$r (broker has no restart guard)"; return 1 ;;
+    *) echo "drain=$dr restart_guard=[$g] hotel_rooms=$r"; return 1 ;;
+  esac
+  if [ "$dr" = True ] && [ "$r" = 0 ]; then return 0; fi
+  echo "drain=$dr restart_guard=ok hotel_rooms=$r"; return 1
 }
 # "<live_rooms> <max_rooms> <public_open>" from the public Escape Open endpoint.
 escape_open() {
@@ -155,8 +250,13 @@ except Exception:
 
 # ---- host steps -------------------------------------------------------------------------------
 host_check() {
-  ssh "${SSHO[@]}" "root@$HOST" bash -s -- "$D" "$S" "$NEWIMG" "$KIT" "$UNIT" <<'REMOTE' 2>&1
+  { cat "$HOST_LOCK_LIB"; cat <<'REMOTE'
 D=$1 S=$2 NEWIMG=$3 KIT=$4 UNIT=$5
+# Read only, before the drain: a hotel a custom guest holds is never drained or rolled. host_install
+# checks again under the host lock.
+if ! declare -F snp_hold_marker >/dev/null; then echo "custom_guest_hold=unknown (host-lock.sh did not load)"
+elif HOLD=$(snp_hold_marker "$D"); then echo "custom_guest_hold=${HOLD%% *} launch=${HOLD#* }"
+else echo "custom_guest_hold=none"; fi
 # Both as the image directory name: images/current can be relative or absolute (install-sealed.sh
 # writes an absolute path when it puts the previous image back). readlink -e: a missing link or
 # image reads empty, never the link's own name.
@@ -180,13 +280,20 @@ echo "remeasured=$("$D/venv/bin/sev-snp-measure" --mode snp --vcpus "$V" --vcpu-
 diff <(grep -vE '^SEALED_DIR=|^SEALED_ROOM_SEALED_(SECRETS|EXEC)=' "$D/sealed.env") <(grep -vE '^SEALED_DIR=|^SEALED_ROOM_SEALED_(SECRETS|EXEC)=' "$S/sealed.env") >/dev/null && echo "env: hotel and staged differ only in SEALED_DIR and the flags" || echo "env: HOTEL SETTINGS CHANGED SINCE STAGING"
 echo "kit=$(git -C "$KIT/.." rev-parse --short=7 HEAD) clean=$([ -z "$(git -C "$KIT/.." status --porcelain)" ] && echo yes || echo no)"
 REMOTE
+  } | ssh "${SSHO[@]}" "root@$HOST" bash -s -- "$D" "$S" "$NEWIMG" "$KIT" "$UNIT" 2>&1
 }
 
 # Copies the staged image in, sets the two sealed flags, runs install.sh. Rolls itself back on a failed install.
 host_install() {
-  ssh "${SSHO[@]}" "root@$HOST" bash -s -- "$D" "$S" "$NEWIMG" "$KIT" "$UNIT" "$OLDIMG" "$1" <<'REMOTE' 2>&1
-D=$1 S=$2 NEWIMG=$3 KIT=$4 UNIT=$5 OLDIMG=$6 TS=$7
+  { cat "$HOST_LOCK_LIB"; cat <<'REMOTE'
+D=$1 S=$2 NEWIMG=$3 KIT=$4 UNIT=$5 OLDIMG=$6 TS=$7 GUARD=$8 MAX=$9
 set -u
+# The host lock for the whole step, then the custom guest marker in either state, before anything
+# on the host changes. install.sh, install-sealed.sh and write-units.sh inherit this lock.
+H=${UNIT#room-sealed-}; H=${H%.service}
+snp_lock_take roll host_install "$H" - "$MAX" 2>&1 || { echo "RESULT=busy nothing changed"; exit 0; }
+trap snp_lock_release EXIT
+if HOLD=$(snp_hold_marker "$D"); then echo "RESULT=held launch=${HOLD#* } state=${HOLD%% *} nothing changed; resume this roll after that launch's return finishes"; exit 0; fi
 [ -e "$D/sealed.env.bak-$TS" ] || cp -a "$D/sealed.env" "$D/sealed.env.bak-$TS" || { echo "RESULT=nochange backup failed"; exit 0; }
 for k in SEALED_ROOM_SEALED_SECRETS SEALED_ROOM_SEALED_EXEC; do
   if grep -q "^$k=" "$D/sealed.env"; then sed -i "s/^$k=.*/$k=1/" "$D/sealed.env"; else echo "$k=1" >> "$D/sealed.env"; fi
@@ -205,7 +312,13 @@ PREV0=$(prev_ino)
 unit_run() { echo "$(systemctl is-active "$UNIT" 2>/dev/null) $(systemctl show -p InvocationID --value "$UNIT" 2>/dev/null)"; }
 RUN0=$(unit_run)
 LOGF=${ROLL_REMOTE_LOGDIR:-/root}/sealed-roll-$(basename "$D")-$TS.log
-( cd "$KIT" && SEALED_SKIP_BUILD=1 ./install.sh --sealed "$D/sealed.env" ) > "$LOGF" 2>&1
+# A miner-mode hotel (SEALED_MINER=1) keeps its hotel key in the guest, so install-sealed.sh cannot
+# count rooms and asks for a control-plane drain plus SEALED_RESTART_WITH_ROOMS=1. The override is
+# given only when the broker's restart guard said ok just before this step (GUARD=ok): drained, and
+# 0 rooms, creates, queued, claims and unreaped batches, from a known count. Otherwise the installer
+# keeps its own refusal.
+RWR=0; [ "$GUARD" = ok ] && grep -q "^SEALED_MINER=1" "$D/sealed.env" && RWR=1
+( cd "$KIT" && SEALED_SKIP_BUILD=1 SEALED_RESTART_WITH_ROOMS=$RWR ./install.sh --sealed "$D/sealed.env" ) > "$LOGF" 2>&1
 rc=$?
 grep -E "expected measurement|measurement matches|MEASUREMENT DIFFERS|no attestation|guest stopped|live room|guest starting" "$LOGF" | cut -c1-200
 if [ "$rc" = 0 ]; then
@@ -227,13 +340,19 @@ fi
 systemctl restart "$UNIT"; sleep 5
 echo "RESULT=rolledback unit=$(systemctl is-active "$UNIT") current=$(readlink "$D/images/current")"
 REMOTE
+  } | ssh "${SSHO[@]}" "root@$HOST" timeout --kill-after=30s "$HOST_STEP_MAX" \
+      bash -s -- "$D" "$S" "$NEWIMG" "$KIT" "$UNIT" "$OLDIMG" "$1" "${2:-no}" "$HOST_STEP_MAX" 2>&1
 }
 
 # Idempotent: image back to OLDIMG, env back from the backup if one exists, the owner's data volume
 # back if this run reset it, restart the guest. RESULT=held: not restarted, the hotel must stay drained.
 host_rollback() {
-  ssh "${SSHO[@]}" "root@$HOST" bash -s -- "$D" "$UNIT" "$OLDIMG" "$1" <<'REMOTE' 2>&1
-D=$1 UNIT=$2 OLDIMG=$3 TS=$4
+  { cat "$HOST_LOCK_LIB"; cat <<'REMOTE'
+D=$1 UNIT=$2 OLDIMG=$3 TS=$4 MAX=$5
+H=${UNIT#room-sealed-}; H=${H%.service}
+snp_lock_take roll host_rollback "$H" - "$MAX" 2>&1 || { echo "RESULT=busy nothing changed"; exit 0; }
+trap snp_lock_release EXIT
+if HOLD=$(snp_hold_marker "$D"); then echo "RESULT=held launch=${HOLD#* } state=${HOLD%% *} nothing changed; resume this roll after that launch's return finishes"; exit 0; fi
 if [ -e "$D/roll-reset-$TS" ]; then
   [ -f "$D/data.raw.prev" ] || { echo "RESULT=held this run reset the data volume but data.raw.prev is gone; not booting $OLDIMG on the wrong volume"; exit 0; }
   systemctl stop "$UNIT"
@@ -247,6 +366,8 @@ ln -sfn "$OLDIMG" "$D/images/current"
 systemctl restart "$UNIT"; sleep 5
 echo "RESULT=rolledback unit=$(systemctl is-active "$UNIT") current=$(readlink "$D/images/current")"
 REMOTE
+  } | ssh "${SSHO[@]}" "root@$HOST" timeout --kill-after=30s "$HOST_STEP_MAX" \
+      bash -s -- "$D" "$UNIT" "$OLDIMG" "$1" "$HOST_STEP_MAX" 2>&1
 }
 
 # "current=<image> booted=<image>": images/current and the image launch-guest.sh last booted, both as
@@ -304,15 +425,15 @@ recover() {
   esac
   if [ "$phase" != drained ] && [ "$phase" != draining ] && [ "$(st_get NEW_GOOD)" != 1 ] && [ "$(st_get HOST_ROLLED_BACK)" != 1 ]; then
     # The rollback restarts the guest: only on a hotel read back as drained with 0 live rooms.
-    local r; read -r up adm meas dr sl fr <<< "$(hotel_state)"; r=$(rooms)
-    if [ "$dr" != True ] || [ "$r" != 0 ]; then
-      stuck "$phase" "0 rooms not proven before the host rollback (drain=$dr rooms=$r); guest not restarted"; return
+    local why; if ! why=$(restart_ok capacity); then
+      stuck "$phase" "0 rooms not proven before the host rollback ($why); guest not restarted"; return
     fi
-    log "recovery: drain=True rooms=0; rolling the host back to $OLDIMG"
+    log "recovery: drain=True rooms=0 at broker and hotel; rolling the host back to $OLDIMG"
     local rb; rb=$(host_rollback "$(st_get TS)")
     while read -r l; do log "host: $l"; done <<< "$rb"
     case "$rb" in
       *RESULT=rolledback*) st_set HOST_ROLLED_BACK 1 ;;
+      *"RESULT=held launch="*|*RESULT=busy*) stuck "$phase" "host rollback refused, nothing changed: $(grep -o 'RESULT=.*' <<< "$rb" | head -1)"; return ;;
       *RESULT=held*) stuck "$phase" "host rollback held (data volume). Inspect ${D}/data.raw* on $HOST"; return ;;
     esac
   fi
@@ -375,6 +496,7 @@ preflight() {  # fresh run only; read only
   fi
   local chk; chk=$(host_check)
   while read -r l; do log "host: $l"; done <<< "$chk"
+  case "$chk" in *"custom_guest_hold=none"*) ;; *) refuse "a custom guest holds $HOTEL ($(grep -o 'custom_guest_hold=.*' <<< "$chk" || echo 'no marker answer')); nothing changed. Roll it after that launch's return finishes" ;; esac
   case "$chk" in *STAGED_MISSING*) refuse "staged image $NEWIMG is missing" ;; esac
   case "$chk" in *"staged files vs manifest: OK"*) ;; *) refuse "staged image files do not match their manifest" ;; esac
   case "$chk" in *"remeasured=$NEW"*) ;; *) refuse "the staged image no longer measures ${NEW:0:16}" ;; esac
@@ -408,9 +530,8 @@ run_apply() {
     local code; code=$(drain true)
     [ "$code" = 200 ] || die "drain PATCH answered ${code:-nothing}; the drain may have applied"
     st_set PHASE drained; phase=drained; log "drained at broker"; sleep "$DRAIN_SETTLE"
-    local r; r=$(rooms)
-    [ "$r" = 0 ] || die "$HOTEL has rooms=$r after the drain; undrained, nothing installed"
-    log "0 rooms"
+    local why; why=$(restart_ok) || die "$HOTEL is not empty after the drain ($why); undrained, nothing installed"
+    log "0 rooms at broker and hotel, creates in flight included"
   fi
   if [ "$phase" = stuck_drained ]; then
     # resumed after a failed recovery: repeat the recovery of the phase that got stuck. A drain-only
@@ -422,12 +543,21 @@ run_apply() {
   if [ "$phase" = draining ]; then
     die "resuming an interrupted drain; reading the drain state back"
   fi
-  if [ "$phase" = drained ] && [ "$(rooms)" != 0 ]; then die "$HOTEL has rooms after resume; nothing installed"; fi
   if [ "$phase" = drained ]; then
+    # Checked again right before the install, which restarts the guest.
+    local why; why=$(restart_ok) || die "$HOTEL is not empty before the install ($why); nothing installed"
+    local guard; guard=$(restart_check)
     st_set PHASE installing; phase=installing
-    local out; out=$(host_install "$TS")
+    local out; out=$(host_install "$TS" "${guard%% *}")
     while read -r l; do log "host: $l"; done <<< "$out"
     case "$out" in
+      *RESULT=held*|*RESULT=busy*)
+        # The host changed nothing. No recovery: a custom guest hold, or the phase that holds the host
+        # lock, owns this hotel's drain, and an undrain here would open it under the hold. The run
+        # stays drained; a resume repeats the install.
+        st_set PHASE drained
+        log "HOLD: $(grep -o 'RESULT=.*' <<< "$out" | head -1). $HOTEL stays drained, nothing installed. Resume with: roll.sh apply $HOTEL"
+        exit 1 ;;
       *RESULT=installed*) st_set PHASE installed; phase=installed ;;
       *RESULT=nochange*) st_set PHASE drained; die "host step changed nothing: $(grep -o 'RESULT=nochange.*' <<< "$out")" ;;
       *RESULT=refused*) st_set HOST_ROLLED_BACK 1; die "the installer refused before restarting the guest (live room or a check); files back to $OLDIMG, guest not restarted" ;;
