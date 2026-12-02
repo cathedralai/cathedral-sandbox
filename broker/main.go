@@ -335,6 +335,14 @@ type config struct {
 	// Needs vm_pool. A change needs a restart. Keep it off until every item of
 	// the activation gate in README.md ("Claim") holds: 15a alone is not a usable claim.
 	VMPoolClaims bool `json:"vm_pool_claims,omitempty"`
+	// VMPoolAccountCap caps how many ready rooms one account may claim from
+	// the pool in one window (AB#1142): pool ready rooms are a scarce shared
+	// resource, and one account should not drain them over other customers.
+	// 0 (the default) is off: nothing is counted and no claim is refused.
+	// When on, a claim over the cap is refused with a clear reason (the
+	// account is told, not silently refused); the rooms an account already
+	// holds are never evicted. Needs vm_pool_claims. A change needs a restart.
+	VMPoolAccountCap int `json:"vm_pool_account_cap,omitempty"`
 	// VMReservationJournal makes VM create and delete write reservation
 	// events to state_dir/vm-reservation-events.jsonl (vm_reservations.go).
 	// Off (the default): the journal is never opened and nothing changes.

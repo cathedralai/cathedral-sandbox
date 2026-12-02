@@ -294,6 +294,14 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 		if id != "" {
 			s.poolActive[id] = true
 		} else {
+			// A genuinely new claim: answer it under the account's per-account
+			// pool claim cap (AB#1142). Not here before: a replay of a granted
+			// claim returned above, and an in-flight replay set id.
+			if code, msg := s.poolCapRefusalLocked(req.Account, s.now().Unix()); code != "" {
+				s.mu.Unlock()
+				writeErr(w, 409, code, msg)
+				return
+			}
 			id, slot = s.poolClaimPickLocked(claim, req.VCPUs, req.MemGiB, req.DiskGiB)
 		}
 		s.mu.Unlock()

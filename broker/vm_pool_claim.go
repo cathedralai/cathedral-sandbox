@@ -33,6 +33,12 @@ const (
 	vmPoolProofMax               = 32768                        // room_receipts.py VM_SLOT_PROOF_MAX
 	vmPoolAssignSchema           = "cathedral.vm.assign/v1"     // vm_mailbox.py ASSIGN_SCHEMA
 	vmPoolAssignmentSchema       = "cathedral.vm.assignment/v1" // vm_mailbox.py ASSIGNMENT_SCHEMA
+	// vmPoolClaimCapWindow is how long one granted claim counts against the
+	// per-account pool claim cap (AB#1142), in seconds: a cap of N means a
+	// claim is granted while the account has fewer than N grants in this
+	// window, after which the oldest falls away and the account may claim
+	// again. The operator window is something a flippable setting may raise.
+	vmPoolClaimCapWindow int64 = 30 * 60
 )
 
 var vmHostErrRE = regexp.MustCompile(`^[a-z][a-z_]{0,63}$`)
@@ -59,6 +65,57 @@ func (s *vmStore) poolClaimTakenLocked(id, reqID string) bool {
 		}
 	}
 	return false
+}
+
+// prunePoolClaimWinLocked drops the granted claims of every account that
+// fell out of the claim window, so an account over the cap gets its room to
+// request more once the window has passed. Caller holds s.mu.
+func (s *vmStore) prunePoolClaimWinLocked(now int64) {
+	cut := now - s.poolClaimWinSecs
+	if s.poolClaimWinSecs <= 0 {
+		return
+	}
+	for acc, its := range s.poolClaimWin {
+		k := 0
+		for _, t := range its {
+			if t >= cut {
+				its[k] = t
+				k++
+			}
+		}
+		if k == 0 {
+			delete(s.poolClaimWin, acc)
+		} else {
+			s.poolClaimWin[acc] = its[:k]
+		}
+	}
+}
+
+// poolCapRefusalLocked answers a new ready-room claim for account under the
+// per-account pool claim cap (AB#1142). Off by default (cap 0): no count,
+// no refusal, so a broker without the setting is unchanged. On, an account
+// is granted at most poolClaimCap ready rooms in one window; a claim over
+// the cap is refused with a clear reason (code "account_limit", the rooms
+// now and the time after which the account may request more), and the rooms
+// the account already holds are never evicted. A replay of a granted claim
+// is not refused: claimVM answers those before it asks here. Caller holds
+// s.mu.
+func (s *vmStore) poolCapRefusalLocked(account string, now int64) (code, msg string) {
+	if s.poolClaimCap <= 0 {
+		return "", ""
+	}
+	s.prunePoolClaimWinLocked(now)
+	its := s.poolClaimWin[account]
+	if len(its) < s.poolClaimCap {
+		return "", ""
+	}
+	after := now + s.poolClaimWinSecs
+	if its[0] > now { // a stray future entry (a test clock), hold the window open anyway
+		after = its[0] + s.poolClaimWinSecs
+	}
+	return "account_limit",
+		fmt.Sprintf("pool accounted: this account hit its pool ready-room claim cap of %d (%d rooms in the claim window); you keep the rooms you already have, request more after %s",
+			s.poolClaimCap, len(its), time.Unix(after, 0).UTC().Format(time.RFC3339))
 }
 
 // vmAuthorizedKeysFile is the one key file the guest takes for this key
@@ -280,6 +337,11 @@ func (s *vmStore) poolClaimCommitLocked(id string) error {
 		pr.State = vmPoolSigned
 		return fmt.Errorf("%s: %w", vmPoolStateFile, err)
 	}
+	// This hand-over is one more ready room granted to the account: count it
+	// against the account's pool claim window (AB#1142). A repeat of a
+	// granted claim never reaches here (claimVM answers it), so the count
+	// grows only on a real hand-over.
+	s.poolClaimWin[c.Account] = append(s.poolClaimWin[c.Account], s.now().Unix())
 	return nil
 }
 

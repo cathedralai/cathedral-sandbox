@@ -266,6 +266,13 @@ type vmStore struct {
 	poolTargets []vmPoolTarget // vm_pool, read at start
 	poolFront   string         // vm_pool_front, read at start
 	poolClaims  bool           // vm_pool_claims, read at start: the claim route exists
+	// Per-account pool ready-room claim cap (AB#1142), read at start from
+	// vm_pool_account_cap: 0 (the default) is off. When on, an account is
+	// granted at most this many ready rooms in one window; poolClaimWin is
+	// account -> unix seconds of granted claims, kept for poolClaimWinSecs.
+	poolClaimCap     int
+	poolClaimWinSecs int64
+	poolClaimWin     map[string][]int64
 	poolActive  map[string]bool
 	poolFilling map[int]bool
 	// poolPrepAfter: no prep for this vm_pool entry before this unix time (after a failed one).
@@ -347,6 +354,9 @@ func (b *broker) loadVMs() error {
 	// The premade pool: a change to vm_pool needs a restart, like vm_hosts.
 	s.poolTargets, s.poolFront = append([]vmPoolTarget(nil), b.cfg.VMPool...), b.cfg.VMPoolFront
 	s.poolClaims = b.cfg.VMPoolClaims
+	s.poolClaimCap = max(b.cfg.VMPoolAccountCap, 0)
+	s.poolClaimWinSecs = vmPoolClaimCapWindow
+	s.poolClaimWin = map[string][]int64{}
 	s.poolPoll, s.poolPolls = 5*time.Second, 60
 	s.loadPoolStateAtStart() // never stops the start (vm_pool_state.go)
 	if b.cfg.VMReservationJournal {

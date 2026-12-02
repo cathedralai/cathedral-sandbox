@@ -109,6 +109,12 @@ func validateVMPoolConfig(c config) error {
 	if c.VMPoolClaims && len(c.VMPool) == 0 {
 		return fmt.Errorf("config: vm_pool_claims needs vm_pool")
 	}
+	if c.VMPoolAccountCap < 0 {
+		return fmt.Errorf("config: vm_pool_account_cap must be 0 (off) or a positive whole number")
+	}
+	if c.VMPoolAccountCap > 0 && !c.VMPoolClaims {
+		return fmt.Errorf("config: vm_pool_account_cap needs vm_pool_claims")
+	}
 	if len(c.VMPool) == 0 {
 		return nil
 	}
@@ -240,6 +246,11 @@ func (s *vmStore) loadPoolStateAtStart() {
 	s.poolActive = map[string]bool{}
 	s.poolFilling = map[int]bool{}
 	s.poolPrepAfter = map[int]int64{}
+	if s.poolClaimWin == nil {
+		s.poolClaimWin = map[string][]int64{}
+	} else {
+		clear(s.poolClaimWin) // a reload re-seeds below
+	}
 	recs, err := readPoolStateFile(filepath.Join(s.dir, vmPoolStateFile))
 	if err != nil {
 		s.poolRecsErr = err
@@ -252,6 +263,14 @@ func (s *vmStore) loadPoolStateAtStart() {
 		return
 	}
 	s.poolRecs = recs
+	for _, r := range recs {
+		// An account's granted claims count from when each was granted, so
+		// a restart does not reset its per-account pool cap (AB#1142); the
+		// window prunes the old ones at the next check.
+		if r.State == vmPoolClaimed && r.Claim != nil {
+			s.poolClaimWin[r.Claim.Account] = append(s.poolClaimWin[r.Claim.Account], r.Claim.StartedAt)
+		}
+	}
 }
 
 // savePoolStateLocked writes vm-pool-state.json durably. Caller holds s.mu.
