@@ -329,6 +329,9 @@ type room struct {
 	// periodRun: the run of a time a once-claimed room is the pool's again
 	// (claims_state.go, poolPeriodLocked); "" for every other room.
 	periodRun string
+	// revoke: a claimed room's delete (claims_revoke.go); nil until then and
+	// for every room without a mapping.
+	revoke *roomRevoke
 }
 
 type latencies struct{ hotel, queue, overhead []float64 }
@@ -1872,9 +1875,33 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 	owned := rm != nil && rm.guest != "" && rm.guest == g.cfg.ID // an unlabeled room belongs to no guest
 	b.mu.Unlock()
 	if !owned {
+		if r.Method == "DELETE" && tail == "" && b.revokedAndRemoved(g, bid) {
+			// A repeated delete of a claimed room that is gone answers from
+			// the completion the broker kept (claims_revoke.go).
+			w.WriteHeader(204)
+			return
+		}
 		if !b.writeGone(w, g, bid) {
 			writeErr(w, 404, "sandbox_not_found", "no sandbox "+bid)
 		}
+		return
+	}
+	// Every room route enters the room (claims_revoke.go): a revoked claimed
+	// room answers 409 sandbox_deleting except to a DELETE of itself, and a
+	// revoke cancels a claimed room's calls. Other rooms: today's path.
+	del := r.Method == "DELETE" && tail == ""
+	ectx, leave, refusal := b.enterRoom(r.Context(), rm, del)
+	defer leave()
+	if refusal != nil {
+		writeErr(w, refusal.status, refusal.code, refusal.msg)
+		return
+	}
+	r = r.WithContext(ectx)
+	b.mu.Lock()
+	claimed := rm.mapping != nil
+	b.mu.Unlock()
+	if del && claimed {
+		writeNativeRevokeAnswer(w, bid, b.revokeClaimed(rm, nil))
 		return
 	}
 	// The proof lives on the guest's receipts front, not its sandbox API.
@@ -1948,6 +1975,18 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		callCtx = waitForConnUntilDeadline(callCtx)
 	}
 	status, hdr, out, err := h.doHeaders(callCtx, h.cfg.API, r.Method, path, r.URL.Query(), bodyArg, timeout, guestPortHeaders(r, tail))
+	if claimed {
+		// An answer already read is written only if it arrived before a
+		// revoke of the room (design 4, claims_revoke.go).
+		readAt := time.Now()
+		if err != nil {
+			readAt = time.Time{}
+		}
+		if b.fenced(rm, readAt) {
+			writeErr(w, 409, "sandbox_deleting", "this sandbox is being deleted")
+			return
+		}
+	}
 	// AB#741: the same split as a create (X-Broker-Queue-Ms, X-Broker-Hotel-Ms) on
 	// every answer that went to the hotel, failures included, so a burst of execs
 	// can be split into broker and hotel time per request. Here the "queue" is the
@@ -2446,28 +2485,29 @@ func (b *broker) handleBulkDelete(w http.ResponseWriter, r *http.Request, g *gue
 	wg.Wait()
 	// The guest's claimed rooms carry the pool's hotel labels, so the hotel
 	// bulk delete never reaches them: each one whose customer labels match is
-	// deleted on its own (claims_state.go). One not confirmed deleted still
-	// runs and bills, so the answer never says the deletion is done.
-	rooms, stillRun := b.deleteClaimedRooms(r.Context(), g, customerFilters(g, r.URL.Query()))
-	if stillRun > 0 {
-		writeJSON(w, 409, map[string]any{"error": map[string]string{
-			"code": "bulk_delete_incomplete", "message": fmt.Sprintf("bulk deletion incomplete: %d rooms still run; retry it", stillRun),
-		}, "hotels": res, "rooms": rooms})
+	// revoked on its own (claims_revoke.go), and the answer gains a claimed
+	// map, present only when the filter matched a claimed room.
+	claimed, notRecorded := b.revokeClaimedRooms(g, customerFilters(g, r.URL.Query()), isCompat(r))
+	if notRecorded {
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, 503, map[string]any{"error": map[string]string{
+			"code": "bulk_delete_not_recorded", "message": "a claimed room's delete could not be recorded in time; it is fenced and no longer billed; retry the bulk delete",
+		}, "hotels": res, "claimed": claimed})
 		return
 	}
 	if claimBusy {
 		doc := map[string]any{"error": map[string]string{
 			"code": "bulk_delete_claim_busy", "message": "bulk deletion may be incomplete after a room claim; retry it",
 		}, "hotels": res}
-		if len(rooms) > 0 {
-			doc["rooms"] = rooms
+		if len(claimed) > 0 {
+			doc["claimed"] = claimed
 		}
 		writeJSON(w, 409, doc)
 		return
 	}
 	doc := map[string]any{"hotels": res}
-	if len(rooms) > 0 {
-		doc["rooms"] = rooms
+	if len(claimed) > 0 {
+		doc["claimed"] = claimed
 	}
 	writeJSON(w, 200, doc)
 }
@@ -2839,6 +2879,9 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	for i, rm := range deleting {
 		if seen[rm.hid] {
 			continue // DELETE sent, record still listed
+		}
+		if rm.revoke != nil {
+			continue // a revoked claimed room leaves only at its hotel GET's 404 (claims_revoke.go)
 		}
 		if i >= h.apiDeleting && now.Sub(rm.vanished) > 2*time.Second {
 			b.endOfVanished(h, rm, now)

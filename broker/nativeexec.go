@@ -438,10 +438,17 @@ func (b *broker) nativeExecStart(w http.ResponseWriter, g *guestState, rm *room,
 		writeErr(w, 503, "exec_store_unavailable", "the broker could not save the exec, so nothing was started")
 		return
 	}
+	// The worker outlives its 202: on a claimed room it is registered until it
+	// ends, so a revoke cancels it (claims_revoke.go).
+	leave, ok := b.registerRoomCall(bid, true, cancel)
+	if !ok {
+		cancel()
+	}
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
 		defer close(ex.done)
+		defer leave()
 		status, hdr, doc, herr := b.hotelExecKept(ctx, rm, body, timeout, http.Header{nativeExecHandleHeader: {ex.Handle}})
 		b.endNativeExec(ex, herr == nil, func() { finishNativeExecLocked(ex, status, hdr, doc, herr) })
 	}()
@@ -481,6 +488,15 @@ func (b *broker) nativeExecPoll(w http.ResponseWriter, r *http.Request, g *guest
 		case <-time.After(time.Duration(wait) * time.Second):
 		case <-r.Context().Done():
 		}
+	}
+	n.mu.Lock()
+	state, doneAt := ex.State, ex.DoneAt
+	n.mu.Unlock()
+	// A revoked claimed room's command (claims_revoke.go): its result only if
+	// it finished before the revoke, from the journal after a restart too.
+	if b.revokedExecView(bid, g.cfg.ID, state, doneAt) {
+		writeCancelledExec(w, ex.ID)
+		return
 	}
 	n.mu.Lock()
 	out := map[string]any{"exec_id": ex.ID, "state": ex.State}
@@ -620,6 +636,20 @@ func (b *broker) resumeNativeExecs() {
 func (b *broker) resumeNativeExec(ex *nativeExec) {
 	n := b.nexec
 	defer n.wg.Done()
+	// A re-attached worker registers on its room again, whatever the room is
+	// yet: a revoke cancels it, and a revoked room's command never resumes
+	// (claims_revoke.go).
+	leave, ok := b.registerRoomCall(ex.Room, false, ex.cancel)
+	defer leave()
+	if !ok {
+		b.endNativeExec(ex, false, func() {
+			if ex.State == "running" {
+				ex.State, ex.Result, ex.DoneAt, ex.Headers = execCancelledByDelete, cancelledByDeleteResult(), time.Now(), nil
+			}
+		})
+		close(ex.done)
+		return
+	}
 	deadline := ex.Started.Add(time.Duration(ex.Timeout)*time.Second + nativeExecResumeGrace)
 	backoff := nativeExecResumeFirst
 	// pause sleeps up to d, never past the deadline; false when the context ended.

@@ -38,6 +38,15 @@ type mappedHotel struct {
 	// receiptsGate, when set, holds every receipts read until it is closed
 	// or the reader gives up (a hotel that does not answer).
 	receiptsGate chan struct{}
+	// intercept, when set, sees every request first and has answered it when
+	// it returns true (PR 7: held, failed or upgraded hotel calls).
+	intercept func(w http.ResponseWriter, r *http.Request) bool
+}
+
+func (m *mappedHotel) setIntercept(f func(w http.ResponseWriter, r *http.Request) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.intercept = f
 }
 
 func (m *mappedHotel) createdAt(id string) time.Time {
@@ -78,8 +87,11 @@ func (m *mappedHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id, tail, _ := strings.Cut(strings.TrimPrefix(p, "/v1/sandboxes/"), "/")
 	room := strings.HasPrefix(p, "/v1/sandboxes/") && id != ""
 	m.mu.Lock()
-	hiding := len(m.hidden) > 0
+	hiding, ic := len(m.hidden) > 0, m.intercept
 	m.mu.Unlock()
+	if ic != nil && ic(w, r) {
+		return
+	}
 	switch {
 	case p == "/v1/sandboxes" && r.Method == "GET" && (len(q["label"]) > 0 || hiding):
 		m.f.mu.Lock()
@@ -456,11 +468,16 @@ func TestBulkDeleteEndsMatchingMappedRuns(t *testing.T) {
 	}
 }
 
-// A one-by-one delete of a claimed room that fails after the hotel bulk
-// delete answered: the customer is never told the room is gone while it runs
-// and bills (409 bulk_delete_incomplete, naming it); a retry finishes.
+// A one-by-one delete of a claimed room whose hotel delete fails after the
+// hotel bulk delete answered: the room is revoked (fenced, its run ended at
+// the revoke), the answer names it deleting, never deleted, and the cleanup
+// retries the hotel delete until it is accepted and the room is gone (PR 7
+// replaces PR 4's 409 bulk_delete_incomplete; design 4's table).
 func TestBulkDeleteNeverReportsARunningClaimedRoomGone(t *testing.T) {
 	pc, mh := newMappedChain(t, 1)
+	old := revokeHotelWait
+	revokeHotelWait = 300 * time.Millisecond
+	t.Cleanup(func() { revokeHotelWait = old })
 	run := pc.mapRoom("sbx-1", "g1", jobA, time.Now())
 	pc.sync("a")
 	mh.mu.Lock()
@@ -468,24 +485,26 @@ func TestBulkDeleteNeverReportsARunningClaimedRoomGone(t *testing.T) {
 	mh.mu.Unlock()
 	path := "/v1/sandboxes?label=" + url.QueryEscape("job=a")
 	st, doc := pc.as("key1", "DELETE", path, false)
-	rooms, _ := doc["rooms"].(map[string]any)
-	if st != 409 || errCode(doc) != "bulk_delete_incomplete" || rooms["a.sbx-1"] != float64(500) {
-		t.Fatalf("bulk delete with the claimed room's delete failing: %d %v, want 409 bulk_delete_incomplete naming a.sbx-1", st, doc)
+	claimed, _ := doc["claimed"].(map[string]any)
+	if st != 200 || claimed["a.sbx-1"] != "deleting" {
+		t.Fatalf("bulk delete with the claimed room's delete failing: %d %v, want 200 with claimed a.sbx-1 deleting", st, doc)
 	}
-	if st, _ := pc.as("key1", "GET", "/v1/sandboxes/a.sbx-1", false); st != 200 {
-		t.Fatalf("the room still runs: GET %d, want 200", st)
+	if st, doc := pc.as("key1", "GET", "/v1/sandboxes/a.sbx-1", false); st != 409 || errCode(doc) != "sandbox_deleting" {
+		t.Fatalf("the revoked room: GET %d %v, want 409 sandbox_deleting", st, doc)
 	}
-	if rs := pc.readingsOfRun(run); endedCount(rs) != 0 {
-		t.Fatalf("run of the room that still runs: %+v, want no ended reading", rs)
+	if rs := pc.readingsOfRun(run); endedCount(rs) != 1 {
+		t.Fatalf("run of the revoked room: %+v, want ended at the revoke", rs)
 	}
 	mh.mu.Lock()
 	delete(mh.delFail, "sbx-1")
 	mh.mu.Unlock()
-	if st, doc := pc.as("key1", "DELETE", path, false); st != 200 {
-		t.Fatalf("retry: %d %v, want 200", st, doc)
-	}
+	waitFor(t, "the cleanup removes the room", func() bool {
+		pc.b.mu.Lock()
+		defer pc.b.mu.Unlock()
+		return pc.b.hotelByID("a").rooms["sbx-1"] == nil
+	})
 	if rs := pc.readingsOfRun(run); endedCount(rs) != 1 {
-		t.Fatalf("run after the retry: %+v, want ended once", rs)
+		t.Fatalf("run after the cleanup: %+v, want ended once", rs)
 	}
 }
 

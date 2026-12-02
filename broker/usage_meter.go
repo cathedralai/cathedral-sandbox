@@ -225,6 +225,11 @@ func (r *usageRun) update(s usageSighting) (turnedNotBillable bool) {
 // claimed room is sighted as its customer's run (rm.runID, claims_state.go).
 func usageSightingOf(h *hotel, rm *room, resources any) usageSighting {
 	vcpu, mem := usageSizeOf(resources)
+	if rm.revoke != nil {
+		// A revoked claimed room: its cleanup run, the pool's, never billable
+		// (design 4 step 6, claims_revoke.go).
+		return usageSighting{run: rm.runID(), guest: poolGuestID, hotel: h.cfg.ID, miner: h.cfg.MinerHotkey, vcpu: vcpu, memGiB: mem, pool: true}
+	}
 	pool := rm.guest == poolGuestID
 	return usageSighting{run: rm.runID(), guest: rm.guest, hotel: h.cfg.ID, miner: h.cfg.MinerHotkey, vcpu: vcpu, memGiB: mem, billable: rm.uuid != "" && !pool, pool: pool}
 }
@@ -308,7 +313,8 @@ type usageMeter struct {
 	// holdClaimRuns: the claim journal is not read yet (claims_state.go), so
 	// a claim run may still be mapped back to its room: none ends by absence.
 	holdClaimRuns bool
-	maxLines      int // lines per file (usageFileLines; tests lower it)
+	cutRuns       map[string]bool // runs a revoke cut (cut); guarded by mu
+	maxLines      int             // lines per file (usageFileLines; tests lower it)
 	// write appends p to f and makes it durable. Tests replace it to fail.
 	write func(f *os.File, p []byte) error
 	known func(hotelID string) bool // the hotel is in the broker now; nil: every hotel
@@ -629,7 +635,26 @@ func (m *usageMeter) end(run string, at time.Time, confirmed bool) {
 	m.kickLocked()
 }
 
+// cut stops run's observed time (design 4 step 1): the revoke ends it at
+// revoked_at, and until then no list ends it by absence. Its room's later
+// sightings go to its cleanup run (usageSightingOf), so nothing adds to it.
+// Callers may hold b.mu.
+func (m *usageMeter) cut(run string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.runs[run] != nil {
+		if m.cutRuns == nil {
+			m.cutRuns = map[string]bool{}
+		}
+		m.cutRuns[run] = true
+	}
+}
+
 func (m *usageMeter) endLocked(run string, at time.Time, confirmed bool) {
+	delete(m.cutRuns, run)
 	r := m.runs[run]
 	if r == nil {
 		return
@@ -704,8 +729,9 @@ func (m *usageMeter) hotelPass(hotelID string, listed []usageSighting, present m
 	}
 	for id, r := range m.runs {
 		// A claim run waits for the claim journal's replay: its room may be
-		// the pool's until then (claims_state.go, the late open).
-		if endAbsent && r.last.Hotel == hotelID && !present[id] && !(m.holdClaimRuns && usageClaimRun(id)) {
+		// the pool's until then (claims_state.go, the late open). A cut run
+		// ends at its revoke, never by absence (claims_revoke.go).
+		if endAbsent && r.last.Hotel == hotelID && !present[id] && !(m.holdClaimRuns && usageClaimRun(id)) && !m.cutRuns[id] {
 			m.endLocked(id, at, false)
 		}
 	}

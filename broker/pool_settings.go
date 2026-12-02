@@ -203,6 +203,7 @@ func (b *broker) loadReadyRooms() error {
 		}
 	}
 	p.openJournal(b.cfg.StateDir)
+	b.installRevocationsLocked() // before the first sync (claims_revoke.go)
 	if !p.replayed {
 		// Not read yet (unavailable; the retry reads it): until then no claim
 		// run ends by absence (claims_state.go).

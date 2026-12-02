@@ -35,6 +35,9 @@ type roomMapping struct {
 // runID is the run the usage meter records rm under: a claimed room's
 // customer run, else its physical id, as before.
 func (rm *room) runID() string {
+	if rm.revoke != nil {
+		return rm.id + ".cleanup" // revoked: later sightings are the cleanup's (claims_revoke.go)
+	}
 	if rm.mapping != nil {
 		return rm.mapping.run
 	}
@@ -155,9 +158,98 @@ func (p *readyRooms) replayClaims() {
 	h.finish()
 	if h.trusted {
 		p.mappings = h.mappings()
+		p.replayRevocations(h)
 	}
 	p.cleanups, p.setAside = h.cleanups, h.setAside
 	p.installOutcomes(h.outcomes)
+}
+
+// revokedLive is a revocation whose room is not removed yet, from the
+// journal: the broker holds the room revoked again (installRevocationsLocked).
+type revokedLive struct {
+	cm  claimMapping
+	rec *claimRevokedRecord
+}
+
+// replayRevocations takes the revocations of a trusted history (design 4,
+// "Revocations replay before the first sync"): every one is kept by broker
+// room id for the exec poll and a repeated delete; one whose room is not
+// removed keeps its mapping out of the adoptions and is installed revoked.
+func (p *readyRooms) replayRevocations(h *claimHistory) {
+	p.revocations = map[string]*revokedRoom{}
+	p.revokedLive = nil
+	for run, v := range h.revoked {
+		cm, mapped := h.byRun[run]
+		bid, guest := v.Room, v.Guest
+		if mapped {
+			bid, guest = cm.bid, cm.guest
+		}
+		if bid == "" {
+			continue
+		}
+		p.revocations[bid] = &revokedRoom{guest: guest, run: run, at: time.UnixMilli(v.RevokedAt), removed: h.removed[run]}
+		if mapped && !h.removed[run] {
+			if got, ok := p.mappings[bid]; ok && got.m.run == run {
+				delete(p.mappings, bid)
+			}
+			p.revokedLive = append(p.revokedLive, revokedLive{cm: cm, rec: v})
+		}
+	}
+}
+
+// installRevocationsLocked holds every revoked room the journal names and
+// no 404 released, before the first sync: in its hotel's room map as the
+// customer's revoked room (the fence, a repeated delete, its cap slot), its
+// customer run ended at end_at if the meter still holds it open (the cutoff
+// across a crash), and its cleanup worker started. The hotel hides a room it
+// accepted the delete of, so no list would bring it back. Caller holds b.mu
+// or is the only goroutine (loadBroker).
+func (b *broker) installRevocationsLocked() {
+	p := b.pool
+	if p == nil {
+		return
+	}
+	live := p.revokedLive
+	p.revokedLive = nil
+	now := time.Now()
+	for _, l := range live {
+		hotelID, hid, _ := cutRoomID(l.cm.bid)
+		h := b.hotelByID(hotelID)
+		if h == nil {
+			log.Printf("ready rooms: revoked room %s: hotel %s is not configured; its obligation waits for it", l.cm.bid, hotelID)
+			continue
+		}
+		rm := h.rooms[hid]
+		if rm == nil {
+			rm = &room{hid: hid, id: l.cm.bid, h: h, state: stDeleting, since: now, born: l.cm.m.wonAt, slot: -1}
+			h.rooms[hid] = rm
+		}
+		m := l.cm.m
+		if rm.uuid != "" && b.byUUID[rm.uuid] == rm {
+			delete(b.byUUID, rm.uuid) // adopted as the pool's before a late open
+		}
+		delete(p.hotel(hotelID).rooms, hid)
+		rm.guest, rm.uuid, rm.mapping, rm.deleteSent, rm.periodRun = l.cm.guest, m.run, &m, true, ""
+		if rm.state == stRunning {
+			rm.state = stDeleting
+		}
+		at := time.UnixMilli(l.rec.RevokedAt)
+		if rm.vanished.IsZero() {
+			rm.vanished = at
+		}
+		b.byUUID[m.run] = rm
+		accepted := l.rec.HotelAccepted != nil && *l.rec.HotelAccepted
+		rm.revoke = &roomRevoke{at: at, since: now, wake: make(chan struct{}, 1), accepted: accepted, durable: true, ended: true}
+		end := at
+		if l.rec.EndAt > 0 {
+			end = time.UnixMilli(l.rec.EndAt)
+		}
+		b.usageMeter.end(m.run, end, false) // a no-op once ended before the crash
+		rv := rm.revoke
+		rv.worker = true
+		stop := p.stopCh()
+		go b.revokeWorker(rm, rv, stop)
+	}
 }
 
 // adoptMappedLocked maps a pool-labelled room the sync adopts after a
@@ -295,7 +387,7 @@ func (b *broker) claimedRoomDocs(ctx context.Context, g *guestState, q url.Value
 	b.mu.Lock()
 	for _, h := range b.hotelList() {
 		for hid, rm := range h.rooms {
-			if rm.mapping != nil && rm.guest == g.cfg.ID && labelsMatch(rm.mapping.customerLabels, filters) {
+			if rm.mapping != nil && rm.revoke == nil && rm.guest == g.cfg.ID && labelsMatch(rm.mapping.customerLabels, filters) {
 				if want[h] == nil {
 					want[h] = map[string]*room{}
 				}
@@ -390,6 +482,9 @@ func (b *broker) addClaimedUsage(parts map[string]any, g *guestState, q url.Valu
 			if !rm.vanished.IsZero() {
 				end = rm.vanished
 			}
+			if rm.revoke != nil {
+				end = rm.revoke.at // the revoke cut its run (claims_revoke.go)
+			}
 			live[rm.uuid] = true
 			uses = append(uses, use{h.cfg.ID, m.customerLabels, m.vcpu, m.memGiB, end.Sub(m.wonAt).Seconds()})
 		}
@@ -425,48 +520,52 @@ func (b *broker) addClaimedUsage(parts map[string]any, g *guestState, q url.Valu
 	}
 }
 
-// deleteClaimedRooms deletes, one by one, g's claimed rooms whose customer
+// revokeClaimedRooms revokes, one by one, g's claimed rooms whose customer
 // labels hold every filter: a bulk delete by label (handleBulkDelete) never
-// reaches them at the hotel, where they carry the pool's labels. Each goes
-// through the single delete's rule (roomDeleteAnswered); PR 7 makes it a
-// revoke. rooms: each one's hotel status, 502 when the hotel did not answer;
-// stillRun: how many were not confirmed deleted and so still run and bill.
-// The caller does not hold b.mu.
-func (b *broker) deleteClaimedRooms(ctx context.Context, g *guestState, filters []string) (rooms map[string]int, stillRun int) {
-	var targets []*room
+// reaches them at the hotel, where they carry the pool's labels. A room
+// already revoked and not yet removed matches again and is answered as a
+// repeated delete. claimed: each one's state by its client id (the compat
+// id for a compat client, else the broker id): deleted, deleting or
+// not_recorded (design 4's table); notRecorded: one was not recorded. The
+// caller does not hold b.mu.
+func (b *broker) revokeClaimedRooms(g *guestState, filters []string, compat bool) (claimed map[string]string, notRecorded bool) {
+	type target struct {
+		rm *room
+		id string // the client's id of the room
+	}
+	var targets []target
 	b.mu.Lock()
 	for _, h := range b.hotelList() {
 		for _, rm := range h.rooms {
-			// Running, or marked deleting by a sync list that missed it and
-			// not confirmed gone (no deleteSent): that room may still run,
-			// and the hotel's own bulk delete cannot reach it under the
-			// pool's labels.
-			unconfirmed := rm.state == stRunning || (rm.state == stDeleting && !rm.deleteSent)
-			if rm.mapping != nil && rm.guest == g.cfg.ID && unconfirmed && labelsMatch(rm.mapping.customerLabels, filters) {
-				targets = append(targets, rm)
+			if rm.mapping != nil && rm.guest == g.cfg.ID && labelsMatch(rm.mapping.customerLabels, filters) {
+				id := rm.id
+				if compat {
+					id = rm.mapping.run
+				}
+				targets = append(targets, target{rm, id})
 			}
 		}
 	}
 	b.mu.Unlock()
 	if len(targets) == 0 {
-		return nil, 0
+		return nil, false
 	}
-	rooms = map[string]int{}
-	for _, rm := range targets {
-		// As the single delete: a delete that gave up would leave the room
-		// running on a full hotel, so it waits for a connection.
-		status, _, _, err := rm.h.do(waitForConnUntilDeadline(ctx), "DELETE", "/v1/sandboxes/"+url.PathEscape(rm.hid), nil, nil, 2*time.Minute)
-		if err != nil {
-			status = 502
-		}
-		if status == 204 || status == 404 {
-			b.roomDeleteAnswered(rm, status)
-		} else {
-			stillRun++
-		}
-		rooms[rm.id] = status
+	claimed = map[string]string{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, tg := range targets {
+		wg.Add(1)
+		go func(tg target) {
+			defer wg.Done()
+			res := b.revokeClaimed(tg.rm, nil)
+			mu.Lock()
+			claimed[tg.id] = bulkClaimedState(res)
+			notRecorded = notRecorded || !res.durable
+			mu.Unlock()
+		}(tg)
 	}
-	return rooms, stillRun
+	wg.Wait()
+	return claimed, notRecorded
 }
 
 // mapLateLocked maps, in place, the claimed rooms the syncs adopted as the

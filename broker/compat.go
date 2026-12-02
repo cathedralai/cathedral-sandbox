@@ -809,6 +809,14 @@ func (b *broker) compatQuota(w http.ResponseWriter, r *http.Request, g *guestSta
 func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestState, rest string) {
 	id, tail, _ := strings.Cut(rest, "/")
 	rm := b.roomByUUID(g, id)
+	if rm == nil && strings.HasPrefix(tail, "execs/") {
+		// A claimed room a revoke removed: the results its commands finished
+		// before the revoke stay readable (claims_revoke.go).
+		if bid := b.revokedRoomOfRun(g, id); bid != "" {
+			b.compatExecPoll(w, r, bid, id, strings.TrimPrefix(tail, "execs/"))
+			return
+		}
+	}
 	if rm == nil {
 		b.compat.mu.Lock()
 		t, dead := b.compat.tombs[id]
@@ -838,9 +846,36 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		return
 	}
 	bid := rm.id
+	// A background command's poll checks the room's revocation itself
+	// (compatExecPoll): a result finished before the revoke stays readable.
+	if strings.HasPrefix(tail, "execs/") {
+		b.compatExecPoll(w, r, bid, id, strings.TrimPrefix(tail, "execs/"))
+		return
+	}
+	// Every room route enters the room (claims_revoke.go); a claimed room's
+	// delete is its revoke. Other rooms: today's path.
+	del := tail == "" && r.Method == "DELETE"
+	ectx, leave, refusal := b.enterRoom(r.Context(), rm, del)
+	defer leave()
+	if refusal != nil {
+		compatErr(w, refusal.status, refusal.code, refusal.msg, 0)
+		return
+	}
+	r = r.WithContext(ectx)
+	b.mu.Lock()
+	claimed := rm.mapping != nil
+	b.mu.Unlock()
+	if del && claimed {
+		b.compatRevoke(w, r, rm, id)
+		return
+	}
 	switch {
 	case tail == "" && r.Method == "GET":
 		status, _, out, err := rm.h.do(r.Context(), "GET", "/v1/sandboxes/"+url.PathEscape(rm.hid), nil, nil, 30*time.Second)
+		if claimed && b.fenced(rm, answeredAt(err)) {
+			compatErr(w, 409, "sandbox_deleting", "this sandbox is being deleted", 0)
+			return
+		}
 		if err != nil {
 			compatHotelErr(w, err, "the hotel did not answer")
 			return
@@ -896,6 +931,10 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 				return
 			}
 			status, hdr, doc, herr := b.hotelExecH(r.Context(), rm, body, timeout)
+			if claimed && b.fenced(rm, answeredAt(herr)) {
+				compatErr(w, 409, "sandbox_deleting", "this sandbox is being deleted", 0)
+				return
+			}
 			if herr != nil {
 				compatHotelErr(w, herr, "the hotel did not answer")
 				return
@@ -922,8 +961,6 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		b.compatSetNetwork(w, r, rm, id)
 	case tail == "execs" && r.Method == "POST":
 		b.compatIdem(w, r, g, func(w http.ResponseWriter, raw []byte) { b.compatExecStart(w, g, rm, id, raw) })
-	case strings.HasPrefix(tail, "execs/"):
-		b.compatExecPoll(w, r, id, strings.TrimPrefix(tail, "execs/"))
 	case tail == "files" && r.Method == "PUT":
 		b.compatPutFile(w, r, rm)
 	case tail == "files" && r.Method == "GET":
@@ -969,6 +1006,10 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		}
 		hb, _ := json.Marshal(map[string]any{"ttl_seconds": int(ttl)})
 		status, hdr, out, err := rm.h.do(r.Context(), "POST", "/v1/sandboxes/"+url.PathEscape(rm.hid)+"/heartbeat", nil, hb, 30*time.Second)
+		if claimed && b.fenced(rm, answeredAt(err)) {
+			compatErr(w, 409, "sandbox_deleting", "this sandbox is being deleted", 0)
+			return
+		}
 		if err != nil {
 			compatHotelErr(w, err, "the hotel did not answer")
 			return
@@ -1103,15 +1144,25 @@ func (b *broker) compatExecStart(w http.ResponseWriter, g *guestState, rm *room,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ex := &compatExec{ID: newUUID(), room: roomUUID, guest: g.cfg.ID, done: make(chan struct{}), cancel: cancel, state: "running"}
+	// On a claimed room the worker is registered until it ends, so a revoke
+	// cancels it (claims_revoke.go).
+	leave, ok := b.registerRoomCall(rm.id, true, cancel)
+	if !ok {
+		cancel()
+	}
 	b.compat.mu.Lock()
 	b.compat.pruneExecsLocked(time.Now())
 	b.compat.execs[ex.ID] = ex
 	b.compat.mu.Unlock()
 	go func() {
 		defer close(ex.done)
+		defer leave()
 		status, doc, herr := b.hotelExec(ctx, rm, body, timeout)
 		b.compat.mu.Lock()
 		defer b.compat.mu.Unlock()
+		if ex.state == execCancelledByDelete { // a revoke ended it: the hotel's answer is dropped
+			return
+		}
 		ex.doneAt = time.Now()
 		switch {
 		case ex.state == "killed":
@@ -1135,7 +1186,9 @@ func (b *broker) compatExecStart(w http.ResponseWriter, g *guestState, rm *room,
 	writeJSON(w, 202, map[string]any{"exec_id": ex.ID, "state": "running"})
 }
 
-func (b *broker) compatExecPoll(w http.ResponseWriter, r *http.Request, roomUUID, execID string) {
+// compatExecPoll answers GET (optionally waiting) and DELETE of background
+// command execID of room roomUUID; bid is the room's broker id.
+func (b *broker) compatExecPoll(w http.ResponseWriter, r *http.Request, bid, roomUUID, execID string) {
 	b.compat.mu.Lock()
 	ex := b.compat.execs[execID]
 	b.compat.mu.Unlock()
@@ -1161,6 +1214,13 @@ func (b *broker) compatExecPoll(w http.ResponseWriter, r *http.Request, roomUUID
 		case <-time.After(time.Duration(wait) * time.Second):
 		case <-r.Context().Done():
 		}
+	}
+	b.compat.mu.Lock()
+	state, doneAt := ex.state, ex.doneAt
+	b.compat.mu.Unlock()
+	if b.revokedExecView(bid, ex.guest, state, doneAt) {
+		writeCancelledExec(w, ex.ID) // a revoked claimed room (claims_revoke.go)
+		return
 	}
 	b.compat.mu.Lock()
 	out := map[string]any{"exec_id": ex.ID, "state": ex.state}
