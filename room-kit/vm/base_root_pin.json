@@ -1,4 +1,13 @@
 {
+  "base_root_data_bytes": 851443712,
+  "base_root_packages_lock_sha256": "d9772132af7ef6772d9186e58e3293fb65efd4b4519121e4c15ba9df68ea4925",
+  "base_root_raw_sha256": "2499fa17875c2206ace43d20c50f32eefaf63c3c75eab1e3b3d3451ff5702f5a",
+  "base_root_verity": "71c4c8bf2e0449c213da109eccff16618fe13f489494be112f28a2d889779167",
+  "from_run": "46964237213",
+  "note": "The base root of VM bundle build run 46964237213 at c07e4138, the first with rclone and fuse3 and the cathedral-storage units (AB#1142 step 3). It replaces the base root of bundle d232676b (run 46139434416). While pinned, both lanes build with this epoch and the summary publishes only a byte-identical base root, so later bundles share it and a VM can rebundle between them (spec r3 7.5, AB#1022). A new base root (lock, snapshot or recipe) needs a new pin and a new first bundle: see room-kit/vm/README.md.",
+  "recipe_sha256": "d3ebb26a0161775f6643ba6c704e237a75cb3ec0920d1666f46471b514e240c2",
   "schema": "cathedral.vm.base-root-pin/v1",
-  "status": "unpinned"
+  "snapshot": "20261126T000000Z",
+  "source_date_epoch": 1796238754,
+  "status": "pinned"
 }

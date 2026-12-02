@@ -300,7 +300,7 @@ def test_closure_is_pinned_to_the_locked_kernel_with_the_whole_module_tree():
             "kernel/net/bridge/bridge.ko.zst"} <= files
     assert len([f for f in files if f.endswith(".ko.zst")]) > 900
     assert not [f for f in files if f.startswith("kernel/drivers/net/wireless/")]
-    assert set(closure["executables"]) == {"init", "usr/lib/cathedral/cathedral-vm",
+    assert set(closure["executables"]) == {"init", "usr/lib/cathedral/cathedral-storage", "usr/lib/cathedral/cathedral-vm",
                                            "usr/lib/cathedral/cathedral-vm-attest", "usr/lib/cathedral/cryptsetup",
                                            "usr/lib/cathedral/mke2fs", "usr/lib/cathedral/resize2fs",
                                            "usr/lib/cathedral/veritysetup"}
@@ -419,15 +419,16 @@ def _epoch(pin, snapshot="20261126T000000Z", lock=BASE_LOCK):
                            "--pin", str(pin)], capture_output=True, text=True)
 
 
-def test_the_committed_pin_is_bundle_d232676bs_base_root_and_matches_this_tree():
+def test_the_committed_pin_is_run_46964237213s_base_root_and_matches_this_tree():
     pin = summary_mod.load_pin(PIN)
     assert pin["status"] == "pinned"
-    # Run 46139434416 at 26917fa8 (the ssh.socket fix, unpinned): its epoch is that commit's time.
+    # Run 46964237213 at c07e4138 (rclone and fuse3, AB#1142 step 3, unpinned): its epoch is that
+    # commit's time.
     assert (pin["source_date_epoch"], pin["snapshot"], pin["from_run"]) == \
-        (1795864833, "20261126T000000Z", "46139434416")
-    assert pin["base_root_raw_sha256"] == "2097eece6f4d8ef6d782f9e7135683f24aae8961496b51bb3548db62327bdd4c"
-    assert pin["base_root_verity"] == "65059b4ce3c940b74580d1bd28662164713ccaa469fff660952d04be7452af5e"
-    assert pin["base_root_data_bytes"] == 771751936
+        (1796238754, "20261126T000000Z", "46964237213")
+    assert pin["base_root_raw_sha256"] == "2499fa17875c2206ace43d20c50f32eefaf63c3c75eab1e3b3d3451ff5702f5a"
+    assert pin["base_root_verity"] == "71c4c8bf2e0449c213da109eccff16618fe13f489494be112f28a2d889779167"
+    assert pin["base_root_data_bytes"] == 851443712
     assert pin["snapshot"] == _workflow_env("VM_BUNDLE_SNAPSHOT")
     assert pin["base_root_packages_lock_sha256"] == _sha(BASE_LOCK.read_bytes())
     # The recipe guard: an edit to any base-root input needs a new pin (and a new first bundle).
@@ -438,7 +439,7 @@ def test_the_committed_pin_is_bundle_d232676bs_base_root_and_matches_this_tree()
 def test_epoch_gives_the_pinned_epoch():
     r = _epoch(PIN)
     assert r.returncode == 0, r.stderr
-    assert r.stdout == "pinned 1795864833\n"
+    assert r.stdout == "pinned 1796238754\n"
 
 
 def test_epoch_unpinned_leaves_the_commit_time_to_the_workflow(tmp_path):
