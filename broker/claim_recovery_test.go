@@ -1166,6 +1166,94 @@ func TestKeyedRetryWaitsForTheClaimRecords(t *testing.T) {
 	}
 }
 
+// The rollback is the guest flag set to false. A key whose create won a claim
+// stays that claim's key with the flag off, by PATCH (no restart) or in the
+// config at a restart: the same body replays the claim's 201 with its
+// receipt headers, another body gets 422, and neither makes a room. A new key
+// is a cold create, as today (the positive control: the flag is off).
+func TestClaimKeyAfterTheFlagIsOff(t *testing.T) {
+	for _, how := range []string{"patch", "restart"} {
+		t.Run(how, func(t *testing.T) {
+			rr := newRecoveryRig(t, 1)
+			body := claimCreateBody("a")
+			got, run := rr.claimed("K")
+			rr.install("sbx-1", run)
+			if how == "patch" {
+				if status, doc := rr.pc.operator("PATCH", "/v1/broker/guests/g1", map[string]any{"ready_rooms": false}); status != 200 {
+					t.Fatalf("PATCH ready_rooms false: %d %v", status, doc)
+				}
+			} else {
+				rr.setConfig(func(c *config) { c.Guests[0].ReadyRooms = false })
+				rr.restart()
+				rr.pc.up("a") // a cold create could reach the hotel
+			}
+			creates0 := len(rr.pc.hotels["a"].creates())
+			again := rr.create("K", body)
+			if again.status != 201 || !bytes.Equal(again.body, got.body) || !sameRoomHeaders(got.hdr, again.hdr) {
+				t.Fatalf("same-key retry with the flag off: %d %v %s, want the claim's %v %s", again.status, again.hdr, again.body, got.hdr, got.body)
+			}
+			other := rr.create("K", claimCreateBody("b"))
+			if other.status != 422 || other.code() != "idempotency_key_reused" {
+				t.Fatalf("another body with the flag off: %d %s, want 422 idempotency_key_reused", other.status, other.body)
+			}
+			if n := len(rr.pc.hotels["a"].creates()) - creates0; n != 0 {
+				t.Fatalf("the claim key made %d hotel creates with the flag off, want none", n)
+			}
+			if cold := rr.create("K2", body); cold.status != 201 || len(rr.pc.hotels["a"].creates())-creates0 != 1 {
+				t.Fatalf("new key with the flag off: %d %s, want today's cold 201", cold.status, cold.body)
+			}
+			if n := rr.claimCalls(); n != 1 {
+				t.Fatalf("claim path called %d times, want 1", n)
+			}
+		})
+	}
+}
+
+// While the claim journal cannot be read, a keyed create of a guest with
+// ready_rooms on is held back even off the phase 2 path (count 2): its key
+// may have a claim outcome the broker has not read. Once the journal is read
+// that body gets 422. A guest without ready_rooms is not held back: its
+// keyed creates take today's steps whatever the claim journal's state.
+func TestOffPathKeyWaitsForTheClaimRecords(t *testing.T) {
+	rr := newRecoveryRig(t, 2)
+	batch := mustMarshal(map[string]any{"template": "node-22", "lifetime_seconds": 600, "network": "deny_all", "sealed": true,
+		"labels": map[string]string{"job": "a"}, "count": 2})
+	_, run := rr.claimed("K")
+	rr.install("sbx-1", run)
+	old := poolOpenJournal
+	poolOpenJournal = func(string) (*claimJournal, claimJournalHeads, error) {
+		return nil, claimJournalHeads{}, errors.New("claim journal: a head file cannot be read: input/output error")
+	}
+	t.Cleanup(func() { poolOpenJournal = old })
+	rr.restart()
+	if s := rr.journalState(); s != "unavailable" {
+		t.Fatalf("journal %s, want unavailable", s)
+	}
+	rr.pc.up("a") // a cold create could reach the hotel
+	creates0 := len(rr.pc.hotels["a"].creates())
+	wait := rr.create("K", batch)
+	if wait.status != 503 || wait.code() != "sold_out" || wait.hdr.Get("Retry-After") != "1" {
+		t.Fatalf("count 2 under K before the journal is read: %d %v %s, want 503 sold_out with Retry-After: 1", wait.status, wait.hdr, wait.body)
+	}
+	if n := len(rr.pc.hotels["a"].creates()) - creates0; n != 0 {
+		t.Fatalf("count 2 under K made %d hotel creates before the journal was read", n)
+	}
+	plain := postCreate(context.Background(), t, rr.pc.srv.URL, "key2", "K", claimCreateBody("a"))
+	if plain.status != 201 || len(rr.pc.hotels["a"].creates())-creates0 != 1 {
+		t.Fatalf("g2 (no ready_rooms) keyed create while the journal is unread: %d %s, want today's cold 201", plain.status, plain.body)
+	}
+	poolOpenJournal = old
+	j, _, err := openClaimJournal(rr.pc.stateDir)
+	rr.pc.b.noteJournalOpen(j, err) // the retry's late open
+	other := rr.create("K", batch)
+	if other.status != 422 || other.code() != "idempotency_key_reused" {
+		t.Fatalf("count 2 under K once the journal is read: %d %s, want 422 idempotency_key_reused", other.status, other.body)
+	}
+	if n := len(rr.pc.hotels["a"].creates()) - creates0; n != 1 {
+		t.Fatalf("%d hotel creates, want g2's one", n)
+	}
+}
+
 // Slice A's cancel path deletes the claimed room through the front once and
 // never again. A room whose delete failed is set aside in this process, and
 // recovery deletes it on the trusted cancel's evidence. When the won itself
