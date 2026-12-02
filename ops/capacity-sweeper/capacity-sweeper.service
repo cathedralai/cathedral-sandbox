@@ -1,5 +1,5 @@
 [Unit]
-Description=Cathedral capacity sweeper, propose only (sweeper spec PR 9)
+Description=Cathedral capacity sweeper: proposes; acts on an approved word only with SWEEPER_ACT=1 (sweeper spec PR 9, PR 10)
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/etc/cathedral/capacity-sweeper.env
@@ -9,8 +9,13 @@ Type=simple
 DynamicUser=yes
 StateDirectory=capacity-sweeper
 EnvironmentFile=/etc/cathedral/capacity-sweeper.env
+# Acting (SWEEPER_ACT=1) needs the operator key. Uncomment to hand it over without a readable file:
+# LoadCredential=operator-key:/etc/cathedral/capacity-sweeper-operator-key
 # CATHEDRAL_SANDBOX_DIR (a reviewed checkout) is set in the environment file.
 ExecStart=/usr/bin/python3 -I ${CATHEDRAL_SANDBOX_DIR}/ops/capacity-sweeper/capacity_sweeper.py run
+# Before any SWEEPER_RESTART_CMD is set: a sweeper crash or OOM here kills a running restart child
+# with the unit's control group (the hotel is empty and reported failed, no room is lost). Give the
+# restart its own unit first.
 Restart=always
 RestartSec=10
 MemoryMax=128M
