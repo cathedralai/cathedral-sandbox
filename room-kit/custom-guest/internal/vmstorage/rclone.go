@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
-	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmassign"
 )
 
 // RenderConfig is /etc/cathedral-storage/rclone.conf for a record: the s3 remote "hippius" with
@@ -21,7 +19,7 @@ import (
 //     inside a prefix;
 //   - the remote ends in "/": rclone then lists "vm/<id>/" and skips the HeadObject on
 //     "vm/<id>" (rclone backend/s3 NewFs), which a sub-token for "vm/<id>/" is refused.
-func RenderConfig(rec vmassign.Storage, key []byte, random io.Reader) ([]byte, error) {
+func RenderConfig(rec Record, key []byte, random io.Reader) ([]byte, error) {
 	crypt, err := CryptSection(rec.Bucket, rec.Prefix, key, random)
 	if err != nil {
 		return nil, err

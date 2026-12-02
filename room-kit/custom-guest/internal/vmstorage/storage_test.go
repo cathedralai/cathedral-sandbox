@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmassign"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmclaim"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmidentity"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmrecovery"
@@ -31,10 +30,10 @@ const (
 	testBucket    = "cathedral-vm-space-1"
 )
 
-func record(seq int64, vmID, accessKey string) vmassign.Storage {
-	return vmassign.Storage{
+func record(seq int64, vmID, accessKey string) Record {
+	return Record{
 		VMID: vmID, Seq: seq, Endpoint: "https://s3.hippius.com", Region: "decentralized", Bucket: testBucket,
-		Prefix: "vm/" + vmID + "/", AccessKeyID: accessKey, SecretAccessKey: vmassign.Secret(testSecret),
+		Prefix: "vm/" + vmID + "/", AccessKeyID: accessKey, SecretAccessKey: Secret(testSecret),
 		ExpiresAt: "2026-12-03T10:00:00Z",
 	}
 }
@@ -110,13 +109,13 @@ func (h *harness) exists(name string) bool {
 	return err == nil
 }
 
-func (h *harness) put(rec vmassign.Storage) {
+func (h *harness) put(rec Record) {
 	h.t.Helper()
-	body, err := vmassign.StorageBody(rec)
+	body, err := RecordBody(rec)
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	if h.slot, err = vmassign.EncodeRecord(vmassign.KindStorage, body); err != nil {
+	if h.slot, err = EncodeRecord(body); err != nil {
 		h.t.Fatal(err)
 	}
 }

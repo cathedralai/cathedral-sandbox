@@ -1,4 +1,4 @@
-package vmassign
+package vmstorage
 
 import (
 	"bytes"
@@ -9,15 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmassign"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmidentity"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmmailbox"
 )
 
-// Not a real key: test values in the shape the record allows.
-const testSecret = "test-secret-not-a-real-key-0001"
-
-func sampleStorage() Storage {
-	return Storage{
+func sampleRecord() Record {
+	return Record{
 		VMID: "vm-0123456789ab", Seq: 7, Endpoint: "https://s3.hippius.com", Region: "decentralized",
 		Bucket: "cathedral-vm-space-1", Prefix: "vm/vm-0123456789ab/", AccessKeyID: "test-access-key-0001",
 		SecretAccessKey: Secret(testSecret), ExpiresAt: "2026-12-03T10:00:00Z",
@@ -25,45 +23,49 @@ func sampleStorage() Storage {
 }
 
 func sampleStorageObject() vmidentity.Object {
-	s := sampleStorage()
+	s := sampleRecord()
 	return vmidentity.Object{
 		"access_key_id": s.AccessKeyID, "bucket": s.Bucket, "endpoint": s.Endpoint, "expires_at": s.ExpiresAt,
-		"prefix": s.Prefix, "region": s.Region, "schema": StorageSchema, "secret_access_key": testSecret,
+		"prefix": s.Prefix, "region": s.Region, "schema": Schema, "secret_access_key": testSecret,
 		"seq": s.Seq, "vm_id": s.VMID,
 	}
 }
 
 func TestStorageSlotFollowsTheAckSlot(t *testing.T) {
-	if StorageOffset != AckOffset+slotBytes || StorageOffset+slotBytes > vmmailbox.MailboxBytes {
-		t.Fatalf("slot 6 at %d does not follow slot 5 inside the 1 MiB disk", StorageOffset)
+	if SlotOffset != vmassign.AckOffset+vmmailbox.SlotBytes || SlotOffset+vmmailbox.SlotBytes > vmmailbox.MailboxBytes {
+		t.Fatalf("slot 6 at %d does not follow slot 5 inside the 1 MiB disk", SlotOffset)
 	}
 }
 
 func TestStorageRecordRoundTrip(t *testing.T) {
-	want := sampleStorage()
-	body, err := StorageBody(want)
+	want := sampleRecord()
+	body, err := RecordBody(want)
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot, err := EncodeRecord(KindStorage, body)
+	slot, err := EncodeRecord(body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := DecodeRecord(slot, KindStorage)
+	got, err := DecodeRecord(slot)
 	if err != nil || !bytes.Equal(got, body) {
 		t.Fatalf("decode: %v", err)
 	}
-	parsed, err := ParseStorageBody(got)
+	parsed, err := ParseRecord(got)
 	if err != nil || parsed != want {
 		t.Fatalf("parse: %v", err)
 	}
-	for _, kind := range []byte{KindAssign, KindAck} {
-		if _, err := DecodeRecord(slot, kind); !errors.Is(err, ErrTorn) {
-			t.Fatalf("a storage record read as kind %d", kind)
+	// The initrd's code is main's, byte for byte, and refuses kind 6: vmassign's assign and ack
+	// reader, and the VM init's own mailbox code.
+	for _, kind := range []byte{vmassign.KindAssign, vmassign.KindAck, RecordKind} {
+		if _, err := vmassign.DecodeRecord(slot, kind); !errors.Is(err, vmassign.ErrTorn) {
+			t.Fatalf("vmassign took a storage record as kind %d", kind)
 		}
 	}
-	// No runtime effect on the VM init: its mailbox code refuses kind 6.
-	if body, err := vmmailbox.DecodeSlot(slot, vmmailbox.Kind(KindStorage)); err == nil && body != nil {
+	if _, err := vmassign.EncodeRecord(RecordKind, body); err == nil {
+		t.Fatal("vmassign framed kind 6")
+	}
+	if body, err := vmmailbox.DecodeSlot(slot, vmmailbox.Kind(RecordKind)); err == nil && body != nil {
 		t.Fatal("vmmailbox decodes kind 6")
 	}
 }
@@ -75,7 +77,7 @@ func TestStorageVector(t *testing.T) {
 		`"endpoint":"https://s3.hippius.com","expires_at":"2026-12-03T10:00:00Z","prefix":"vm/vm-0123456789ab/",` +
 		`"region":"decentralized","schema":"cathedral.vm.storage/v1","secret_access_key":"` + testSecret + `",` +
 		`"seq":7,"vm_id":"vm-0123456789ab"}`
-	body, err := StorageBody(sampleStorage())
+	body, err := RecordBody(sampleRecord())
 	if err != nil || string(body) != wantBody {
 		t.Fatalf("body differs: %s (%v)", body, err)
 	}
@@ -83,8 +85,39 @@ func TestStorageVector(t *testing.T) {
 	// separators=(",", ":")) of the same object gives the same bytes.
 	const wantHeaderHex = "43564d4d42583100" + "06" + "00000143" +
 		"0faf1fb1bd7f73cca335dd34b9762d69b6d59b3d87ddda7458ab60e07f2188fc"
-	if got := hex.EncodeToString(RecordHeader(KindStorage, body)); got != wantHeaderHex {
+	if got := hex.EncodeToString(vmassign.RecordHeader(RecordKind, body)); got != wantHeaderHex {
 		t.Fatalf("header differs: %s", got)
+	}
+}
+
+func TestStorageSlotEmptyOrTorn(t *testing.T) {
+	body, err := RecordBody(sampleRecord())
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := EncodeRecord(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := DecodeRecord(make([]byte, vmmailbox.SlotBytes)); got != nil || err != nil {
+		t.Fatalf("a zero slot is not empty: %v", err)
+	}
+	torn := map[string][]byte{"short slot": good[:vmmailbox.SlotBytes-1]}
+	for name, at := range map[string]int{"magic": 0, "kind": 8, "length": 12, "sha256": 20, "body": 60} {
+		slot := bytes.Clone(good)
+		slot[at] ^= 1
+		torn[name] = slot
+	}
+	assignHeader := bytes.Clone(good)
+	copy(assignHeader, vmassign.RecordHeader(vmassign.KindAssign, body))
+	torn["kind 4 header"] = assignHeader
+	oversize := bytes.Clone(good)
+	oversize[10] = 0x10 // length 1 MiB and more
+	torn["oversize"] = oversize
+	for name, slot := range torn {
+		if got, err := DecodeRecord(slot); got != nil || !errors.Is(err, ErrTorn) {
+			t.Errorf("%s: not ErrTorn: %v", name, err)
+		}
 	}
 }
 
@@ -113,7 +146,7 @@ func TestStorageRefusedBodies(t *testing.T) {
 		"expiry with a fraction":   func(o vmidentity.Object) { o["expires_at"] = "2026-12-03T10:00:00.5Z" },
 		"expiry not a date":        func(o vmidentity.Object) { o["expires_at"] = "2026-13-40T10:00:00Z" },
 		"nested object":            func(o vmidentity.Object) { o["region"] = vmidentity.Object{"a": "b"} },
-		"oversize":                 func(o vmidentity.Object) { o["bucket"] = strings.Repeat("a", StorageBodyMax) },
+		"oversize":                 func(o vmidentity.Object) { o["bucket"] = strings.Repeat("a", BodyMax) },
 	}
 	for name, change := range cases {
 		o := sampleStorageObject()
@@ -122,7 +155,7 @@ func TestStorageRefusedBodies(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		_, perr := ParseStorageBody(body)
+		_, perr := ParseRecord(body)
 		if perr == nil {
 			t.Errorf("%s: accepted", name)
 			continue
@@ -130,19 +163,19 @@ func TestStorageRefusedBodies(t *testing.T) {
 		if strings.Contains(perr.Error(), testSecret) {
 			t.Errorf("%s: the error holds the secret", name)
 		}
-		if _, err := EncodeRecord(KindStorage, body); err == nil {
+		if _, err := EncodeRecord(body); err == nil {
 			t.Errorf("%s: framed", name)
 		}
 	}
 	// A body that is not canonical (a space) is refused before any field is read.
-	good, _ := StorageBody(sampleStorage())
-	if _, err := ParseStorageBody(bytes.Replace(good, []byte(`":`), []byte(`": `), 1)); err == nil {
+	good, _ := RecordBody(sampleRecord())
+	if _, err := ParseRecord(bytes.Replace(good, []byte(`":`), []byte(`": `), 1)); err == nil {
 		t.Fatal("a body with a space was accepted")
 	}
 }
 
 func TestStorageSecretIsNeverPrinted(t *testing.T) {
-	s := sampleStorage()
+	s := sampleRecord()
 	outs := []string{
 		fmt.Sprint(s), fmt.Sprintf("%v %+v %#v %s %q %x %X %d", s, s, s, s.SecretAccessKey, s.SecretAccessKey,
 			s.SecretAccessKey, s.SecretAccessKey, s.SecretAccessKey),

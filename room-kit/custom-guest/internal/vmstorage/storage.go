@@ -1,7 +1,7 @@
 // Package vmstorage is the guest side of Hippius storage (AB#1147, storage spec r2 section 5):
 // `cathedral-storage sync`, the oneshot its timer runs every 30 s, and `export-key`. When a VM's
 // disk order does not fit on its host, the broker makes /storage a folder in a Hippius bucket and
-// the host writes the folder and a scoped S3 key to mailbox slot 6 (kind 6, vmassign.Storage).
+// the host writes the folder and a scoped S3 key to mailbox slot 6 (kind 6, record.go).
 // This package turns that record into an rclone crypt mount at /storage. The mount's key is made
 // on the VM and never leaves it. A local VM finds slot 6 empty, and nothing happens.
 //
@@ -34,7 +34,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmassign"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmclaim"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmidentity"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmrecovery"
@@ -102,7 +101,7 @@ func Sync(cfg Config) error {
 	}
 	var body []byte
 	if slot != nil {
-		if body, err = vmassign.DecodeRecord(slot, vmassign.KindStorage); err != nil {
+		if body, err = DecodeRecord(slot); err != nil {
 			// A write in progress, or not a record: read again on the next tick.
 			cfg.Log("slot 6 does not check yet; reading it again on the next tick")
 			body = nil
@@ -113,7 +112,7 @@ func Sync(cfg Config) error {
 		return err
 	}
 	if body != nil {
-		rec, err := vmassign.ParseStorageBody(body)
+		rec, err := ParseRecord(body)
 		if err != nil {
 			return err
 		}
@@ -140,7 +139,7 @@ func Sync(cfg Config) error {
 	return nil
 }
 
-func apply(root *os.Root, cfg Config, st state, rec vmassign.Storage) (state, error) {
+func apply(root *os.Root, cfg Config, st state, rec Record) (state, error) {
 	key, err := ensureKey(root, cfg)
 	if err != nil {
 		return st, err

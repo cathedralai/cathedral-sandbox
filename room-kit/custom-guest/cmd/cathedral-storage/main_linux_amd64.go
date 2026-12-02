@@ -17,7 +17,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmassign"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmmailbox"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmstorage"
 )
@@ -85,14 +84,14 @@ func readStorageSlot() ([]byte, error) {
 		return nil, errors.New("the mailbox disk must be exactly 1 MiB")
 	}
 	head := aligned(directBlock)
-	if _, err := f.ReadAt(head, vmassign.StorageOffset); err != nil {
+	if _, err := f.ReadAt(head, vmstorage.SlotOffset); err != nil {
 		return nil, err
 	}
 	if bytes.Equal(head[:vmmailbox.HeaderBytes], make([]byte, vmmailbox.HeaderBytes)) {
 		return nil, nil
 	}
 	slot := aligned(vmmailbox.SlotBytes)
-	if _, err := f.ReadAt(slot, vmassign.StorageOffset); err != nil {
+	if _, err := f.ReadAt(slot, vmstorage.SlotOffset); err != nil {
 		return nil, err
 	}
 	return slot, nil
