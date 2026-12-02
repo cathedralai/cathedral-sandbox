@@ -24,6 +24,7 @@
 - [M lead] 03:31Z reading: free 52,044,724 - cma 12,052,388 - min 618,618 pages = 150.2 GiB, with nc-sealed at 230 GiB.
   - [E] That is about 6 GiB/min since 03:23:46Z.
   - [E] nc-sealed still has about 155 GiB to touch, so Frankfurt is short about 5 to 13 GiB unless nc-sealed-4 stops first.
+  - [M lead] nc-sealed has been flat at 230 GiB since 03:29:36Z, with 6 rooms. It peaked at 377.7 GiB before the first OOM, so it does fill when load returns.
 - [M] Parser trap: kernel 7.0 zoneinfo has a new `nr_free_pages_blocks` line. A `/nr_free_pages/` regex also matches it and gives a wrong number (one lead script read 16.7 GiB). The reads in this spec matched the exact field (`$1=="nr_free_pages"`).
 
 ## 1. Prior work (reuse, do not rebuild)
