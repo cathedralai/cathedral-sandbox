@@ -120,12 +120,18 @@ class Host:
         self.env.pop("SSH_ORIGINAL_COMMAND", None)
         self.facts()
 
-    def facts(self, mem_total_gib=512, mem_avail_gib=None, threads=64, asids=16, current=0):
+    def facts(self, mem_total_gib=512, mem_avail_gib=None, threads=64, asids=16, current=0, usable_gib=None):
         p = self.root / "proc"
         p.mkdir(exist_ok=True)
         avail = mem_total_gib if mem_avail_gib is None else mem_avail_gib
         (p / "meminfo").write_text(f"MemTotal:       {mem_total_gib * 1048576} kB\nMemFree:        1 kB\n"
                                    f"MemAvailable:   {avail * 1048576} kB\n")
+        # The guest guard reads free pages outside CMA (snp_model): no CMA and no zone min here, so
+        # usable now is usable_gib, by default MemAvailable.
+        free = (avail if usable_gib is None else usable_gib) * 262144
+        (p / "zoneinfo").write_text(f"Node 0, zone   Normal\n  pages free     {free}\n        min      0\n"
+                                    f"        managed  {mem_total_gib * 262144}\n        nr_free_pages {free}\n"
+                                    "        nr_free_cma 0\n        cma      0\n")
         (p / "cpuinfo").write_text("".join(f"processor\t: {i}\nmodel name\t: x\n\n" for i in range(threads)))
         cg = self.root / "sys" / "fs" / "cgroup"
         cg.mkdir(parents=True, exist_ok=True)
@@ -446,11 +452,12 @@ def test_memory_commit_counts_kits_vms_overhead_and_the_reserve(host, cap):
     assert refused(cap, cap.check_create, 1, 9, 4, host.vms / "vm3") == "memory"
 
 
-def test_memory_live_start_uses_mem_available(host, cap):
+def test_memory_live_start_uses_usable_memory_not_mem_available(host, cap):
     host.vm("vm1", mem=8)
-    host.facts(mem_total_gib=512, mem_avail_gib=8 + 1 + 32)
+    host.facts(mem_total_gib=512, usable_gib=8 + 1 + 32)
     cap.check_start("vm1")
-    host.facts(mem_total_gib=512, mem_avail_gib=8 + 1 + 31)
+    # MemAvailable counts the KHO scratch: plenty of it does not help a start.
+    host.facts(mem_total_gib=512, mem_avail_gib=512, usable_gib=8 + 1 + 31)
     assert refused(cap, cap.check_start, "vm1") == "memory"
 
 
@@ -874,7 +881,8 @@ def run_assess_slice(host: Host, env_file: Path, tail: str = ""):
 def test_install_sealed_runs_the_ledger_after_its_own_checks_and_before_the_build():
     text = (SEALED / "install-sealed.sh").read_text()
     block = text.index("# Customer VMs on this host")
-    assert text.index("only ${MEM_FREE_GIB} GiB RAM available") < block
+    assert text.index('check-kit-memory "$ENV_FILE") || exit 1') < block
+    assert "is-active -q \"$UNIT\" || [ \"$MEM_FREE_GIB\"" not in text  # the memory check never skips a running kit
     assert block < text.index("# ---------------------------------------------------------------- 2. host packages")
     assert block < text.index('"$KIT/sealed/build-guest.sh" "$ENV_FILE"')
     block = _assess_block()

@@ -67,8 +67,12 @@ HAVE_DATA_GIB=0; [ -f "$SEALED_DIR/data.raw" ] && HAVE_DATA_GIB=$(( $(du -B1 "$S
 LEFT=$(( FREE_GIB - (SEALED_SCRATCH_GIB - HAVE_GIB) - (DATA_GIB - HAVE_DATA_GIB) ))
 log "free ${FREE_GIB} GiB; after a full ${SEALED_SCRATCH_GIB} GiB scratch and ${DATA_GIB} GiB data disk: ${LEFT} GiB (minimum ${SEALED_MIN_HOST_FREE_GIB})"
 [ "$LEFT" -ge "$SEALED_MIN_HOST_FREE_GIB" ] || { echo "not enough disk: lower SEALED_SCRATCH_GIB or SEALED_DATA_GIB" >&2; exit 1; }
-MEM_FREE_GIB=$(( $(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 1048576 ))
-systemctl is-active -q "$UNIT" || [ "$MEM_FREE_GIB" -gt $(( SEALED_MEM_GIB + 32 )) ] || { echo "only ${MEM_FREE_GIB} GiB RAM available" >&2; exit 1; }
+# Memory against what the host can back (sweeper spec PR 6): every SNP guest at its declared size,
+# the KHO scratch and zone min left out. Always runs, the unit active or not: a roll that does not
+# grow the kit passes with a warning; a larger kit on a full host stops here. MemAvailable counted
+# the KHO scratch, which SNP guest memory cannot use.
+MEM_CHECK=$(python3 -I "$KIT/vm/vm_capacity.py" check-kit-memory "$ENV_FILE") || exit 1
+log "memory: $MEM_CHECK"
 # Customer VMs on this host (AB#999, VM spec r2 section 9): with the VM host switch on, the disk and
 # memory checks also count every VM and every other kit, and this kit's sizes are recorded in the
 # host ledger, under its capacity lock, before the build. Without the switch nothing here runs.
