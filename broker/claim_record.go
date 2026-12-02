@@ -274,6 +274,7 @@ func setClaimHeaders(dst http.Header, a *claimAnswer) {
 func claimAnswerOf(c *claimWin, fingerprint string, at time.Time) *claimAnswer {
 	hdr := http.Header{}
 	copyRoomHeaders(hdr, c.hdr) // the signed receipt
+	hdr.Set("X-Broker-Hotel", c.h.cfg.ID) // the claimed room's hotel, as on a cold create
 	view := compatView(c.doc, c.attemptID)
 	if c.tier != "" {
 		hdr.Set("X-Broker-Placement-Tier", c.tier)
