@@ -1089,6 +1089,7 @@ func (b *broker) compatExecPoll(w http.ResponseWriter, r *http.Request, roomUUID
 		case <-ex.done:
 		case <-time.After(time.Duration(wait) * time.Second):
 		case <-r.Context().Done():
+		case <-b.stopping(): // answer with the state as it is; the caller polls again
 		}
 	}
 	b.compat.mu.Lock()

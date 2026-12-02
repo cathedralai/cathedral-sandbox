@@ -3546,6 +3546,8 @@ func (b *broker) stream(w http.ResponseWriter, r *http.Request, g *guestState, s
 		select {
 		case <-r.Context().Done():
 			return
+		case <-b.stopping():
+			return // the page's EventSource reconnects to the next broker
 		case <-t.C:
 		}
 	}
