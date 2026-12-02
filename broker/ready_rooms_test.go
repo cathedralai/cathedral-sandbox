@@ -1,6 +1,6 @@
 package main
 
-// Tests of the claim path (AB#894 phase 2 PR 6, slice A; ready_rooms.go).
+// Tests of the claim path (AB#894 phase 2 PR 6; ready_rooms.go).
 // Each hotel's receipts front is a claimFront over a fakePoolHotel, modelled
 // on R's claim route (room-kit/room_receipts.py: handle_claim, claim_check,
 // sign_claim). A restart loads the broker again in-process over the same
@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +36,7 @@ type claimFront struct {
 	claimed map[string]frontClaim // stored answers, for the same id claiming again
 	hold    map[string]chan struct{}
 	refuse  map[string]string // room: the 409 code its claim gets
+	delay   time.Duration     // every claim takes this long at the front
 	claims  []string          // every claim body's room, in order
 	paths   []string          // every request, "METHOD path"
 }
@@ -94,6 +96,17 @@ func (c *claimFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.claim(w, r, id)
 	case r.Method == "POST" && r.URL.Path == "/v1/sandboxes":
 		c.f.ServeHTTP(accepted{w}, r) // the hotel answers a create 202
+	case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1/sandboxes/") && tail == "exec":
+		c.f.mu.Lock()
+		there := c.f.rooms[id] != nil
+		c.f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if !there {
+			w.WriteHeader(404)
+			_, _ = w.Write([]byte(`{"error":{"code":"sandbox_not_found"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"exit_code":0,"stdout":"ok\n","stderr":"","timed_out":false}`))
 	case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/sandboxes/") && tail == "":
 		l := c.roomLock(id)
 		l.Lock()
@@ -132,7 +145,7 @@ func (c *claimFront) claim(w http.ResponseWriter, r *http.Request, room string) 
 	defer l.Unlock()
 	c.mu.Lock()
 	c.claims = append(c.claims, room)
-	held, hold, code := c.claimed[room], c.hold[room], c.refuse[room]
+	held, hold, code, delay := c.claimed[room], c.hold[room], c.refuse[room], c.delay
 	c.mu.Unlock()
 	if held.cid != "" {
 		if held.cid == cid {
@@ -149,6 +162,7 @@ func (c *claimFront) claim(w http.ResponseWriter, r *http.Request, room string) 
 	if hold != nil {
 		<-hold // the front finishes the claim whether or not the broker still waits
 	}
+	time.Sleep(delay)
 	c.f.mu.Lock()
 	rm := c.f.rooms[room]
 	if rm == nil || len(rm.receipts) == 0 {
@@ -570,21 +584,29 @@ func TestHandOffRunsTodaysCreate(t *testing.T) {
 	for _, capped := range []bool{false, true} {
 		name := "crash before the save, spare allowance: a retry makes a second room, both bill"
 		if capped {
-			name = "crash before the save, cap 1: the retry gets 402 and keeps it"
+			name = "crash before the save, cap 1: the retry gets 402 and keeps it; the first room is owned, usable and billable"
 		}
 		t.Run(name, func(t *testing.T) {
-			cc := newClaimChain(t, []string{"a"}, 0, func(c *config) { c.Guests[0].Metered = true })
+			cc := newClaimChain(t, []string{"a"}, 0, func(c *config) { c.Guests[0].Metered = true; c.UsageMeterEverySeconds = 1 })
 			cc.setAllowance("g1", allowanceBody(1, map[bool]int{false: 5, true: 1}[capped]))
 			first := cc.create(context.Background(), "key1", "K", claimCreateBody("a"))
 			if first.status != 201 {
 				t.Fatalf("cold create: %d %s", first.status, first.body)
 			}
-			cc.restartUp() // nothing saved since: client-state.json holds no answer for K
+			firstRun := cc.runOf(roomIDOf(first)) // a cold room's run is its broker id
+			cc.restartUp()                        // nothing saved since: client-state.json holds no answer for K
 			cc.sync("a")
 			again := cc.create(context.Background(), "key1", "K", claimCreateBody("a"))
 			if !capped {
 				if again.status != 201 || roomIDOf(again) == roomIDOf(first) {
 					t.Fatalf("retry: %d %s, want today's second room", again.status, again.body)
+				}
+				secondRun := cc.runOf(roomIDOf(again))
+				time.Sleep(1100 * time.Millisecond)
+				cc.sync("a")
+				rs := cc.readingsNow()
+				if secondRun == firstRun || billedSeconds(rs, firstRun) < 1 || billedSeconds(rs, secondRun) < 1 {
+					t.Fatalf("billed seconds %s %d, %s %d; want both rooms billed", firstRun, billedSeconds(rs, firstRun), secondRun, billedSeconds(rs, secondRun))
 				}
 				return
 			}
@@ -594,8 +616,143 @@ func TestHandOffRunsTodaysCreate(t *testing.T) {
 			if third := cc.create(context.Background(), "key1", "K", claimCreateBody("a")); third.status != 402 || !bytes.Equal(third.body, again.body) {
 				t.Fatalf("the 402 is not the key's cached answer: %d %s", third.status, third.body)
 			}
+			if g := cc.ownerOf("a", strings.TrimPrefix(firstRun, "a.")); g != "g1" {
+				t.Fatalf("the recovered room %s: owner %q, want g1", firstRun, g)
+			}
+			if st, doc := cc.as("key1", "POST", "/v1/sandboxes/"+firstRun+"/exec", false); st != 200 {
+				t.Fatalf("an exec in the recovered room %s: %d %v, want 200", firstRun, st, doc)
+			}
+			time.Sleep(1100 * time.Millisecond)
+			cc.sync("a")
+			if n := billedSeconds(cc.readingsNow(), firstRun); n < 1 {
+				t.Fatalf("the recovered room %s billed %d s, want it billed", firstRun, n)
+			}
 		})
 	}
+	// Today's cold path, pinned: the hotel lists the room at once and holds
+	// the create's answer past hotelCreateTimeout. Syncs in between meter the
+	// room as the guest's and write billable seconds; then the attempt fails,
+	// and the request fails (one hotel) or succeeds on the other hotel. The
+	// billable readings already written stay in the log as they were; from
+	// the reap on, the run's readings say billable false (usage_meter.go).
+	for _, elsewhere := range []bool{false, true} {
+		name := "a cold answer held past the create timeout: its room bills first, then the request fails"
+		if elsewhere {
+			name = "a cold answer held past the create timeout: its room bills first, and the success on the other hotel keeps those charges"
+		}
+		t.Run(name, func(t *testing.T) {
+			ids := []string{"a"}
+			if elsewhere {
+				ids = []string{"a", "b"}
+			}
+			cc := newClaimChain(t, ids, 0, func(c *config) { c.UsageMeterEverySeconds = 1 })
+			old := hotelCreateTimeout
+			hotelCreateTimeout = 3 * time.Second
+			t.Cleanup(func() { hotelCreateTimeout = old })
+			gate := make(chan struct{})
+			var o sync.Once
+			open := func() { o.Do(func() { close(gate) }) }
+			t.Cleanup(open)
+			for _, id := range ids {
+				cc.hotels[id].mu.Lock()
+				cc.hotels[id].createGate = gate
+				cc.hotels[id].mu.Unlock()
+			}
+			done := make(chan claimReply, 1)
+			go func() { done <- cc.create(context.Background(), "key1", "K", claimCreateBody("a")) }()
+			first := ""
+			waitFor(t, "the first cold create listed", func() bool {
+				for _, id := range ids {
+					if len(cc.hotels[id].creates()) > 0 {
+						first = id
+						return true
+					}
+				}
+				return false
+			})
+			for _, id := range ids {
+				if id != first {
+					cc.hotels[id].mu.Lock()
+					cc.hotels[id].createGate = nil
+					cc.hotels[id].mu.Unlock()
+				}
+			}
+			run := first + ".sbx-1"
+			cc.sync(first) // the room is listed while its create waits: first sight
+			time.Sleep(1100 * time.Millisecond)
+			cc.sync(first)
+			early := readingsOf(cc.readingsNow(), run)
+			if billedSeconds(early, run) < 1 {
+				t.Fatalf("readings of %s before the attempt failed: %+v, want billable seconds", run, early)
+			}
+			r := <-done
+			open()
+			cc.b.claimDeletes.Wait()
+			for _, id := range ids {
+				cc.sync(id)
+			}
+			after := readingsOf(cc.readingsNow(), run)
+			for i, rd := range after {
+				if i < len(early) && rd != early[i] {
+					t.Fatalf("reading %d of %s changed: %+v, was %+v", i, run, rd, early[i])
+				}
+				if i >= len(early) && (rd.Billable == nil || *rd.Billable) {
+					t.Fatalf("a reading of %s after the failed attempt: %+v, want today's billable false", run, rd)
+				}
+			}
+			if len(after) <= len(early) || cc.ownerOf(first, "sbx-1") == "g1" {
+				t.Fatalf("readings of %s after the failure %+v; owner %q; want the reap's not billable readings", run, after[len(early):], cc.ownerOf(first, "sbx-1"))
+			}
+			if !elsewhere {
+				if r.status != 502 || r.code() != "hotel_unreachable" {
+					t.Fatalf("one hotel: answer %d %s, want today's 502 hotel_unreachable", r.status, r.body)
+				}
+				return
+			}
+			other := map[string]string{"a": "b", "b": "a"}[first]
+			if r.status != 201 || !strings.HasPrefix(cc.runOf(roomIDOf(r)), other+".") {
+				t.Fatalf("answer %d %s, want 201 on hotel %s", r.status, r.body, other)
+			}
+		})
+	}
+	t.Run("a save holds the 201 without its UUID mapping: the room gets a new UUID and is found by listing", func(t *testing.T) {
+		cc := newClaimChain(t, []string{"a"}, 0, nil)
+		first := cc.create(context.Background(), "key1", "K", claimCreateBody("a"))
+		uuid := roomIDOf(first)
+		bid := cc.runOf(uuid)
+		if first.status != 201 || bid == "" {
+			t.Fatalf("cold create: %d %s", first.status, first.body)
+		}
+		if err := cc.b.saveCompat(); err != nil {
+			t.Fatal(err)
+		}
+		dropSavedUUID(t, cc.stateDir, uuid)
+		cc.restartUp()
+		cc.sync("a")
+		again := cc.create(context.Background(), "key1", "K", claimCreateBody("a"))
+		if again.status != 201 || !bytes.Equal(again.body, first.body) {
+			t.Fatalf("replay: %d %s, want the saved 201", again.status, again.body)
+		}
+		if st, doc := cc.as("key1", "GET", "/v1/sandboxes/"+uuid, true); st != 404 {
+			t.Fatalf("GET of the saved UUID %s: %d %v, want 404", uuid, st, doc)
+		}
+		_, doc := cc.as("key1", "GET", "/v1/sandboxes", true)
+		found := ""
+		for id, s := range listIDs(doc) {
+			if labelsOf(s)["job"] == "a" {
+				found = id
+			}
+		}
+		cc.b.mu.Lock()
+		rm := cc.b.byUUID[found]
+		cc.b.mu.Unlock()
+		if found == "" || found == uuid || rm == nil || rm.id != bid {
+			t.Fatalf("listing: %v; want room %s under a new UUID", listIDs(doc), bid)
+		}
+		if n := len(cc.hotels["a"].creates()); n != 1 {
+			t.Fatalf("%d hotel creates, want 1", n)
+		}
+	})
 	t.Run("a cold replay carries no X-Room-* or tier headers", func(t *testing.T) {
 		cc := newClaimChain(t, []string{"a"}, 0, nil)
 		first := cc.create(context.Background(), "key1", "K", claimCreateBody("a"))
@@ -609,6 +766,54 @@ func TestHandOffRunsTodaysCreate(t *testing.T) {
 			}
 		}
 	})
+}
+
+// billedSeconds is the most seconds a billable reading of run carries, -1
+// if none.
+func billedSeconds(rs []usageReading, run string) int64 {
+	n := int64(-1)
+	for _, r := range rs {
+		if r.Run == run && r.Billable == nil && r.Seconds > n {
+			n = r.Seconds
+		}
+	}
+	return n
+}
+
+// runOf is the run id of the room with compat id uuid, "" if none.
+func (cc *claimChain) runOf(uuid string) string {
+	cc.b.mu.Lock()
+	defer cc.b.mu.Unlock()
+	if rm := cc.b.byUUID[uuid]; rm != nil {
+		return rm.runID()
+	}
+	return ""
+}
+
+// dropSavedUUID removes compat id uuid from the saved client state, as a
+// save that holds the answer and not yet the mapping.
+func dropSavedUUID(t *testing.T, stateDir, uuid string) {
+	t.Helper()
+	path := filepath.Join(stateDir, stateFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	uuids, _ := doc["uuids"].(map[string]any)
+	if _, ok := uuids[uuid]; !ok {
+		t.Fatalf("the save holds no mapping of %s: %v", uuid, uuids)
+	}
+	delete(uuids, uuid)
+	raw, _ = json.Marshal(doc)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // journalLen is the number of claim journal records this broker wrote.
@@ -939,14 +1144,13 @@ func TestRecoveryAdoptsOnlyTheWinner(t *testing.T) {
 // its room deleted, that hotel's ready rooms stale, the create served from
 // another hotel; nothing bills the first room and no marker route is read.
 func TestFrontRestartDuringClaimAbandons(t *testing.T) {
-	cc := newClaimChain(t, []string{"a", "b"}, 2, nil)
+	cc := newClaimChain(t, []string{"a", "b"}, 3, nil)
 	cc.fronts["a"].restart()
-	cc.fronts["b"].mu.Lock()
-	cc.fronts["b"].mu.Unlock()
-	// Make hotel a the first choice: it holds more ready rooms.
+	// Make hotel a the first choice: it holds more ready rooms. Hotel b keeps
+	// two, above the reserve (25% of 6) once a's are stale.
 	cc.b.mu.Lock()
 	for _, pr := range cc.b.pool.hotel("b").rooms {
-		if pr.hid == "sbx-2" {
+		if pr.hid == "sbx-3" {
 			pr.state = poolQuarantined
 		}
 	}
@@ -1032,5 +1236,243 @@ func globSegments(stateDir string) ([]string, error) {
 func pollUntil(cond func() bool) {
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && !cond(); {
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// setAside sets hotel id's pool rooms hids aside: placement sees fewer ready
+// rooms there.
+func (cc *claimChain) setAside(id string, hids ...string) {
+	cc.b.mu.Lock()
+	defer cc.b.mu.Unlock()
+	for _, hid := range hids {
+		if pr := cc.b.pool.hotel(id).rooms[hid]; pr != nil {
+			pr.state = poolQuarantined
+		}
+	}
+}
+
+func (cc *claimChain) claimsOn(id string) int { return len(cc.claimedRooms(id)) }
+
+// hotelOf is the hotel of the room a 201 answered, "" if none.
+func (cc *claimChain) hotelOf(r claimReply) string {
+	cc.b.mu.Lock()
+	defer cc.b.mu.Unlock()
+	if rm := cc.b.byUUID[roomIDOf(r)]; rm != nil {
+		return rm.h.cfg.ID
+	}
+	return ""
+}
+
+// hotelCreates is the number of creates the hotels ids received.
+func (cc *claimChain) hotelCreates(ids ...string) int {
+	n := 0
+	for _, id := range ids {
+		n += len(cc.hotels[id].creates())
+	}
+	return n
+}
+
+// call sends one request as a guest key; compat: as the ComputeSDK provider.
+func (cc *claimChain) call(key, method, path string, compat bool, body any) claimReply {
+	cc.t.Helper()
+	var rd io.Reader = http.NoBody
+	if body != nil {
+		rd = bytes.NewReader(mustMarshal(body))
+	}
+	req, _ := http.NewRequest(method, cc.srv.URL+path, rd)
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	if compat {
+		req.Header.Set("User-Agent", "computesdk-cathedral/1.0")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		cc.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return claimReply{resp.StatusCode, resp.Header, raw}
+}
+
+// Placement (design 6.6): a claim goes only to a hotel the create could use
+// cold, one the guest may use and admissible now, even when another hotel
+// holds more ready rooms; with none left there, the create goes cold.
+func TestClaimRespectsTheGuestsHotels(t *testing.T) {
+	cc := newClaimChain(t, []string{"a", "b", "c"}, 2, func(c *config) { c.Guests[0].Hotels = []string{"a", "b"} })
+	cc.setAside("b", "sbx-2") // ready rooms: a 2, b 1, c 2
+	h := cc.b.hotelByID("a")
+	h.cfgMu.Lock()
+	h.cfg.Drain = true // a: the guest's, not admissible
+	h.cfgMu.Unlock()
+	creates := cc.hotelCreates("a", "b", "c")
+	r := cc.create(context.Background(), "key1", "K1", claimCreateBody("a"))
+	if r.status != 201 || cc.hotelOf(r) != "b" || cc.claimsOn("b") != 1 || cc.claimsOn("a")+cc.claimsOn("c") != 0 {
+		t.Fatalf("answer %d %s on %q; claims a %d, b %d, c %d; want one claim on b", r.status, r.body, cc.hotelOf(r), cc.claimsOn("a"), cc.claimsOn("b"), cc.claimsOn("c"))
+	}
+	r = cc.create(context.Background(), "key1", "K2", claimCreateBody("a"))
+	if r.status != 201 || cc.hotelOf(r) != "b" || cc.claimsOn("a")+cc.claimsOn("b")+cc.claimsOn("c") != 1 || cc.hotelCreates("a", "b", "c") != creates+1 {
+		t.Fatalf("no ready room on b: answer %d %s on %q, %d claims, %d cold creates; want cold on b", r.status, r.body, cc.hotelOf(r),
+			cc.claimsOn("a")+cc.claimsOn("b")+cc.claimsOn("c"), cc.hotelCreates("a", "b", "c")-creates)
+	}
+}
+
+// 100 creates at once over 2 hotels with 100 ready rooms each and claims
+// that take 300 ms: at most 40 claims in flight per hotel, the rest wait in
+// the hotel's FIFO queue, and every create is a claim.
+func TestClaimsQueuePastFortyInFlight(t *testing.T) {
+	cc := newClaimChain(t, []string{"a", "b"}, 100, nil)
+	for _, id := range []string{"a", "b"} {
+		cc.fronts[id].delay = 300 * time.Millisecond
+	}
+	creates := cc.hotelCreates("a", "b")
+	var peak, queued atomic.Int64
+	stop := make(chan struct{})
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+			cc.b.mu.Lock()
+			for _, id := range []string{"a", "b"} {
+				ph := cc.b.pool.hotel(id)
+				if n := int64(ph.claims); n > peak.Load() {
+					peak.Store(n)
+				}
+				if n := int64(len(ph.claimQueue)); n > queued.Load() {
+					queued.Store(n)
+				}
+			}
+			cc.b.mu.Unlock()
+		}
+	}()
+	replies := make([]claimReply, 100)
+	var wg sync.WaitGroup
+	for i := range replies {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			replies[i] = cc.create(context.Background(), "key1", fmt.Sprintf("K%d", i), claimCreateBody("a"))
+		}(i)
+	}
+	wg.Wait()
+	close(stop)
+	<-sampled
+	ok := 0
+	for _, r := range replies {
+		if r.status == 201 {
+			ok++
+		}
+	}
+	claimed, cold := cc.claimsOn("a")+cc.claimsOn("b"), cc.hotelCreates("a", "b")-creates
+	if ok != 100 || claimed != 100 || cold != 0 || peak.Load() > int64(claimInFlightMax) || queued.Load() == 0 {
+		t.Fatalf("%d of 100 answered 201, %d claimed, %d cold; peak %d claims in flight on a hotel, longest queue %d; want 100, 100, 0, at most %d, some queued",
+			ok, claimed, cold, peak.Load(), queued.Load(), claimInFlightMax)
+	}
+}
+
+// The share (design 6.2): at or below the reserve (25% of the target) a
+// guest whose own recent claims reach 25% of the target goes cold, never
+// refused, and another guest still claims the reserve.
+func TestShareKeepsTheReserve(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 4, func(c *config) { c.Guests[1].ReadyRooms = true })
+	for i := 1; i <= 3; i++ { // 4, 3 and 2 ready: above the reserve of 1
+		if r := cc.create(context.Background(), "key1", fmt.Sprintf("K%d", i), claimCreateBody("a")); r.status != 201 || cc.claimsOn("a") != i {
+			t.Fatalf("claim %d of g1: %d %s, %d claims", i, r.status, r.body, cc.claimsOn("a"))
+		}
+	}
+	creates := cc.hotelCreates("a")
+	r := cc.create(context.Background(), "key1", "K4", claimCreateBody("a"))
+	if r.status != 201 || cc.claimsOn("a") != 3 || cc.hotelCreates("a") != creates+1 || cc.counts("a").ready != 1 {
+		t.Fatalf("g1 at the reserve: %d %s, %d claims, %d cold creates, %d ready; want a cold 201 and the reserve kept",
+			r.status, r.body, cc.claimsOn("a"), cc.hotelCreates("a")-creates, cc.counts("a").ready)
+	}
+	r = cc.create(context.Background(), "key2", "K5", claimCreateBody("a"))
+	if r.status != 201 || cc.claimsOn("a") != 4 || cc.hotelCreates("a") != creates+1 || cc.ownerOf("a", cc.claimedRooms("a")[3]) != "g2" {
+		t.Fatalf("g2 at the reserve: %d %s, %d claims, %d cold creates; want g2 to claim the reserve room", r.status, r.body, cc.claimsOn("a"), cc.hotelCreates("a")-creates)
+	}
+}
+
+// A claimed room keeps deny_all (design 5): a network change or an expose
+// answers 409 ready_room_network_fixed, on the compat and the native routes,
+// and never reaches the hotel. A cold room's network change goes on as today.
+func TestClaimedRoomRefusesNetworkAndExpose(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	claimed := cc.create(context.Background(), "key1", "K1", claimCreateBody("a"))
+	if claimed.status != 201 || cc.claimsOn("a") != 1 {
+		t.Fatalf("claim: %d %s", claimed.status, claimed.body)
+	}
+	hid := cc.claimedRooms("a")[0]
+	bid := "a." + hid
+	allow := map[string]any{"mode": "allowlist", "allow": []string{"pypi.org"}}
+	for _, c := range []struct {
+		method, path string
+		compat       bool
+		body         any
+	}{
+		{"PUT", "/v1/sandboxes/" + roomIDOf(claimed) + "/network", true, allow},
+		{"PUT", "/v1/sandboxes/" + bid + "/network", false, allow},
+		{"POST", "/v1/sandboxes/" + bid + "/network", false, allow},
+		{"PATCH", "/v1/sandboxes/" + bid + "/network", false, allow},
+		{"POST", "/v1/sandboxes/" + bid + "/expose", false, map[string]any{"port": 8080}},
+	} {
+		if r := cc.call("key1", c.method, c.path, c.compat, c.body); r.status != 409 || r.code() != "ready_room_network_fixed" {
+			t.Fatalf("%s %s: %d %s, want 409 ready_room_network_fixed", c.method, c.path, r.status, r.body)
+		}
+	}
+	n := 0
+	for _, p := range []string{"PUT", "POST", "PATCH"} {
+		n += cc.fronts["a"].seen(p+" /v1/sandboxes/"+hid+"/network") + cc.fronts["a"].seen(p+" /v1/sandboxes/"+hid+"/expose")
+	}
+	if n != 0 {
+		t.Fatalf("%d network or expose calls reached the hotel for the claimed room", n)
+	}
+	if r := cc.call("key1", "GET", "/v1/sandboxes/"+bid+"/network", false, nil); r.code() == "ready_room_network_fixed" {
+		t.Fatalf("a GET of the claimed room's network was refused: %d %s", r.status, r.body)
+	}
+	cold := cc.create(context.Background(), "key1", "K2", claimCreateBody("a")) // no ready room left
+	coldBid := cc.runOf(roomIDOf(cold))
+	if cold.status != 201 || cc.claimsOn("a") != 1 || coldBid == "" {
+		t.Fatalf("cold create: %d %s", cold.status, cold.body)
+	}
+	coldHid := strings.TrimPrefix(coldBid, "a.")
+	if r := cc.call("key1", "PUT", "/v1/sandboxes/"+coldBid+"/network", false, allow); r.code() == "ready_room_network_fixed" || cc.fronts["a"].seen("PUT /v1/sandboxes/"+coldHid+"/network") != 1 {
+		t.Fatalf("the cold room's network change: %d %s, %d hotel calls; want it passed to the hotel as today", r.status, r.body, cc.fronts["a"].seen("PUT /v1/sandboxes/"+coldHid+"/network"))
+	}
+}
+
+// A front with a bulk delete waiting refuses a new claim with
+// pool_bulk_delete_busy: the room is ready again, never deleted, the claim
+// goes to another hotel, and the busy hotel is skipped for 1 s.
+func TestClaimSkipsABulkDeleteBusyFront(t *testing.T) {
+	cc := newClaimChain(t, []string{"a", "b"}, 3, nil)
+	cc.setAside("b", "sbx-3") // ready rooms: a 3, b 2: a is first
+	for _, hid := range []string{"sbx-1", "sbx-2", "sbx-3"} {
+		cc.fronts["a"].refuse[hid] = "pool_bulk_delete_busy"
+	}
+	r := cc.create(context.Background(), "key1", "K1", claimCreateBody("a"))
+	busyAt := time.Now()
+	cc.b.claimDeletes.Wait()
+	if r.status != 201 || cc.hotelOf(r) != "b" || cc.claimsOn("a") != 1 || cc.counts("a").ready != 3 || len(cc.hotels["a"].roomDeletes()) != 0 {
+		t.Fatalf("answer %d %s on %q; a: %d claims, %d ready, %d deletes; want the claim on b and a's room ready again",
+			r.status, r.body, cc.hotelOf(r), cc.claimsOn("a"), cc.counts("a").ready, len(cc.hotels["a"].roomDeletes()))
+	}
+	r = cc.create(context.Background(), "key1", "K2", claimCreateBody("a"))
+	if time.Since(busyAt) >= claimBusySkip {
+		t.Skip("the second create came after the skip ended; the box is too slow for this timing")
+	}
+	if r.status != 201 || cc.hotelOf(r) != "b" || cc.claimsOn("a") != 1 {
+		t.Fatalf("inside the skip: %d %s on %q, %d claims on a; want b and no claim on a", r.status, r.body, cc.hotelOf(r), cc.claimsOn("a"))
+	}
+	cc.fronts["a"].mu.Lock()
+	cc.fronts["a"].refuse = map[string]string{}
+	cc.fronts["a"].mu.Unlock()
+	time.Sleep(claimBusySkip - time.Since(busyAt) + 100*time.Millisecond)
+	r = cc.create(context.Background(), "key1", "K3", claimCreateBody("a"))
+	if r.status != 201 || cc.hotelOf(r) != "a" || cc.claimsOn("a") != 2 {
+		t.Fatalf("after the skip: %d %s on %q, %d claims on a; want a claim on a", r.status, r.body, cc.hotelOf(r), cc.claimsOn("a"))
 	}
 }

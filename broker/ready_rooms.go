@@ -26,10 +26,20 @@ package main
 // aside in the pool (never handed out again, never deleted by the pool
 // manager) and is deleted through the front in the background.
 //
-// Slice A of PR 6. Placement is the guest's hotel set and the hotels whose
-// pool holds a ready room of the key, the most ready rooms first; the queue
-// of 40 in flight per hotel, the share, the pool_bulk_delete_busy skip and
-// the network-fixed rule are slice B (work order PR 6 items 6 to 9).
+// Placement (design 6.6): the hotels the create could use cold (scope,
+// limitsAllow, admissibleFreeIn) that hold a ready room of the key, the one
+// with the most ready rooms minus its claims in flight first. At most 40
+// claims in flight per hotel; more wait in that hotel's FIFO queue holding
+// their admission and their reserved room, at most 5 s, then take their
+// next attempt. A front answering pool_bulk_delete_busy is skipped for 1 s.
+//
+// The share (design 6.2): while a key's ready rooms are at or below the
+// reserve (25% of its regional target), a guest claims only while its own
+// claims of that key in the last 30 s are under 25% of the target; otherwise
+// its create goes cold, never refused.
+//
+// A claimed room keeps deny_all for its life: network changes and expose
+// are refused with 409 ready_room_network_fixed (design 5).
 
 import (
 	"context"
@@ -47,6 +57,10 @@ import (
 var (
 	claimAttemptDeadline = 2 * time.Second // one claim attempt, from its send
 	claimMaxAttempts     = 2
+	claimInFlightMax     = 40              // claims in flight per hotel (design 6.6)
+	claimQueueWait       = 5 * time.Second // the longest a queued claim waits for a slot
+	claimBusySkip        = time.Second     // a front with a bulk delete waiting is skipped this long
+	claimShareWindow     = 30 * time.Second
 )
 
 // Test hooks of the claim path. Production leaves them empty.
@@ -173,25 +187,31 @@ type claimTake struct {
 	rc1        []byte
 }
 
-// takeReadyRoom moves the oldest ready room of key k on the allowed hotel
-// with the most of them, not in tried, from ready to claiming (design 2.2
-// step 3). A claiming room is set aside: never handed out again, never
-// deleted by the pool manager. nil: no ready room fits.
-func (b *broker) takeReadyRoom(k *poolKey, pl placement, tried map[*hotel]bool) *claimTake {
+// takeReadyRoom moves the oldest ready room of key k, on the hotel with the
+// most ready rooms of it among those guest g's create could use and not in
+// tried, from ready to claiming (design 2.2 step 3, 6.6). A claiming room is
+// set aside: never handed out again, never deleted by the pool manager. nil:
+// no ready room fits, or the share sends the create cold (design 6.2).
+func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried map[*hotel]bool) *claimTake {
 	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if !b.claimShareAllowsLocked(g, k, now) {
+		return nil
+	}
 	var best *hotel
 	most := 0
+	mb := b.minerBudgetNow() // the miner caps, read once as the cold placer does
 	for _, h := range b.hotelList() {
 		ph := b.pool.hotels[h.cfg.ID]
-		if tried[h] || ph == nil || !pl.allows(h) {
+		if tried[h] || ph == nil || now.Before(ph.busyUntil) || !pl.allows(h) || !g.allowsHotel(h) || b.admissibleFreeIn(h, now, mb) <= 0 {
 			continue
 		}
 		if _, ok := b.poolAttestLocked(h, ph, now); !ok {
 			continue
 		}
-		if n := b.pool.readyOfLocked(ph, k.name); n > most {
+		ready := b.pool.readyOfLocked(ph, k.name)
+		if n := ready - ph.claims - len(ph.claimQueue); ready > 0 && (best == nil || n > most) {
 			best, most = h, n
 		}
 	}
@@ -206,8 +226,123 @@ func (b *broker) takeReadyRoom(k *poolKey, pl placement, tried map[*hotel]bool) 
 		}
 	}
 	pick.state, pick.why = poolQuarantined, "claiming"
-	ph.claims++
+	gk := g.cfg.ID + "|" + k.name
+	b.pool.recentClaims[gk] = append(b.recentClaimsLocked(gk, now), now)
 	return &claimTake{h: best, hid: pick.hid, att: pick.att, pooledFrom: pick.receipt1, rc1: pick.rc1}
+}
+
+// claimShareAllowsLocked is the share (design 6.2): above the reserve every
+// guest claims; at or below it, only a guest whose own claims of k in the
+// last claimShareWindow are under the reserve share of the target. Caller
+// holds b.mu.
+func (b *broker) claimShareAllowsLocked(g *guestState, k *poolKey, now time.Time) bool {
+	target, ready := 0, 0
+	for _, h := range b.hotelList() {
+		if ph := b.pool.hotels[h.cfg.ID]; ph != nil {
+			target += b.pool.settings.target(k.name)
+			ready += b.pool.readyOfLocked(ph, k.name)
+		}
+	}
+	share := b.pool.settings.ReserveShare
+	if float64(ready) > share*float64(target) {
+		return true
+	}
+	return float64(len(b.recentClaimsLocked(g.cfg.ID+"|"+k.name, now))) < share*float64(target)
+}
+
+// recentClaimsLocked is guest|key gk's claims of the last claimShareWindow;
+// older ones are dropped. Caller holds b.mu.
+func (b *broker) recentClaimsLocked(gk string, now time.Time) []time.Time {
+	kept := b.pool.recentClaims[gk][:0]
+	for _, t := range b.pool.recentClaims[gk] {
+		if now.Sub(t) < claimShareWindow {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(b.pool.recentClaims, gk)
+		return nil
+	}
+	b.pool.recentClaims[gk] = kept
+	return kept
+}
+
+// claimSlot waits for one of h's claim slots (design 6.6): at once when fewer
+// than claimInFlightMax are in flight and none waits, else in the hotel's
+// FIFO queue at most claimQueueWait. false: no slot (timed out, or the
+// client went away). poolClaimEnd gives the slot back.
+func (b *broker) claimSlot(ctx context.Context, h *hotel) bool {
+	b.mu.Lock()
+	ph := b.pool.hotel(h.cfg.ID)
+	if ph.claims < claimInFlightMax && len(ph.claimQueue) == 0 {
+		ph.claims++
+		b.mu.Unlock()
+		return true
+	}
+	ch := make(chan struct{})
+	ph.claimQueue = append(ph.claimQueue, ch)
+	b.mu.Unlock()
+	t := time.NewTimer(claimQueueWait)
+	defer t.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-t.C:
+	case <-ctx.Done():
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	select {
+	case <-ch: // granted meanwhile: the slot is this claim's
+		return true
+	default:
+	}
+	for i, c := range ph.claimQueue {
+		if c == ch {
+			ph.claimQueue = append(ph.claimQueue[:i:i], ph.claimQueue[i+1:]...)
+			break
+		}
+	}
+	return false
+}
+
+// grantClaimSlotsLocked hands free claim slots to the queue, oldest first.
+// Caller holds b.mu.
+func (ph *poolHotel) grantClaimSlotsLocked() {
+	for len(ph.claimQueue) > 0 && ph.claims < claimInFlightMax {
+		ch := ph.claimQueue[0]
+		ph.claimQueue = ph.claimQueue[1:]
+		ph.claims++
+		close(ch)
+	}
+}
+
+// untakeReadyRoom puts a taken room back in the ready set: no claim of it
+// was sent, or the front refused it untouched (pool_bulk_delete_busy).
+func (b *broker) untakeReadyRoom(t *claimTake) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ph := b.pool.hotels[t.h.cfg.ID]; ph != nil {
+		if pr := ph.rooms[t.hid]; pr != nil && pr.state == poolQuarantined && pr.why == "claiming" {
+			pr.state, pr.why = poolReady, ""
+		}
+	}
+}
+
+// networkFixedRefusal answers 409 ready_room_network_fixed to a network
+// change or an expose of a claimed room (design 5) and reports whether it
+// did.
+func (b *broker) networkFixedRefusal(w http.ResponseWriter, rm *room, gate, method string) bool {
+	if (gate != "network" && gate != "expose") || method == "GET" || method == "HEAD" {
+		return false
+	}
+	b.mu.Lock()
+	claimed := rm.mapping != nil
+	b.mu.Unlock()
+	if claimed {
+		writeErr(w, 409, "ready_room_network_fixed", "this room was handed over from ready rooms and keeps its deny_all network; create the sandbox with the network it needs")
+	}
+	return claimed
 }
 
 // claimOutcomeOf is a claim attempt's answer.
@@ -317,14 +452,32 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 		if n > 0 && b.claimRetryRefused(w, g, size, own) {
 			return true
 		}
-		t := b.takeReadyRoom(k, pl, tried)
+		t := b.takeReadyRoom(g, k, pl, tried)
 		if t == nil {
 			break
 		}
 		tried[t.h] = true
+		if !b.claimSlot(ctx, t.h) { // queued past claimQueueWait: no claim was sent
+			b.untakeReadyRoom(t)
+			if ctx.Err() != nil {
+				own.release()
+				writeCreateEnd(w, clientGone())
+				return true
+			}
+			continue
+		}
 		attempt := newUUID()
 		res := b.claimOnce(ctx, t, attempt, ttl)
 		b.poolClaimEnd(t.h)
+		if res.code == "pool_bulk_delete_busy" { // refused untouched: the room is ready again
+			b.mu.Lock()
+			if ph := b.pool.hotels[t.h.cfg.ID]; ph != nil {
+				ph.busyUntil = time.Now().Add(claimBusySkip)
+			}
+			b.mu.Unlock()
+			b.untakeReadyRoom(t)
+			continue
+		}
 		if res.err != nil {
 			outcome := "superseded"
 			if res.code == "pool_room_stale" {

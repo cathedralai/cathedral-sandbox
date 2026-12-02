@@ -1890,6 +1890,9 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		b.proxyTerminalWS(w, r, h, hid, bid, tail)
 		return
 	}
+	if b.networkFixedRefusal(w, rm, gate, r.Method) { // a claimed room keeps deny_all (ready_rooms.go)
+		return
+	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 256<<20+1))
 	if len(body) > 256<<20 {
 		// Forwarding the first 256 MiB would write a short file and answer 200.

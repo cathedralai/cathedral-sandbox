@@ -170,8 +170,10 @@ type poolHotel struct {
 	lastCreate time.Time            // the last pool create's start
 	backoff    time.Time            // a create failed: none before this
 	proofFails int                  // creates in a row whose receipt 1 did not prove a ready room
-	claims     int                  // claims in flight (poolClaimBegin)
+	claims     int                  // claims in flight (poolClaimBegin, claimSlot)
 	claimEnd   time.Time            // when the last claim ended
+	claimQueue []chan struct{}      // claims waiting for an in-flight slot, first in first out (ready_rooms.go)
+	busyUntil  time.Time            // a bulk delete is waiting at the front: no claim is sent before this
 	inflight   sync.WaitGroup       // creates started by steps, for tests
 	nextRead   time.Time            // receipts reads start at least poolReadEvery apart
 	// level1 is the binding a level-1 front served (ready_rooms_unsealed_for_tests).
@@ -215,8 +217,11 @@ type readyRooms struct {
 	outMu    sync.Mutex
 	outcomes map[string]*claimAnswer
 	outSwept time.Time // the last sweep of outcomes older than stateKeep
-	settings readyRoomsSettings
-	hotels   map[string]*poolHotel
+	// recentClaims: when each guest took a ready room of each key, by
+	// guest|key, the last claimShareWindow only (the share, design 6.2).
+	recentClaims map[string][]time.Time
+	settings     readyRoomsSettings
+	hotels       map[string]*poolHotel
 	// The open retry's lifetime (retryJournal). Guarded by retryMu.
 	retryMu   sync.Mutex
 	retryStop chan struct{} // closed by close(): the retry ends
@@ -517,6 +522,7 @@ func (b *broker) poolClaimEnd(h *hotel) {
 	ph := b.pool.hotel(h.cfg.ID)
 	ph.claims = max(ph.claims-1, 0)
 	ph.claimEnd = time.Now()
+	ph.grantClaimSlotsLocked()
 	b.mu.Unlock()
 }
 

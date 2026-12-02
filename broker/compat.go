@@ -916,6 +916,9 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 			writeJSON(w, 200, doc)
 		})
 	case tail == "network" && (r.Method == "PUT" || r.Method == "POST" || r.Method == "PATCH"):
+		if b.networkFixedRefusal(w, rm, "network", r.Method) { // a claimed room keeps deny_all (ready_rooms.go)
+			return
+		}
 		b.compatSetNetwork(w, r, rm, id)
 	case tail == "execs" && r.Method == "POST":
 		b.compatIdem(w, r, g, func(w http.ResponseWriter, raw []byte) { b.compatExecStart(w, g, rm, id, raw) })
