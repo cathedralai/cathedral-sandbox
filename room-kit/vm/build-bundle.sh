@@ -255,6 +255,10 @@ EOF
     install -m 0644 "$KIT/custom-guest/cmd/cathedral-storage/units/$u" "$R/etc/systemd/system/$u"
   done
   in_root systemctl enable -q cathedral-storage-mount.service cathedral-storage-sync.timer
+  # sudo's secure_path has /usr/local/sbin but not /run/cathedral/bin, so `sudo cathedral-storage
+  # export-key` needs this link; it dangles until the init binds the program at boot.
+  mkdir -p "$R/usr/local/sbin"
+  ln -sfn /run/cathedral/bin/cathedral-storage "$R/usr/local/sbin/cathedral-storage"
   # sshd runs as ssh.service, not socket-activated. openssh's postinst enabled ssh.socket, which
   # links it into sockets.target.wants/ and ssh.service.requires/, and a mask removes neither: a
   # service that requires a masked unit is dropped from the boot with no console line (B5, port

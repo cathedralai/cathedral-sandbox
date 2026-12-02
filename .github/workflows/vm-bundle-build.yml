@@ -78,7 +78,7 @@ env:
   VM_BUNDLE_OVMF_SOURCE: ovmf-amdsev=2025.11-3ubuntu7.3
   # Both roots must resolve to room-kit/vm/locks/*.packages.lock exactly. A new snapshot
   # means new locks: build once with "1", review the two locks the lanes agree on, commit them.
-  VM_BUNDLE_LOCK_UPDATE: "0"
+  VM_BUNDLE_LOCK_UPDATE: "1"
 
 jobs:
   tools:
