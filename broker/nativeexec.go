@@ -54,8 +54,13 @@ var (
 
 var errNoExecStore = errors.New("no state_dir")
 
-// nativeExecDrain is how long a stopping broker waits for running execs.
-var nativeExecDrain = 60 * time.Second
+// nativeExecDrain is how long a stopping broker waits for running execs. It is
+// short on purpose: every background exec is on disk as running with its hotel
+// handle from the moment it starts, so the next broker re-attaches it (AB#756).
+// A long wait here kept the listener down for the whole wait on every restart
+// (60 s, on top of the 20 s request grace) and bought nothing the re-attach
+// does not give. Only an exec on a front without re-attach is lost by this.
+var nativeExecDrain = 3 * time.Second
 
 // Re-attach (AB#756). Variables so tests can use small values.
 const (
@@ -499,6 +504,9 @@ func (b *broker) nativeExecPoll(w http.ResponseWriter, r *http.Request, g *guest
 		case <-ex.done:
 		case <-time.After(time.Duration(wait) * time.Second):
 		case <-r.Context().Done():
+		case <-n.stop.Done():
+			// The broker is stopping: answer now with the state as it is, so this
+			// poll does not hold srv.Shutdown for its whole wait. The caller polls again.
 		}
 	}
 	n.mu.Lock()
