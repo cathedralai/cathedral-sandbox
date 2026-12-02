@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -162,5 +164,72 @@ func TestHostGuardNeedsHostProbe(t *testing.T) {
 	c.HostProbeSeconds = 30
 	if _, err := loadBroker(writeConfig(t, c)); err != nil {
 		t.Fatalf("with host_probe_seconds set: %v", err)
+	}
+}
+
+// Spock P3 at fd7e7d3d: usable memory near F must not flip the hotels
+// between reads. Rate 0, so F is 16 GiB and a closed host opens at 20.
+func TestHostGuardReopensOnlyFourGiBAboveTheFloor(t *testing.T) {
+	tc := newChain(t)
+	tc.b.cfg.HostRoomGuard, tc.b.cfg.HostProbeSeconds = true, 30
+	read := func(usable float64) int {
+		now := time.Now()
+		setHostRead(tc, "fra", now, []string{"a"}, watchAt(now, 27.3, usable, 0))
+		tc.b.hostProbes.mu.Lock()
+		tc.b.latchHostGuard("fra", tc.b.hostProbes.last["fra"], now)
+		tc.b.hostProbes.mu.Unlock()
+		return freeOf(tc, "a")
+	}
+	for _, step := range []struct {
+		usable float64
+		closed bool
+	}{{15, true}, {17, true}, {19.9, true}, {20.5, false}, {17, false}, {15.9, true}, {16.5, true}} {
+		if got := read(step.usable); (got == 0) != step.closed {
+			t.Fatalf("%.1f GiB usable: freeOf a = %d, want closed %v", step.usable, got, step.closed)
+		}
+	}
+}
+
+// host_guard.go reads b.cfg.HostRoomGuard without b.mu; that holds only
+// while a reload can never change it.
+func TestHostRoomGuardNeedsARestart(t *testing.T) {
+	var before, after config
+	after.HostRoomGuard, after.HostProbeSeconds = true, 30
+	got := strings.Join(changedFields(before, after, configReloadable), ",")
+	if !strings.Contains(got, "host_room_guard") || !strings.Contains(got, "host_probe_seconds") {
+		t.Fatalf("changedFields = %q, want host_room_guard and host_probe_seconds refused by a reload", got)
+	}
+}
+
+// The same hysteresis through the probe loop: each good read latches.
+func TestHostGuardProbeLoopLatchesEachRead(t *testing.T) {
+	tb := probeTestBroker(t)
+	tb.b.cfg.HostRoomGuard = true
+	usable := 15.0
+	tb.host.answer = func(args []string) ([]byte, int, error) {
+		if args[0] != "capacity" {
+			return []byte("{\"ok\":true}\n"), 0, nil
+		}
+		var doc map[string]any
+		_ = json.Unmarshal(hostLedgerAnswer("nc-sealed", float64(tb.now.Unix()), "CRIT"), &doc)
+		w := doc["watch"].(map[string]any)
+		w["overcommit"], w["available"], w["rate"] = 27.3*gib, usable*gib, 0.0
+		raw, _ := json.Marshal(doc)
+		return append(raw, '\n'), 0, nil
+	}
+	free := func() int {
+		tb.b.mu.Lock()
+		defer tb.b.mu.Unlock()
+		return tb.b.freeFor(tb.b.hotelByID("nc-sealed"))
+	}
+	for _, step := range []struct {
+		usable float64
+		closed bool
+	}{{15, true}, {18, true}, {21, false}, {18, false}} {
+		usable = step.usable
+		tb.b.probeHostsOnce(context.Background())
+		if got := free(); (got == 0) != step.closed {
+			t.Fatalf("%.0f GiB usable: free %d, want closed %v", step.usable, got, step.closed)
+		}
 	}
 }

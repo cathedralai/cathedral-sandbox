@@ -21,6 +21,7 @@ type hostProbe struct {
 	errAt time.Time
 	err   string
 	guard string // last host_guard state alerted: "", "open", "closed" or "blind"
+	held  bool   // host_guard: the last good read closed the host (hysteresis)
 }
 
 type hostProbes struct {
@@ -71,6 +72,7 @@ func (b *broker) probeHostsOnce(ctx context.Context) {
 			p.okAt = now
 			p.doc = hostProbeSubset(doc)
 			p.err = ""
+			b.latchHostGuard(id, p, now)
 		} else {
 			p.errAt = now
 			p.err = cerr.code // never the host's text

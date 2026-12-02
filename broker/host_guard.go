@@ -5,7 +5,13 @@
 // watch that the host probe brings (host_probe.go). A host that is not
 // over at full touch is never guarded: its guests cannot exceed what it can
 // back. A stale reading never blocks: the hotel keeps mem_full_pct alone and
-// the probe loop raises one OPS-ALERT.
+// the probe loop raises one OPS-ALERT. A closed host opens again only at
+// F + 4 GiB, so a reading that sits near F does not flip the hotels between
+// reads.
+//
+// b.cfg.HostRoomGuard is read without b.mu, as hostProbeEvery reads
+// HostProbeSeconds: b.cfg never changes after start, because a reload refuses
+// both fields (configReloadable, TestHostRoomGuardNeedsARestart).
 package main
 
 import (
@@ -21,6 +27,7 @@ const (
 	hostGuardLead     = 600.0             // seconds
 	hostWatchStale    = 180 * time.Second // the watch's own STALE line
 	hostGuardStaleMin = 60 * time.Second
+	hostGuardReopen   = 4 << 30 // bytes over F before a closed host opens again
 )
 
 // hostRisk is one host memory watch reading; overcommit, available and
@@ -32,10 +39,26 @@ type hostRisk struct {
 	available  float64
 	rate       float64
 	floor      float64
+	held       bool // the host's last good read closed it (hostProbe.held)
 }
 
+// closed: over at full touch with usable memory under F, or under F + 4 GiB
+// while the last good read had closed the host.
 func (r hostRisk) closed() bool {
-	return r.fresh && r.overcommit > 0 && r.available < r.floor
+	line := r.floor
+	if r.held {
+		line += hostGuardReopen
+	}
+	return r.fresh && r.overcommit > 0 && r.available < line
+}
+
+// latchHostGuard records whether this read closes the host, for the next
+// read's hysteresis. Called once per good read. Caller holds b.hostProbes.mu.
+func (b *broker) latchHostGuard(id string, p *hostProbe, now time.Time) {
+	if !b.cfg.HostRoomGuard {
+		return
+	}
+	p.held = riskOf(id, p, now, b.hostReadStale()).closed()
 }
 
 func (b *broker) guardNow() time.Time {
@@ -80,6 +103,7 @@ func riskOf(id string, p *hostProbe, now time.Time, stale time.Duration) hostRis
 	r.available = available
 	r.rate = rate
 	r.floor = max(hostGuardFloor, hostGuardLead*max(rate, 0))
+	r.held = p.held
 	return r
 }
 
@@ -165,8 +189,8 @@ func (b *broker) hostGuardNotices(now time.Time) []string {
 		r := riskOf(id, p, now, stale)
 		switch {
 		case state == "closed":
-			out = append(out, fmt.Sprintf("HOST GUARD CLOSED: host %s is over at full touch by %.1f GiB with %.1f GiB usable, under %.1f GiB (10 min at %.1f GiB/min): hotels %s take no new room",
-				id, r.overcommit/(1<<30), r.available/(1<<30), r.floor/(1<<30), r.rate/(1<<30)*60, strings.Join(names, ", ")))
+			out = append(out, fmt.Sprintf("HOST GUARD CLOSED: host %s is over at full touch by %.1f GiB with %.1f GiB usable, under %.1f GiB (10 min at %.1f GiB/min): hotels %s take no new room until %.1f GiB usable",
+				id, r.overcommit/(1<<30), r.available/(1<<30), r.floor/(1<<30), r.rate/(1<<30)*60, strings.Join(names, ", "), (r.floor+hostGuardReopen)/(1<<30)))
 		case state == "open" && prev != "":
 			out = append(out, fmt.Sprintf("HOST GUARD OPEN: host %s: %.1f GiB usable, hotels %s take rooms again",
 				id, r.available/(1<<30), strings.Join(names, ", ")))
