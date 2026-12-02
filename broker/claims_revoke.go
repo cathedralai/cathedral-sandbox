@@ -184,6 +184,36 @@ func (b *broker) fenced(rm *room, readAt time.Time) bool {
 	return rv != nil && (readAt.IsZero() || !readAt.Before(rv.at))
 }
 
+// fenceAnswer serves a route of claimed room rm into a buffer and writes its
+// answer only if no revoke of rm came before the answer was complete
+// (design 4, "answers already read"); otherwise 409 sandbox_deleting, in the
+// compat envelope for a compat route. For the routes whose handlers write
+// the answer themselves (compat files, tar and stat, snapshot,
+// release-proof): the handler's end stands in for the time its hotel answer
+// was read, so the check errs toward the 409. Unclaimed rooms are served as
+// today, unbuffered.
+func (b *broker) fenceAnswer(w http.ResponseWriter, rm *room, claimed, compat bool, serve func(w http.ResponseWriter)) {
+	if !claimed {
+		serve(w)
+		return
+	}
+	c := &capture{hdr: http.Header{}, status: 200}
+	serve(c)
+	if b.fenced(rm, time.Now()) {
+		if compat {
+			compatErr(w, 409, "sandbox_deleting", "this sandbox is being deleted", 0)
+		} else {
+			writeErr(w, 409, "sandbox_deleting", "this sandbox is being deleted")
+		}
+		return
+	}
+	for k, v := range c.hdr {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(c.status)
+	_, _ = w.Write(c.buf.Bytes())
+}
+
 // revokeResult is how far a claimed room's delete got (design 4's table).
 type revokeResult struct {
 	accepted bool // the hotel accepted the delete

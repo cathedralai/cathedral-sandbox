@@ -1298,3 +1298,130 @@ func TestUnclaimedRoomRoutesAreToday(t *testing.T) {
 		t.Fatalf("%d fence checks, %d revocations, %d revoked records for rooms without a mapping; want none", fences.Load(), revocations, len(d.records("revoked")))
 	}
 }
+
+// The answer check on every route that writes a hotel answer, native and
+// compat: an answer that arrives after revoked_at (the hotel holds it until
+// the revoke's first step is done) becomes 409 sandbox_deleting, never the
+// hotel's answer. The snapshot also shows the other side: an answer complete
+// before the revoke is written.
+func TestFenceCoversEveryAnsweringRoute(t *testing.T) {
+	execAnswer := `{"exit_code":0,"stdout":"ZmlsZQ==","stderr":""}`
+	routes := []struct {
+		name, method, tail string
+		compat             bool
+		body               any
+		hotelMethod, hotel string // the hotel call the route makes
+	}{
+		{"native get", "GET", "", false, nil, "GET", "/v1/sandboxes/sbx-1"},
+		{"native exec", "POST", "exec", false, map[string]any{"cmd": []string{"true"}}, "POST", "/v1/sandboxes/sbx-1/exec"},
+		{"native heartbeat", "POST", "heartbeat", false, map[string]any{"ttl_seconds": 60}, "POST", "/v1/sandboxes/sbx-1/heartbeat"},
+		{"native snapshot", "POST", "snapshot", false, map[string]any{}, "POST", "/v1/sandboxes/sbx-1/snapshot"},
+		{"native release-proof", "POST", "release-proof", false, map[string]any{"nonce": "n1"}, "POST", "/room/release-proof"},
+		{"compat get", "GET", "", true, nil, "GET", "/v1/sandboxes/sbx-1"},
+		{"compat exec", "POST", "exec", true, map[string]any{"cmd": []string{"true"}}, "POST", "/v1/sandboxes/sbx-1/exec"},
+		{"compat lifetime", "POST", "lifetime", true, map[string]any{"lifetime_seconds": 60}, "POST", "/v1/sandboxes/sbx-1/heartbeat"},
+		{"compat put file", "PUT", "files?path=/tmp/x", true, "hi", "POST", "/v1/sandboxes/sbx-1/exec"},
+		{"compat get file", "GET", "files?path=/tmp/x", true, nil, "POST", "/v1/sandboxes/sbx-1/exec"},
+		{"compat put tar", "PUT", "tar?path=/tmp/d", true, "hi", "POST", "/v1/sandboxes/sbx-1/exec"},
+		{"compat get tar", "GET", "tar?path=/tmp/d", true, nil, "POST", "/v1/sandboxes/sbx-1/exec"},
+		{"compat stat", "GET", "stat?path=/tmp/x", true, nil, "POST", "/v1/sandboxes/sbx-1/exec"},
+		{"compat passthrough", "GET", "processes", true, nil, "GET", "/v1/sandboxes/sbx-1/processes"},
+	}
+	for _, rt := range routes {
+		t.Run(rt.name, func(t *testing.T) {
+			fastRevoke(t)
+			reached, release, answerRead := make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 1)
+			setHook(t, &roomAnswerReady, func(bid string) {
+				if bid == "a.sbx-1" {
+					select {
+					case answerRead <- struct{}{}:
+					default:
+					}
+				}
+			})
+			setHook(t, &revokeAfterCut, func(bid string) {
+				if bid != "a.sbx-1" {
+					return
+				}
+				close(release) // the hotel answers after revoked_at, before the cancels
+				select {
+				case <-answerRead:
+				case <-time.After(5 * time.Second):
+				}
+			})
+			pc, mh, _ := newRevokeChain(t, 1, nil)
+			run := mapClaimed(pc, "sbx-1", jobA)
+			mh.setIntercept(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method != rt.hotelMethod || r.URL.Path != rt.hotel {
+					return false
+				}
+				select {
+				case reached <- struct{}{}:
+				default:
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case <-release:
+				case <-time.After(10 * time.Second):
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/exec") {
+					_, _ = w.Write([]byte(execAnswer))
+				} else {
+					_, _ = w.Write([]byte(`{"id":"sbx-1","state":"running","result":{"snapshot_id":"snap-1"}}`))
+				}
+				return true
+			})
+			id := "a.sbx-1"
+			if rt.compat {
+				id = run
+			}
+			del := make(chan revReply, 1)
+			go func() {
+				<-reached
+				del <- revCall(pc, "DELETE", "/v1/sandboxes/"+id, rt.compat, nil)
+			}()
+			path := "/v1/sandboxes/" + id
+			if rt.tail != "" {
+				path += "/" + rt.tail
+			}
+			got := revCall(pc, rt.method, path, rt.compat, rt.body)
+			if got.status != 409 || got.code() != "sandbox_deleting" {
+				t.Fatalf("%s %s: an answer that arrived after revoked_at: %d %s, want 409 sandbox_deleting", rt.method, path, got.status, got.body)
+			}
+			if d := <-del; d.status != map[bool]int{false: 204, true: 200}[rt.compat] {
+				t.Fatalf("delete: %d %s", d.status, d.body)
+			}
+		})
+	}
+	t.Run("native snapshot read before", func(t *testing.T) {
+		fastRevoke(t)
+		var pc *poolChain
+		var once sync.Once
+		setHook(t, &roomAnswerReady, func(bid string) {
+			if bid != "a.sbx-1" {
+				return
+			}
+			once.Do(func() { // the answer is complete; the revoke lands before it is written
+				pc.b.mu.Lock()
+				rm := pc.b.hotelByID("a").rooms["sbx-1"]
+				pc.b.mu.Unlock()
+				pc.b.revokeClaimed(rm, nil)
+			})
+		})
+		pc, mh, _ := newRevokeChain(t, 1, nil)
+		mapClaimed(pc, "sbx-1", jobA)
+		mh.setIntercept(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != "POST" || r.URL.Path != "/v1/sandboxes/sbx-1/snapshot" {
+				return false
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"result":{"snapshot_id":"snap-1"}}`))
+			return true
+		})
+		got := revCall(pc, "POST", "/v1/sandboxes/a.sbx-1/snapshot", false, map[string]any{})
+		if got.status != 200 || revokedAtOf(pc, "a.sbx-1").IsZero() {
+			t.Fatalf("a snapshot answer complete before the revoke: %d %s (revoked %v), want it written", got.status, got.body, !revokedAtOf(pc, "a.sbx-1").IsZero())
+		}
+	})
+}

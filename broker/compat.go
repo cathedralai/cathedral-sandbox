@@ -961,16 +961,18 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		b.compatSetNetwork(w, r, rm, id)
 	case tail == "execs" && r.Method == "POST":
 		b.compatIdem(w, r, g, func(w http.ResponseWriter, raw []byte) { b.compatExecStart(w, g, rm, id, raw) })
+	// The file routes write their own answers: on a claimed room each is
+	// written only if it was complete before a revoke (claims_revoke.go).
 	case tail == "files" && r.Method == "PUT":
-		b.compatPutFile(w, r, rm)
+		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatPutFile(w, r, rm) })
 	case tail == "files" && r.Method == "GET":
-		b.compatGetFile(w, r, rm)
+		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatGetFile(w, r, rm) })
 	case tail == "tar" && r.Method == "PUT":
-		b.compatPutTar(w, r, rm)
+		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatPutTar(w, r, rm) })
 	case tail == "tar" && r.Method == "GET":
-		b.compatGetTar(w, r, rm)
+		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatGetTar(w, r, rm) })
 	case tail == "stat" && r.Method == "GET":
-		b.compatStat(w, r, rm)
+		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatStat(w, r, rm) })
 	case tail == "lifetime" && (r.Method == "POST" || r.Method == "PATCH"):
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 		var req map[string]any

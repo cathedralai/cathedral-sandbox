@@ -1907,7 +1907,8 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 	// The proof lives on the guest's receipts front, not its sandbox API.
 	// Resolve the route's room under this guest before selecting that endpoint.
 	if gate == "release-proof" {
-		b.handleRoomReleaseProof(w, r, g, h, hid, tail)
+		// On a claimed room written only if complete before a revoke (claims_revoke.go).
+		b.fenceAnswer(w, rm, claimed, false, func(w http.ResponseWriter) { b.handleRoomReleaseProof(w, r, g, h, hid, tail) })
 		return
 	}
 	// A terminal WebSocket goes to the hotel as a raw byte pump (terminal_ws.go),
@@ -1932,7 +1933,8 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		return
 	}
 	if r.Method == "POST" && tail == "snapshot" {
-		b.roomSnapshot(w, r, g, h, hid, body)
+		// On a claimed room written only if complete before a revoke (claims_revoke.go).
+		b.fenceAnswer(w, rm, claimed, false, func(w http.ResponseWriter) { b.roomSnapshot(w, r, g, h, hid, body) })
 		return
 	}
 	if b.routeNativeExec(w, r, g, rm, bid, tail, body) {
