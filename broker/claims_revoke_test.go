@@ -725,6 +725,7 @@ func TestAcceptedButNotRemovedKeepsTheObligation(t *testing.T) {
 	cleanupNeverBilled(t, pc, "a.sbx-1")
 	removed()
 	waitRemoved(t, pc, "sbx-1")
+	waitFor(t, "the removed record", func() bool { return len(d.records("removed")) > 0 }) // written after the room leaves the map
 	if capCount(pc) != 0 || len(d.records("removed")) != 1 || endedCount(pc.readingsOfRun(run)) != 1 {
 		t.Fatalf("after the hotel's 404: cap count %d, removed records %d, run %+v; want 0, 1, ended once",
 			capCount(pc), len(d.records("removed")), pc.readingsOfRun(run))
@@ -1106,6 +1107,7 @@ func TestRevokeSurvivesRestart(t *testing.T) {
 	delete(mh.delFail, "sbx-1")
 	mh.mu.Unlock()
 	waitRemoved(t, pc, "sbx-1")
+	waitFor(t, "the removed record", func() bool { return len(d.records("removed")) > 0 }) // written after the room leaves the map
 	if capCount(pc) != 0 || len(d.records("removed")) != 1 {
 		t.Fatalf("after the hotel's 404: cap count %d, %d removed records; want 0 and 1", capCount(pc), len(d.records("removed")))
 	}

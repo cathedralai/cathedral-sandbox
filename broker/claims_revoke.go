@@ -58,6 +58,17 @@ var (
 	roomAnswerReady = func(bid string) {} // a room route read its hotel answer; the fence check is next
 )
 
+// revokeBounds are a cleanup worker's bounds and alarm, read when it starts
+// so a running worker never reads the package vars above.
+type revokeBounds struct {
+	retryFirst, retryMax, alarmAfter, recordWait time.Duration
+	alarm                                        func(bid string, since time.Duration)
+}
+
+func currentRevokeBounds() revokeBounds {
+	return revokeBounds{revokeRetryFirst, revokeRetryMax, revokeAlarmAfter, revokeRecordWait, revokeAlarm}
+}
+
 // roomRevoke is a claimed room's revocation. Its fields are guarded by b.mu;
 // mu orders the hotel deletes and record writes of one room's deletes.
 type roomRevoke struct {
@@ -369,14 +380,14 @@ func (b *broker) startRevokeWorker(rm *room, rv *roomRevoke) {
 	}
 	b.mu.Unlock()
 	if start {
-		go b.revokeWorker(rm, rv, stop)
+		go b.revokeWorker(rm, rv, stop, currentRevokeBounds())
 	}
 }
 
 // revokeWorker is step 7: the hotel delete until accepted, then the room's
 // GET until it answers 404, which alone releases the room. Backoff 1, 2, 4
 // up to 60 s; a repeated delete wakes it. It ends with the pool (a stop).
-func (b *broker) revokeWorker(rm *room, rv *roomRevoke, stop <-chan struct{}) {
+func (b *broker) revokeWorker(rm *room, rv *roomRevoke, stop <-chan struct{}, lim revokeBounds) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -386,27 +397,27 @@ func (b *broker) revokeWorker(rm *room, rv *roomRevoke, stop <-chan struct{}) {
 		case <-ctx.Done():
 		}
 	}()
-	backoff := revokeRetryFirst
+	backoff := lim.retryFirst
 	for {
-		if b.revokeStep(ctx, rm, rv) {
+		if b.revokeStep(ctx, rm, rv, lim.recordWait) {
 			return
 		}
 		b.mu.Lock()
-		since, alarm := time.Since(rv.since), !rv.alarmed && time.Since(rv.since) >= revokeAlarmAfter
+		since, alarm := time.Since(rv.since), !rv.alarmed && time.Since(rv.since) >= lim.alarmAfter
 		if alarm {
 			rv.alarmed = true
 		}
 		b.mu.Unlock()
 		if alarm {
-			revokeAlarm(rm.id, since)
+			lim.alarm(rm.id, since)
 		}
 		t := time.NewTimer(backoff)
 		select {
 		case <-t.C:
-			backoff = min(backoff*2, revokeRetryMax)
+			backoff = min(backoff*2, lim.retryMax)
 		case <-rv.wake:
 			t.Stop()
-			backoff = revokeRetryFirst
+			backoff = lim.retryFirst
 		case <-ctx.Done():
 			t.Stop()
 			return
@@ -415,7 +426,7 @@ func (b *broker) revokeWorker(rm *room, rv *roomRevoke, stop <-chan struct{}) {
 }
 
 // revokeStep is one try of the cleanup; true when the room is removed.
-func (b *broker) revokeStep(ctx context.Context, rm *room, rv *roomRevoke) bool {
+func (b *broker) revokeStep(ctx context.Context, rm *room, rv *roomRevoke, recordWait time.Duration) bool {
 	rv.mu.Lock()
 	defer rv.mu.Unlock()
 	b.mu.Lock()
@@ -431,7 +442,7 @@ func (b *broker) revokeStep(ctx context.Context, rm *room, rv *roomRevoke) bool 
 	if err != nil || status != 404 {
 		return false
 	}
-	b.revokeRemoved(rm, rv)
+	b.revokeRemoved(rm, rv, recordWait)
 	return true
 }
 
@@ -439,7 +450,7 @@ func (b *broker) revokeStep(ctx context.Context, rm *room, rv *roomRevoke) bool 
 // customer run is ended at revoked_at if it was not (its record never became
 // durable), the cleanup run ends, the room leaves the room map (its cap slot
 // with it), the end record is the customer's, and removed is written.
-func (b *broker) revokeRemoved(rm *room, rv *roomRevoke) {
+func (b *broker) revokeRemoved(rm *room, rv *roomRevoke, recordWait time.Duration) {
 	now := time.Now()
 	b.mu.Lock()
 	run := rm.mapping.run
@@ -461,7 +472,7 @@ func (b *broker) revokeRemoved(rm *room, rv *roomRevoke) {
 	}
 	b.mu.Unlock()
 	body, _ := json.Marshal(map[string]string{"run_id": run, "room": rm.id})
-	if err := waitClaimRecord(b.appendClaimRecord("removed", body), revokeRecordWait); err != nil {
+	if err := waitClaimRecord(b.appendClaimRecord("removed", body), recordWait); err != nil {
 		log.Printf("ready rooms: room %s: removed not acknowledged: %v; the next start polls its GET again", rm.id, err)
 	}
 }

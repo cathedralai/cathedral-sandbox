@@ -248,7 +248,7 @@ func (b *broker) installRevocationsLocked() {
 		rv := rm.revoke
 		rv.worker = true
 		stop := p.stopCh()
-		go b.revokeWorker(rm, rv, stop)
+		go b.revokeWorker(rm, rv, stop, currentRevokeBounds())
 	}
 }
 
