@@ -21,6 +21,9 @@ Environment variables:
   SWEEPER_APPROVERS         comma separated Telegram user ids whose word counts
   SWEEPER_BROKER_OPERATOR_KEY_FILE  operator key file for drain and restart
   SWEEPER_RESTART_CMD       command run with <hotel> <GiB> after the restart check passes
+  SWEEPER_DRAIN_GUARD_CMD   no-drain guard run with <hotel> before every drain; exit 0 allows
+                            (required with SWEEPER_ACT=1; the release train's
+                            python3 -I /root/spock/drain_guard.py, Toby 24 Nov)
 
 Acting is off unless SWEEPER_ACT=1.
 
@@ -61,6 +64,7 @@ KEEP_PROPOSALS = 50
 DRAIN_STUCK = 24 * 60 * 60   # draining this long without becoming empty: ask once
 MIN_RESTART_GIB = 16         # the smallest guest a restart may ask for
 HOOK_TIMEOUT = 45 * 60       # a restart command running longer is killed and failed
+GUARD_TIMEOUT = 300          # the no-drain guard reads every guest that may use the hotel
 BACK_TIMEOUT = 30 * 60       # a restarted hotel not admitted at its size by then has failed
 ACT_STUCK = 120              # an id marked used this long ago with no outcome: the act was cut off
 COMMAND_RE = re.compile(r"^/(approve|cancel)(?:@\w+)?\s+([A-Za-z]+\d+)(?:\s+(\d+))?\s*$")
@@ -263,7 +267,8 @@ def proposal_message(p: dict, minutes: int, act: bool = False) -> str:
             f"and has been near empty for {minutes} min. Its guest holds {p['touched_gib']:.0f} GiB of "
             f"host memory. Drain it so its rooms finish, then stop it or restart it smaller: this frees "
             f"up to {p['touched_gib']:.0f} GiB. If nobody acts, the memory stays held. Reply /approve "
-            f"{p['id']} by {hhmm}Z to drain it, or ignore it."
+            f"{p['id']} by {hhmm}Z to drain it, or ignore it. The drain runs only if the no-drain guard "
+            f"finds no customer work on it."
         )
     return (
         f"Capacity proposal {p['id']}: hotel {p['hotel']} on {p['host']} has {p['rooms']} rooms "
@@ -318,10 +323,27 @@ def http_json(method: str, url: str, key: str, body: dict | None = None, timeout
 
 
 class BrokerIO:
-    def __init__(self, url: str, read_key: str, op_key: str):
+    def __init__(self, url: str, read_key: str, op_key: str, guard_cmd: list[str] | None = None):
         self.url = url
         self.read_key = read_key
         self.op_key = op_key
+        self.guard_cmd = guard_cmd
+
+    def drain_guard(self, hotel: str) -> str:
+        """The release train's no-drain guard (Toby 24 Nov: never drain a hotel that holds customer
+        work of any guest but Cathedral's own test, CI and proof guests). "" when the drain may go,
+        else the refusal line. Fail closed: no command, a failed run or a timeout refuses."""
+        if not self.guard_cmd:
+            return "fail closed: no drain guard command is set"
+        try:
+            r = subprocess.run(self.guard_cmd + [hotel], stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=GUARD_TIMEOUT)
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"fail closed: the drain guard did not run ({type(e).__name__})"
+        if r.returncode == 0:
+            return ""
+        lines = [x for x in r.stdout.splitlines() if x.strip()]
+        return (lines[-1] if lines else f"the drain guard exited {r.returncode}")[:300]
 
     def capacity(self) -> dict:
         return read_capacity(self.url, self.read_key)
@@ -443,6 +465,11 @@ def approve(state: dict, pid: str, size: int | None, who: str, broker: BrokerIO,
         if row is None or not row_low(row):
             p["status"] = "stale"
             return [f"{pid}: {p['hotel']} no longer fits the rule (rooms, drain or memory changed). Nothing done."]
+        # The same guard the release train runs before any drain: customer work blocks it.
+        why = broker.drain_guard(p["hotel"])
+        if why:
+            p["status"] = "refused"
+            return [f"{pid}: the no-drain guard refused: {why}. Nothing done."]
         code, body = broker.drain(p["hotel"], True)
         if code == 200:
             p["status"] = "draining"
@@ -916,6 +943,15 @@ def main(argv: list[str] | None = None) -> int:
             if not op_key:
                 print("acting on SWEEPER_ACT=1 needs a readable, non-empty operator key file", file=sys.stderr)
                 return 2
+            raw_guard = os.environ.get("SWEEPER_DRAIN_GUARD_CMD", "")
+            try:
+                guard_cmd = shlex.split(raw_guard)
+            except ValueError:
+                guard_cmd = []
+            if not guard_cmd:
+                print("acting on SWEEPER_ACT=1 needs SWEEPER_DRAIN_GUARD_CMD: the release train's no-drain guard",
+                      file=sys.stderr)
+                return 2
             restart_cmd = None
             raw_cmd = os.environ.get("SWEEPER_RESTART_CMD", "")
             if raw_cmd:
@@ -924,7 +960,7 @@ def main(argv: list[str] | None = None) -> int:
                 except ValueError:
                     print("SWEEPER_RESTART_CMD is not a valid command line", file=sys.stderr)
                     return 2
-            act = {"broker": BrokerIO(url, key, op_key), "approvers": approvers,
+            act = {"broker": BrokerIO(url, key, op_key, guard_cmd), "approvers": approvers,
                    "chat": chat, "token": token, "restart_cmd": restart_cmd}
         elif act_on:
             # Dry run and once never act, even with SWEEPER_ACT=1.

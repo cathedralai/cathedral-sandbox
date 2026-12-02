@@ -48,6 +48,12 @@ class FakeBroker:
         self.calls.append(("restart_check", hotel))
         return self.check_answer
 
+    guard_answer = ""
+
+    def drain_guard(self, hotel):
+        self.calls.append(("drain_guard", hotel))
+        return self.guard_answer
+
 
 APPROVER = 111
 CHAT = "-100"
@@ -334,6 +340,56 @@ class ActTests(unittest.TestCase):
         self.assertEqual(len(replies), 1)
         self.assertIn("ValueError", replies[0])
         self.assertEqual(module.find_proposal(state, "F1")["status"], "approved")
+
+    def test_the_no_drain_guard_refuses_customer_work(self):
+        state = proposed()
+        fb = FakeBroker(tonight())
+        fb.guard_answer = "DRAIN REFUSED nc-sealed-3: customer work: acct-1 (9 rooms)"
+        replies = module.handle_updates(state, [update(1, "/approve F1")], {APPROVER}, CHAT, fb, None, T0 + 3600 + 10)
+        self.assertEqual(drains(fb), [])
+        self.assertIn(("drain_guard", "nc-sealed-3"), fb.calls)
+        self.assertEqual(module.find_proposal(state, "F1")["status"], "refused")
+        self.assertIn("no-drain guard refused", replies[0])
+        self.assertIn("acct-1", replies[0])
+
+    def test_brokerio_drain_guard_runs_the_command_and_fails_closed(self):
+        tmp = tempfile.mkdtemp()
+        script = os.path.join(tmp, "guard.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("import sys\nh = sys.argv[1]\n"
+                    "if h == 'busy':\n    print('DRAIN REFUSED busy: customer work: acct-1 (2 rooms)'); sys.exit(3)\n"
+                    "print('DRAIN OK ' + h)\n")
+        io_ = module.BrokerIO("http://127.0.0.1:9", "r", "o", [sys.executable, "-I", script])
+        self.assertEqual(io_.drain_guard("idle"), "")
+        self.assertEqual(io_.drain_guard("busy"), "DRAIN REFUSED busy: customer work: acct-1 (2 rooms)")
+        self.assertIn("fail closed", module.BrokerIO("http://127.0.0.1:9", "r", "o", None).drain_guard("idle"))
+        missing = module.BrokerIO("http://127.0.0.1:9", "r", "o", [os.path.join(tmp, "nope")])
+        self.assertIn("fail closed", missing.drain_guard("idle"))
+
+    def test_run_refuses_act_without_the_drain_guard(self):
+        tmp = tempfile.mkdtemp()
+        key_file = os.path.join(tmp, "op")
+        with open(key_file, "w", encoding="utf-8") as f:
+            f.write("opkey\n")
+        env = {"SWEEPER_BROKER_URL": "http://127.0.0.1:9", "SWEEPER_BROKER_READ_KEY": "r",
+               "SWEEPER_TELEGRAM_TOKEN": "TOKVALUE", "SWEEPER_TELEGRAM_CHAT": CHAT, "SWEEPER_ACT": "1",
+               "SWEEPER_APPROVERS": str(APPROVER), "SWEEPER_BROKER_OPERATOR_KEY_FILE": key_file,
+               "SWEEPER_STATE": os.path.join(tmp, "state.json")}
+        old = {k: os.environ.get(k) for k in list(env) + ["SWEEPER_DRAIN_GUARD_CMD"]}
+        try:
+            os.environ.update(env)
+            os.environ.pop("SWEEPER_DRAIN_GUARD_CMD", None)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(module.main(["run"]), 2)
+            self.assertIn("SWEEPER_DRAIN_GUARD_CMD", err.getvalue())
+            self.assertNotIn("TOKVALUE", err.getvalue())
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     def test_brokerio_against_a_local_server(self):
         seen = {}
