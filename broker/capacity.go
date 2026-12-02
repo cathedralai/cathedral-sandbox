@@ -390,6 +390,9 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 	if guest != nil {
 		doc["guest"] = guest
 	} else {
+		if !minerOnly {
+			b.addHostBlock(doc, out) // operator view only: guests and the enroller never see hosts
+		}
 		// The gate is always on (AB#596); the ops escape is per hotel.
 		off := []string{}
 		for _, h := range b.hotelList() {

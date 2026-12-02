@@ -189,6 +189,14 @@ func validateVMConfig(c config) error {
 			return fmt.Errorf("%s: max_vcpus, max_mem_gib and max_disk_gib must be positive and sane", where)
 		}
 	}
+	if c.HostProbeSeconds != 0 {
+		if !c.VMsEnabled {
+			return errors.New("config: host_probe_seconds needs vms_enabled (it reads the vm_hosts)")
+		}
+		if c.HostProbeSeconds < 10 || c.HostProbeSeconds > 3600 {
+			return errors.New("config: host_probe_seconds must be 0 (off) or 10 to 3600")
+		}
+	}
 	return validateVMPoolConfig(c)
 }
 

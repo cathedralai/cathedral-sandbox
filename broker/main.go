@@ -320,6 +320,11 @@ type config struct {
 	// change to it or to vm_hosts needs a restart.
 	VMsEnabled bool           `json:"vms_enabled,omitempty"`
 	VMHosts    []vmHostConfig `json:"vm_hosts,omitempty"`
+	// HostProbeSeconds: read every VM host's ledger (vm-ctl.sh capacity) this
+	// often and show it in the operator capacity view (host_probe.go). 0 (the
+	// default) is off; else 10 to 3600. Needs vms_enabled. Read only: no
+	// admission or placement reads it.
+	HostProbeSeconds int `json:"host_probe_seconds,omitempty"`
 	// VMPool is the premade VM pool (vm_pool_state.go, vm_pool_keeper.go, AB
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
 	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
@@ -610,6 +615,7 @@ type broker struct {
 	portWSRecheck    time.Duration                   // room re-check period of a live port socket; 0: guestPortWSRecheck
 	portWSMaxSession time.Duration                   // session bound of a guest port socket; 0: guestPortWSMaxSession (guest_port_ws.go)
 	terminalWSIdle   time.Duration                   // idle close of a terminal socket; 0: defaultTerminalWSIdle (terminal_ws.go)
+	hostProbes       hostProbes                      // the last ledger read of each VM host (host_probe.go)
 	mu               sync.Mutex
 	hset             atomic.Pointer[hotelSet] // hotels; replaced as a whole when one joins or leaves (hotels.go)
 	hotelsMu         sync.Mutex               // serialises joins and leaves
@@ -3794,6 +3800,9 @@ func main() {
 		}
 		if b.cfg.VMReservationOpenAttest && b.vms.resv != nil {
 			go b.vms.resvOpenAttestLoop(ctx)
+		}
+		if b.cfg.HostProbeSeconds > 0 {
+			go b.runHostProbes(ctx) // operator view of each host's memory (host_probe.go)
 		}
 	}
 	if err := b.loadCompat(); err != nil {

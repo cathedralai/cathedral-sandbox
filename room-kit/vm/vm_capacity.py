@@ -1015,6 +1015,16 @@ def mib(n_bytes: int) -> int:
     return n_bytes // MIB
 
 
+def watch_file() -> dict | None:
+    """The memory watch's last status file, as written; None when it is missing or not a JSON object.
+    The reader (the broker) judges its age from its "at"; this never fails the ledger read."""
+    try:
+        doc = json.loads(hp("run/cathedral/capacity-watch.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
 def report(broker: dict[str, int] | None = None) -> dict:
     """Everything the ledger sees, the VM share left after the kits, and the broker config check."""
     led = snapshot(states=True)
@@ -1078,6 +1088,8 @@ def report(broker: dict[str, int] | None = None) -> dict:
         "vm_share": share,
         "custom_guest_host": custom_guest_reasons(),
         "custom_guest_folders": [{k: f[k] for k in ("hotel", "launch", "bytes")} for f in folders],
+        # The memory watch's last status as it wrote it (snp-capacity-watch.timer); the broker shows it.
+        "watch": watch_file(),
     }
     if broker:
         over = []
