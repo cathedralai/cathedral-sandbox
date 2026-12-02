@@ -1139,7 +1139,9 @@ func (b *broker) createVM(w http.ResponseWriter, r *http.Request) {
 				}
 				ok = held
 			}
-			if !ok && s.storageFallbackLocked(req.Account, req.DiskGiB) {
+			// Never while this request holds pool VMs for eviction: their room is
+			// coming, so the wait running out answers 409 as before, not Hippius.
+			if !ok && s.poolHolds[reqID] == nil && s.storageFallbackLocked(req.Account, req.DiskGiB) {
 				if _, _, fits := s.placeForLocked(req.Host, req.VCPUs, req.MemGiB, s.st.cfg.BootDiskGiB, "", skipBoot); fits {
 					storage = true
 				}
@@ -1616,7 +1618,7 @@ func (b *broker) authorizeVM(w http.ResponseWriter, r *http.Request, id string) 
 	// After the 200 and outside the VM's busy mark (storage spec 4.3, 4.4): a
 	// Hippius call never delays the answer or makes a start answer vm_busy. A
 	// claim's own authorize (attaching, account still pool:) never mints.
-	if e := rec.Storage; e != nil && !(e.State == vmStorageAttaching && strings.HasPrefix(rec.Account, "pool:")) {
+	if e := rec.Storage; e != nil && !storageUnhandedLocked(e, rec) {
 		go s.storageEnsure(context.Background(), id, vmStorageByAuthorize)
 	}
 }

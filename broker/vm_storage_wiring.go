@@ -110,6 +110,12 @@ func storageNeedsTokenLocked(e *vmStorage, rec *vmRecord, now int64) bool {
 	return e.TokenID == "" || e.ExpiresAt < renewUnder || e.PendingTokenID != ""
 }
 
+// storageUnhandedLocked: a claim's folder before the 201, its VM still a
+// pool VM. Caller holds s.mu.
+func storageUnhandedLocked(e *vmStorage, rec *vmRecord) bool {
+	return e.State == vmStorageAttaching && strings.HasPrefix(rec.Account, "pool:")
+}
+
 // storageTokenExpiry is min(paid_through + 1 day, now + 7 days) (spec 4.4).
 func storageTokenExpiry(paidThrough, now int64) int64 {
 	return min(paidThrough+86400, now+vmStorageTokenMaxLife)
@@ -142,8 +148,9 @@ func (s *vmStore) noteHippiusErr(err error) {
 	}
 }
 
-// storageRetryLater sets RetryAt now + 10 min, and clears a pending token
-// the caller has revoked. Caller does not hold s.mu.
+// storageRetryLater sets RetryAt by the backoff (10 min, doubling, at most
+// 6 h), and clears a pending token the caller has revoked. Caller does not
+// hold s.mu.
 func (s *vmStore) storageRetryLater(id, revokedPending string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -154,7 +161,7 @@ func (s *vmStore) storageRetryLater(id, revokedPending string) {
 	if revokedPending != "" && e.PendingTokenID == revokedPending {
 		e.PendingTokenID, e.PendingExpiresAt = "", 0
 	}
-	e.RetryAt = s.now().Unix() + vmStorageRetrySeconds
+	e.RetryAt = s.st.backoffLocked("deliver/"+id, s.now().Unix())
 	if err := s.saveStorageLocked(); err != nil {
 		log.Printf("vms: %s not saved after a failed storage delivery for %s: %v", vmStorageFile, id, err)
 	}
@@ -185,14 +192,14 @@ func (s *vmStore) storageEnsure(ctx context.Context, id, caller string) error {
 		s.mu.Unlock()
 		return nil
 	}
+	// A claim before its commit (account still pool:): nothing mints for it,
+	// not its own authorize, the loop or a revoke, so no Hippius call comes
+	// before the 201 (spec 4.1). The claim's ensure after the 201 mints.
+	if storageUnhandedLocked(e, rec) {
+		s.mu.Unlock()
+		return nil
+	}
 	switch caller {
-	case vmStorageByAuthorize:
-		// A claim before its commit (account still pool:): the claim's own
-		// authorize never mints, so no Hippius call comes before the 201.
-		if e.State == vmStorageAttaching && strings.HasPrefix(rec.Account, "pool:") {
-			s.mu.Unlock()
-			return nil
-		}
 	case vmStorageByLoop, vmStorageByRevoke:
 		if rec.DesiredState != vmStateStarting && rec.DesiredState != vmStateRunning {
 			s.mu.Unlock()
@@ -256,10 +263,14 @@ func (s *vmStore) storageEnsure(ctx context.Context, id, caller string) error {
 		s.storageRetryLater(id, "")
 		return err
 	}
-	revokeNew := func(why string) {
+	// revokeNew answers tokID once it is revoked, else "": a pending token
+	// stays on record until a revoke of it succeeds (the next try does it).
+	revokeNew := func(why string) string {
 		if rerr := st.client.revokeSubToken(context.WithoutCancel(ctx), tokID); rerr != nil {
-			log.Printf("vms: storage token %s of %s not revoked after %s: %v; the teardown sweep or its expiry ends it", tokID, id, why, rerr)
+			log.Printf("vms: storage token %s of %s not revoked after %s: %v; the next try, the teardown sweep or its expiry ends it", tokID, id, why, rerr)
+			return ""
 		}
+		return tokID
 	}
 	s.mu.Lock()
 	e, rec = st.entries[id], s.recs[id]
@@ -279,8 +290,7 @@ func (s *vmStore) storageEnsure(ctx context.Context, id, caller string) error {
 	}
 	s.mu.Unlock()
 	if berr != nil || serr != nil {
-		revokeNew("a failed save or a key the guest cannot take")
-		s.storageRetryLater(id, tokID)
+		s.storageRetryLater(id, revokeNew("a failed save or a key the guest cannot take"))
 		if berr != nil {
 			s.mu.Lock()
 			s.alertOncePerDayLocked("storage-key-shape", fmt.Sprintf("vms: a Hippius key minted for %s does not fit the guest's record (%v); not delivered", id, berr))
@@ -296,8 +306,7 @@ func (s *vmStore) storageEnsure(ctx context.Context, id, caller string) error {
 	if !written {
 		// 4. The guest never got it (or not for sure): revoke and retry later.
 		// TokenID and ExpiresAt are unchanged, so the old token still works.
-		revokeNew("a failed host write")
-		s.storageRetryLater(id, tokID)
+		s.storageRetryLater(id, revokeNew("a failed host write"))
 		if cerr != nil {
 			return fmt.Errorf("vm storage: host write for %s: %s", id, cerr.code)
 		}
@@ -327,6 +336,7 @@ func (s *vmStore) storageEnsure(ctx context.Context, id, caller string) error {
 	e.PrevTokenID, e.TokenID, e.ExpiresAt = e.TokenID, tokID, exp
 	e.PendingTokenID, e.PendingExpiresAt = "", 0
 	e.State, e.RetryAt = vmStorageAttached, 0
+	delete(st.retry, "deliver/"+id)
 	if err := s.saveStorageLocked(); err != nil {
 		log.Printf("vms: %s not saved after delivering seq %d to %s: %v", vmStorageFile, seq, id, err)
 	}
@@ -391,7 +401,9 @@ func (s *vmStore) storageOnDelete(id string) {
 
 // storageTeardown finishes a deleting entry: every token revoked, the folder
 // emptied, the entry dropped. Each step is idempotent; a failure waits for
-// the next tick, with an OPS-ALERT after 24 h.
+// the backoff (10 min, doubling, at most 6 h), with an OPS-ALERT after 24 h.
+// Once the sweep has passed it is not listed again: a deleting entry never
+// gets a new token, and the teardown holds the busy mark against a mint.
 func (s *vmStore) storageTeardown(ctx context.Context, id string) error {
 	s.mu.Lock()
 	st := s.st
@@ -411,22 +423,33 @@ func (s *vmStore) storageTeardown(ctx context.Context, id string) error {
 	fail := func(err error) error {
 		s.noteHippiusErr(err)
 		s.mu.Lock()
+		st.backoffLocked("teardown/"+id, s.now().Unix())
 		if since > 0 && s.now().Unix()-since > vmStorageDeleteAlert {
 			s.alertOncePerDayLocked("storage-teardown-"+id, fmt.Sprintf("vms: the Hippius folder of deleted VM %s is still not torn down after 24 h: %v", id, err))
 		}
 		s.mu.Unlock()
 		return err
 	}
-	if err := s.storageSweep(ctx, id, true); err != nil {
-		return fail(err)
+	s.mu.Lock()
+	swept := st.swept[id]
+	s.mu.Unlock()
+	if !swept {
+		if err := s.storageSweep(ctx, id, true); err != nil {
+			return fail(err)
+		}
+		s.mu.Lock()
+		st.swept[id] = true
+		s.mu.Unlock()
 	}
 	if _, err := st.client.deletePrefix(ctx, bucket, prefix); err != nil {
 		return fail(err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(st.retry, "teardown/"+id)
 	if cur := st.entries[id]; cur == e && cur.State == vmStorageDeleting {
 		delete(st.entries, id)
+		delete(st.swept, id)
 		delete(st.alertedDay, "storage-teardown-"+id)
 		delete(st.alertedDay, "storage-low-"+id)
 		if err := s.saveStorageLocked(); err != nil {
@@ -469,6 +492,7 @@ func (s *vmStore) storageRevoke(ctx context.Context, id string) error {
 	run := false
 	if e := s.st.entries[id]; e != nil && err == nil {
 		e.TokenID, e.ExpiresAt, e.PrevTokenID, e.PendingTokenID, e.PendingExpiresAt, e.RetryAt = "", 0, "", "", 0, 0
+		delete(s.st.retry, "deliver/"+id) // an operator's revoke delivers now, not at the backoff
 		if serr := s.saveStorageLocked(); serr != nil {
 			err = serr
 		}
@@ -538,28 +562,40 @@ func (s *vmStore) storageLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			s.storageTick(ctx)
+		case <-s.st.kick:
+			s.storageTick(ctx)
 		}
 	}
 }
 
 // storageTick: signer status, master key, balance, teardowns, renewals,
-// sizes and top-ups. Nothing at all while the state is fenced.
+// sizes and top-ups. Nothing at all while the state is fenced. With the
+// switch off (spec 7) it serves the Hippius VMs there are, their renewals,
+// teardowns, size checks and the master key those need, and nothing else:
+// no balance read and no Core post. With no Hippius VM either, it makes no
+// call at all.
 func (s *vmStore) storageTick(ctx context.Context) {
 	s.mu.Lock()
 	live := s.storageLiveLocked()
+	on := live && s.st.buckets.FallbackOn
+	serving := live && len(s.st.entries) > 0
 	s.mu.Unlock()
-	if !live {
+	if !on && !serving {
 		return
 	}
 	s.storageSignerStatus(ctx)
 	s.storageMaster(ctx)
-	s.storageBalance(ctx, false)
+	if on {
+		s.storageBalance(ctx, false)
+	}
 	s.mu.Lock()
 	now := s.now().Unix()
 	var teardown, ensure []string
 	for id, e := range s.st.entries {
 		if e.State == vmStorageDeleting {
-			teardown = append(teardown, id)
+			if now >= s.st.retry["teardown/"+id].at {
+				teardown = append(teardown, id)
+			}
 			continue
 		}
 		rec := s.recs[id]
@@ -569,7 +605,7 @@ func (s *vmStore) storageTick(ctx context.Context) {
 		if rec.PaidThrough > now && e.TokenID != "" && e.ExpiresAt-now < vmStorageLowTokenAlert {
 			s.alertOncePerDayLocked("storage-low-"+id, fmt.Sprintf("vms: the Hippius key of paid VM %s lapses in under 6 h and no new one is delivered yet", id))
 		}
-		if (rec.DesiredState == vmStateStarting || rec.DesiredState == vmStateRunning) && storageNeedsTokenLocked(e, rec, now) {
+		if (rec.DesiredState == vmStateStarting || rec.DesiredState == vmStateRunning) && !storageUnhandedLocked(e, rec) && storageNeedsTokenLocked(e, rec, now) {
 			ensure = append(ensure, id)
 		}
 	}
@@ -585,7 +621,7 @@ func (s *vmStore) storageTick(ctx context.Context) {
 		}
 	}
 	s.storageSizes(ctx, false)
-	s.storageTopupsTick()
+	s.storageTopupsTick() // local: closes or expires the open request
 }
 
 // storageSignerStatus reads the signer's status (free), and alerts at 80%
@@ -686,6 +722,24 @@ func (s *vmStore) storageMaster(ctx context.Context) {
 	if mk != nil && !dead && mk.ExpiresAt-now >= hippiusMasterRenewUnder {
 		return
 	}
+	s.mu.Lock()
+	wait := now < st.retry["master"].at
+	s.mu.Unlock()
+	if wait {
+		return
+	}
+	// Every way out below that keeps the old key backs off: each try is a
+	// paid mint, and a failed one also a paid revoke.
+	rotated := false
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if rotated {
+			delete(st.retry, "master")
+		} else {
+			st.backoffLocked("master", s.now().Unix())
+		}
+	}()
 	nc, err := client.mintMasterToken(ctx, fmt.Sprintf("cathedral-broker-%d", now), time.Unix(now+hippiusMasterLife, 0))
 	if err != nil {
 		s.noteHippiusErr(err)
@@ -727,6 +781,7 @@ func (s *vmStore) storageMaster(ctx context.Context) {
 	s.mu.Lock()
 	st.masterDead = false
 	s.mu.Unlock()
+	rotated = true
 	log.Printf("vms: Hippius master key rotated to %s", nc.TokenID)
 }
 

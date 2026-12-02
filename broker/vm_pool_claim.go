@@ -274,6 +274,7 @@ func (s *vmStore) poolClaimCommitLocked(id string) error {
 	// ordered size is unknown, so it is not handed over (500, repeat; storage
 	// spec 2.3).
 	if s.st != nil && s.st.err != nil && rec.DiskGiB == s.st.cfg.BootDiskGiB {
+		s.alertOncePerDayLocked("storage-fenced-claim", fmt.Sprintf("vms: claims of boot-disk pool VMs answer 500 until the storage state reads (%v): a Hippius claim's ordered size is unknown", s.st.err))
 		return errors.New("vm-storage.json did not read: a boot-disk pool VM is not handed over")
 	}
 	// The ordered size: a Hippius claim's entry holds it (storage spec 2.3, B2).

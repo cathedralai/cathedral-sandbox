@@ -80,6 +80,13 @@ func (b *broker) vmPoolClaimRetire(id, slot, from, reason string) {
 // poolClaimPickLocked: the oldest ready VM of this shape (r6 2.2 step 7) moves to claiming with the complete signing request,
 // saved before any call (r5 4.2 step 1); its worker owns it (poolActive). "" when none fits or the save failed. Caller holds s.mu.
 func (s *vmStore) poolClaimPickLocked(c vmPoolClaim, vcpus, mem, disk int) (id, slot string) {
+	return s.poolClaimPickThenLocked(c, vcpus, mem, disk, nil)
+}
+
+// poolClaimPickThenLocked is poolClaimPickLocked with first: run on the chosen VM before its claim is saved, and
+// false refuses the pick with nothing changed. The storage fallback saves the VM's folder entry there, so the
+// claim line is never on record without it (storage spec 2.3). Caller holds s.mu.
+func (s *vmStore) poolClaimPickThenLocked(c vmPoolClaim, vcpus, mem, disk int, first func(id string) bool) (id, slot string) {
 	if err := s.poolReadyLocked(); err != nil {
 		log.Printf("vms: claim not started: %v", err)
 		return "", ""
@@ -140,6 +147,9 @@ func (s *vmStore) poolClaimPickLocked(c vmPoolClaim, vcpus, mem, disk int) (id, 
 		log.Printf("vms: claim: retiring %d pool VM(s) whose bundle is not listed", len(unlisted))
 	}
 	if best == nil {
+		return "", ""
+	}
+	if first != nil && !first(best.VM) {
 		return "", ""
 	}
 	prev := *best
@@ -420,7 +430,12 @@ func (b *broker) claimVM(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 201, end.view)
 			// After the 201 (storage spec 4.2): the hand-over never waits on Hippius.
 			s.mu.Lock()
-			hippius := s.recs[id] != nil && s.recs[id].Storage != nil
+			rec := s.recs[id]
+			hippius := rec != nil && rec.Storage != nil
+			if hippius {
+				// The day's first fallback, create or claim, is posted (spec 7).
+				s.storageFirstPostLocked(id, rec.DiskGiB, s.fullHostsLocked(vmCreateReq{}))
+			}
 			s.mu.Unlock()
 			if hippius {
 				go s.storageEnsure(context.Background(), id, vmStorageByClaim)

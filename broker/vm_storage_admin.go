@@ -243,6 +243,15 @@ func (b *broker) storageFallbackSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("vms: Hippius fallback switched %v", *req.On)
+	if *req.On && !prev {
+		// Off, the loop reads no balance (and with no Hippius VM, no signer
+		// status or master key either), so the gate's inputs are read now,
+		// not at the next tick.
+		select {
+		case s.st.kick <- struct{}{}:
+		default:
+		}
+	}
 	writeJSON(w, 200, map[string]any{"fallback_on": *req.On})
 }
 

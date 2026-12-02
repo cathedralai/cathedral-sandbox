@@ -462,6 +462,14 @@ func TestVMStorageMasterRotationKeepsTheOldKeyOnAFailedCheck(t *testing.T) {
 	if len(st.api.masters) != 1 || len(st.api.masterGone) != 1 || st.api.masterGone[0] != st.api.masters[0] {
 		t.Fatalf("the unchecked key was not revoked: minted %v revoked %v", st.api.masters, st.api.masterGone)
 	}
+	// The failed try backs off (paid calls, spec 3.1): none for 10 min.
+	s.storageMaster(context.Background())
+	st.now = st.now.Add(10*time.Minute - time.Second)
+	s.storageMaster(context.Background())
+	if len(st.api.masters) != 1 {
+		t.Fatalf("a mint inside the backoff: %v", st.api.masters)
+	}
+	st.now = st.now.Add(time.Second)
 	st.api.failMints = 1
 	s.storageMaster(context.Background())
 	if got := alerts(); len(got) != 1 || !strings.Contains(got[0], "under a day") {

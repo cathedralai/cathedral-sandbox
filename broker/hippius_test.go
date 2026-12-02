@@ -56,11 +56,12 @@ func newHippiusTestClient(apiURL, s3URL string) *hippiusClient {
 // fakeHippiusSigner stands in for hippius-signer: a deterministic 64-byte
 // signature over what it was asked, a fresh nonce per call.
 type fakeHippiusSigner struct {
-	mu        sync.Mutex
-	calls     []hippiusSignCall
-	err       error // every sign answers this
-	statusErr error
-	stat      hippiusSignerStatus
+	mu          sync.Mutex
+	calls       []hippiusSignCall
+	err         error // every sign answers this
+	statusErr   error
+	stat        hippiusSignerStatus
+	statusCalls int
 }
 
 type hippiusSignCall struct{ method, target, bodySHA, nonce, sig string }
@@ -82,6 +83,7 @@ func (f *fakeHippiusSigner) sign(_ context.Context, method, target, bodySHA stri
 func (f *fakeHippiusSigner) status(context.Context) (hippiusSignerStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.statusCalls++
 	if f.statusErr != nil {
 		return hippiusSignerStatus{}, f.statusErr
 	}

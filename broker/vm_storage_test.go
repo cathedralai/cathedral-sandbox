@@ -36,6 +36,8 @@ type fakeHippiusAPI struct {
 	masterGone  []string
 	bucketsMade []string
 	calls       int
+	failRevokes int // the next sub-token revokes answer 502
+	balanceGets int
 }
 
 type fakeHippiusToken struct {
@@ -94,6 +96,11 @@ func (f *fakeHippiusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(out)
 	case r.Method == http.MethodPost && strings.HasPrefix(p, "/api/objectstore/sub-tokens/") && strings.HasSuffix(p, "/revoke/"):
+		if f.failRevokes > 0 {
+			f.failRevokes--
+			w.WriteHeader(http.StatusBadGateway)
+			break
+		}
 		id := strings.TrimSuffix(strings.TrimPrefix(p, "/api/objectstore/sub-tokens/"), "/revoke/")
 		for _, t := range f.tokens {
 			if t.ID == id {
@@ -126,6 +133,7 @@ func (f *fakeHippiusAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.masterGone = append(f.masterGone, strings.TrimSuffix(strings.TrimPrefix(p, "/api/objectstore/master-tokens/"), "/revoke/"))
 		w.Write([]byte(`{"status":"revoked"}`))
 	case r.Method == http.MethodGet && p == "/api/billing/gamma/balance":
+		f.balanceGets++
 		fmt.Fprintf(w, `{"hotkey":%q,"remaining_usd":%q}`, hippiusTestHotkey, f.balance)
 	default:
 		f.t.Errorf("fake Hippius: unexpected %s %s", r.Method, r.URL)

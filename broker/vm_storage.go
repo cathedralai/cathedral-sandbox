@@ -49,7 +49,8 @@ const (
 	vmStorageAttached    = "attached"
 	vmStorageDeleting    = "deleting"
 
-	vmStorageRetrySeconds   = 10 * 60   // RetryAt after a failed mint or delivery (4.1)
+	vmStorageRetrySeconds   = 10 * 60   // RetryAt after a failed mint or delivery (4.1), doubling per failure in a row
+	vmStorageRetryMax       = 6 * 3600  // ... up to this: a long Hippius outage spends few of the signer's daily calls
 	vmStorageTokenMaxLife   = 7 * 86400 // a token lapses at most 7 days out (4.4)
 	vmStorageRenewAhead     = 2 * 86400 // renew under now + 2 days ...
 	vmStorageRenewSlack     = 43200     // ... or under paid_through + 1 day - 12 h
@@ -211,16 +212,38 @@ type vmStorageState struct {
 	balanceAt  int64
 	sizes      map[string]map[string]int64 // bucket -> folder -> bytes
 	sizesAt    map[string]int64
-	alertedDay map[string]string // one alert of a kind per UTC day
-	alertedAt  map[string]int64  // the last alert of a kind, for the hourly ones
+	alertedDay map[string]string       // one alert of a kind per UTC day
+	alertedAt  map[string]int64        // the last alert of a kind, for the hourly ones
+	retry      map[string]storageRetry // failures in a row of a paid kind of work: "deliver/<vm>", "teardown/<vm>", "master"
+	swept      map[string]bool         // deleting VMs whose tokens are all revoked: the teardown lists them no more
 
 	topup *hippiusTopup // the open top-up request, from hippius-topups.jsonl
 
 	post            func(chat, text string) // Core and top-up posts (b.alerts.send)
 	saveHook        func(file string) error // tests: fail a save before it writes
 	loopEvery       time.Duration
+	kick            chan struct{} // a tick now: the switch turned on, so the gate's inputs are read at once
 	masterCheck     time.Duration // how long a new master key may take to reach a space; tests shorten it
 	masterPollEvery time.Duration
+}
+
+// storageRetry backs off one kind of paid Hippius work after failures in a
+// row, so a long outage does not spend the signer's shared daily cap on
+// retries (spec 3.1) and starve renewals.
+type storageRetry struct {
+	fails int
+	at    int64 // no try before this
+}
+
+// backoffLocked notes one more failure of key and answers when to try
+// again: 10 min, doubling, at most 6 h. Memory only: a restart starts again
+// at 10 min. Caller holds s.mu.
+func (st *vmStorageState) backoffLocked(key string, now int64) int64 {
+	r := st.retry[key]
+	r.at = now + min(int64(vmStorageRetrySeconds)<<min(r.fails, 6), vmStorageRetryMax)
+	r.fails++
+	st.retry[key] = r
+	return r.at
 }
 
 // loadStorageAtStart reads both state files and builds the client. It never
@@ -233,7 +256,7 @@ func (s *vmStore) loadStorageAtStart(cfg *hippiusConfig, post func(chat, text st
 	h := cfg.withDefaults()
 	st := &vmStorageState{cfg: h, entries: map[string]*vmStorage{}, busy: map[string]bool{},
 		sizes: map[string]map[string]int64{}, sizesAt: map[string]int64{}, alertedDay: map[string]string{},
-		alertedAt: map[string]int64{}, post: post, loopEvery: 10 * time.Minute, masterPath: filepath.Join(s.dir, hippiusMasterFile)}
+		alertedAt: map[string]int64{}, retry: map[string]storageRetry{}, swept: map[string]bool{}, kick: make(chan struct{}, 1), post: post, loopEvery: 10 * time.Minute, masterPath: filepath.Join(s.dir, hippiusMasterFile)}
 	st.buckets = hippiusBucketsDoc{Version: 1, Buckets: []hippiusBucket{}, BalanceDays: []hippiusBalanceDay{}}
 	s.st = st
 	fence := func(file string, err error) {
@@ -272,6 +295,7 @@ func (s *vmStore) loadStorageAtStart(cfg *hippiusConfig, post func(chat, text st
 			log.Printf("vms: %s not saved after %d entries without a VM went to deleting: %v", vmStorageFile, orphans, err)
 		}
 	}
+	s.dropUnclaimedStorageLocked()
 	// The signer's cap news goes to the broker's log. In a goroutine: the
 	// signer is called from Hippius calls, which never hold s.mu, but the
 	// note takes it.
@@ -596,17 +620,48 @@ func (s *vmStore) poolClaimStoragePickLocked(c vmPoolClaim, account string, vcpu
 			return "", ""
 		}
 	}
-	id, slot = s.poolClaimPickLocked(c, vcpus, mem, s.st.cfg.BootDiskGiB)
-	if id == "" {
-		return "", ""
-	}
-	s.newStorageEntryLocked(s.recs[id], disk, "")
-	if err := s.saveStorageLocked(); err != nil {
-		// Never handed over at the boot disk without its folder on record.
-		s.dropStorageEntryLocked(id)
-		log.Printf("vms: claim of %s: %s not saved: %v", id, vmStorageFile, err)
-		s.poolClaimRetireLocked(id, slot, vmPoolClaiming, "storage_not_saved")
-		return "", ""
+	// The entry (the ordered size) is saved before the claim line: a claim on
+	// record always has it, so a repeat after a crash never hands a 100 GiB
+	// order over as a local 20 GiB VM. A crash between the two saves leaves an
+	// entry on a ready pool VM, which the next start drops (dropUnclaimedStorageLocked).
+	made := ""
+	id, slot = s.poolClaimPickThenLocked(c, vcpus, mem, s.st.cfg.BootDiskGiB, func(vm string) bool {
+		s.newStorageEntryLocked(s.recs[vm], disk, "")
+		if err := s.saveStorageLocked(); err != nil {
+			s.dropStorageEntryLocked(vm)
+			log.Printf("vms: claim of %s not started: %s not saved: %v", vm, vmStorageFile, err)
+			return false
+		}
+		made = vm
+		return true
+	})
+	if id == "" && made != "" {
+		// The claim's own save failed: the VM stays ready, without the entry.
+		s.dropStorageEntryLocked(made)
+		if err := s.saveStorageLocked(); err != nil {
+			log.Printf("vms: %s not saved after the claim of %s did not start: %v; the next start drops the entry", vmStorageFile, made, err)
+		}
 	}
 	return id, slot
+}
+
+// dropUnclaimedStorageLocked forgets each attaching entry whose pool VM is
+// still ready: the broker stopped between the entry's save and the claim's.
+// Nothing reached Hippius for it, since a claim never mints before its 201.
+// Run at start, by loadStorageAtStart.
+func (s *vmStore) dropUnclaimedStorageLocked() {
+	dropped := 0
+	for id, e := range s.st.entries {
+		if pr := s.poolRecs[id]; pr != nil && pr.State == vmPoolReady && e.State == vmStorageAttaching {
+			s.dropStorageEntryLocked(id)
+			dropped++
+		}
+	}
+	if dropped == 0 {
+		return
+	}
+	log.Printf("vms: %d storage entries of unclaimed pool VMs dropped", dropped)
+	if err := s.saveStorageLocked(); err != nil {
+		log.Printf("vms: %s not saved after dropping %d unclaimed entries: %v; the next start drops them again", vmStorageFile, dropped, err)
+	}
 }
