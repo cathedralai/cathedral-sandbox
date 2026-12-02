@@ -702,6 +702,13 @@ type broker struct {
 	// pool is the ready-room pool (pool.go). nil: no ready_rooms config.
 	pool *readyRooms
 
+	// readyClaim is the claim path of a create on the phase 2 path (PR 6,
+	// design 2.2 steps 3 to 7; claim_record.go). nil: there is none, and
+	// every create goes on to createMany as before. Set before serving.
+	readyClaim claimFunc
+	// claimDeletes counts the front deletes of cancelled claims in flight.
+	claimDeletes sync.WaitGroup
+
 	// Live reload (reload.go, AB#946). cfgPath: the config file; fileCfg:
 	// the last file applied (start or reload), what a reload compares with.
 	// adml and keys: the reloaded admission lists and key index (nil: the

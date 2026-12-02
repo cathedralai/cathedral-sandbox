@@ -1,0 +1,421 @@
+package main
+
+// The claim request record and the claim-path outcome rule (AB#894 phase 2
+// PR 5, items 1 to 3; design 2.1, 2.2 step 6, 2.5). Off unless the guest has
+// ready_rooms on: a guest without it, every cold create and today's replay
+// cache for every key with no claim outcome take exactly the steps they took
+// before.
+//
+// The phase 2 path. A compat create from a guest with ready_rooms on whose
+// count is absent or 1 (design 1). Native creates go to handleCreate and
+// never reach compatIdem; a count above 1 stays off the path. A request on
+// the path carries a request record: its request key (the Idempotency-Key,
+// or auto:<uuid> without one) and the sha256 of its body. The record stays in
+// memory while the claim runs and reaches disk only inside the claim's won.
+//
+// The won (design 2.5). A claim winner's 201 is built first, in the cold
+// create's shape with the winning attempt id as the room id, and the won
+// carries it with every X-Room-* header and the placement tier. The handler
+// waits for the won at most claimWonWait (5 s), whether or not the client is
+// still there. Durable: the 201 leaves. Failed or timed out: an append error
+// is indeterminate (claims_journal.go, "Caller rules"), so both take the same
+// path: a cancel keyed by the run is enqueued and awaited with its own bound,
+// the claimed room is deleted through the front, and the client gets 503
+// sold_out with Retry-After: 1, which today's replay cache never keeps. The
+// request never goes on to a cold create after its won was enqueued.
+//
+// The outcome rule (design 2.1, "Final answers on the claim path"). A claim's
+// answer is never in today's replay cache. Once its won is durable, the
+// owner publishes it in the claim map, removes the key's replay entry and
+// closes the entry's done, as one step under b.compat.mu. The one-second save
+// copies only closed entries still in the map (saveCompat), so it never sees
+// a claim answer. Requests already blocked on the entry get the whole answer
+// through it: status, body, every X-Room-* header and the placement tier.
+// Classification is by origin: only an answer whose won is durable is a
+// claim outcome here (PR 7 adds the 409 inside a revoked; recovery,
+// claim_recovery.go, the 409 request_outcome_unknown). Every other answer of a request on the path
+// (an admission refusal, a pre-win 409 deleted_during_create, a cold
+// create's answer) goes through today's replay cache unchanged.
+//
+// The same-key order. Every keyed compat create looks at the claim map first,
+// then at today's replay cache, as today. One that found neither looks at the
+// claim map again, under b.compat.mu, before it becomes the key's owner: a
+// retry that missed a claim answer just before its publication replays it
+// rather than claiming a second room. Another body for a key with a claim
+// outcome gets 422 idempotency_key_reused, which replaces nothing and is
+// kept nowhere. The look does not depend on the request being on the path:
+// a retry of a key that won a claim may come off it (the guest's ready_rooms
+// turned off, or a count other than 1), and it must not make a second room
+// under the key. A key with no claim outcome misses the claim map and goes on
+// exactly as before.
+//
+// The claim itself is PR 6's (b.readyClaim, nil until then). Until PR 6, no
+// request ever reaches answerClaimWin outside the tests; the claimed room's
+// mapping and the reservation owner's locked release at the win are PR 6's
+// as well (work order PR 6 item 4).
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"net/url"
+	"time"
+)
+
+// Bounds of the claim path's journal waits (design 2.5); vars for tests.
+var (
+	claimWonWait    = 5 * time.Second // a won, after which the claim is cancelled
+	claimCancelWait = 5 * time.Second // the cancel's own bound
+)
+
+var (
+	errClaimRecordTimeout      = errors.New("claim journal: not acknowledged in time")
+	errClaimJournalUnavailable = errors.New("claim journal: not open, or incomplete")
+)
+
+// Test hooks: each runs at one point of the outcome rule so a test can make a
+// race happen there. Production leaves them empty.
+var (
+	afterClaimLook   = func() {}             // a request on the path missed the claim map, before b.compat.mu
+	beforeIdemWait   = func() {}             // a request is about to wait on another one's replay entry
+	claimPublishStep = func(stage string) {} // inside the publish step under b.compat.mu: "filled", "removed"
+)
+
+// claimRequest is the request record of a create on the phase 2 path
+// (design 2.1). The handler that owns the request is the only writer.
+type claimRequest struct {
+	key         string // the Idempotency-Key, or auto:<uuid> when there is none
+	fingerprint string // sha256 of the request body, hex
+	// answer is set once the request's answer is a claim outcome, that is
+	// once its won is durable.
+	answer *claimAnswer
+}
+
+// claimAnswer is a claim outcome as a replay gives it.
+type claimAnswer struct {
+	status      int
+	body        []byte
+	hdr         http.Header // every X-Room-* header and X-Broker-Placement-Tier
+	fingerprint string      // of the body of the request that won
+	at          time.Time   // kept stateKeep from here, as today's replay answers
+}
+
+// claimAttempt is one claim attempt of a request, as its won lists it.
+type claimAttempt struct {
+	AttemptID string `json:"attempt_id"`
+	Hotel     string `json:"hotel"`
+	Room      string `json:"room"`    // the hotel's room id
+	Outcome   string `json:"outcome"` // won, superseded, abandoned or failed
+}
+
+// claimWin is a verified claim win (design 2.2 steps 3 to 6), as the claim
+// path hands it over: everything the won and the 201 need.
+type claimWin struct {
+	h            *hotel
+	hid          string            // the claimed room, the hotel's id
+	attemptID    string            // the winning attempt: the run id and the client's room id
+	attempts     []claimAttempt    // every attempt of the request, the winner included
+	doc          map[string]any    // the room document the 201 shows (the claim answer's)
+	hdr          http.Header       // the claim answer's headers: X-Room-Receipt is receipt 2
+	tier         string            // the placement tier, as a cold create's; "" when none
+	labels       map[string]string // the customer's labels
+	vcpu, memGiB int64             // the run's size
+	lifetime     int               // the lifetime the claim sent: the initial grant (design 8.5)
+	receipt1     []byte            // the pool create's receipt, verified at pool create (design 6.5)
+	receipt2     []byte            // the claim's receipt
+}
+
+// claimResult is what the claim path did with a create. Neither set: no
+// claim, so the create goes on to today's createMany with the reservation it
+// holds (design 2.2 step 8).
+type claimResult struct {
+	win *claimWin
+	// end: the claim path ended the request before any win, as today's
+	// create path would end it (design 2.4: a tombstone gives 409
+	// deleted_during_create). Not a claim outcome: today's replay cache keeps
+	// it.
+	end *apiErr
+}
+
+// claimFunc is the claim path's entry (b.readyClaim).
+type claimFunc func(ctx context.Context, g *guestState, req, native map[string]any, pl placement) claimResult
+
+// claimRequestOf is the request record of a create on the phase 2 path, or
+// nil when the create is off it: the guest has no ready_rooms, the body is
+// not a JSON object, or its count is set to anything but 1.
+func (b *broker) claimRequestOf(g *guestState, key string, body []byte) *claimRequest {
+	if b.pool == nil || !b.readyRoomsOn(g) {
+		return nil
+	}
+	var req map[string]any
+	if json.Unmarshal(body, &req) != nil || req == nil {
+		return nil
+	}
+	if v, ok := req["count"]; ok && v != nil && v != 1.0 {
+		return nil
+	}
+	if key == "" {
+		key = "auto:" + newUUID() // no retry can name it
+	}
+	return &claimRequest{key: key, fingerprint: claimFingerprintOf(body)}
+}
+
+// readyRoomsOn reports whether guest g has ready_rooms on now.
+func (b *broker) readyRoomsOn(g *guestState) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return g.limits.ReadyRooms
+}
+
+// claimFingerprintOf is the fingerprint of a create body: the sha256 of its
+// bytes, hex. A claim's won keeps it, and a retry under the key is compared
+// with it whether or not the retry is on the phase 2 path.
+func claimFingerprintOf(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// claimOutcome is the claim outcome of replay key k, or nil. It never takes
+// b.mu or b.compat.mu.
+func (p *readyRooms) claimOutcome(k string) *claimAnswer {
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	a := p.outcomes[k]
+	if a != nil && time.Since(a.at) > stateKeep {
+		delete(p.outcomes, k)
+		return nil
+	}
+	return a
+}
+
+// publishClaim puts a claim outcome in the claim map. Outcomes older than
+// stateKeep leave it, at most once a minute. The caller holds b.compat.mu
+// (the lock order is b.compat.mu, then outMu).
+func (p *readyRooms) publishClaim(k string, a *claimAnswer) {
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	if p.outcomes == nil {
+		p.outcomes = map[string]*claimAnswer{}
+	}
+	if now := time.Now(); now.Sub(p.outSwept) > time.Minute {
+		for kk, x := range p.outcomes {
+			if now.Sub(x.at) > stateKeep {
+				delete(p.outcomes, kk)
+			}
+		}
+		p.outSwept = now
+	}
+	p.outcomes[k] = a
+}
+
+// publishClaimAnswer ends owner entry e of replay key k with claim outcome a:
+// the answer is filled in and published, the entry leaves the replay map,
+// and only then is done closed, all under b.compat.mu, so no save ever
+// copies a claim answer and every waiter blocked on e reads a whole one.
+func (b *broker) publishClaimAnswer(k string, e *idemEntry, a *claimAnswer) {
+	b.compat.mu.Lock()
+	defer b.compat.mu.Unlock()
+	e.status, e.body, e.claim = a.status, a.body, a
+	b.pool.publishClaim(k, a)
+	claimPublishStep("filled")
+	if b.compat.idem[k] == e {
+		delete(b.compat.idem, k)
+	}
+	claimPublishStep("removed")
+	close(e.done)
+}
+
+// writeClaimReplay answers a request with claim outcome a: the same status,
+// body and headers, or 422 when the request's body is another one.
+func writeClaimReplay(w http.ResponseWriter, a *claimAnswer, fingerprint string) {
+	if fingerprint != a.fingerprint {
+		writeKeyReused(w)
+		return
+	}
+	writeClaimAnswer(w, a)
+}
+
+// writeKeyReused is the answer to another body under a key that has a claim
+// outcome (design 2.6). The outcome stays as it was.
+func writeKeyReused(w http.ResponseWriter) {
+	compatErr(w, 422, "idempotency_key_reused", "this Idempotency-Key was used for a create with another body; send this create with a new Idempotency-Key", 0)
+}
+
+func writeClaimAnswer(w http.ResponseWriter, a *claimAnswer) {
+	setClaimHeaders(w.Header(), a)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(a.status)
+	_, _ = w.Write(a.body)
+}
+
+// setClaimHeaders puts a claim answer's X-Room-* and placement tier headers
+// on dst.
+func setClaimHeaders(dst http.Header, a *claimAnswer) {
+	for k, v := range a.hdr {
+		dst[k] = append([]string(nil), v...)
+	}
+}
+
+// claimAnswerOf is the 201 of claim win c: the cold create's answer
+// (compatCreate) with the winning attempt id as the room id, byte for byte
+// what writeJSON would send.
+func claimAnswerOf(c *claimWin, fingerprint string, at time.Time) *claimAnswer {
+	hdr := http.Header{}
+	copyRoomHeaders(hdr, c.hdr) // the signed receipt
+	view := compatView(c.doc, c.attemptID)
+	if c.tier != "" {
+		hdr.Set("X-Broker-Placement-Tier", c.tier)
+		view["placement_tier"] = c.tier
+	}
+	var buf bytes.Buffer
+	_ = json.NewEncoder(&buf).Encode(view)
+	return &claimAnswer{status: 201, body: buf.Bytes(), hdr: hdr, fingerprint: fingerprint, at: at}
+}
+
+// claimWonRecord is the body of a won (design 2.1). Recovery reads it back
+// whole (claim_recovery.go): the restart maps the room and replays the
+// answer from it.
+type claimWonRecord struct {
+	RequestKey  string         `json:"request_key"`
+	Fingerprint string         `json:"fingerprint"`
+	Guest       string         `json:"guest"`
+	Attempts    []claimAttempt `json:"attempts"`
+	Winner      struct {
+		AttemptID string `json:"attempt_id"`
+		Room      string `json:"room"` // broker room id, <hotel>.<hotel room id>
+	} `json:"winner"`
+	Run struct {
+		RunID           string `json:"run_id"`     // the winner's attempt id
+		StartedAt       int64  `json:"started_at"` // the win, broker clock, ms
+		VCPU            int64  `json:"vcpu"`
+		MemoryGiB       int64  `json:"memory_gib"`
+		LifetimeSeconds int    `json:"lifetime_seconds"` // the initial grant (design 8.5)
+		// ExpiresAt is the hotel's expires_at from the claim answer: the first
+		// confirmed expiry. Absent when the answer had none: no permission to
+		// bill until one is confirmed (design 8.5).
+		ExpiresAt string `json:"expires_at,omitempty"`
+	} `json:"run"`
+	CustomerLabels map[string]string `json:"customer_labels"`
+	Receipts       struct {
+		Receipt1 []byte `json:"receipt_1"` // base64
+		Receipt2 []byte `json:"receipt_2"`
+	} `json:"receipts"`
+	Answer claimAnswerRecord `json:"answer"` // the body is the exact bytes sent
+}
+
+// claimWonBody is the won of request rq for guest g, won by c at at with
+// answer a.
+func claimWonBody(g *guestState, rq *claimRequest, c *claimWin, a *claimAnswer, at time.Time) ([]byte, error) {
+	var rec claimWonRecord
+	rec.RequestKey, rec.Fingerprint, rec.Guest, rec.Attempts = rq.key, rq.fingerprint, g.cfg.ID, c.attempts
+	rec.Winner.AttemptID, rec.Winner.Room = c.attemptID, c.h.cfg.ID+"."+c.hid
+	rec.Run.RunID, rec.Run.StartedAt, rec.Run.VCPU, rec.Run.MemoryGiB = c.attemptID, at.UnixMilli(), c.vcpu, c.memGiB
+	rec.Run.LifetimeSeconds = c.lifetime
+	rec.Run.ExpiresAt, _ = c.doc["expires_at"].(string)
+	rec.CustomerLabels = c.labels
+	rec.Receipts.Receipt1, rec.Receipts.Receipt2 = c.receipt1, c.receipt2
+	rec.Answer.Status, rec.Answer.Body, rec.Answer.Headers = a.status, a.body, a.hdr
+	return json.Marshal(rec)
+}
+
+// appendClaimRecord queues one record on the claim journal. Without a
+// complete, open journal the channel carries errClaimJournalUnavailable.
+func (b *broker) appendClaimRecord(kind string, body []byte) <-chan error {
+	b.mu.Lock()
+	var j *claimJournal
+	if b.pool != nil && b.pool.journalOK() {
+		j = b.pool.journal
+	}
+	b.mu.Unlock()
+	if j == nil {
+		done := make(chan error, 1)
+		done <- errClaimJournalUnavailable
+		close(done)
+		return done
+	}
+	return j.append(claimRecord{Kind: kind, Body: body})
+}
+
+// waitClaimRecord waits for an appended record at most bound. nil: the
+// record is acknowledged. An error is indeterminate: the record may still
+// be durable (claims_journal.go, "Caller rules").
+func waitClaimRecord(done <-chan error, bound time.Duration) error {
+	t := time.NewTimer(bound)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-t.C:
+		return errClaimRecordTimeout
+	}
+}
+
+// answerClaimWin writes the won of claim win c, waits for it, and answers:
+// the 201 once the won is durable, a claim outcome (rq.answer); otherwise
+// the cancel path (cancelClaim) and 503 sold_out with Retry-After: 1. Either
+// way the request's reservation is released once. PR 6 moves the release on
+// a win into the b.mu step that installs the mapping (the locked release,
+// design 2.2 step 6).
+func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimRequest, c *claimWin) {
+	now := time.Now()
+	a := claimAnswerOf(c, rq.fingerprint, now)
+	body, err := claimWonBody(g, rq, c, a, now)
+	if err == nil {
+		err = waitClaimRecord(b.appendClaimRecord("won", body), claimWonWait)
+	}
+	if err != nil {
+		log.Printf("ready rooms: claim %s of guest %s (room %s.%s): won not acknowledged: %v; the claim is cancelled", c.attemptID, g.cfg.ID, c.h.cfg.ID, c.hid, err)
+		b.cancelClaim(c)
+		b.unreserve(g, 1)
+		compatErr(w, 503, "sold_out", "the room could not be recorded in time, so it was given back and nothing was billed; retry", 1)
+		return
+	}
+	b.unreserve(g, 1)
+	rq.answer = a
+	writeClaimAnswer(w, a)
+}
+
+// cancelClaim is the cancel path of a won that was not acknowledged in time
+// (design 2.5): a cancel keyed by the run, awaited with its own bound, and
+// the claimed room deleted through the front, unbilled (it has no mapping).
+// If the won lands and its cancel does not before a crash, the room is mapped
+// at the restart (limit L1); the delete sent here leaves nothing to bill.
+func (b *broker) cancelClaim(c *claimWin) {
+	body, _ := json.Marshal(map[string]string{"run_id": c.attemptID})
+	done := b.appendClaimRecord("cancel", body)
+	b.claimDeletes.Add(1)
+	go func() {
+		defer b.claimDeletes.Done()
+		b.deleteCancelledClaim(c.h, c.hid)
+	}()
+	if err := waitClaimRecord(done, claimCancelWait); err != nil {
+		log.Printf("ready rooms: claim %s: cancel not acknowledged: %v; if its won lands, the restart maps a room this broker deleted (limit L1)", c.attemptID, err)
+	}
+}
+
+// deleteCancelledClaim deletes the claimed room hid on h through the front,
+// which accepts a delete in every state, once. A room it could not delete
+// keeps its claim receipt and is set aside at the next restart; it is never
+// handed out again and never billed (it has no mapping).
+func (b *broker) deleteCancelledClaim(h *hotel, hid string) {
+	status, _, _, err := h.do(waitForConnUntilDeadline(context.Background()), "DELETE", "/v1/sandboxes/"+url.PathEscape(hid), nil, nil, poolDeleteTimeout)
+	if err != nil || (status != 204 && status != 200 && status != 404) {
+		log.Printf("ready rooms: hotel %s: delete of cancelled claim room %s: status %d err %v", h.cfg.ID, hid, status, err)
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if rm := h.rooms[hid]; rm != nil {
+		b.poolRoomDeletedLocked(rm, status, time.Now())
+	}
+	if b.pool != nil {
+		if ph := b.pool.hotels[h.cfg.ID]; ph != nil {
+			delete(ph.rooms, hid)
+		}
+	}
+}

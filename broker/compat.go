@@ -107,6 +107,10 @@ type idemEntry struct {
 	status int
 	body   []byte
 	at     time.Time
+	// claim: the entry ended with a claim outcome (claim_record.go). It is
+	// out of the map before done closes, so it is never saved; it is set
+	// only for the requests blocked on it, which need its headers.
+	claim *claimAnswer
 }
 
 func newCompat() *compatState {
@@ -249,7 +253,7 @@ func (b *broker) serveCompat(w http.ResponseWriter, r *http.Request, g *guestSta
 			compatErr(w, 400, "escape_fresh_refused", "a fresh create (X-Escape-Fresh) is made on the native create, not the compat API", 0)
 			return
 		}
-		b.compatIdem(w, r, g, func(w http.ResponseWriter, body []byte) { b.compatCreate(w, r, g, body) })
+		b.compatIdemRun(w, r, g, 1<<20, true, func(w http.ResponseWriter, body []byte, rq *claimRequest) { b.compatCreate(w, r, g, body, rq) })
 	case p == "/v1/sandboxes" && r.Method == "GET":
 		b.compatList(w, r, g)
 	case p == "/v1/quota" && r.Method == "GET":
@@ -350,40 +354,119 @@ func (b *broker) compatIdem(w http.ResponseWriter, r *http.Request, g *guestStat
 // exec start passes a body handleRoom already read whole (up to 256 MiB), as
 // the sync exec route does; cutting it at 1 MiB would refuse a large stdin.
 func (b *broker) compatIdemLimit(w http.ResponseWriter, r *http.Request, g *guestState, limit int64, fn func(http.ResponseWriter, []byte)) {
+	b.compatIdemRun(w, r, g, limit, false, func(w http.ResponseWriter, body []byte, _ *claimRequest) { fn(w, body) })
+}
+
+// compatIdemRun is compatIdemLimit. create: the route is the compat create,
+// whose requests on the phase 2 path carry a claim request record (rq) and
+// follow the claim-path outcome rule (claim_record.go). A keyed compat create
+// off the path (rq nil) also looks at the claim map; a key with no claim
+// outcome then takes exactly today's steps. Every other request takes
+// exactly today's steps.
+func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestState, limit int64, create bool, fn func(http.ResponseWriter, []byte, *claimRequest)) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, limit))
 	key := r.Header.Get("Idempotency-Key")
+	var rq *claimRequest
+	if create {
+		rq = b.claimRequestOf(g, key, body)
+	}
 	if key == "" {
-		fn(w, body)
+		fn(w, body, rq)
 		return
 	}
 	k := g.cfg.ID + "|" + r.URL.Path + "|" + key
+	// claimKey: the key may hold a claim outcome, so the claim map is looked
+	// at whether or not this request is on the phase 2 path. A key that won a
+	// claim stays that claim's key when its retry is off the path: the guest's
+	// ready_rooms turned off (the rollback), or a body whose count is not 1.
+	// Without the look such a retry would find no replay entry (the claim's
+	// answer is never in today's cache) and make a second room under the key.
+	claimKey := create && b.pool != nil
+	// fingerprint is the request's body fingerprint, compared with a claim
+	// outcome's to answer 422 for another body: the request record's, or
+	// computed the same way off the path. Only a hit computes it.
+	fingerprint := func() string {
+		if rq != nil {
+			return rq.fingerprint
+		}
+		return claimFingerprintOf(body)
+	}
+	if claimKey {
+		// The key's claim outcome may be in a claim journal not read yet (it
+		// could not be opened at start; the pool tries again): without it the
+		// key could buy a second room. Nothing runs until it is read. Only a
+		// guest with ready_rooms on waits: a guest without it keeps today's
+		// steps (work order PR 5, "Must not change").
+		if (rq != nil || b.readyRoomsOn(g)) && !b.claimRecordsRead() {
+			compatErr(w, 503, "sold_out", "ready rooms are sold out for a moment while the broker reads its claim records; retry shortly", 1)
+			return
+		}
+		// A claim outcome for the key comes before today's replay cache. A
+		// 409 request_outcome_unknown here writes no outcome record (design
+		// 2.6 as amended 2 Dec): recovery rebuilds it at every start from the
+		// unchanged records of a read-only incomplete journal, and journal
+		// replacement (item 6) sets that history aside, so a written outcome
+		// would add nothing (claim_recovery.go, unknown).
+		if a := b.pool.claimOutcome(k); a != nil {
+			writeClaimReplay(w, a, fingerprint())
+			return
+		}
+		afterClaimLook()
+	}
 	b.compat.mu.Lock()
 	e := b.compat.idem[k]
 	if e == nil {
+		if claimKey {
+			// Look again before becoming the key's owner: an owner that
+			// published a claim outcome since the first look has removed
+			// its entry, and this request must replay that outcome, not
+			// claim again or create cold. Publication holds b.compat.mu, so
+			// this look and the new entry below are one step against it.
+			if a := b.pool.claimOutcome(k); a != nil {
+				b.compat.mu.Unlock()
+				writeClaimReplay(w, a, fingerprint())
+				return
+			}
+		}
 		e = &idemEntry{done: make(chan struct{}), at: time.Now()}
 		b.compat.idem[k] = e
 		b.compat.mu.Unlock()
 		c := &capture{hdr: http.Header{}, status: 200}
-		fn(c, body)
-		e.status, e.body = c.status, c.buf.Bytes()
-		if c.status == 429 || c.status >= 500 || c.hdr.Get("Retry-After") != "" { // a retry may run it again
-			b.compat.mu.Lock()
-			delete(b.compat.idem, k)
-			b.compat.mu.Unlock()
+		fn(c, body, rq)
+		if rq != nil && rq.answer != nil {
+			b.publishClaimAnswer(k, e, rq.answer) // never in today's replay cache
+		} else {
+			e.status, e.body = c.status, c.buf.Bytes()
+			if c.status == 429 || c.status >= 500 || c.hdr.Get("Retry-After") != "" { // a retry may run it again
+				b.compat.mu.Lock()
+				delete(b.compat.idem, k)
+				b.compat.mu.Unlock()
+			}
+			close(e.done)
+			b.markDirty()
 		}
-		close(e.done)
-		b.markDirty()
 		for kk, v := range c.hdr {
 			w.Header()[kk] = v
 		}
 	} else {
 		b.compat.mu.Unlock()
+		beforeIdemWait()
 		select {
 		case <-e.done:
 		case <-r.Context().Done():
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if a := e.claim; a != nil {
+			// The owner's answer was a claim outcome: the whole answer,
+			// headers included, or 422 for another body, on the path or off
+			// it (a count other than 1 is another body).
+			if fingerprint() != a.fingerprint {
+				writeKeyReused(w)
+				return
+			}
+			setClaimHeaders(w.Header(), a)
+		}
 	}
 	w.WriteHeader(e.status)
 	_, _ = w.Write(e.body)
@@ -454,7 +537,9 @@ func (b *broker) compatCreateBatch(w http.ResponseWriter, results []createResult
 	writeJSON(w, 201, map[string]any{"sandboxes": rooms, "count": len(rooms), "errors": errs})
 }
 
-func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestState, raw []byte) {
+// compatCreate answers a compat create. rq: the request record of a create
+// on the phase 2 path (claim_record.go), nil off it.
+func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestState, raw []byte, rq *claimRequest) {
 	tRecv := time.Now()
 	var req map[string]any
 	if json.Unmarshal(raw, &req) != nil {
@@ -580,6 +665,19 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 	if count > 1 {
 		b.compatCreateBatch(w, b.createMany(r.Context(), g, native, count, tRecv, pl))
 		return
+	}
+	if rq != nil && b.readyClaim != nil && b.claimsOpen() {
+		// The claim path (PR 6). It holds the reservation admitCreate took;
+		// with no win and no end it hands the request on to createMany below.
+		switch res := b.readyClaim(r.Context(), g, req, native, pl); {
+		case res.win != nil:
+			b.answerClaimWin(w, g, rq, res.win)
+			return
+		case res.end != nil:
+			b.unreserve(g, 1)
+			compatErr(w, res.end.status, res.end.code, res.end.msg, 0)
+			return
+		}
 	}
 	out := b.createMany(r.Context(), g, native, 1, tRecv, pl)[0]
 	if out.status != 202 {
