@@ -356,12 +356,15 @@ func TestVMStorageSwitchOffMakesNoHippiusCallAndNoPost(t *testing.T) {
 	s.st.buckets.FallbackOn, s.st.balanceOK = false, false
 	s.mu.Unlock()
 	st.runnable(id, st.now.Unix()+5*86400, "") // paid on: the token is under its renewal mark
-	minted, reads, posts := st.api.minted(), st.api.balanceGets, len(st.postsNow())
+	s.mu.Lock()
+	s.st.sizesAt = map[string]int64{} // a size read is due
+	s.mu.Unlock()
+	minted, reads, posts, s3n := st.api.minted(), st.api.balanceGets, len(st.postsNow()), s3calls()
 	s.storageTick(context.Background())
 	st.storageIdle(t)
-	if st.api.minted() != minted+1 || st.api.balanceGets != reads || len(st.postsNow()) != posts {
-		t.Fatalf("switch off with a Hippius VM: %d mints (want %d), %d balance reads (want %d), posts %q",
-			st.api.minted(), minted+1, st.api.balanceGets, reads, st.postsNow())
+	if st.api.minted() != minted+1 || st.api.balanceGets != reads || len(st.postsNow()) != posts || s3calls() != s3n {
+		t.Fatalf("switch off with a Hippius VM: %d mints (want %d), %d balance reads (want %d), posts %q, %d S3 calls",
+			st.api.minted(), minted+1, st.api.balanceGets, reads, st.postsNow(), s3calls()-s3n)
 	}
 }
 
@@ -524,4 +527,33 @@ func TestVMStorageSwitchOnTicksAtOnce(t *testing.T) {
 	}
 	waitFor(t, "a tick after the switch", func() bool { return statusReads() > 0 })
 	cancel()
+}
+
+// A top-up request names amounts: they go to Fred's chat (topup_chat_id)
+// and nowhere else. topup_chat_id has no default; unset, Fred is not sent
+// it and an operator hears that, without the amounts. Core only hears that
+// a request waits (#929 review, Reviewbot's note).
+func TestVMStorageTopupAmountsStayOutOfCore(t *testing.T) {
+	c := storageConfig(t, t.TempDir(), 50)
+	c.Hippius.CoreChatID = "core-x"
+	tb := loadVMTestBroker(t, writeConfig(t, c))
+	if got := tb.b.vms.st.cfg.TopupChatID; got != "" {
+		t.Fatalf("topup_chat_id defaulted to %q", got)
+	}
+	st := attachStorage(t, tb)
+	st.open(t)
+	alerts := st.alerts()
+	s := st.b.vms
+	s.mu.Lock()
+	s.st.cfg.TopupChatID = ""
+	s.mu.Unlock()
+	if code, doc := st.call(t, "operator-key", "POST", "/v1/broker/storage/topup", map[string]any{"usd": 10, "by": "toby"}); code != 201 {
+		t.Fatalf("top-up: %d %v", code, doc)
+	}
+	if p := st.postsNow(); len(p) != 1 || p[0] != "core-chat: A Hippius top-up request is waiting for Fred." {
+		t.Fatalf("posts %q", p)
+	}
+	if a := alerts(); len(a) != 1 || !strings.Contains(a[0], "topup_chat_id is not set") || strings.Contains(a[0], "$") {
+		t.Fatalf("alerts %q", a)
+	}
 }

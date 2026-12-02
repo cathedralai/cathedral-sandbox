@@ -172,8 +172,10 @@ func TestVMStorageAdminTopup(t *testing.T) {
 	if code != 201 || doc["state"] != "requested" || doc["balance_before"] != float64(5) {
 		t.Fatalf("request: %d %v", code, doc)
 	}
-	want := "fred-chat: Hippius top-up requested by toby: $10 (balance $5.00). To fund it, run on your machine: gamma_topup_plan.py hippius 10 --hotkey-name gamma_pay"
-	if p := st.postsNow(); len(p) != 1 || p[0] != want {
+	// The amounts go to Fred's chat only; Core hears that a request waits.
+	want := []string{"fred-chat: Hippius top-up requested by toby: $10 (balance $5.00). To fund it, run on your machine: gamma_topup_plan.py hippius 10 --hotkey-name gamma_pay",
+		"core-chat: A Hippius top-up request is waiting for Fred."}
+	if p := st.postsNow(); len(p) != 2 || p[0] != want[0] || p[1] != want[1] {
 		t.Fatalf("posts %q", p)
 	}
 	if code, doc = post(map[string]any{"usd": 5, "by": "toby"}); code != 409 || vmErrCode(doc) != "topup_pending" {

@@ -571,9 +571,9 @@ func (s *vmStore) storageLoop(ctx context.Context) {
 // storageTick: signer status, master key, balance, teardowns, renewals,
 // sizes and top-ups. Nothing at all while the state is fenced. With the
 // switch off (spec 7) it serves the Hippius VMs there are, their renewals,
-// teardowns, size checks and the master key those need, and nothing else:
-// no balance read and no Core post. With no Hippius VM either, it makes no
-// call at all.
+// teardowns and the master key those need, and nothing else: no balance
+// read, no size read and no Core post. With no Hippius VM either, it makes
+// no call at all.
 func (s *vmStore) storageTick(ctx context.Context) {
 	s.mu.Lock()
 	live := s.storageLiveLocked()
@@ -620,7 +620,9 @@ func (s *vmStore) storageTick(ctx context.Context) {
 			log.Printf("vms: storage renewal of %s: %v", id, err)
 		}
 	}
-	s.storageSizes(ctx, false)
+	if on {
+		s.storageSizes(ctx, false)
+	}
 	s.storageTopupsTick() // local: closes or expires the open request
 }
 
@@ -838,7 +840,8 @@ func (s *vmStore) storageBalance(ctx context.Context, force bool) {
 		day := utcDay(now)
 		if st.alertedDay["balance-floor"] != day {
 			st.alertedDay["balance-floor"] = day
-			msg := fmt.Sprintf("Hippius balance $%.2f is under the floor $%.2f: new disk-short VMs are sold out until a top-up.", usd, st.cfg.BalanceFloorUSD)
+			// No figures: Core is a group chat. GET balance has them.
+			msg := "The Hippius balance is under its floor: new disk-short VMs are sold out until a top-up."
 			s.opsAlert(msg)
 			if st.post != nil && st.cfg.CoreChatID != "" {
 				st.post(st.cfg.CoreChatID, msg)

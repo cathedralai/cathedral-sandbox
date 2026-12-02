@@ -526,7 +526,7 @@ func TestVMStorageBalanceFloor(t *testing.T) {
 	s := st.b.vms
 	s.storageBalance(context.Background(), true)
 	s.storageBalance(context.Background(), true)
-	want := "Hippius balance $0.50 is under the floor $1.00: new disk-short VMs are sold out until a top-up."
+	want := "The Hippius balance is under its floor: new disk-short VMs are sold out until a top-up." // no figures in a group chat
 	if p := st.postsNow(); len(p) != 1 || p[0] != "core-chat: "+want {
 		t.Fatalf("posts %q", p)
 	}

@@ -416,9 +416,8 @@ func (b *broker) loadVMs() error {
 		if s.st.cfg.CoreChatID == "" && b.alerts != nil {
 			s.st.cfg.CoreChatID = b.alerts.opsChat
 		}
-		if s.st.cfg.TopupChatID == "" {
-			s.st.cfg.TopupChatID = s.st.cfg.CoreChatID
-		}
+		// No default for topup_chat_id: a top-up request names amounts, so it
+		// goes to Fred's own chat or nowhere, never to Core (spec 6).
 	}
 	if b.cfg.VMReservationJournal {
 		// An unreadable journal does not stop the broker: creates answer 503

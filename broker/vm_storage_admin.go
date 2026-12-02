@@ -323,9 +323,16 @@ func (b *broker) storageTopup(w http.ResponseWriter, r *http.Request) {
 	}
 	st.topup = &t
 	amount := strconv.FormatFloat(req.USD, 'f', -1, 64)
+	// Amounts go to Fred's own chat only (topup_chat_id): Fred keeps the money,
+	// and figures stay out of the group. Core hears that a request waits.
 	if st.post != nil && st.cfg.TopupChatID != "" {
 		// "by" is the panel user; the operator key is shared, so it is recorded, not proven.
 		st.post(st.cfg.TopupChatID, fmt.Sprintf("Hippius top-up requested by %s: $%s (balance $%.2f). To fund it, run on your machine: gamma_topup_plan.py hippius %s --hotkey-name gamma_pay", req.By, amount, t.BalanceBefore, amount))
+	} else {
+		s.opsAlert("vms: a Hippius top-up request is recorded in " + hippiusTopupsFile + " but topup_chat_id is not set, so Fred was not sent it")
+	}
+	if st.post != nil && st.cfg.CoreChatID != "" && st.cfg.CoreChatID != st.cfg.TopupChatID {
+		st.post(st.cfg.CoreChatID, "A Hippius top-up request is waiting for Fred.")
 	}
 	writeJSON(w, 201, map[string]any{"at": t.At, "usd": t.USD, "by": t.By, "balance_before": t.BalanceBefore, "state": t.State})
 }
