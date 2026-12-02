@@ -20,6 +20,7 @@ type hostProbe struct {
 	doc   map[string]any
 	errAt time.Time
 	err   string
+	guard string // last host_guard state alerted: "", "open", "closed" or "blind"
 }
 
 type hostProbes struct {
@@ -76,6 +77,7 @@ func (b *broker) probeHostsOnce(ctx context.Context) {
 		}
 		b.hostProbes.mu.Unlock()
 	}
+	b.hostGuardAlerts()
 }
 
 func hostProbeSubset(doc map[string]any) map[string]any {
@@ -135,6 +137,13 @@ func (b *broker) addHostBlock(doc map[string]any, hotels []map[string]any) {
 	for _, id := range b.vms.order {
 		p := b.hostProbes.last[id]
 		entry := map[string]any{"id": id}
+		entry["room_guard"] = "off"
+		if b.cfg.HostRoomGuard {
+			entry["room_guard"] = "blind"
+			if p != nil {
+				entry["room_guard"] = b.hostGuardState(id, p, now)
+			}
+		}
 		if p == nil {
 			entry["observed_at"] = nil
 			entry["age_seconds"] = nil
