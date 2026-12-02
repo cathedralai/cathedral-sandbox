@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -347,6 +348,13 @@ func TestTrialWritingLoopsNotStarted(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
+			defer func() {
+				// Without its gate a loop runs into state this broker does not
+				// have (no reservation journal, no Hippius block) and panics.
+				if r := recover(); r != nil {
+					t.Errorf("%s: ran past its gate: %v", l.name, r)
+				}
+			}()
 			l.run()
 		}()
 		select {
@@ -557,7 +565,8 @@ func TestTrialMainWritesNothingOutside(t *testing.T) {
 	// Trial.
 	f = newTrialHotel(t)
 	addr = freeLoopbackAddr(t)
-	out = runMain(t, "-trial -config "+trialMainConfig(t, f, addr)).out
+	c = runMain(t, "-trial -config "+trialMainConfig(t, f, addr))
+	out = c.out
 	doc, err := healthz(addr, 15*time.Second)
 	if err != nil {
 		t.Fatalf("trial broker: %v\n%s", err, out.String())
@@ -585,8 +594,21 @@ func TestTrialMainWritesNothingOutside(t *testing.T) {
 			t.Errorf("log lacks %q", want)
 		}
 	}
+	// The swap script stops the trial with SIGTERM and waits for it: the
+	// stop path must not wait on a loop that never started.
+	if err := c.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-c.done:
+		if c.err != nil {
+			t.Errorf("trial broker exit after SIGTERM: %v", c.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Error("trial broker still running 15 s after SIGTERM")
+	}
 	if t.Failed() {
-		t.Log(log)
+		t.Log(out.String())
 	}
 }
 
