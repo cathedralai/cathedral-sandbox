@@ -92,7 +92,9 @@ def test_a_ready_probe_loads_and_old_entries_have_none(tmp_path) -> None:
     assert allow.entry_for(BARE, tuple(SUPERVISOR)).ready is None
     assert allow.entry_for(DESK, ("other",)) is None and not allow.allows(DESK, ("other",))
     shipped = load_start_commands(Path(__file__).resolve().parents[1] / "cathedral" / "start_commands.json")
-    assert shipped.entries and all(e.ready is None for e in shipped.entries)
+    # The API's tunnel desktop entries have none; the pool variant's has one (test_spec2a_pool_desktop_entry.py).
+    tunnel = [e for e in shipped.entries if e.argv == ("desktop-up", "--tunnel", "--foreground")]
+    assert tunnel and all(e.ready is None for e in tunnel)
 
 
 @pytest.mark.parametrize("ready", [
