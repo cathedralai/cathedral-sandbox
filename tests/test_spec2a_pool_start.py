@@ -68,10 +68,12 @@ def provider(fake):  # noqa: ARG001
 _n = iter(range(10**6))
 
 
-def _create(provider: DockerGuestProvider, image: str, *, start: bool = True, labels: dict | None = None) -> dict:
+def _create(provider: DockerGuestProvider, image: str, *, start: bool = True, labels: dict | None = None,
+            idempotency: str | None = None) -> dict:
     request = CreateSandboxRequest(image=ImageSource(image=image), resources=RES, start_image=start,
                                    labels=labels or {})
-    return provider.create(request, api_key="k", idempotency=None, body_digest=f"d{next(_n)}")
+    digest = "same-body" if idempotency else f"d{next(_n)}"
+    return provider.create(request, api_key="k", idempotency=idempotency, body_digest=digest)
 
 
 def _probes(fake: FakeDocker) -> int:
@@ -113,14 +115,20 @@ def test_a_bad_ready_probe_refuses_the_allowlist(tmp_path, ready) -> None:
 def test_the_create_answers_once_the_probe_passes(fake, provider) -> None:
     fake.set(exec_rules=NOT_READY)
 
+    flipped: list[float] = []
+
     def ready_soon() -> None:
-        time.sleep(0.4)
+        # After the first probe failed, so the create cannot have answered yet.
+        while _probes(fake) == 0:
+            time.sleep(0.02)
+        time.sleep(0.3)
         fake.set(exec_rules=[])
+        flipped.append(time.monotonic())
 
     threading.Thread(target=ready_soon, daemon=True).start()
-    start = time.monotonic()
     doc = _create(provider, "desk:1", labels=POOL)
-    assert time.monotonic() - start >= 0.4
+    answered = time.monotonic()
+    assert flipped and answered >= flipped[0]
     assert doc["start_command"] == SUPERVISOR
     assert _probes(fake) >= 2  # polled until it passed
     assert provider.get(doc["id"])["state"] == "running"
@@ -157,6 +165,59 @@ def test_creates_without_a_probe_start_as_before(fake, provider) -> None:
     pool = _create(provider, "alpine:3.20", start=False, labels=POOL)  # a pool create with no start
     assert pool["start_command"] is None
     assert _probes(fake) == 0
+
+
+def _retry_during_the_wait(fake: FakeDocker, provider: DockerGuestProvider) -> tuple[dict, list]:
+    """Start a create with an Idempotency-Key, retry it once its probe runs; (retry outcome, first outcome)."""
+    first: list = []
+
+    def original() -> None:
+        try:
+            first.append(_create(provider, "desk:1", idempotency="K"))
+        except SandboxOpError as exc:
+            first.append(exc)
+
+    thread = threading.Thread(target=original)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while _probes(fake) == 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert _probes(fake) > 0
+    retry: dict = {}
+    try:
+        retry["doc"] = _create(provider, "desk:1", idempotency="K")
+    except SandboxOpError as exc:
+        retry["error"] = exc
+    retry["first_done"] = not thread.is_alive()
+    thread.join(10)
+    return retry, first
+
+
+def test_a_retry_during_the_ready_wait_answers_the_ready_room(fake, provider) -> None:
+    """Codex on #946: a retry must not answer before the first request's probe passed."""
+    fake.set(exec_rules=NOT_READY)
+
+    def ready_soon() -> None:
+        while _probes(fake) == 0:
+            time.sleep(0.02)
+        time.sleep(0.5)
+        fake.set(exec_rules=[])
+
+    threading.Thread(target=ready_soon, daemon=True).start()
+    retry, first = _retry_during_the_wait(fake, provider)
+    assert retry["first_done"], "the retry answered while the first create was still waiting"
+    assert retry["doc"]["id"] == first[0]["id"]
+    assert provider.get(first[0]["id"])["state"] == "running"
+
+
+def test_a_retry_during_a_failing_ready_wait_never_answers_with_the_doomed_room(fake, provider) -> None:
+    fake.set(exec_rules=NOT_READY)
+    retry, first = _retry_during_the_wait(fake, provider)
+    assert retry["first_done"]
+    assert isinstance(first[0], SandboxOpError) and first[0].code == "start_not_ready"
+    # The retry creates again (the key was forgotten), and that room fails its probe too.
+    assert "doc" not in retry and retry["error"].code == "start_not_ready"
+    assert _live_containers(fake) == [] and provider.list(labels=[], state=None) == []
 
 
 # ---------------------------------------------------------------- no claim of an ended pool room

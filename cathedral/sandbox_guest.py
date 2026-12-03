@@ -59,6 +59,7 @@ from cathedral.sandbox_egress import EgressClient
 from cathedral.sandbox_image_owners import ImageOwnerStore, normalize_image_id, refuse_shared_hotel_build
 from cathedral.sandbox_image_pins import ImagePinStore, hotel_ceiling_bytes, pins_path
 from cathedral.start_commands import (
+    READY_TIMEOUT_MAX_SECONDS,
     ReadyProbe,
     StartCommandsError,
     image_config_argv,
@@ -1999,6 +2000,11 @@ class DockerGuestProvider:
         self._net_pending: dict[str, str] = {}  # sandbox_id -> network while docker run runs
         self._doomed_attempts: dict[str, int] = {}
         self._doomed_lock = threading.Lock()
+        # Spec 2a: rooms in their ready wait, sandbox_id -> (the starting thread, set once its create
+        # is settled). A retry of that create waits on it, so it never answers with a room the
+        # first request may still delete.
+        self._readying: dict[str, tuple[int, threading.Event]] = {}
+        self._readying_lock = threading.Lock()
         self._drain_lock = threading.Lock()
         self._gc_parallelism = _env_int("CATHEDRAL_SANDBOX_GC_PARALLELISM", 8, minimum=1)
         self._rm_timeout = _env_float("CATHEDRAL_SANDBOX_RM_TIMEOUT", 60.0, minimum=0.1)
@@ -2519,6 +2525,7 @@ class DockerGuestProvider:
                     # The record or its image changed while the files were unpacked: nothing starts.
                     raise SandboxOpError("snapshot_corrupt", 409, f"snapshot {pin.snap_id} changed during the fork")
             for doc in batch:
+                self._await_ready_wait(doc["id"])
                 existing = self._guests.get(doc["id"])
                 if existing is not None:
                     started.append(self._enrich_doc(doc, existing))
@@ -2537,6 +2544,9 @@ class DockerGuestProvider:
                     if seen is not None and seen[1] is docs:
                         del self._inner._idempotency[(api_key, scoped_idem)]  # noqa: SLF001
             raise
+        finally:
+            # After the clean-up above: a retry that waited sees the room gone or ready, never between.
+            self._settle_ready_waits(batch)
         if "sandboxes" in docs:
             return {"sandboxes": started, "count": len(started)}
         return started[0]
@@ -2556,6 +2566,8 @@ class DockerGuestProvider:
             return None
         docs = seen[1]
         batch = docs["sandboxes"] if "sandboxes" in docs else [docs]
+        for doc in batch:
+            self._await_ready_wait(doc["id"])
         guests = [self._guests.get(doc["id"]) for doc in batch]
         if any(guest is None for guest in guests):
             return None
@@ -2950,6 +2962,10 @@ class DockerGuestProvider:
             raise late
         with self._doomed_lock:
             self._net_pending.pop(sandbox_id, None)
+        if ready is not None:
+            # Before the room is a guest: a retry that finds the guest also finds this.
+            with self._readying_lock:
+                self._readying[sandbox_id] = (threading.get_ident(), threading.Event())
         self._guests[sandbox_id] = GuestRecord(
             sandbox_id=sandbox_id,
             container_id=container_id,
@@ -2967,6 +2983,24 @@ class DockerGuestProvider:
             start_command=start_command,
         )
         return self._after_start(doc, sandbox_id, container_id, dind, ready)
+
+    def _await_ready_wait(self, sandbox_id: str) -> None:
+        """Wait while another request's create of this room is in its ready wait (spec 2a)."""
+        with self._readying_lock:
+            held = self._readying.get(sandbox_id)
+        if held is not None and held[0] != threading.get_ident():
+            # The probe's longest timeout, and room for the create's clean-up.
+            held[1].wait(READY_TIMEOUT_MAX_SECONDS + 60)
+
+    def _settle_ready_waits(self, batch: list[dict[str, Any]]) -> None:
+        """Release the retries waiting on this thread's ready waits for *batch*."""
+        me = threading.get_ident()
+        with self._readying_lock:
+            for doc in batch:
+                held = self._readying.get(doc["id"])
+                if held is not None and held[0] == me:
+                    del self._readying[doc["id"]]
+                    held[1].set()
 
     def _ready_probe_for(
         self, request: CreateSandboxRequest, inspected: Mapping[str, Any], start_command: tuple[str, ...] | None,
