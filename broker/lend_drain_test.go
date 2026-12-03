@@ -305,3 +305,24 @@ func TestOldLendStateLoadsAndALostDrainDropsTheAnchor(t *testing.T) {
 		t.Fatalf("dropped anchor still on disk: %s", raw)
 	}
 }
+
+// A call that can still start a room (a probe holds h.claims) is in flight
+// when the drain is set: no anchor (Codex P1 on 430e35ee).
+func TestDrainWithAClaimInFlightLeavesTheAnchorUnknown(t *testing.T) {
+	tc := lendChain(t)
+	lend(t, tc, "nc")
+	h := tc.b.hotelByID("nc")
+	tc.b.mu.Lock()
+	h.claim()
+	tc.b.mu.Unlock()
+	if doc := setDrain(t, tc, "nc", true); doc["drain_launch_id"] != drainLaunchUnknown {
+		t.Fatalf("drain with a claim in flight: %v", doc)
+	}
+	tc.b.mu.Lock()
+	h.claims--
+	tc.b.mu.Unlock()
+	setDrain(t, tc, "nc", true)
+	if h.drainLaunchID() != launchID(0x11) {
+		t.Fatalf("anchor after the claim ended: %q", h.drainLaunchID())
+	}
+}

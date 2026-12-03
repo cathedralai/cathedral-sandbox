@@ -36,7 +36,8 @@
 //   - PATCH {"drain": true} on a lent hotel applies the drain, then fetches a
 //     fresh attestation and records its REPORT_ID as drain_launch_id. It is
 //     on disk before the PATCH answers. If the fetch fails, or a create is in
-//     flight when the drain is applied, the drain still applies and
+//     flight when the drain is applied (a create, or a call that can start a
+//     room: a probe, a prefetch), the drain still applies and
 //     drain_launch_id is "unknown": the reclaim refuses until drain=true is
 //     sent again with no create in flight and a fetch that works.
 //   - Un-drain, a reclaim, a lend and a change of the config file's drain
@@ -453,7 +454,7 @@ func (b *broker) fillLentBaseline(ctx context.Context, h *hotel, healthOK bool) 
 //   - drain=true on a lent hotel already drained with a known anchor: the
 //     drain has held since, the anchor stays.
 //   - else the anchor is "unknown" until anchorDrain records the launch, and
-//     stays so when a create is in flight now: it was admitted before the
+//     stays so when a create or call (h.claims: a probe can start a room) is in flight now: it was admitted before the
 //     drain and may still start its room after the fetch.
 func (h *hotel) setDrainAnchorLocked(old hotelConfig, drain *bool) (fetch bool) {
 	switch {
@@ -466,8 +467,8 @@ func (h *hotel) setDrainAnchorLocked(old hotelConfig, drain *bool) (fetch bool) 
 		return false
 	}
 	h.cfg.DrainLaunchID = drainLaunchUnknown
-	if n := h.creating + h.queued; n > 0 {
-		log.Printf("hotel %s: drain set with %d creates in flight; its launch is not recorded: set drain again when they have ended", h.cfg.ID, n)
+	if n := h.creating + h.queued + h.claims; n > 0 {
+		log.Printf("hotel %s: drain set with %d creates or calls in flight; its launch is not recorded: set drain again when they have ended", h.cfg.ID, n)
 		return false
 	}
 	return true
@@ -489,7 +490,7 @@ func (b *broker) anchorDrain(ctx context.Context, h *hotel) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h.cfgMu.Lock()
-	if h.cfg.LentFrom == "" || !h.cfg.Drain || h.cfg.DrainLaunchID != drainLaunchUnknown || h.creating+h.queued > 0 {
+	if h.cfg.LentFrom == "" || !h.cfg.Drain || h.cfg.DrainLaunchID != drainLaunchUnknown || h.creating+h.queued+h.claims > 0 {
 		h.cfgMu.Unlock()
 		return nil // changed meanwhile: the anchor stays unknown
 	}
