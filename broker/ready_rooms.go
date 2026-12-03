@@ -40,8 +40,18 @@ package main
 // claims of that key in the last 30 s are under 25% of the target; otherwise
 // its create goes cold, never refused.
 //
-// A claimed room keeps deny_all for its life: network changes and expose
-// are refused with 409 ready_room_network_fixed (design 5).
+// Network (spec 2a 3.3 item 7, Fred 3 Dec: "On, unless they say off"). A pool
+// room is deny_all until its claim. A deny_all create claims as before. An
+// internet create claims only a key with claim_internet: after the claim is
+// proven and before the win, the room's network is switched to internet
+// through the front (PUT .../network, signed network_set), within what is
+// left of the attempt's deadline. A switch that fails or times out loses the
+// attempt: the room is abandoned and deleted, never handed out or billed, and
+// is not read first (the API records a policy only once the egress daemon
+// answers, so a read cannot settle a timed-out switch). That hotel then takes
+// no internet claim for claimInternetBrake; deny_all claims go on. The
+// customer changes the network of a claimed room as of any room; expose stays
+// refused with 409 ready_room_network_fixed (design 5).
 
 import (
 	"context"
@@ -63,6 +73,10 @@ var (
 	claimQueueWait       = 5 * time.Second // the longest a queued claim waits for a slot
 	claimBusySkip        = time.Second     // a front with a bulk delete waiting is skipped this long
 	claimShareWindow     = 30 * time.Second
+	// claimInternetBrake: after a failed network switch at a claim, that
+	// hotel takes no internet claim this long (spec 2a 3.3 item 7). A storm
+	// of slow switches (#298) then costs one ready room per hotel per brake.
+	claimInternetBrake = 30 * time.Second
 )
 
 // Test hooks of the claim path. Production leaves them empty.
@@ -79,11 +93,16 @@ var (
 var readyCreateFields = map[string]bool{
 	"template": true, "image": true, "resources": true, "shape": true, "network": true, "network_allow": true,
 	"lifetime_seconds": true, "labels": true, "sealed": true, "create_timeout_seconds": true, "count": true,
+	// spec 2a: a start key's create carries its template's start.
+	"start": true,
 }
 
 // readyKeyOf is the pool key a create on the phase 2 path claims from, or nil
 // when the create goes cold (design 1). req is the create after template
-// expansion; native is the hotel body after the S2 clamps.
+// expansion; native is the hotel body after the S2 clamps. A create matches a
+// key when its image, resources and start are the key's, its allow list is
+// empty, and its network is deny_all, or internet on a key with
+// claim_internet (spec 2a): today a key without it takes deny_all only.
 func (b *broker) readyKeyOf(req, native map[string]any) *poolKey {
 	for f := range req {
 		if !readyCreateFields[f] {
@@ -102,11 +121,21 @@ func (b *broker) readyKeyOf(req, native map[string]any) *poolKey {
 		}
 	}
 	nw, _ := native["network"].(map[string]any)
-	if mode, _ := nw["mode"].(string); mode != "deny_all" || len(nw) != 2 {
+	mode, _ := nw["mode"].(string)
+	if (mode != "deny_all" && mode != "internet") || len(nw) != 2 {
 		return nil
 	}
 	if l, _ := nw["allow"].([]any); len(l) != 0 {
 		return nil
+	}
+	// A start that is there must be a start; absent is none.
+	start := ""
+	if v, ok := native["start"]; ok {
+		s, isStr := v.(string)
+		if !isStr || s == "" {
+			return nil
+		}
+		start = s
 	}
 	image, _ := native["image"].(string)
 	res, _ := native["resources"].(map[string]any)
@@ -116,11 +145,19 @@ func (b *broker) readyKeyOf(req, native map[string]any) *poolKey {
 		return nil
 	}
 	for _, k := range b.pool.keys {
-		if k.image == image && sameResources(res, k.resources) {
+		if k.image == image && sameResources(res, k.resources) && k.start == start && (mode == "deny_all" || k.claimInternet) {
 			return &k
 		}
 	}
 	return nil
+}
+
+// claimWantsInternet reports whether a ready-room create's hotel body asks
+// for internet: its claim switches the room's network before the win.
+func claimWantsInternet(native map[string]any) bool {
+	nw, _ := native["network"].(map[string]any)
+	mode, _ := nw["mode"].(string)
+	return mode == "internet"
 }
 
 // sameResources reports whether a create's resources are exactly a key's.
@@ -193,8 +230,9 @@ type claimTake struct {
 // most ready rooms of it among those guest g's create could use and not in
 // tried, from ready to claiming (design 2.2 step 3, 6.6). A claiming room is
 // set aside: never handed out again, never deleted by the pool manager. nil:
-// no ready room fits, or the share sends the create cold (design 6.2).
-func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried map[*hotel]bool) *claimTake {
+// no ready room fits, or the share sends the create cold (design 6.2). An
+// internet claim skips a hotel under its internet brake (spec 2a).
+func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried map[*hotel]bool, internet bool) *claimTake {
 	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -207,6 +245,9 @@ func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried ma
 	for _, h := range b.hotelList() {
 		ph := b.pool.hotels[h.cfg.ID]
 		if tried[h] || ph == nil || now.Before(ph.busyUntil) || !pl.allows(h) || !g.allowsHotel(h) || b.admissibleFreeIn(h, now, mb) <= 0 {
+			continue
+		}
+		if internet && now.Before(ph.internetBrake) {
 			continue
 		}
 		if _, ok := b.poolAttestLocked(h, ph, now); !ok {
@@ -348,18 +389,19 @@ func (b *broker) untakeReadyRoom(t *claimTake) {
 	}
 }
 
-// networkFixedRefusal answers 409 ready_room_network_fixed to a network
-// change or an expose of a claimed room (design 5) and reports whether it
-// did.
+// networkFixedRefusal answers 409 ready_room_network_fixed to an expose of a
+// claimed room (design 5) and reports whether it did. Network changes pass
+// since spec 2a: the customer turns a claimed room's egress on or off as on
+// any room (Fred, 3 Dec); expose stays refused (Toby).
 func (b *broker) networkFixedRefusal(w http.ResponseWriter, rm *room, gate, method string) bool {
-	if (gate != "network" && gate != "expose") || method == "GET" || method == "HEAD" {
+	if gate != "expose" || method == "GET" || method == "HEAD" {
 		return false
 	}
 	b.mu.Lock()
 	claimed := rm.mapping != nil
 	b.mu.Unlock()
 	if claimed {
-		writeErr(w, 409, "ready_room_network_fixed", "this room was handed over from ready rooms and keeps its deny_all network; create the sandbox with the network it needs")
+		writeErr(w, 409, "ready_room_network_fixed", "this room was handed over from ready rooms and cannot expose a port")
 	}
 	return claimed
 }
@@ -371,6 +413,49 @@ type claimAttemptResult struct {
 	receipt []byte // the verified claim receipt
 	code    string // a refusal's error code
 	err     error  // nil: proven
+	// network is the network switch's answer for an internet claim (spec
+	// 2a), shown in the 201; nil for a deny_all claim.
+	network any
+}
+
+// switchClaimNetwork turns a proven claim's room to internet through the
+// front before its win (spec 2a 3.3 item 7): PUT .../network, the call the
+// compat route makes, signed network_set by the front. It gets what is left
+// of the attempt's deadline and is sent once: a switch that fails or times out
+// is not resent and not read back. It returns the room's network as the
+// hotel applied it.
+func (b *broker) switchClaimNetwork(ctx context.Context, t *claimTake, deadline time.Time) (any, error) {
+	left := time.Until(deadline)
+	if left <= 0 {
+		return nil, errors.New("no time left in the attempt for the network switch")
+	}
+	sctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	body, _ := json.Marshal(map[string]any{"mode": "internet", "allow": []any{}})
+	status, _, out, err := t.h.do(sctx, "PUT", "/v1/sandboxes/"+url.PathEscape(t.hid)+"/network", nil, body, left)
+	if err != nil {
+		return nil, fmt.Errorf("network switch: no answer: %w", err)
+	}
+	var doc struct {
+		Network map[string]any `json:"network"`
+	}
+	if status != 200 || json.Unmarshal(out, &doc) != nil {
+		return nil, fmt.Errorf("network switch: status %d", status)
+	}
+	if mode, _ := doc.Network["mode"].(string); mode != "internet" {
+		return nil, fmt.Errorf("network switch: the hotel answered mode %q", mode)
+	}
+	return doc.Network, nil
+}
+
+// brakeInternetClaims stops internet claims on h for claimInternetBrake
+// after a failed network switch there (spec 2a 3.3 item 7).
+func (b *broker) brakeInternetClaims(h *hotel) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ph := b.pool.hotels[h.cfg.ID]; ph != nil {
+		ph.internetBrake = time.Now().Add(claimInternetBrake)
+	}
 }
 
 // claimOnce sends one claim attempt (design 2.2 steps 4 and 5): exactly
@@ -465,13 +550,14 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 	}
 	sent, _ := json.Marshal(native)
 	size := createSizeOf(sent)
+	internet := claimWantsInternet(native)
 	tried := map[*hotel]bool{}
 	var attempts []claimAttempt
 	for n := 0; n < claimMaxAttempts; n++ {
 		if n > 0 && b.claimRetryRefused(w, g, size, own) {
 			return true
 		}
-		t := b.takeReadyRoom(g, k, pl, tried)
+		t := b.takeReadyRoom(g, k, pl, tried, internet)
 		if t == nil {
 			break
 		}
@@ -486,8 +572,32 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 			continue
 		}
 		attempt := newUUID()
+		sentAt := time.Now()
 		res := b.claimOnce(ctx, t, attempt, ttl)
+		var switchErr error
+		if res.err == nil && internet {
+			// Before the win, inside the attempt's deadline (spec 2a): the
+			// room is the customer's only with its egress on.
+			res.network, switchErr = b.switchClaimNetwork(ctx, t, sentAt.Add(claimAttemptDeadline))
+		}
 		b.poolClaimEnd(t.h)
+		if switchErr != nil {
+			// A lost attempt: the proven claim is abandoned and its room
+			// deleted, never handed out or billed. No read first.
+			log.Printf("ready rooms: claim attempt %s on hotel %s room %s: %v", attempt, t.h.cfg.ID, t.hid, switchErr)
+			if ctx.Err() == nil {
+				// The hotel's failure, not a client that went away.
+				b.brakeInternetClaims(t.h)
+			}
+			attempts = append(attempts, claimAttempt{AttemptID: attempt, Hotel: t.h.cfg.ID, Room: t.hid, Outcome: "abandoned"})
+			b.abandonClaim(t, attempt, switchErr.Error())
+			if ctx.Err() != nil { // the client went away: the request ends as today's would
+				own.release()
+				writeCreateEnd(w, clientGone())
+				return true
+			}
+			continue
+		}
 		if res.code == "pool_bulk_delete_busy" { // refused untouched: the room is ready again
 			b.mu.Lock()
 			if ph := b.pool.hotels[t.h.cfg.ID]; ph != nil {
@@ -597,6 +707,9 @@ func (b *broker) claimWinOf(t *claimTake, attempt string, attempts []claimAttemp
 		"labels": labels, "ttl_seconds": ttl, "hotel": t.h.cfg.ID}
 	if e, ok := res.doc["expires_at"].(string); ok && e != "" {
 		doc["expires_at"] = e
+	}
+	if res.network != nil {
+		doc["network"] = res.network // the switch's answer (spec 2a)
 	}
 	tier := ""
 	if pl.policy != nil {

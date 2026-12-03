@@ -111,7 +111,7 @@ func TestPoolRecoveryFilesRoomsByBodyHash(t *testing.T) {
 	}
 	g := pc.b.guests["g1"]
 	for _, n := range names {
-		take := pc.b.takeReadyRoom(g, pc.b.pool.key(n), placement{}, map[*hotel]bool{})
+		take := pc.b.takeReadyRoom(g, pc.b.pool.key(n), placement{}, map[*hotel]bool{}, false)
 		if take == nil || take.hid != "r-"+n {
 			t.Fatalf("a %s claim took %+v, want room r-%s", n, take, n)
 		}
@@ -220,7 +220,7 @@ func TestPoolDeadReadyRoomIsNeitherCountedNorPicked(t *testing.T) {
 			if n != 1 {
 				t.Fatalf("ready count %d, want 1: the dead room counts", n)
 			}
-			take := pc.b.takeReadyRoom(pc.b.guests["g1"], pc.b.pool.key("node-22"), placement{}, map[*hotel]bool{})
+			take := pc.b.takeReadyRoom(pc.b.guests["g1"], pc.b.pool.key("node-22"), placement{}, map[*hotel]bool{}, false)
 			if take == nil || take.hid != "sbx-2" {
 				t.Fatalf("pick %+v, want sbx-2, the live room", take)
 			}
@@ -253,10 +253,10 @@ func TestPoolDeadLastReadyRoomIsNotChosen(t *testing.T) {
 	pc.hotels["a"].setListed("sbx-1", "failed", "container_exited")
 	pc.sync("a")
 	g, k := pc.b.guests["g1"], pc.b.pool.key("node-22")
-	if take := pc.b.takeReadyRoom(g, k, placement{}, map[*hotel]bool{}); take == nil || take.h.cfg.ID != "b" {
+	if take := pc.b.takeReadyRoom(g, k, placement{}, map[*hotel]bool{}, false); take == nil || take.h.cfg.ID != "b" {
 		t.Fatalf("pick %+v, want hotel b's room", take)
 	}
-	if take := pc.b.takeReadyRoom(g, k, placement{}, map[*hotel]bool{pc.b.hotelByID("b"): true}); take != nil {
+	if take := pc.b.takeReadyRoom(g, k, placement{}, map[*hotel]bool{pc.b.hotelByID("b"): true}, false); take != nil {
 		t.Fatalf("pick %+v on a, whose only ready room is dead; want none", take)
 	}
 }
@@ -329,7 +329,7 @@ func TestPoolFirstRestartAfterTheUpdateFilesOldNode22Rooms(t *testing.T) {
 	if len(per) != 1 || per["node-22"] != float64(2) {
 		t.Fatalf("targets %v, want node-22 at 2 from the old file", per)
 	}
-	take := pc.b.takeReadyRoom(pc.b.guests["g1"], pc.b.pool.key("node-22"), placement{}, map[*hotel]bool{})
+	take := pc.b.takeReadyRoom(pc.b.guests["g1"], pc.b.pool.key("node-22"), placement{}, map[*hotel]bool{}, false)
 	if take == nil || (take.hid != "r-old-1" && take.hid != "r-old-2") {
 		t.Fatalf("a node-22 claim took %+v, want an old room", take)
 	}

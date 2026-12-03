@@ -37,8 +37,14 @@
 //
 // Body of a pool create, exactly: image, resources, network (deny_all, empty
 // allow), labels (cathedral_pool "1" and the broker guest label of
-// cathedral-pool) and ttl_seconds 14,400; no Idempotency-Key header. The
-// front signs such a create "pool": true (room_receipts.py pool_create_check).
+// cathedral-pool) and ttl_seconds 14,400, plus start for a start key (spec
+// 2a); no Idempotency-Key header. The front signs such a create "pool": true
+// (room_receipts.py pool_create_check). A start key's rooms go only to hotels
+// whose health says pool_start, and its receipt 1 must name the start command
+// the hotel ran.
+//
+// Each pool room counts in the memory bound at its key's idle_mib (spec 2a;
+// 35 MiB by default), so keys of different idle sizes share one bound.
 //
 // States of a pool room (per hotel, in memory):
 //
@@ -201,6 +207,13 @@ type poolHotel struct {
 	alarmQ     int
 	alarmAt    time.Time
 	full       bool
+
+	// createFails is the pool creates in a row the hotel refused or did not
+	// answer (spec 2a 3.3 item 6): an alarm at poolProofAlarmAfter.
+	createFails int
+	// internetBrake: after an internet claim's network switch failed here,
+	// no internet claim until then (spec 2a 3.3 item 7, ready_rooms.go).
+	internetBrake time.Time
 }
 
 type readyRooms struct {
@@ -405,20 +418,63 @@ func (p *readyRooms) hotel(id string) *poolHotel {
 	return ph
 }
 
-// poolBounds is a hotel's pool bound (design 6.1): the smaller of 20% of its
-// slots and 5% of its memory at an idle room's footprint. byMemory is -1
-// when the hotel reports no memory: the slot bound alone applies.
-type poolBounds struct{ bound, bySlots, byMemory int }
+// poolBounds is a hotel's pool bound (design 6.1): 20% of its slots, and 5%
+// of its memory, each room at its key's idle_mib (spec 2a). memMiB is that
+// memory share, -1 when the hotel reports no memory: the slot bound alone
+// applies. byMemory and bound are the same as room counts at the largest
+// key's idle_mib, for the view and the logs; with one key (node-22 at 35 MiB)
+// they are the bound as it always was.
+type poolBounds struct {
+	bound, bySlots, byMemory int
+	memMiB                   float64
+}
 
 // poolBoundsLocked is h's bound now. Caller holds b.mu.
 func (b *broker) poolBoundsLocked(h *hotel) poolBounds {
-	bs := poolBounds{bySlots: int(math.Floor(poolSlotShare * float64(max(h.slots, 0)))), byMemory: -1}
+	bs := poolBounds{bySlots: int(math.Floor(poolSlotShare * float64(max(h.slots, 0)))), byMemory: -1, memMiB: -1}
 	bs.bound = bs.bySlots
 	if mib := poolHotelMemMiB(h, b.pool.hotel(h.cfg.ID)); mib > 0 {
-		bs.byMemory = int(math.Floor(poolMemShare * mib / poolIdleRoomMiB))
+		bs.memMiB = poolMemShare * mib
+		bs.byMemory = int(math.Floor(poolMemShare * mib / float64(b.pool.maxIdleMiB())))
 		bs.bound = min(bs.bound, bs.byMemory)
 	}
 	return bs
+}
+
+// poolHeldIdle is what a hotel's pool rooms hold against its bound: rooms, and
+// their idle memory at each room's key's idle_mib.
+type poolHeldIdle struct {
+	n, staleN     int
+	mib, staleMiB float64
+}
+
+// heldLocked is ph's pool rooms against the bound: every room it holds, in
+// any state, and its creates in flight. Caller holds b.mu.
+func (p *readyRooms) heldLocked(ph *poolHotel) poolHeldIdle {
+	var hd poolHeldIdle
+	for _, pr := range ph.rooms {
+		m := float64(p.idleOf(pr.key))
+		hd.n++
+		hd.mib += m
+		if pr.state == poolStale {
+			hd.staleN++
+			hd.staleMiB += m
+		}
+	}
+	for name, n := range ph.creating {
+		hd.n += n
+		hd.mib += float64(n * p.idleOf(name))
+	}
+	return hd
+}
+
+// poolFitsLocked reports whether one more pool room of idle memory idleMiB
+// fits h's bound now. With one 35 MiB key this is held < bound, as before.
+// Caller holds b.mu.
+func (b *broker) poolFitsLocked(h *hotel, ph *poolHotel, idleMiB int) bool {
+	bs := b.poolBoundsLocked(h)
+	hd := b.pool.heldLocked(ph)
+	return hd.n+1 <= bs.bySlots && (bs.memMiB < 0 || hd.mib+float64(idleMiB) <= bs.memMiB)
 }
 
 // poolHotelMemMiB is h's memory: its config ram_gib, else the largest its
@@ -710,6 +766,26 @@ func (b *broker) poolColdKeysLocked(h *hotel) []string {
 	return cold
 }
 
+// poolStartOK reports whether h may get a pool create of key k: a start key
+// only on a hotel whose last good health says pool_start (spec 2a 3.3 item
+// 6), so an older hotel never refuses its creates over and over.
+func poolStartOK(h *hotel, k *poolKey) bool {
+	return k.start == "" || h.poolStart.Load() >= 1
+}
+
+// poolStartOffKeysLocked is the start keys with a target that h gets no pool
+// create of, for want of pool_start. Caller holds b.mu.
+func (b *broker) poolStartOffKeysLocked(h *hotel) []string {
+	var off []string
+	for i := range b.pool.keys {
+		k := &b.pool.keys[i]
+		if b.pool.settings.target(k.name) > 0 && !poolStartOK(h, k) {
+			off = append(off, k.name)
+		}
+	}
+	return off
+}
+
 // poolWork is what one step does outside b.mu.
 type poolWork struct {
 	att      poolAttest
@@ -866,15 +942,16 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 	// more than the bound, its stale rooms (being deleted) counted as gone.
 	// Rooms deleted already are not in its count. Quarantined rooms never.
 	if bs := b.poolBoundsLocked(h); h.slots > 0 {
-		c := p.countsLocked(h.cfg.ID)
-		excess := c.held - c.stale - bs.bound
+		hd := p.heldLocked(ph)
+		n, mib := hd.n-hd.staleN, hd.mib-hd.staleMiB
 		for _, pr := range sortedPoolRooms(ph) {
-			if excess <= 0 {
+			if n <= bs.bySlots && (bs.memMiB < 0 || mib <= bs.memMiB) {
 				break
 			}
 			if pr.state == poolReady {
 				pr.state, pr.why = poolStale, fmt.Sprintf("over the hotel's pool bound of %d", bs.bound)
-				excess--
+				n--
+				mib -= float64(p.idleOf(pr.key))
 			}
 		}
 	}
@@ -920,7 +997,7 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 		}
 	}
 	for _, k := range b.poolKeysByNeedLocked(h, ph) {
-		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) {
+		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && poolStartOK(h, k) {
 			if at.Before(now) {
 				at = now
 			}
@@ -937,7 +1014,7 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 // flight are under its target. Caller holds b.mu.
 func (b *broker) poolNeedsLocked(h *hotel, ph *poolHotel, k *poolKey) bool {
 	p := b.pool
-	if p.countsLocked(h.cfg.ID).held >= b.poolBoundsLocked(h).bound {
+	if !b.poolFitsLocked(h, ph, k.idleMiB) {
 		return false
 	}
 	return ph.creating[k.name]+p.readyOfLocked(h, ph, k.name) < p.settings.target(k.name)
@@ -994,8 +1071,17 @@ func sortedPoolRooms(ph *poolHotel) []*poolRoom {
 // which stops refill there. Caller holds b.mu.
 func (b *broker) poolAlarmLocked(h *hotel, ph *poolHotel, now time.Time) {
 	c := b.pool.countsLocked(h.cfg.ID)
-	bound := b.poolBoundsLocked(h).bound
-	full := b.pool.anyTargetLocked() && c.quarantined >= bound
+	bs := b.poolBoundsLocked(h)
+	bound := bs.bound
+	// Quarantine fills the bound when no room of the smallest key fits
+	// beside it: with one 35 MiB key, quarantined >= bound as before.
+	qMiB := 0.0
+	for _, pr := range ph.rooms {
+		if pr.state == poolQuarantined {
+			qMiB += float64(b.pool.idleOf(pr.key))
+		}
+	}
+	full := b.pool.anyTargetLocked() && (c.quarantined >= bs.bySlots || (bs.memMiB >= 0 && qMiB+float64(b.pool.minIdleMiB()) > bs.memMiB))
 	switch {
 	case c.quarantined == 0:
 		ph.alarm, ph.alarmQ, ph.full = poolProofAlarm(h, ph), 0, false
@@ -1019,10 +1105,13 @@ func (b *broker) poolAlarmLocked(h *hotel, ph *poolHotel, now time.Time) {
 // poolProofAlarmAfter or more creates failed their receipt-1 proof, else "".
 // Caller holds b.mu.
 func poolProofAlarm(h *hotel, ph *poolHotel) string {
-	if ph.proofFails < poolProofAlarmAfter {
-		return ""
+	switch {
+	case ph.proofFails >= poolProofAlarmAfter:
+		return fmt.Sprintf("%s: %d pool creates in a row failed their receipt 1 proof (each deleted); pool creates back off to one a minute", hotelAlertName(h), ph.proofFails)
+	case ph.createFails >= poolProofAlarmAfter:
+		return fmt.Sprintf("%s: %d pool creates in a row were refused or not answered; no ready room is made here until one succeeds", hotelAlertName(h), ph.createFails)
 	}
-	return fmt.Sprintf("%s: %d pool creates in a row failed their receipt 1 proof (each deleted); pool creates back off to one a minute", hotelAlertName(h), ph.proofFails)
+	return ""
 }
 
 // poolLevel1 reads the level-1 binding of a rig front
@@ -1137,11 +1226,16 @@ func (b *broker) poolRead(ctx context.Context, h *hotel, hid string, att poolAtt
 		pr.state, pr.why, pr.proven, pr.att, pr.since = poolStale, "receipts read: its create body is no ready_rooms key's", true, att, now
 		return
 	default:
-		pr.state, pr.why, pr.proven, pr.key, pr.att, pr.receipt1, pr.since = poolReady, "", true, k.name, att, rc.sha, now
 		var pg poolReceiptsPage
 		if json.Unmarshal(out, &pg) == nil && len(pg.Receipts) == 1 {
 			pr.rc1 = pg.Receipts[0]
 		}
+		if k.start != "" && !poolReceiptNamesStart(pr.rc1) {
+			// Proven never claimed, but not started as its key starts: deleted.
+			pr.state, pr.why, pr.proven, pr.att, pr.since = poolStale, "receipts read: its receipt 1 names no start command", true, att, now
+			return
+		}
+		pr.state, pr.why, pr.proven, pr.key, pr.att, pr.receipt1, pr.since = poolReady, "", true, k.name, att, rc.sha, now
 		pr.expiresAt = poolExpiry(h.rooms[hid], now)
 		return
 	}
@@ -1204,15 +1298,21 @@ func (b *broker) poolRoomDeletedLocked(rm *room, status int, now time.Time) {
 	b.usageMeter.end(rm.id, now, status == 204 && live) // the run's ended reading, never billable
 }
 
-// poolCreateBody is a pool create, exactly the five keys the front accepts.
+// poolCreateBody is a pool create, exactly the five keys the front accepts,
+// and start for a start key only, so a key without one sends the bytes it
+// always sent (spec 2a).
 func poolCreateBody(k poolKey) []byte {
-	body, _ := json.Marshal(map[string]any{
+	doc := map[string]any{
 		"image":       k.image,
 		"resources":   k.resources,
 		"network":     map[string]any{"mode": "deny_all", "allow": []string{}},
 		"labels":      map[string]string{poolLabel: "1", guestLabel: poolGuestID},
 		"ttl_seconds": poolTTLSeconds,
-	})
+	}
+	if k.start != "" {
+		doc["start"] = k.start
+	}
+	body, _ := json.Marshal(doc)
 	return body
 }
 
@@ -1230,7 +1330,7 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	b.mu.Lock()
 	ph := p.hotel(h.cfg.ID)
 	// Read again at dispatch: the step's reads and deletes ran since the plan.
-	if why := b.poolCreateRefusalLocked(h, ph, time.Now()); why != "" || !b.poolNeedsLocked(h, ph, &k) || !h.warm[k.image] || !b.diskFits(h, k.diskGiB) {
+	if why := b.poolCreateRefusalLocked(h, ph, time.Now()); why != "" || !b.poolNeedsLocked(h, ph, &k) || !h.warm[k.image] || !b.diskFits(h, k.diskGiB) || !poolStartOK(h, &k) {
 		b.mu.Unlock()
 		<-h.sem
 		return
@@ -1268,12 +1368,21 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	if err != nil || (status != 200 && status != 201 && status != 202) || hid == "" {
 		ph.backoff = time.Now().Add(poolRetryFirst) // a failing hotel is not asked again for 5 s
 		h.release(rm)
+		// A hotel that refuses every pool create (a start not on its
+		// allowlist, a ready probe that never passes) only backed off before:
+		// tell ops once the failures run on (spec 2a 3.3 item 6).
+		ph.createFails++
+		if ph.createFails == poolProofAlarmAfter {
+			ph.alarm = poolProofAlarm(h, ph)
+			b.alerts.send("ready_rooms", b.alerts.opsChat, ph.alarm, nil, nil)
+		}
 		b.mu.Unlock()
 		// A lost answer may have started a room: its pool label brings it
 		// back through the room list, unverified, and its receipts decide.
 		log.Printf("ready rooms: hotel %s: pool create failed: status %d err %v", h.cfg.ID, status, err)
 		return
 	}
+	ph.createFails = 0
 	rm.hid, rm.id, rm.state, rm.since, rm.born = hid, h.cfg.ID+"."+hid, stRunning, tDone, tDone
 	rm.labels = map[string]string{poolLabel: "1", guestLabel: poolGuestID}
 	if old := h.rooms[hid]; old != nil && old != rm { // the sync loop saw it first
@@ -1295,9 +1404,11 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 		rc, derr = verifyPoolReceipt1(raw, att, hid)
 	}
 	switch {
-	case derr == nil && rc.request == k.bodySHA:
+	case derr == nil && rc.request == k.bodySHA && (k.start == "" || poolReceiptNamesStart(raw)):
 		pr.state, pr.receipt1, pr.rc1 = poolReady, rc.sha, raw
 		ph.proofFails = 0
+	case derr == nil && rc.request == k.bodySHA:
+		pr.state, pr.why = poolStale, "its receipt 1 names no start command"
 	case derr == nil:
 		// The front signed another body than the one sent: the room is no
 		// room of this key, whatever image it names (spec 2a, bug 1).

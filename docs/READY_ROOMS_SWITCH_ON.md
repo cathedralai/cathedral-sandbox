@@ -104,5 +104,8 @@ Until this guest's config is in place and its client sends creates, "on" changes
 
 - The ops drop alert counts pool rooms as customer load (broker/alerts.go `customerLoad`: pool rooms have the guest `cathedral-pool`). A hotel that drops while holding only pool rooms sends the customer-drop alert. Noise, not harm. Follow-up PR (one line, leave the pool guest out).
 - Pool rooms block a lent hotel's reclaim and any re-seal that needs 0 rooms, for up to about 3 h 40 min. Before a reclaim or a re-seal window (AB#1115), set the targets to 0 first.
-- A claimed room keeps `deny_all` for life: network changes and expose answer 409 `ready_room_network_fixed`.
+- A claimed room's network changes like any room's (spec 2a, AB#894). Expose still answers 409 `ready_room_network_fixed`.
+- A create asking for `internet` claims only from a key with `claim_internet: true`; its room is switched to internet before the claim is won. A switch that fails or times out loses the attempt (the room is deleted, nothing billed) and pauses internet claims on that hotel for 30 s.
+- `node-22` keeps `claim_internet` off (the default, as in the block above) until Fred answers "all or desktop". No default or example config sets it (broker test `TestNode22ClaimInternetStaysOffInEveryExample`).
+- `idle_mib` and `claim_internet` in a `ready_rooms` key are new config fields. The broker config is strict: a rollback to a broker older than spec 2a must take them out of the config first, or the old broker will not load it.
 - This step serves one config file guest only. Instant rooms for every customer need self-serve guests (`acct-*`) to reach the claim path; that is later work.

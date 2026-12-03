@@ -6,10 +6,13 @@
 // The digest covers every field of a template that decides what a create gets:
 // one line per template in listing order,
 //
-//	name \t image \t live \t sealed \t sealed_only \t cpu \t memory_gib \t disk_gib \n
+//	name \t image \t live \t sealed \t sealed_only \t cpu \t memory_gib \t disk_gib [\t start=S] [\t default_network=N] \n
 //
-// with booleans as true/false and integers in decimal. Each field is also in
-// GET /v1/sandboxes/catalog (sealed_only absent means false), so a live readback
+// with booleans as true/false and integers in decimal. start and
+// default_network (spec 2a) are appended only when set, so a template without
+// them hashes as it did before they existed. Each field is also in
+// GET /v1/sandboxes/catalog (sealed_only absent means false; start and
+// default_network absent mean unset), so a live readback
 // can recompute it from the catalog response
 // (scripts/broker_catalog_pin_check.sh readback). It hashes the table, not the
 // create logic in templateCreateErr and applyCatalogTemplate.
@@ -23,14 +26,21 @@ import (
 	"strings"
 )
 
-func catalogDigestLine(name, image string, live bool, sealed string, sealedOnly bool, cpu, memGiB, diskGiB int) string {
-	return fmt.Sprintf("%s\t%s\t%t\t%s\t%t\t%d\t%d\t%d\n", name, image, live, sealed, sealedOnly, cpu, memGiB, diskGiB)
+func catalogDigestLine(name, image string, live bool, sealed string, sealedOnly bool, cpu, memGiB, diskGiB int, start, defaultNetwork string) string {
+	line := fmt.Sprintf("%s\t%s\t%t\t%s\t%t\t%d\t%d\t%d", name, image, live, sealed, sealedOnly, cpu, memGiB, diskGiB)
+	if start != "" {
+		line += "\tstart=" + start
+	}
+	if defaultNetwork != "" {
+		line += "\tdefault_network=" + defaultNetwork
+	}
+	return line + "\n"
 }
 
 func catalogDigestOf(templates []catalogTemplate) string {
 	var b strings.Builder
 	for _, t := range templates {
-		b.WriteString(catalogDigestLine(t.Name, t.Image, t.Live, string(t.Sealed), t.SealedOnly, t.CPU, t.MemoryGiB, t.DiskGiB))
+		b.WriteString(catalogDigestLine(t.Name, t.Image, t.Live, string(t.Sealed), t.SealedOnly, t.CPU, t.MemoryGiB, t.DiskGiB, t.Start, t.DefaultNetwork))
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return "sha256:" + hex.EncodeToString(sum[:])

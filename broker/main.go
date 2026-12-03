@@ -525,6 +525,10 @@ type hotel struct {
 	// ("runsc"...), or "" when it reported none. Atomic because isolationDoc
 	// reads it with or without b.mu held.
 	healthRuntime atomic.Value // string
+	// poolStart: pool_start of the last good /room/health (spec 2a): the
+	// hotel takes a pool create with a start and its ready probe. 0: absent,
+	// so the pool sends it no start key's create.
+	poolStart atomic.Int32
 	// guestPortWS: the guest_port_ws version of the last good /room/health.
 	// 0 is unsupported: absent, unknown, or a hotel not yet heard from, so the
 	// port WebSocket route fails closed (guest_port_ws.go).
@@ -2490,7 +2494,7 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		b.proxyGuestPortWS(w, r, h, g.cfg.ID, hid, bid, tail)
 		return
 	}
-	if b.networkFixedRefusal(w, rm, gate, r.Method) { // a claimed room keeps deny_all (ready_rooms.go)
+	if b.networkFixedRefusal(w, rm, gate, r.Method) { // a claimed room's expose (ready_rooms.go)
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 256<<20+1))
@@ -3240,6 +3244,10 @@ type healthDoc struct {
 		// RoomDataPct: use of the scratch that holds the room disks (disk.go).
 		RoomDataPct *float64 `json:"room_data_used_pct"`
 	} `json:"live"`
+
+	// PoolStart: the hotel takes a pool create with start and a ready probe
+	// (spec 2a); absent: no.
+	PoolStart *int `json:"pool_start"`
 }
 
 func (b *broker) syncHotel(ctx context.Context, h *hotel) {
@@ -3386,6 +3394,9 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		// A good answer without the field clears it: a hotel that rebooted into
 		// a kit without the route must stop being offered the socket.
 		h.guestPortWS.Store(guestPortWSVersion(hd.GuestPortWS))
+		// Likewise: a hotel rolled back to a kit without pool_start gets no
+		// start key's pool create.
+		h.poolStart.Store(guestPortWSVersion(hd.PoolStart))
 	}
 	if qerr == nil {
 		h.apiRunning = int(quota.Usage["running_sandboxes"] + quota.Usage["frozen_sandboxes"])

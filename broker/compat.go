@@ -640,6 +640,12 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 	if env, ok := req["env"].(map[string]any); ok && len(env) > 0 {
 		native["env"] = env // the hotel checks the names; the room needs them to run the task
 	}
+	// A template's start, or the client's (spec 2a): the hotel checks it
+	// against its per-digest allowlist. The native path passes it through
+	// already; compat builds the body field by field and dropped it.
+	if s, ok := req["start"]; ok && s != nil {
+		native["start"] = s
+	}
 	net, nerr := compatNetwork(req["network"], req["network_allow"])
 	if nerr != nil {
 		compatErr(w, 400, nerr.code, nerr.msg, 0)
@@ -1039,7 +1045,7 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 			writeJSON(w, 200, doc)
 		})
 	case tail == "network" && (r.Method == "PUT" || r.Method == "POST" || r.Method == "PATCH"):
-		if b.networkFixedRefusal(w, rm, "network", r.Method) { // a claimed room keeps deny_all (ready_rooms.go)
+		if b.networkFixedRefusal(w, rm, "network", r.Method) { // expose only, since spec 2a (ready_rooms.go)
 			return
 		}
 		b.compatSetNetwork(w, r, rm, id)

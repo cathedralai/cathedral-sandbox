@@ -139,6 +139,21 @@ func verifyPoolReceipt1(raw []byte, att poolAttest, hid string) (poolReceipt1, e
 	return rc, nil
 }
 
+// poolReceiptNamesStart reports whether receipt raw, already verified,
+// names a start command: the argv the hotel ran from its per-digest
+// allowlist (room_receipts.py start_command). A start key's room is ready
+// only then (spec 2a 3.3 item 4).
+func poolReceiptNamesStart(raw []byte) bool {
+	var rc signedReceipt
+	if json.Unmarshal(raw, &rc) != nil {
+		return false
+	}
+	var st struct {
+		StartCommand []string `json:"start_command"`
+	}
+	return json.Unmarshal(rc.Statement, &st) == nil && len(st.StartCommand) > 0
+}
+
 // openReceipt checks that raw is a receipt signed under att and decodes its
 // statement into st. It returns the receipt's sha256, lower case.
 func openReceipt(raw []byte, att poolAttest, st any) (string, error) {

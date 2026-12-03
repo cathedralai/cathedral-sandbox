@@ -5,6 +5,13 @@
 //
 //	"ready_rooms": {"guest": "cathedral-pool", "keys": [{"template": "node-22"}]}
 //
+// A key entry may also carry (spec 2a 3.3 item 2) "idle_mib", an idle pool
+// room's memory for the hotel bound (default 35), and "claim_internet": true,
+// which lets an internet create claim the key's rooms with egress opened at
+// the claim (default false: only deny_all creates claim, as before). A key
+// whose template has a start (catalogTemplate.Start) is a start key: its pool
+// creates carry that start and go only to hotels that advertise pool_start.
+//
 // turns the pool manager (pool.go) on. The guest is the reserved internal
 // guest cathedral-pool: no key, so no client can act as it; not metered;
 // sealed by default; max_rooms at least the pool total. The id is refused as
@@ -80,7 +87,16 @@ type readyRoomsConfig struct {
 
 type readyRoomKeyEntry struct {
 	Template string `json:"template"`
+	// IdleMiB is an idle pool room's memory for the hotel bound; 0:
+	// poolIdleRoomMiB (spec 2a).
+	IdleMiB int `json:"idle_mib,omitempty"`
+	// ClaimInternet lets an internet create claim this key's rooms, with the
+	// room's egress switched on at the claim (spec 2a 3.3 item 7).
+	ClaimInternet bool `json:"claim_internet,omitempty"`
 }
+
+// poolIdleMiBMax bounds a key's idle_mib: no idle room is near 64 GiB.
+const poolIdleMiBMax = 65536
 
 // readyRoomsSettings are the runtime settings of PUT /v1/broker/ready-rooms.
 type readyRoomsSettings struct {
@@ -111,6 +127,42 @@ type poolKey struct {
 	// customer_request_sha256 of every pool room of this key's receipt 1.
 	// It names a room's key at create and at recovery (spec 2a, bug 1).
 	bodySHA string
+
+	// start is the template's start ("" none); idleMiB the memory one idle
+	// room of the key counts in the hotel bound; claimInternet whether an
+	// internet create claims its rooms (spec 2a).
+	start         string
+	idleMiB       int
+	claimInternet bool
+}
+
+// idleOf is the idle memory of a pool room of key name in the hotel bound:
+// its key's idle_mib, or the largest key's for a room of no key yet (being
+// read, or quarantined before its key was known). Caller holds b.mu.
+func (p *readyRooms) idleOf(name string) int {
+	if k := p.key(name); k != nil {
+		return k.idleMiB
+	}
+	return p.maxIdleMiB()
+}
+
+// maxIdleMiB and minIdleMiB are the largest and smallest key idle_mib.
+func (p *readyRooms) maxIdleMiB() int {
+	n := 0
+	for _, k := range p.keys {
+		n = max(n, k.idleMiB)
+	}
+	return max(n, 1)
+}
+
+func (p *readyRooms) minIdleMiB() int {
+	n := 0
+	for i, k := range p.keys {
+		if i == 0 || k.idleMiB < n {
+			n = k.idleMiB
+		}
+	}
+	return max(n, 1)
 }
 
 func (p *readyRooms) key(name string) *poolKey {
@@ -195,7 +247,16 @@ func (b *broker) loadReadyRooms() error {
 		if p.key(t.Name) != nil {
 			return fmt.Errorf("config: ready_rooms key %q appears twice", k.Template)
 		}
-		pk := poolKey{name: t.Name, image: t.Image, resources: t.resources(), diskGiB: t.DiskGiB}
+		if k.IdleMiB < 0 || k.IdleMiB > poolIdleMiBMax {
+			return fmt.Errorf("config: ready_rooms key %q: idle_mib must be between 1 and %d (0 or absent: %d)", k.Template, poolIdleMiBMax, poolIdleRoomMiB)
+		}
+		idle := k.IdleMiB
+		if idle == 0 {
+			idle = poolIdleRoomMiB
+		}
+		pk := poolKey{name: t.Name, image: t.Image, resources: t.resources(), diskGiB: t.DiskGiB,
+			start: t.Start, idleMiB: idle, claimInternet: k.ClaimInternet}
+		// After start: the body hashed is the one sent, start included.
 		pk.bodySHA = poolBodySHA(pk)
 		if other := p.keyByRequest(pk.bodySHA); other != nil {
 			return fmt.Errorf("config: ready_rooms keys %q and %q make the same pool create: a room's receipt 1 could not name its key", other.name, pk.name)
@@ -464,7 +525,11 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 	p := b.pool
 	keys := make([]map[string]any, 0, len(p.keys))
 	for _, k := range p.keys {
-		keys = append(keys, map[string]any{"template": k.name, "image": k.image, "resources": k.resources})
+		kv := map[string]any{"template": k.name, "image": k.image, "resources": k.resources, "idle_mib": k.idleMiB, "claim_internet": k.claimInternet}
+		if k.start != "" {
+			kv["start"] = k.start
+		}
+		keys = append(keys, kv)
 	}
 	per := make(map[string]int, len(p.keys))
 	for _, k := range p.keys {
@@ -485,7 +550,9 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 		c := p.countsLocked(id)
 		ph := p.hotel(id)
 		why := b.poolCreateRefusalLocked(h, ph, now)
-		if why == "" && c.held >= b.poolBoundsLocked(h).bound && p.anyTargetLocked() {
+		// Reached when not even the smallest key's room fits (spec 2a: keys
+		// differ in idle_mib); with one key, as held >= bound was.
+		if why == "" && !b.poolFitsLocked(h, ph, p.minIdleMiB()) && p.anyTargetLocked() {
 			why = fmt.Sprintf("pool bound reached: %d held of %d", c.held, b.poolBoundsLocked(h).bound)
 		}
 		bs := b.poolBoundsLocked(h)
@@ -498,6 +565,9 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 			"bound_by_slots": bs.bySlots, "bound_by_memory": byMem, "slots": h.slots, "free_slots": poolFreeSlots(h),
 			"claims_in_flight": ph.claims, "refill_per_second_now": b.poolRateLocked(h, ph, now),
 			"pool_creates": why == "", "listed_since_start": ph.listed}
+		if off := b.poolStartOffKeysLocked(h); len(off) > 0 {
+			d["no_pool_start_keys"] = off // start keys get no pool create on a hotel without pool_start
+		}
 		if cold := b.poolColdKeysLocked(h); len(cold) > 0 {
 			d["cold_keys"] = cold // these keys get no pool create here until their image is warm
 			if why == "" && len(cold) == len(p.keysWithTarget()) {

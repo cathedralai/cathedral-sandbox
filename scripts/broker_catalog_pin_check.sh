@@ -68,11 +68,20 @@ def b(v):
 def n(v):
     if not isinstance(v, int) or isinstance(v, bool): raise SystemExit("not an integer: %r" % (v,))
     return str(v)
+def s(v):
+    if not isinstance(v, str) or not v: raise SystemExit("not a non-empty string: %r" % (v,))
+    return v
 lines = []
 for t in templates:
     r = t["resources"]
-    lines.append("\t".join([t["name"], t["image"], b(t["live"]), t["sealed"], b(t.get("sealed_only", False)),
-                            n(r["cpu"]), n(r["memory_gib"]), n(t["disk_gib"])]) + "\n")
+    fields = [t["name"], t["image"], b(t["live"]), t["sealed"], b(t.get("sealed_only", False)),
+              n(r["cpu"]), n(r["memory_gib"]), n(t["disk_gib"])]
+    # Spec 2a: appended only when set, as broker/catalog_digest.go does.
+    if "start" in t:
+        fields.append("start=" + s(t["start"]))
+    if "default_network" in t:
+        fields.append("default_network=" + s(t["default_network"]))
+    lines.append("\t".join(fields) + "\n")
 print("sha256:" + hashlib.sha256("".join(lines).encode()).hexdigest())
 PY
   ) || refuse "could not read a catalog from $1"
