@@ -299,6 +299,7 @@ func (b *broker) capacityDoc(e capacityEntry, now time.Time, mb *minerBudget) ma
 		// advertises in /room/health; 0 means unsupported (the route is refused).
 		"guest_port_ws": h.guestPortWS.Load(),
 	}
+	addHotelState(d, h, now) // state up, resting or down; resting_until (retry_after.go)
 	if p := b.probationDoc(h); p != nil {
 		d["probation"] = p
 	}

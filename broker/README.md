@@ -112,6 +112,18 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   10 GiB. When a
   hotel would take the room but none has the disk, the create gets 429
   `disk_sold_out` with `Retry-After: 60` (native and compat).
+- A create a hotel fails (502 `hotel_unreachable`, or the hotel's own 5xx
+  passed through, such as 504 `docker_timeout`) rests that hotel for 10 s,
+  and a create in that window gets 503 `hotels_unavailable`. The 5xx carries
+  `Retry-After`. It is the hotel's own value when it sent one (`retry_after`
+  in its JSON body, else its `Retry-After` header; whole seconds, 1 to 300).
+  Else it is the rest left on the hotel that answered, rounded up, at least
+  1 s. When that hotel is not resting (a 502 `image_pull_failed` for the
+  guest's own image does not rest it) it is 5 s, the value of the broker's
+  own 503s. A native create error with `Retry-After` also carries it in the
+  body as `retry_after` (seconds), a batch with no room started included;
+  the compat path keeps `retry_after_s` (`retry_after.go`). A 2xx, and a 4xx
+  that had no `Retry-After` before, get neither.
 
 ## Hotel choice
 
@@ -141,7 +153,8 @@ claiming they are full. It never uses
 a hotel outside the choice, except a `"prefer"` fallback.
 Each hotel in `GET /v1/broker/hotels` has `down_since`: the time the broker last
 saw it go down, or null while it is up. The broker logs each change between
-down and up.
+down and up. It also has `state` and `resting_until`, as in the capacity
+catalog. `free_rooms` there is not set to 0 during a rest.
 
 ## Guest limits
 
@@ -509,6 +522,18 @@ slots (AB#1150). A hotel listed with free rooms takes a create of the base
 disk; a bigger room still needs the disk budget (`disk_sold_out`).
 `source` is `broker` for a config hotel and
 `join` for a hotel that joined at runtime.
+
+Both views give each hotel `state` and `resting_until` (`retry_after.go`):
+
+- `state` is `down` when the hotel has had no good health answer and no
+  room answer for 15 s (`up` is false), `resting` while it is up but rests
+  after a failed create (no create or ready-room claim goes to it, and
+  `free_rooms` is 0), else `up`. Down wins over resting.
+- `resting_until` is the end of the rest in RFC 3339 UTC, rounded up to the
+  second, while `state` is `resting`; else null. A create sent after it is
+  not refused for the rest.
+- An `up` hotel can still take no room: `drain`, `admission`, `list_silent`
+  and `free_rooms` say why.
 
 When nothing fits, the error carries `reason` with the count of matching
 hotels per state (`matching`, `down`, `draining`, `resting`,
