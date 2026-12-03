@@ -379,12 +379,28 @@ func TestCrossDoorGets422(t *testing.T) {
 			case "K4":
 				other, same = cc.native(ctx, "key1", key, nativeBody("a")), cc.create(ctx, "key1", key, claimCreateBody("a"))
 			}
-			code := compatCodeOf(other)
-			if !nativeFirst {
-				code = nativeCodeOf(other)
+			// The other door with the first create's exact bytes: only the
+			// door (today's cache) or the salt (the claim map) tells them
+			// apart.
+			var sameBytes claimReply
+			switch key {
+			case "K1":
+				sameBytes = cc.create(ctx, "key1", key, nativeCold)
+			case "K2":
+				sameBytes = cc.native(ctx, "key1", key, compatCold)
+			case "K3":
+				sameBytes = cc.create(ctx, "key1", key, nativeBody("a"))
+			case "K4":
+				sameBytes = cc.native(ctx, "key1", key, claimCreateBody("a"))
 			}
-			if other.status != 422 || code != "idempotency_key_reused" {
-				t.Fatalf("%s: %s from the other door: %d %s, want 422 idempotency_key_reused in its own envelope", when, key, other.status, other.body)
+			for _, o := range []claimReply{other, sameBytes} {
+				code := compatCodeOf(o)
+				if !nativeFirst {
+					code = nativeCodeOf(o)
+				}
+				if o.status != 422 || code != "idempotency_key_reused" {
+					t.Fatalf("%s: %s from the other door: %d %s, want 422 idempotency_key_reused in its own envelope", when, key, o.status, o.body)
+				}
 			}
 			if !bytes.Equal(same.body, firsts[key].body) || same.status != firsts[key].status {
 				t.Fatalf("%s: %s from its own door: %d %s, want %s", when, key, same.status, same.body, firsts[key].body)
