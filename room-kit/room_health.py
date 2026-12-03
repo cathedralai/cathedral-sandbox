@@ -51,8 +51,10 @@ GUEST_PORT_WS_VERSION = 1
 POOL_START_VERSION = 1
 # The installed API: the tarball room-kit/versions.lock pins, not this kit (room_receipts.py imports it too).
 CATHEDRAL_SRC = os.environ.get("ROOM_CATHEDRAL_SRC", "/opt/pool-room/src")
-_POOL_START_CHECK = ("import sys; sys.path.insert(0, sys.argv[1]); from cathedral.start_commands import "
-                     "load_start_commands; print(int(any(getattr(e, 'ready', None) for e in load_start_commands().entries)))")
+# Only a loader under that tree counts: with none there, Python would find any other cathedral on its path.
+_POOL_START_CHECK = ("import sys, pathlib; sys.path.insert(0, sys.argv[1]); import cathedral.start_commands as s; "
+                     "assert pathlib.Path(s.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]).resolve()); "
+                     "print(int(any(getattr(e, 'ready', None) for e in s.load_start_commands().entries)))")
 _pool_start: dict = {}
 
 

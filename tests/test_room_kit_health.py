@@ -230,4 +230,5 @@ def test_pool_start_follows_the_installed_api_not_the_kit(monkeypatch, tmp_path)
         "    raw = json.loads((pathlib.Path(__file__).parent / 'start_commands.json').read_text())\n"
         "    return StartCommandAllowlist([StartCommandEntry(e['image_digest'], tuple(e['argv'])) for e in raw['entries']])\n")
     assert health.pool_start_version(str(tmp_path / "old")) == 0
+    # No API at the path: 0, even where another cathedral is importable (CI installs this repository).
     assert health.pool_start_version(str(tmp_path / "missing")) == 0
