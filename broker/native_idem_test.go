@@ -1212,3 +1212,76 @@ func TestNativeIdemStoreFullByCount(t *testing.T) {
 		t.Fatalf("%d hotel creates, want 2", n)
 	}
 }
+
+// A waiter whose owner left runs again, and that run is a new key: with the
+// answers unwritable by then, it is refused instead of making a room that a
+// crash could forget.
+func TestNativeIdemWaiterAfterOwnerLeftHonoursUnwritable(t *testing.T) {
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
+	setCreateDelay(tc, 600*time.Millisecond)
+	waiting := waitingHook(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	gone := make(chan claimReply, 1)
+	go func() { gone <- idemNative(ctx, t, tc, "key1", "K", idemBody("a")) }()
+	waitFor(t, "the owner's hotel create", func() bool { return hotelPostsOf(tc) == 1 })
+	waiter := make(chan claimReply, 1)
+	go func() { waiter <- idemNative(context.Background(), t, tc, "key1", "K", idemBody("a")) }()
+	within(t, "the waiter", waiting)
+	tc.b.nidem.pmu.Lock()
+	tc.b.nidem.unsaved = tc.b.nidem.maxUnsaved // the writer fell behind while it waited
+	tc.b.nidem.pmu.Unlock()
+	cancel()
+	<-gone
+	w := <-waiter
+	if w.status != 503 || nativeCodeOf(w) != "idempotency_store_unwritable" || hotelPostsOf(tc) != 1 {
+		t.Fatalf("waiter: %d %s, %d hotel creates; want 503 idempotency_store_unwritable and no second create", w.status, w.body, hotelPostsOf(tc))
+	}
+}
+
+// A read failure at start is not a finished load: keyed creates keep
+// answering 503 idempotency_store_loading until a retry reads every segment,
+// and then the kept answer replays (no second room).
+func TestNativeIdemLoadRetriesReadFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 000 file")
+	}
+	dir := t.TempDir()
+	tc := idemChain(t, dir, nativeIdemConfig{}, "g1")
+	ctx := context.Background()
+	first := idemNative(ctx, t, tc, "key1", "K", idemBody("a"))
+	if first.status != 202 {
+		t.Fatalf("first: %d %s", first.status, first.body)
+	}
+	if err := tc.b.nidem.flush(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	segs, _ := tc.b.nidem.segments()
+	if len(segs) != 1 {
+		t.Fatalf("%d segments, want 1", len(segs))
+	}
+	if err := os.Chmod(segs[0].path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(segs[0].path, 0o600) })
+	old := nativeIdemLoadRetry
+	nativeIdemLoadRetry = 20 * time.Millisecond
+	t.Cleanup(func() { nativeIdemLoadRetry = old })
+	tc.start(t) // a new broker over the same state dir
+	time.Sleep(300 * time.Millisecond)
+	if tc.b.nidem.isLoaded() {
+		t.Fatal("loaded although a segment could not be read")
+	}
+	if r := idemNative(ctx, t, tc, "key1", "K", idemBody("a")); r.status != 503 || nativeCodeOf(r) != "idempotency_store_loading" {
+		t.Fatalf("retry while a segment is unreadable: %d %s; want 503 idempotency_store_loading", r.status, r.body)
+	}
+	if err := os.Chmod(segs[0].path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	within(t, "the load after the fix", tc.b.nidem.loaded)
+	if again := idemNative(ctx, t, tc, "key1", "K", idemBody("a")); again.status != 202 || !bytes.Equal(again.body, first.body) {
+		t.Fatalf("after the load: %d %s, want the first answer %s", again.status, again.body, first.body)
+	}
+	if n := hotelCreatesOf(tc); n != 1 {
+		t.Fatalf("%d hotel creates, want 1", n)
+	}
+}

@@ -227,19 +227,40 @@ func (s *nativeIdemStore) isLoaded() bool {
 	}
 }
 
-// load reads the answers on disk still within the TTL at now, in file order,
-// through insertKeptLocked: every answer within the TTL is kept, as the live store admitted it. It holds s.mu
-// for one chunk of answers at a time, and closes s.loaded when it ends. A
-// line that does not parse (a write cut by a crash) is skipped; appends
-// always go to a new segment after a start.
+// nativeIdemLoadRetry is the wait before a failed load tries again (doubling
+// to nativeIdemMaxBackoff). Tests shorten it.
+var nativeIdemLoadRetry = time.Second
+
+// load reads the answers on disk until a read succeeds, then closes s.loaded.
+// A failed read (a directory or segment that cannot be listed, opened or read)
+// never counts as loaded: keyed creates keep answering 503
+// idempotency_store_loading, because the unread keys could otherwise be
+// created a second time. The first read is as of now; a retry is as of its
+// own time.
 func (s *nativeIdemStore) load(now time.Time) {
 	defer close(s.loaded)
+	wait := nativeIdemLoadRetry
+	for !s.loadOnce(now) {
+		time.Sleep(wait)
+		wait = min(wait*2, nativeIdemMaxBackoff)
+		now = time.Now()
+	}
+}
+
+// loadOnce reads the answers on disk still within the TTL at now, in file
+// order, through insertKeptLocked: every answer within the TTL is kept, as the
+// live store admitted it. It holds s.mu for one chunk of answers at a time,
+// and reports false on a read failure (a retry inserts the same answers
+// again, which replaces them). A line that does not parse (a write cut by a
+// crash) is skipped; appends always go to a new segment after a start.
+func (s *nativeIdemStore) loadOnce(now time.Time) bool {
 	segs, err := s.segments()
 	if err != nil {
-		if !os.IsNotExist(err) {
-			log.Printf("native idempotency: answers not read: %v", err)
+		if os.IsNotExist(err) {
+			return true // no directory: an empty store
 		}
-		return
+		log.Printf("native idempotency: answers not read, retrying: %v", err)
+		return false
 	}
 	nativeIdemDuringLoad()
 	chunk := make([]*nidemEntry, 0, nativeIdemLoadChunk)
@@ -255,10 +276,15 @@ func (s *nativeIdemStore) load(now time.Time) {
 		chunk = chunk[:0]
 	}
 	began, lines, bad := time.Now(), 0, 0
+	failed := false
 	for _, sg := range segs {
 		f, err := os.Open(sg.path)
 		if err != nil {
-			log.Printf("native idempotency: segment not read: %v", err)
+			if os.IsNotExist(err) {
+				continue // removed as expired since the listing
+			}
+			log.Printf("native idempotency: segment not read, retrying: %v", err)
+			failed = true
 			continue
 		}
 		rd := bufio.NewReaderSize(f, 64<<10)
@@ -295,7 +321,8 @@ func (s *nativeIdemStore) load(now time.Time) {
 			}
 		}
 		if rerr != nil {
-			log.Printf("native idempotency: segment %s read to an error: %v", filepath.Base(sg.path), rerr)
+			log.Printf("native idempotency: segment %s read to an error, retrying: %v", filepath.Base(sg.path), rerr)
+			failed = true
 		}
 		_ = f.Close()
 	}
@@ -305,6 +332,7 @@ func (s *nativeIdemStore) load(now time.Time) {
 	s.mu.Unlock()
 	log.Printf("native idempotency: %d answers kept from %d lines in %d segments (%d unreadable) in %s",
 		n, lines, len(segs), bad, time.Since(began).Round(time.Millisecond))
+	return !failed
 }
 
 type nidemSegment struct {
@@ -769,14 +797,15 @@ func (b *broker) nativeIdemCreate(w http.ResponseWriter, r *http.Request, g *gue
 		return
 	}
 	k, fp := nativeIdemKeyOf(g, r), nativeFingerprintOf(raw)
-	// Fail closed: with the answers unwritable, a new key could be lost at a
-	// restart and make a second room, so it is refused; a held key replays.
-	if !b.nidem.has(k, time.Now()) && b.nidem.unwritable() {
-		writeLimitErr(w, &apiErr{503, "idempotency_store_unwritable",
-			"the broker cannot write its Idempotency-Key answers; retry later, or create without a key"}, nativeIdemUnwritableRetryAfter)
-		return
-	}
 	for {
+		// Fail closed: with the answers unwritable, a new key could be lost at
+		// a restart and make a second room, so it is refused; a held key
+		// replays. Asked on every pass: a waiter whose owner left runs again.
+		if !b.nidem.has(k, time.Now()) && b.nidem.unwritable() {
+			writeLimitErr(w, &apiErr{503, "idempotency_store_unwritable",
+				"the broker cannot write its Idempotency-Key answers; retry later, or create without a key"}, nativeIdemUnwritableRetryAfter)
+			return
+		}
 		e, owner := b.nidem.begin(k, g.cfg.ID, fp, time.Now())
 		if e == nil {
 			writeLimitErr(w, &apiErr{503, "idempotency_store_full",
