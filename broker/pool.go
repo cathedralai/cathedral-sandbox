@@ -214,6 +214,8 @@ type poolHotel struct {
 	// internetBrake: after an internet claim's network switch failed here,
 	// no internet claim until then (spec 2a 3.3 item 7, ready_rooms.go).
 	internetBrake time.Time
+	// createFailWhy is the last failed pool create, for the alarm text.
+	createFailWhy string
 }
 
 type readyRooms struct {
@@ -1109,7 +1111,7 @@ func poolProofAlarm(h *hotel, ph *poolHotel) string {
 	case ph.proofFails >= poolProofAlarmAfter:
 		return fmt.Sprintf("%s: %d pool creates in a row failed their receipt 1 proof (each deleted); pool creates back off to one a minute", hotelAlertName(h), ph.proofFails)
 	case ph.createFails >= poolProofAlarmAfter:
-		return fmt.Sprintf("%s: %d pool creates in a row were refused or not answered; no ready room is made here until one succeeds", hotelAlertName(h), ph.createFails)
+		return fmt.Sprintf("%s: %d pool creates in a row were refused or not answered (last: %s); no ready room is made here until one succeeds", hotelAlertName(h), ph.createFails, ph.createFailWhy)
 	}
 	return ""
 }
@@ -1242,6 +1244,19 @@ func (b *broker) poolRead(ctx context.Context, h *hotel, hid string, att poolAtt
 	log.Printf("ready rooms: hotel %s room %s quarantined: %s", h.cfg.ID, hid, pr.why)
 }
 
+// poolCreateFailWhy names a failed pool create for the operator: no answer,
+// or the status and the hotel's error code (507 disk, 503 sold out, 400 a
+// start the allowlist refuses). Only the code: a message is not shown.
+func poolCreateFailWhy(status int, body []byte, err error) string {
+	if err != nil {
+		return "no answer"
+	}
+	if code := errCodeOf(body); code != "" {
+		return fmt.Sprintf("status %d %s", status, code)
+	}
+	return fmt.Sprintf("status %d", status)
+}
+
 // poolExpiry is when a pool room's hotel lifetime ends: the listed
 // expires_at, else 4 h from now (a proven room lives at most that long).
 func poolExpiry(rm *room, now time.Time) time.Time {
@@ -1372,6 +1387,7 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 		// allowlist, a ready probe that never passes) only backed off before:
 		// tell ops once the failures run on (spec 2a 3.3 item 6).
 		ph.createFails++
+		ph.createFailWhy = poolCreateFailWhy(status, out, err)
 		if ph.createFails == poolProofAlarmAfter {
 			ph.alarm = poolProofAlarm(h, ph)
 			b.alerts.send("ready_rooms", b.alerts.opsChat, ph.alarm, nil, nil)
@@ -1382,7 +1398,7 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 		log.Printf("ready rooms: hotel %s: pool create failed: status %d err %v", h.cfg.ID, status, err)
 		return
 	}
-	ph.createFails = 0
+	ph.createFails, ph.createFailWhy = 0, ""
 	rm.hid, rm.id, rm.state, rm.since, rm.born = hid, h.cfg.ID+"."+hid, stRunning, tDone, tDone
 	rm.labels = map[string]string{poolLabel: "1", guestLabel: poolGuestID}
 	if old := h.rooms[hid]; old != nil && old != rm { // the sync loop saw it first
