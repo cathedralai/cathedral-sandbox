@@ -468,6 +468,11 @@ func (b *broker) saveRefillLists() error {
 // with empty lists, never a reason not to start.
 func (b *broker) loadRefillLists() {
 	if b.cfg.StateDir == "" {
+		for _, h := range b.hotelList() {
+			if h.refillImages() > 0 {
+				log.Printf("hotel %s: refill_images is set but the broker has no state_dir: its refill list is not saved and a broker restart forgets it", h.cfg.ID)
+			}
+		}
 		return
 	}
 	path := filepath.Join(b.cfg.StateDir, refillFile)

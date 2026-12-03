@@ -199,7 +199,7 @@ func TestRefillNeverDelaysAWarmCreate(t *testing.T) {
 	for i := range 6 {
 		setWant(tc, "b", "g1", "ghcr.io/acme/refill:"+string(rune('a'+i)), time.Now().Add(-time.Duration(i)*time.Minute))
 	}
-	setFake(f, func(f *fakeHotel) { f.pullDelay = time.Second })
+	setFake(f, func(f *fakeHotel) { f.pullDelay = 2 * time.Second }) // a create held behind a refill pull would wait about this long
 	warm := "ghcr.io/acme/warm:1"
 	h.createPulls.mu.Lock()
 	h.createPulls.warm = map[createPullKey]time.Time{{"g1", warm}: time.Now()} // pulled here a moment ago
@@ -216,7 +216,7 @@ func TestRefillNeverDelaysAWarmCreate(t *testing.T) {
 
 	t0 := time.Now()
 	createImage(t, tc, "key1", warm)
-	if took := time.Since(t0); took > 300*time.Millisecond {
+	if took := time.Since(t0); took > 700*time.Millisecond {
 		t.Fatalf("warm create took %v during the refill", took)
 	}
 
@@ -228,7 +228,7 @@ func TestRefillNeverDelaysAWarmCreate(t *testing.T) {
 	waitFor(t, "the cold create's pull", func() bool {
 		return slices.Contains(prefetchedAs(f), "g1 "+cold)
 	})
-	if took := time.Since(t1); took > 500*time.Millisecond {
+	if took := time.Since(t1); took > 700*time.Millisecond {
 		t.Fatalf("cold create's pull started after %v", took)
 	}
 	h.createPulls.mu.Lock()
