@@ -52,7 +52,7 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 | Desktop image | BUILT | cathedral-desktop, published 24 Nov. The 1 Dec fixes are in no published image [V]. |
 | computerd | SPEC ONLY | AB#1131 (spec passed 1 Dec). X11 only. Gives no desktop [V]. |
 | Selling | PARTLY | Direct billing on (AB#871). No CLI login can mint a direct key (AB#1089) [U site code]. Direct usage shows as unpriced (AB#1095) [V]. The 1.6x dedicated price is not in code [V]. |
-| Hotel rolls | GATED [U] | Toby's 29 Nov comment on AB#1115: "no kit rebuild, drain nothing". Broker and guest image rolls ran on 2 Dec; whether the kit freeze still holds is unverified. Ask Toby. |
+| Hotel rolls | OPEN | The 29 Nov kit freeze (Toby's comment on AB#1115) was lifted by Fred on 3 Dec (Core 20815). |
 
 **Best method (outside research):**
 - **Speed:** nothing beats a pre-booted pool inside SNP.
@@ -74,11 +74,11 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 | 2a | Spec: a pool room boots the desktop (a start command on the hotel pool create, the per-digest allowlist, a pool key per size) and the network after claim (the browser and agents need egress). Egress after claim reverses two code rules (egress creates go cold; claimed rooms 409 network changes): the spec says what the claim receipt proves once egress opens | me, Spock review | 2 to 3 review rounds |
 | 2b | Spec: the browser viewer on the direct path (a short-lived viewer ticket on the broker, VNC over the port WebSocket; noVNC first, H.264 plus WebCodecs compared). ctcli local proxy first | me, Spock review | review |
 | 2c | Spec: every customer can claim, all three gates: native `/v1` creates claim like compat ones, or the console goes through a path that claims (F1); the ready_rooms flag for every guest that buys; and digest-pinned size templates so the sold sizes can be pool keys | me, Spock review | review |
-| 3 | **HOLD (Spock r4 review).** Hotel bench M-S, at 1x4 and 2x8, on nc-miner-test (/srv/sealed-hotel-4, ours) at **3 vCPU / 12 GiB**: Frankfurt has 185 of 188 vCPU in use, so 4/16 would make 189 and block every VM start; 3/12 fits (188 of 188, about 6.5 GiB spare). Its units were retired on 2 Dec at 08:55Z and its kit is from 29 Oct, so restore them first. Sway plus Chromium in a sealed room, first frame, Chromium ready, idle memory per room measured inside the hotel. The bench image is built by CI on a test branch, never on a host. The viewer leg needs chi-ur, the only hotel with the port WebSocket | me | Toby: restart nc-miner-test, and the chi-ur viewer test. Spock: headroom |
+| 3 | **Approved (Fred, Core 20815); runs when the bench is ready.** Hotel bench M-S, at 1x4 and 2x8, on nc-miner-test (/srv/sealed-hotel-4, ours) at **3 vCPU / 12 GiB**: Frankfurt has 185 of 188 vCPU in use, so 4/16 would make 189 and block every VM start; 3/12 fits (188 of 188, about 6.5 GiB spare). Its units were retired on 2 Dec at 08:55Z and its kit is from 29 Oct, so restore them first. Sway plus Chromium in a sealed room, first frame, Chromium ready, idle memory per room measured inside the hotel. The bench image is built by CI on a test branch, never on a host. The viewer leg needs chi-ur, the only hotel with the port WebSocket | me | Spock: restore nc-miner-test's units, start it for each run and stop it after. The chi-ur viewer test: Toby |
 | 4 | Fred confirms S on the hotel numbers (F is the fallback) | Fred | step 3 |
 | 5 | PRs for 2a to 2c, each with a review at its head | me, Spock, Reviewbot | review, CI green |
 | 6 | Build the chosen image, one digest. Pinned templates per size | me | Fred: "build it" |
-| 7 | Hotel PR for 2a, plus a roll with the image prefetched and the port WebSocket on every hotel; and a broker swap, because new templates change catalog.digest | Toby | Toby: the kit freeze status |
+| 7 | Hotel PR for 2a, plus a roll with the image prefetched and the port WebSocket on every hotel; and a broker swap, because new templates change catalog.digest | Toby | Toby's word per roll (freeze lifted 3 Dec) |
 | 8 | Selling: per-account caps for 2x8 and 4x16, key minting (AB#1089), direct pricing per size (AB#1095) | Toby, Fred | prices: Fred |
 | 9 | Switch on: one size and one guest, then n of at least 25 per size, then all sizes, then all customers. **Pool math first** (below) | Toby | the under-1 s gate (section 4) |
 
@@ -107,6 +107,7 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 
 ## 5. Decisions
 
+- **Decided:** Fred, 3 Dec (Core 20815), verbatim: "1  unfreeze / 2  on / 4 yes use on all". (1) The 29 Nov kit freeze is lifted. (2) nc-miner-test goes on for the desktop bench at 3 vCPU / 12 GiB; Spock starts it only when the bench is ready, and stops it after each test (at 3 vCPU Frankfurt is at 188 of 188, which blocks the last 2x4 VM slot). (4) Ready rooms for every order path: step 2c goes ahead.
 - **Decided:** network after claim. Fred, 3 Dec (Core 20813), verbatim: "On, unless they say off. Default mode shoild be on with no auto switch off". A claimed room gets egress ON by default, OFF only on the customer's request, and nothing switches it off on its own. This settles spec 2a option A (egress opened at the claim); 2a still has to say what the claim receipt proves once egress is open.
 - **Fred:**
   - S, F, O or V. **Status: S is Fred's focus ("lets first focus on sway", 2 Dec), confirmed on the hotel numbers (step 4).**
@@ -117,11 +118,9 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
   - uv/venv so pip works on Arch (O only).
 - **Toby:**
   - sell all three sizes (room-1x4, 2x8, 4x16) to everyone, and the per-account cap per size;
-  - the bench hotel (restore nc-miner-test's units, at 3 vCPU / 12 GiB);
-  - whether the kit freeze (29 Nov) still holds, and the roll windows;
+  - the roll windows;
   - ready rooms per size;
   - go-live;
-  - native and console creates claim (2c).
 - **Toby (raised by the review):** every image update needs a hotel roll, because of the per-digest allowlist.
 
 _r4.1 (3 Dec): Spock's r4 review (#911 comment 7365652216) folded in: the three claim gates; the sizes we sell can't be pool keys until digest-pinned; egress after claim reverses two code rules; a new template needs a broker swap; per-room memory measured inside the hotel; the bench at 3/12, HOLD until nc-miner-test is restored. r4 (3 Dec): my review of r3.1 (`REVIEW-self-r3.1.md`, on Fred's "review yourself") folded in. Ready rooms are BUILT ON with the M1 numbers; F1, only compat callers claim, gets step 2c; the specs for a desktop at boot and the viewer move ahead of Fred's pick (F2); "under 1 s" has a server-side gate and a browser confirmation (F4); the freeze citation and status are corrected (F5); disk band, rests and runtime limits are added to the pool math (F6); the H.264 plus WebCodecs viewer is a candidate (F7). r3.1 (2 Dec): Spock's r3 review items 1 to 4 folded in (M-S host, stale stack state, Reviewbot gate, under-1 s caveat). r3 (2 Dec): Fred's direction to lead with Sway, and the no-GPU check (`omarchy-no-gpu-check.md`), are folded into sections 1 and 4. r2 (2 Dec): Spock's review r1 is folded in (REVIEW-spock-r1.md items 1 to 8); Spock passed r2 with no further findings. #902 merged at e12abde2b5 with 120 s. Bench hotel updated per Spock's headroom check._
