@@ -164,6 +164,9 @@ var alertPostMaxAttempts = 8
 // once the webhook recovers (AB#330). After alertPostMaxAttempts failures the
 // job is dropped and onGiveUp runs so a later sync can enqueue again.
 func (a *alerter) run(ctx context.Context) {
+	if trialSkips("alerts") {
+		return
+	}
 	for {
 		select {
 		case <-ctx.Done():

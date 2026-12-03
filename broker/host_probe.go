@@ -34,6 +34,9 @@ func (b *broker) hostProbeEvery() time.Duration {
 }
 
 func (b *broker) runHostProbes(ctx context.Context) {
+	if trialSkips("host probes") {
+		return
+	}
 	b.probeHostsOnce(ctx)
 	t := time.NewTicker(b.hostProbeEvery())
 	defer t.Stop()

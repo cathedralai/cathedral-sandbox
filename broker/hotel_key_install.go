@@ -165,7 +165,34 @@ func (b *broker) installHotelKey(ctx context.Context, h *hotel, raw []byte, peer
 	// The install is the last step of a new boot: let the sync loop check
 	// health and admission at once instead of at the next attest retry.
 	h.adm.checkedAt = time.Time{}
+	if trialMode.Load() {
+		log.Printf("hotel %s: trial: the guest already holds hotel key %s... on TLS key %s... (keyed GET 200); no install sent", h.cfg.ID, keySHA[:12], peerSPKI[:16])
+		return
+	}
 	log.Printf("hotel %s: hotel key %s... installed in the guest on TLS key %s...", h.cfg.ID, keySHA[:12], peerSPKI[:16])
+}
+
+// trialInstallCheck is the last step of a trial broker's hotel key install,
+// in place of the POST: sendHotelKeyInstall has already checked the binding,
+// the signer, the receipt key, the key file and the install key, so a config
+// a restart would refuse is refused here too. The guest answers every keyed
+// call 401 until it holds a hotel key, so a keyed GET of the room list that
+// answers 200 shows the guest already holds this hotel's key: the install
+// counts as done for this pin. A 401 leaves the install needed, so the hotel
+// stays unadmitted and the swap verdict says install needed: a release that
+// changes a hotel key goes through the guarded install, never a trial.
+func (b *broker) trialInstallCheck(ctx context.Context, h *hotel) (string, error) {
+	status, _, _, err := h.do(ctx, "GET", "/v1/sandboxes", nil, nil, installHTTPWait)
+	switch {
+	case err != nil:
+		return "", err
+	case status == http.StatusUnauthorized:
+		return "", refuse("trial_install_needed")
+	case status != http.StatusOK:
+		return "", fmt.Errorf("keyed list answered %d", status)
+	}
+	sum := sha256.Sum256([]byte(h.key))
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func (b *broker) sendHotelKeyInstall(ctx context.Context, h *hotel, raw []byte, peerSPKI string) (string, error) {
@@ -213,6 +240,11 @@ func (b *broker) sendHotelKeyInstall(ctx context.Context, h *hotel, raw []byte, 
 	recipient, err := verifyInstallKey(doc, receiptKey, bindingSHA, bd.InstallX25519)
 	if err != nil {
 		return "", err
+	}
+	if trialMode.Load() {
+		// A trial runs every read-only step above, as the restart after the
+		// swap will, and sends no key (trial.go).
+		return b.trialInstallCheck(ctx, h)
 	}
 
 	keySum := sha256.Sum256([]byte(h.key))
@@ -310,6 +342,9 @@ func verifyInstallKey(doc installKeyDoc, receiptKey []byte, bindingSHA, bindingX
 // pinned to the attested guest key. It carries no bearer: the guest has no
 // key yet, and these two routes need none.
 func (h *hotel) installCall(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+	if err := trialHotelCall(h.cfg.ID, method, path); err != nil {
+		return 0, nil, err
+	}
 	if err := h.keyedCallErr(h.cfg.Health); err != nil {
 		return 0, nil, err
 	}

@@ -122,6 +122,9 @@ func (b *broker) registerReapedLocked(h *hotel, rm *room) bool {
 // finishReap deletes a room registerReapedLocked registered. The caller does
 // not hold b.mu.
 func (b *broker) finishReap(h *hotel, rm *room, turned bool) {
+	if trialSkips("in-flight reap") {
+		return
+	}
 	if turned { // durable before the delete, outside b.mu, bounded
 		b.usageMeter.awaitDurable(usageTurnWait)
 	}

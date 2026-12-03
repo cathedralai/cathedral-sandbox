@@ -19,6 +19,9 @@ const (
 // runVMPoolKeeper runs a keeper pass now and every vmPoolTickEvery until ctx
 // ends. Started only when poolOn.
 func (b *broker) runVMPoolKeeper(ctx context.Context) {
+	if trialSkips("VM pool keeper") {
+		return
+	}
 	t := time.NewTicker(vmPoolTickEvery)
 	defer t.Stop()
 	for {

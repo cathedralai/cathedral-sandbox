@@ -436,6 +436,9 @@ func (b *broker) startRevokeWorker(rm *room, rv *roomRevoke) {
 // GET until it answers 404, which alone releases the room. Backoff 1, 2, 4
 // up to 60 s; a repeated delete wakes it. It ends with the pool (a stop).
 func (b *broker) revokeWorker(rm *room, rv *roomRevoke, stop <-chan struct{}, lim revokeBounds) {
+	if trialSkips("claim revoke worker") {
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {

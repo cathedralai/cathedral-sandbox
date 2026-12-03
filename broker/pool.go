@@ -566,6 +566,9 @@ func (p *readyRooms) countsLocked(id string) poolCounts {
 // runPool steps every hotel's pool every poolTick, one step per hotel at a
 // time, until ctx ends. Safe on a broker without ready_rooms.
 func (b *broker) runPool(ctx context.Context) {
+	if trialSkips("ready-rooms pool") {
+		return
+	}
 	p := b.pool
 	if p == nil {
 		return

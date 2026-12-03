@@ -88,6 +88,11 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 		writeErr(w, 409, "sandbox_deleting", "this sandbox is being deleted")
 		return
 	}
+	// A room socket carries writes both ways after its GET: refused in a trial (trial.go).
+	if err := trialHotelCall(h.cfg.ID, "WEBSOCKET", "/v1/sandboxes/"+hid+"/"+tail); err != nil {
+		writeErr(w, 503, "trial_mode", "a trial broker opens no room socket")
+		return
+	}
 	tr := h.wsTransport()
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

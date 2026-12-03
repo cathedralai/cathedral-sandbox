@@ -103,6 +103,9 @@ func (s *vmStore) resvKick() {
 
 // resvLoop settles, retries and reconciles every s.rl.every and on a kick.
 func (s *vmStore) resvLoop(ctx context.Context) {
+	if trialSkips("VM reservation loop") {
+		return
+	}
 	t := time.NewTicker(s.rl.every)
 	defer t.Stop()
 	for {
