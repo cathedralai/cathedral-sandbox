@@ -1428,6 +1428,9 @@ type createResult struct {
 	// sends one slice on every attempt, so these are the bytes of any retry
 	// too; handleCreate returns them when the caller asks (returnCreateHeader).
 	sent []byte
+	// from: the hotel whose failure this answer passes on; its rest sets
+	// the answer's Retry-After (retry_after.go). nil: a broker-made answer.
+	from *hotel
 }
 
 // returnCreateHeader asks a native single create to answer with the exact
@@ -1829,9 +1832,9 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				b.noteUncertainLocked(g) // counts for a metered guest until reaped (allowance.go)
 			}
 			if err != nil {
-				last = createResult{status: 502, doc: map[string]any{"error": map[string]string{"code": "hotel_unreachable", "message": "hotel " + h.cfg.ID + " did not answer"}}}
+				last = createResult{status: 502, doc: map[string]any{"error": map[string]string{"code": "hotel_unreachable", "message": "hotel " + h.cfg.ID + " did not answer"}}, from: h}
 			} else {
-				last = createResult{status: status, body: out, header: http.Header{"X-Broker-Hotel": {h.cfg.ID}}}
+				last = createResult{status: status, body: out, header: http.Header{"X-Broker-Hotel": {h.cfg.ID}}, from: h}
 			}
 			if (status >= 400 && status < 500) || guestImage { // the request itself is wrong: no retry
 				g.failed++
@@ -1933,6 +1936,7 @@ func (b *broker) createMany(ctx context.Context, g *guestState, payload map[stri
 		}
 	}
 	b.settleUncertain(g, batchID, results, keep) // allowance.go
+	b.fillRetryAfter(results)                    // a hotel's 5xx says when to retry (retry_after.go)
 	return results
 }
 
@@ -2416,18 +2420,23 @@ func (b *broker) createNative(w http.ResponseWriter, r *http.Request, g *guestSt
 	status := 202
 	if len(docs) == 0 {
 		status = results[0].status
-		if ra := results[0].header.Get("Retry-After"); status == 503 && ra != "" {
-			w.Header().Set("Retry-After", ra) // sold_out: no hotel connection (AB#819)
+		if ra := results[0].header.Get("Retry-After"); status >= 500 && ra != "" {
+			w.Header().Set("Retry-After", ra) // sold_out: no hotel connection (AB#819); a hotel's 5xx (retry_after.go)
 		} else if e, _ := results[0].doc["error"].(map[string]string); status == 429 && e["code"] == "disk_sold_out" {
 			w.Header().Set("Retry-After", strconv.Itoa(diskSoldOutRetryAfter))
 		} else if status == 429 {
 			w.Header().Set("Retry-After", "5")
 		}
 	}
-	writeJSON(w, status, map[string]any{"sandboxes": docs, "count": len(docs), "errors": errs})
+	out := map[string]any{"sandboxes": docs, "count": len(docs), "errors": errs}
+	if ra, err := strconv.Atoi(w.Header().Get("Retry-After")); err == nil && status != 202 {
+		out["retry_after"] = ra
+	}
+	writeJSON(w, status, out)
 }
 
 func (b *broker) finishCreate(w http.ResponseWriter, res createResult, tRecv time.Time) {
+	res = withRetryAfterField(res) // Retry-After also as retry_after in the body (retry_after.go)
 	for k, v := range res.header {
 		w.Header()[k] = v
 	}

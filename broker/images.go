@@ -645,7 +645,8 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 			continue
 		}
 		free := b.freeFor(h)
-		if now := time.Now(); free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
+		now := time.Now()
+		if free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
 			free = 0
 		}
 		labels := h.labels()
@@ -653,6 +654,7 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 			labels = map[string]string{}
 		}
 		row := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent, "free_rooms": free, "down_since": downSince(h)}
+		addHotelState(row, h, now) // retry_after.go
 		if h.pinOnly() {
 			row["pin_only"] = true // listed for its owner; takes only marked dedicated creates (pin_only.go)
 		}
