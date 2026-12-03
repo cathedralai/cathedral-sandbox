@@ -1,4 +1,4 @@
-# Plan r3: a desktop in every size (Sway first, Omarchy in the background), under 1 s, every customer (2 Dec 2026)
+# Plan r4: a desktop in every size (Sway first, Omarchy in the background), under 1 s, every customer (3 Dec 2026)
 
 **Rule, from Fred (2 Dec), verbatim:** "sell to every single customer sandboxes of 3 different sizes, or whatever size we have defined now, that open in under a second, that run on omarchy with full desktop use ... omarchy should be our base image". Done "in concert with spock and toby for reviews". "research rea dand plan first".
 
@@ -6,6 +6,7 @@
 - `prior-work.md`: code at cathedral-sandbox fcff4c9f, polariscomputer f32a1c3c, cathedral-desktop db83e8e7 and cathedral-pool 334dd8f6, plus the board and PRs.
 - `outside-research.md`: links.
 - `../fast-desktop-20261201/spec-one-room-image-r2.md`: Omarchy research.
+- r4 (3 Dec): cathedral-sandbox main 1b3f2c03, `REVIEW-self-r3.1.md`, the M1 runs in `fast-desktop-20261201/roll2/`.
 
 Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unverified; [D] decision needed, and from whom.
 
@@ -35,61 +36,78 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
   - **[D Fred] after M-S.**
 - The Android builds are ARM64 proot ports: lighter to download, not to run. They don't apply to our x86 hotels [V spec r2 links].
 
-## 2. What is built (summary; full table in prior-work.md)
+## 2. What is built (summary; full table in prior-work.md; r4 rows re-read 3 Dec on main 1b3f2c03)
 
 | Item | State | Evidence |
 |---|---|---|
-| Direct sizes | BUILT ON | Exactly `room-1x4`, `room-2x8` and `room-4x16`, `alpine:3.20` by tag (`broker/catalog.go:79-96` on main) [V]. There is no 8x16. The API's 1x2/2x4/4x8 names 404 on the direct path. |
+| Direct sizes | BUILT ON | Exactly `room-1x4`, `room-2x8` and `room-4x16`, `alpine:3.20` by tag (`broker/catalog.go:79-96`) [V]. There is no 8x16. The API's 1x2/2x4/4x8 names 404 on the direct path. |
 | Self-serve cap | BUILT ON | 4 GiB, 3600 s (`cathedral_direct_keys.py:67-68`, AB#1088) [V]. Only `room-1x4` can be created self-serve. It is a per-account row, so no code change [U live]. |
-| Instant hand-out (ready rooms) | PARTLY | #667 and #897 to #900 all have Reviewbot PASS at their heads, CI green, marked ready for Toby's merge (2 Dec, 14:24Z; Spock: merge-ready). Switch-on is PR 14 (Toby). Fake-pool hand-out 234 ms [M, 11 Nov]. |
-| Ready-room network | BUILT (in PR) | `deny_all` for life (#898 `ready_rooms.go:41-42`) [V]. A desktop browser can't browse, and agents can't reach their model APIs. |
+| Instant hand-out (ready rooms) | BUILT ON | Claim stack merged (#667, #897 to #900, #902; then #938, #941). Switched on in broker roll 2 on 2 Dec for guest fred-agents-sealed, template node-22, pool target 2 [V]. Measured on nc-sealed-2 and nc-sealed-3: n=23 one at a time, p50 0.496 s, 23 of 23 under 1 s; n=25 at once, p50 0.490 s, max 0.503 s, 25 of 25 under 1 s; cold control n=10, p50 1.209 s [M, AB#894 comment 33027101]. |
+| Who can claim | PARTLY | Only compat callers: `readyKeyOf` has one caller (`broker/compat.go:706`), and compat means the agent prefixes `cathedral-harbor/`, `ctcli/` and `computesdk-cathedral/` (`compat.go:40`) [V]. A native `/v1` create always goes cold. The console's user agent is unverified [U]. |
+| Ready-room network | BUILT ON | `deny_all` for life (`ready_rooms.go`) [V]. A desktop browser can't browse, and agents can't reach their model APIs. |
 | Desktop at boot in a pool room | NOT BUILT | The hotel takes only 5 fields for a pool create (`room_receipts.py:4013`). The start command must be on the per-digest `start_commands.json` [V spec r2]. Both need a hotel PR and a roll. |
 | Desktop routes on the direct path | BUILT OFF | 403 `desktop_disabled` (`broker/main.go:2297-2304`). `ctcli desktop` is a stub [V]. |
 | Viewer with no tunnel | PARTLY | Port WebSocket merged (#872 to #878). The hotel half is only on chi-ur, which is reserved for UR [V]. Browsers can't send the key, and browser tickets exist only on the API path, switched off [V]. |
 | Desktop image | BUILT | cathedral-desktop, published 24 Nov. The 1 Dec fixes are in no published image [V]. |
 | computerd | SPEC ONLY | AB#1131 (spec passed 1 Dec). X11 only. Gives no desktop [V]. |
 | Selling | PARTLY | Direct billing on (AB#871). No CLI login can mint a direct key (AB#1089) [U site code]. Direct usage shows as unpriced (AB#1095) [V]. The 1.6x dedicated price is not in code [V]. |
-| Hotel rolls | GATED | Toby froze kit rebuilds on 29 Nov (AB#1115) [V]. |
+| Hotel rolls | GATED [U] | Toby's 29 Nov comment on AB#1115: "no kit rebuild, drain nothing". Broker and guest image rolls ran on 2 Dec; whether the kit freeze still holds is unverified. Ask Toby. |
 
 **Best method (outside research):**
 - **Speed:** nothing beats a pre-booted pool inside SNP.
   - Nested microVMs are out ("KVM doesn't support nested virtualization within an SEV VM").
   - SNP VM cloning is out.
   - CRIU restore of a desktop takes hundreds of ms at best [V outside-research].
+  - tryomarchy.dev (Omarchy at Cloudflare's edge) uses the same shape: a regional pool of 300 containers, ready about 0.5 s after the click by its own code comment. Whether its machines are pre-started is unverified (the source is closed) [U].
 - **Viewer:** wayvnc (Wayland) or TigerVNC (X11) with a WebSocket, plus the noVNC client from our front end. That gives one WebSocket, no GPU and no UDP, with the full screen on connect [V links].
+  - The alternative tryomarchy.dev uses: H.264 encoded in the room, sent over a WebSocket, decoded in the browser with WebCodecs. Less bandwidth, smoother. Not measured by us [U].
 
-## 3. Work in order (phase 2 begins after this plan passes Spock, Reviewbot and Toby; Reviewbot is down on 2 Dec, so either wait for it or Toby waives it for this plan in Core)
+## 3. Work in order
+
+**Gate:** Fred, 3 Dec, "review yourself, progress both items". My review (`REVIEW-self-r3.1.md`, PASS-WITH-FIXES, F1 to F8 folded here) replaces the Reviewbot wait. Spock and Toby see r4. Phase 2 starts with specs and the bench only: no production change, no image build.
 
 | # | Step | Owner | Gate |
 |---|---|---|---|
-| 1 | Claim stack: done on my side (all five PASS, CI green, ready). Toby merges in order, retargeting each to main; then the #900 amendment line as a separate docs PR | Toby, me | Toby's merge |
-| 2 | Merge and roll the broker with ready rooms off | Toby | Toby's word |
-| 3 | M1 bench (claim to first command), M-O and M-F, on nc-miner-test (/srv/sealed-hotel-4, ours, 4 vCPU / 16 GiB, stopped), after nc-sealed-4 has drained and stopped. Spock cleared the headroom for that (2 Dec). nc-sealed-4 itself is not available: it is draining on Toby's word for his 8 vCPU / 12 GiB VM. The viewer leg needs chi-ur, the only hotel with the port WebSocket. The bench image is built by CI on a test branch, never on a host. | me | Toby: restart nc-miner-test, and the chi-ur viewer test |
-| 4 | Fred picks S, F, O or V | Fred | M-S result |
-| 5 | Spec: a pool room boots the desktop (hotel pool create with a start command, the allowlist) and the network after claim (the browser and agents need egress) | me, Spock review | 2 to 3 Reviewbot rounds |
-| 6 | Spec and PRs: the browser viewer on the direct path (a short-lived viewer ticket on the broker, a noVNC page, VNC over the port WebSocket). ctcli local proxy first | me, Reviewbot | review |
-| 7 | Build the chosen image, one digest. Pinned templates per size | me | Fred: "build it" |
-| 8 | Hotel PR for step 5, plus a roll with the image prefetched and the port WebSocket on every hotel | Toby | Kit freeze lifted (AB#1115) |
-| 9 | Selling: per-account caps for 2x8 and 4x16, key minting (AB#1089), direct pricing per size (AB#1095) | Toby, Fred | prices: Fred |
-| 10 | Switch on: one size and one guest, then measure n of at least 25 per size, then all sizes, then all customers. **Pool math first.** Ready-room memory is never given back (memfd, no balloon; this caused the Frankfurt OOMs on 2 Dec). Ready rooms per size per hotel = (hotel SEALED_MEM_GIB minus rooms in use minus headroom) / touched GiB per idle desktop room (from M-O). Check it against each box's backable memory. | Toby | under 1 s measured in the browser |
+| 1 | Done: claim stack merged, ready rooms on (broker roll 2, 2 Dec), M1 measured (25 of 25 under 1 s at 25 at once). #903 and #904 stay unbuilt (M1: the claim marker is on tmpfs; the first-command delta is not claim-specific) | me, Toby | done |
+| 2 | **Now, in parallel (the critical path; the same for S and F):** | | |
+| 2a | Spec: a pool room boots the desktop (a start command on the hotel pool create, the per-digest allowlist, a pool key per size) and the network after claim (the browser and agents need egress) | me, Spock review | 2 to 3 review rounds |
+| 2b | Spec: the browser viewer on the direct path (a short-lived viewer ticket on the broker, VNC over the port WebSocket; noVNC first, H.264 plus WebCodecs compared). ctcli local proxy first | me, Spock review | review |
+| 2c | Spec: every customer can claim. Native `/v1` creates claim like compat ones, or the console goes through a path that claims (F1) | me, Spock review | review |
+| 3 | Hotel bench M-S, at 1x4 and 2x8, on nc-miner-test (/srv/sealed-hotel-4, ours, 4 vCPU / 16 GiB): Sway plus Chromium in a sealed room, first frame, Chromium ready, idle touched GiB from the host side. The bench image is built by CI on a test branch, never on a host. The viewer leg needs chi-ur, the only hotel with the port WebSocket | me | Toby: restart nc-miner-test, and the chi-ur viewer test. Spock: headroom |
+| 4 | Fred confirms S on the hotel numbers (F is the fallback) | Fred | step 3 |
+| 5 | PRs for 2a to 2c, each with a review at its head | me, Spock, Reviewbot | review, CI green |
+| 6 | Build the chosen image, one digest. Pinned templates per size | me | Fred: "build it" |
+| 7 | Hotel PR for 2a, plus a roll with the image prefetched and the port WebSocket on every hotel | Toby | Toby: the kit freeze status |
+| 8 | Selling: per-account caps for 2x8 and 4x16, key minting (AB#1089), direct pricing per size (AB#1095) | Toby, Fred | prices: Fred |
+| 9 | Switch on: one size and one guest, then n of at least 25 per size, then all sizes, then all customers. **Pool math first** (below) | Toby | the under-1 s gate (section 4) |
+
+**Pool math and risks for step 9:**
+- **Memory:** ready-room memory is never given back (memfd, no balloon; this caused the Frankfurt OOMs on 2 Dec). Ready rooms per size per hotel = (hotel SEALED_MEM_GIB minus rooms in use minus headroom) / touched GiB per idle desktop room (step 3). Check it against each box's backable memory.
+- **Disk band:** the broker stops pool creates at 80% disk, cleanup starts at 85% (75/60 for shared guests once #940 reaches each hotel at its next guest image roll), and customers are admitted to 86%. On 2 Dec at 20:01Z both hotels sat between 80 and 85: no ready rooms and no cleanup. Proposals 2a (the pool line from the admit line) and 2b (a disk check on claims) are with Toby.
+- **Hotel rests:** a resting hotel takes no create and no claim. Three 503s in M1 came from rests after failed creates; #938 narrows and logs rests.
+- **Runtime limits:** a broker swap keeps the runtime guest limits. GET the guests after every roll.
+- **More claims than ready rooms:** the extra creates go cold at about 1.2 s. Refill was 4 to 26 ready in 9 s at target 13.
 
 ## 4. Measure first (no production; bench only)
 
-- **M-S first (option S), then M-F as the fallback; M-O only in the background. The same list, at 1x4 and 2x8:**
-  - S first, before any hotel: x86 under real runsc on a GitHub Actions x86 runner (the job in `omarchy-no-gpu-check.md`, appendix), n of at least 5 cold starts, Chromium (Wayland, software) opens and scrolls a page. Runner numbers answer "does it start, is Chromium usable" only; they are not hotel numbers. Hotel timings come only from the step 3 bench hotel (EPYC). The local Mac trial for Fred is a demo; its timings do not go into M-S.
+- **M-S (option S), then M-F as the fallback; M-O only in the background. At 1x4 and 2x8:**
+  - Runner check, done 2 Dec (x86 under real runsc on a GitHub Actions runner): 1x4 first frame 2.67 s cold, Chromium ready 7.15 s; 2x8 first frame 1.26 s. Runner numbers answer "does it start, is Chromium usable" only; they are not hotel numbers.
+  - Hotel timings come only from the step 3 bench hotel (EPYC). The local Mac trial for Fred is a demo; its timings do not go into M-S.
   - O only: does Hyprland start under gVisor in the SNP guest?
-  - Idle: CPU, and touched GiB per idle desktop room measured from the host side (memfd, not inside the guest).
-  - Under use: CPU and frame time while scrolling Chromium, dragging a window, and during VNC encode (wayvnc for O, TigerVNC for F).
+  - Idle: CPU, and touched GiB per idle desktop room, measured from the host side (memfd, not inside the guest).
+  - Under use: CPU and frame time while scrolling Chromium, dragging a window, and during VNC encode (wayvnc for S and O, TigerVNC for F).
   - Viewer: first frame and input latency over the port WebSocket.
   - O only: `pip install` and Claude Code on Arch.
 - **Where:** one bench hotel on the broker's box (Frankfurt), and one remote, because the broker pumps the port WebSocket from Frankfurt. Spock checks host headroom before any start.
-- **How "under 1 s" is measured:** from the browser, click to the first noVNC frame painted. Server-side numbers are only the breakdown. This also removes the 70 s tunnel cost seen in AB#956.
-- **M1:** 25 claim-then-first-command pairs (this also decides #903 and #904).
+- **"Under 1 s", two numbers (F4):**
+  - The gate, per Fred's mission: server-side, n of at least 25 per size, from the create request to the first viewer frame sent by the room.
+  - The confirmation: browser click to the first frame painted, n of at least 5 per size. It is what a person sees, and it removes the 70 s tunnel cost seen in AB#956.
+- **M1:** done (section 3, step 1).
 
 ## 5. Decisions
 
 - **Fred:**
-  - S, F, O or V after M-S. **Status (2 Dec, 15:10Z): S is Fred's focus ("lets first focus on sway", said before M-S); the pick is confirmed on his reply to the M-S numbers (runner, not hotel: 1x4 first frame 2.67 s cold, Chromium ready 7.15 s; 2x8 1.26 s).**
+  - S, F, O or V. **Status: S is Fred's focus ("lets first focus on sway", 2 Dec), confirmed on the hotel numbers (step 4).**
   - "build it";
   - prices per size;
   - the self-serve caps;
@@ -97,11 +115,12 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
   - uv/venv so pip works on Arch (O only).
 - **Toby:**
   - sell all three sizes (room-1x4, 2x8, 4x16) to everyone, and the per-account cap per size;
-  - the bench hotel;
-  - roll windows (AB#1115 freeze);
+  - the bench hotel (restart nc-miner-test);
+  - whether the kit freeze (29 Nov) still holds, and the roll windows;
   - ready rooms per size;
   - go-live;
-  - network after claim (deny_all for life versus a desktop that browses and agents that call APIs).
+  - network after claim (deny_all for life versus a desktop that browses and agents that call APIs);
+  - native and console creates claim (2c).
 - **Toby (raised by the review):** every image update needs a hotel roll, because of the per-digest allowlist.
 
-_r3.1 (2 Dec): Spock's r3 review items 1 to 4 folded in (M-S host, stale stack state, Reviewbot gate, under-1 s caveat). r3 (2 Dec): Fred's direction to lead with Sway, and the no-GPU check (`omarchy-no-gpu-check.md`), are folded into sections 1 and 4. r2 (2 Dec): Spock's review r1 is folded in (REVIEW-spock-r1.md items 1 to 8); Spock passed r2 with no further findings. #902 merged at e12abde2b5 with 120 s. Bench hotel updated per Spock's headroom check._
+_r4 (3 Dec): my review of r3.1 (`REVIEW-self-r3.1.md`, on Fred's "review yourself") folded in. Ready rooms are BUILT ON with the M1 numbers; F1, only compat callers claim, gets step 2c; the specs for a desktop at boot and the viewer move ahead of Fred's pick (F2); "under 1 s" has a server-side gate and a browser confirmation (F4); the freeze citation and status are corrected (F5); disk band, rests and runtime limits are added to the pool math (F6); the H.264 plus WebCodecs viewer is a candidate (F7). r3.1 (2 Dec): Spock's r3 review items 1 to 4 folded in (M-S host, stale stack state, Reviewbot gate, under-1 s caveat). r3 (2 Dec): Fred's direction to lead with Sway, and the no-GPU check (`omarchy-no-gpu-check.md`), are folded into sections 1 and 4. r2 (2 Dec): Spock's review r1 is folded in (REVIEW-spock-r1.md items 1 to 8); Spock passed r2 with no further findings. #902 merged at e12abde2b5 with 120 s. Bench hotel updated per Spock's headroom check._
