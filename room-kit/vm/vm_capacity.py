@@ -46,7 +46,10 @@ What it counts:
 
 Rules (spec section 9 table), on create (commit) and start (live):
 - memory: create and start, kits + the VMs that hold compute + the extra guests that hold + this
-  VM once, each plus GUEST_OVERHEAD_MIB, plus the 32 GiB reserve (install-sealed.sh) <= MemTotal.
+  VM once, each plus GUEST_OVERHEAD_MIB, plus the 32 GiB reserve (install-sealed.sh) <= MemTotal less
+  the CMA pages of /proc/zoneinfo (vm_mem_cap_kib): SNP guest memory cannot use CMA, and Ubuntu 7.0
+  kernels hold about 49 GiB of KHO scratch there. The VM share is cut the same way. A kit's own
+  assess still counts to MemTotal (its guard rule reads the scratch).
   Start also needs MemAvailable >= mem + overhead + reserve while the guest guard below only warns.
   An enabled VM is committed before QEMU allocates, so two starts in a row cannot both pass on
   memory the first has not taken yet.
@@ -633,6 +636,7 @@ class Host:
     threads: int | None
     asid_capacity: int
     asid_current: int | None
+    cma_kib: int | None = None  # CMA pages of the Normal and Movable zones (KHO scratch); None if unreadable
 
 
 def read_text(rel: str) -> str | None:
@@ -661,9 +665,23 @@ def host_facts() -> Host:
     threads = len(re.findall(r"^processor\s*:", cpuinfo, re.M)) if cpuinfo else None
     # SNP guests draw from the SEV-ES ASID range (scripts/snp_host_check.py).
     capacity = misc_value(read_text("sys/fs/cgroup/misc.capacity"), "sev_es")
+    try:
+        cma_kib = zone_totals(parse_zoneinfo(read_text("proc/zoneinfo") or ""))["cma"] * PAGE // 1024
+    except ValueError:
+        cma_kib = None
     return Host(mem_total_kib=mem.get("MemTotal"), mem_available_kib=mem.get("MemAvailable"),
                 threads=threads or None, asid_capacity=capacity or 0,
-                asid_current=misc_value(read_text("sys/fs/cgroup/misc.current"), "sev_es"))
+                asid_current=misc_value(read_text("sys/fs/cgroup/misc.current"), "sev_es"), cma_kib=cma_kib)
+
+
+def vm_mem_cap_kib(h: Host) -> int | None:
+    """What the VM memory rules count to: MemTotal less the CMA pages. SNP guest memory
+    (guest_memfd) cannot use CMA, and Ubuntu 7.0 kernels reserve about 49 GiB there as KHO scratch
+    (measured 49.15 GiB on the Chicago VM host, 3 Dec 2026), so counting to MemTotal promised VMs
+    memory that only the kits' headroom could give. None when either figure is unreadable."""
+    if h.mem_total_kib is None or h.cma_kib is None:
+        return None
+    return h.mem_total_kib - h.cma_kib
 
 
 # ---- SNP memory watch (docs/specs/sweeper.md, PR 1) ----------------------------------------------
@@ -1124,9 +1142,13 @@ class Ledger:
         need = self.mem_commit_kib(skip) + mem_gib * KIB_PER_GIB + self.overhead_kib
         if h.mem_total_kib is None:
             raise CapacityRefusal("memory", "MemTotal unreadable")
-        if need > h.mem_total_kib:
+        cap = vm_mem_cap_kib(h)
+        if cap is None:
+            raise CapacityRefusal("memory", "proc/zoneinfo unreadable: the CMA (KHO scratch) SNP guests cannot use is unknown")
+        if need > cap:
             raise CapacityRefusal("memory", f"kits, VMs, extra SNP guests, overhead and reserve with this VM need"
-                                            f" {gib(need, KIB_PER_GIB)} of MemTotal {gib(h.mem_total_kib, KIB_PER_GIB)}")
+                                            f" {gib(need, KIB_PER_GIB)} of MemTotal {gib(h.mem_total_kib, KIB_PER_GIB)}"
+                                            f" less CMA (KHO scratch) {gib(h.mem_total_kib - cap, KIB_PER_GIB)}")
         held = len(self.holding(skip))
         asids = self.asid_commit(skip) + 1
         if asids > h.asid_capacity:
@@ -1642,8 +1664,8 @@ def report(broker: dict[str, int] | None = None) -> dict:
             vm_disk_share = (avail - kit_grow - reserve + vm_held) // GIB
     share = {
         "vcpus": None if h.threads is None else h.threads - HOST_THREADS - kits_cpu,
-        "mem_gib": None if h.mem_total_kib is None
-        else (h.mem_total_kib - MEM_RESERVE_GIB * KIB_PER_GIB - kits_mem) // KIB_PER_GIB,
+        "mem_gib": None if vm_mem_cap_kib(h) is None
+        else (vm_mem_cap_kib(h) - MEM_RESERVE_GIB * KIB_PER_GIB - kits_mem) // KIB_PER_GIB,
         "asids": h.asid_capacity - len(led.kits) - len(led.held_extras()),
         "disk_gib": vm_disk_share,
     }
@@ -1651,6 +1673,7 @@ def report(broker: dict[str, int] | None = None) -> dict:
         "enforced": enforced(),
         "host": {"mem_total_mib": None if h.mem_total_kib is None else h.mem_total_kib // KIB_PER_MIB,
                  "mem_available_mib": None if h.mem_available_kib is None else h.mem_available_kib // KIB_PER_MIB,
+                 "cma_mib": None if h.cma_kib is None else h.cma_kib // KIB_PER_MIB,
                  "threads": h.threads, "asid_capacity": h.asid_capacity, "asid_current": h.asid_current},
         "rules": {"mem_reserve_gib": MEM_RESERVE_GIB, "guest_overhead_mib": GUEST_OVERHEAD_MIB,
                   "host_threads": HOST_THREADS, "vm_min_host_free_gib": VM_MIN_HOST_FREE_GIB},
