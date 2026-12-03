@@ -23,7 +23,7 @@
 // An operator (operator key) reads and changes limits at runtime:
 //
 //	GET   /v1/broker/guests        every guest with its limits and room counts
-//	PATCH /v1/broker/guests/<id>   {"max_rooms", "max_creates_per_minute", "default_sealed", "hotels", "policy", "own_hosts_only", "ready_rooms"}
+//	PATCH /v1/broker/guests/<id>   {"max_rooms", "max_creates_per_minute", "default_sealed", "hotels", "policy", "own_hosts_only", "ready_rooms", "native_idempotency"}
 //
 // A runtime change stays in memory only. A restart goes back to the config
 // file, so change the config file to keep a limit.
@@ -72,6 +72,11 @@ type guestLimits struct {
 	// path (claim_record.go; AB#894 design 1). Off unless set; it needs the
 	// broker's ready_rooms config. A PATCH turns it on or off at runtime.
 	ReadyRooms bool `json:"ready_rooms,omitempty"`
+	// NativeIdempotency makes the guest's native creates honour
+	// Idempotency-Key (native_idem.go). Off unless set; a PATCH turns it on
+	// or off at runtime. With ready_rooms on, the ready-room path's own
+	// replay applies instead.
+	NativeIdempotency bool `json:"native_idempotency,omitempty"`
 }
 
 func (l guestLimits) maxRooms() int {
@@ -233,6 +238,9 @@ func (b *broker) guestView(g *guestState) map[string]any {
 	if lim.ReadyRooms { // only when on: a guest without it keeps today's view
 		v["ready_rooms"] = true
 	}
+	if lim.NativeIdempotency { // the same
+		v["native_idempotency"] = true
+	}
 	return v
 }
 
@@ -271,12 +279,13 @@ func (b *broker) patchGuest(w http.ResponseWriter, r *http.Request, id string) {
 		Policy              json.RawMessage `json:"policy"` // null clears the policy
 		OwnHostsOnly        *bool           `json:"own_hosts_only"`
 		ReadyRooms          *bool           `json:"ready_rooms"`
+		NativeIdempotency   *bool           `json:"native_idempotency"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		writeErr(w, 400, "invalid_json", "body must be a JSON object with max_rooms, max_creates_per_minute, default_sealed, hotels, policy, own_hosts_only or ready_rooms")
+		writeErr(w, 400, "invalid_json", "body must be a JSON object with max_rooms, max_creates_per_minute, default_sealed, hotels, policy, own_hosts_only, ready_rooms or native_idempotency")
 		return
 	}
 	if req.ReadyRooms != nil && *req.ReadyRooms && b.pool == nil {
@@ -353,6 +362,9 @@ func (b *broker) patchGuest(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	if req.ReadyRooms != nil {
 		g.limits.ReadyRooms = *req.ReadyRooms
+	}
+	if req.NativeIdempotency != nil {
+		g.limits.NativeIdempotency = *req.NativeIdempotency
 	}
 	writeJSON(w, 200, b.guestView(g))
 }

@@ -654,9 +654,8 @@ func (cc *claimChain) wouldOf(guest string) map[string]any {
 }
 
 // Test 9a. A guest without ready_rooms keeps today's native create, golden:
-// the cold shape, today's headers and timings, no run_id, no claim, even for
-// a create of a key's shape with ready rooms there. Its key is kept on the
-// native door (native_idem.go, Q2b).
+// the cold shape, today's headers and timings, no run_id, nothing kept, no
+// claim, even for a create of a key's shape with ready rooms there.
 func TestNativeFlagOffUnchanged(t *testing.T) {
 	cc := newClaimChain(t, []string{"a"}, 1, nil)
 	r := cc.native(context.Background(), "key2", "K", nativeBody("a"))
@@ -674,33 +673,26 @@ func TestNativeFlagOffUnchanged(t *testing.T) {
 			t.Fatalf("flag off: no %s in %v", h, r.hdr)
 		}
 	}
-	if e := cc.idemEntryOf("g2", "K"); cc.claimsOn("a") != 0 || e == nil || e.door != idemDoorNative {
-		t.Fatalf("flag off: %d claims, entry %+v; want no claim and the key kept on the native door", cc.claimsOn("a"), e)
+	if cc.claimsOn("a") != 0 || cc.idemEntryOf("g2", "K") != nil {
+		t.Fatalf("flag off: %d claims, entry kept %v; want neither", cc.claimsOn("a"), cc.idemEntryOf("g2", "K") != nil)
 	}
 }
 
 // Test 9b. A guest without ready_rooms has its native Idempotency-Key
-// honoured (Q2b, native_idem.go): the same key and body make one room and
-// replay its answer; another body answers 422. Neither claims.
-func TestNativeKeyReplaysWithoutFlag(t *testing.T) {
+// ignored, as today: the same key and body make two rooms.
+func TestNativeKeyIgnoredWithoutFlag(t *testing.T) {
 	cc := newClaimChain(t, []string{"a"}, 1, nil)
 	creates := cc.hotelCreates("a")
 	one := cc.native(context.Background(), "key2", "K", nativeBody("a"))
 	two := cc.native(context.Background(), "key2", "K", nativeBody("a"))
-	if one.status != 202 || two.status != 202 || !bytes.Equal(one.body, two.body) || cc.hotelCreates("a")-creates != 1 {
-		t.Fatalf("same key twice without the flag: %s and %s, %d creates; want one room, replayed", one.body, two.body, cc.hotelCreates("a")-creates)
-	}
-	if other := cc.native(context.Background(), "key2", "K", nativeBody("b")); other.status != 422 || nativeCodeOf(other) != "idempotency_key_reused" {
-		t.Fatalf("another body without the flag: %d %s, want 422", other.status, other.body)
-	}
-	if cc.claimsOn("a") != 0 {
-		t.Fatalf("%d claims without the flag", cc.claimsOn("a"))
+	if one.status != 202 || two.status != 202 || docOf(one)["id"] == docOf(two)["id"] || cc.hotelCreates("a")-creates != 2 {
+		t.Fatalf("same key twice without the flag: %s and %s, %d creates; want two rooms", one.body, two.body, cc.hotelCreates("a")-creates)
 	}
 }
 
 // The rollback by PATCH: a key that claimed (or was kept cold) stays on the
 // runner once the guest's flag is off, so its retry replays rather than
-// making a second room; a new key goes cold and is kept (Q2b).
+// making a second room; a new key takes today's path.
 func TestNativeKeyStaysAfterFlagOff(t *testing.T) {
 	cc := newClaimChain(t, []string{"a"}, 1, nil)
 	ctx := context.Background()
@@ -726,8 +718,8 @@ func TestNativeKeyStaysAfterFlagOff(t *testing.T) {
 	}
 	cc.native(ctx, "key1", "K3", nativeBody("a"))
 	cc.native(ctx, "key1", "K3", nativeBody("a"))
-	if n := cc.hotelCreates("a") - creates; n != 1 {
-		t.Fatalf("a new key twice with the flag off: %d hotel creates, want 1 (kept)", n)
+	if n := cc.hotelCreates("a") - creates; n != 2 {
+		t.Fatalf("a new key twice with the flag off: %d hotel creates, want 2 (today's path)", n)
 	}
 }
 

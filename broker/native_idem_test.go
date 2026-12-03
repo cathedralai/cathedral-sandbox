@@ -1,17 +1,53 @@
 package main
 
-// Tests of native_idem.go: Idempotency-Key on every native create (Q2b).
-// The rig is newChain's: fake sealed hotels a, b and c, guests g1 (key1) and
-// g2 (key2), no ready rooms and no pool.
+// Tests of native_idem.go: Idempotency-Key on the native creates of a guest
+// with native_idempotency on (Q2b). The rig is newChain's: fake sealed
+// hotels a, b and c, guests g1 (key1) and g2 (key2), no ready rooms.
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// idemChain is newChainState with native_idempotency on for the guests
+// named, in the config file (so it survives a restart), and store bounds.
+func idemChain(t *testing.T, stateDir string, store nativeIdemConfig, guests ...string) *testChain {
+	t.Helper()
+	tc := newChainState(t, stateDir)
+	raw, err := os.ReadFile(tc.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for i := range cfg.Guests {
+		for _, id := range guests {
+			if cfg.Guests[i].ID == id {
+				cfg.Guests[i].NativeIdempotency = true
+			}
+		}
+	}
+	cfg.NativeIdemStore = store
+	raw, _ = json.Marshal(cfg)
+	if err := os.WriteFile(tc.cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tc.start(t)
+	return tc
+}
 
 // idemNative sends a native create as guest key with Idempotency-Key idem.
 func idemNative(ctx context.Context, t *testing.T, tc *testChain, key, idem string, body []byte) claimReply {
@@ -39,8 +75,8 @@ func idemBody(job string) []byte {
 	return mustMarshal(map[string]any{"image": "alpine:3.20", "labels": map[string]string{"job": job}})
 }
 
-// hotelCreatesOf is the number of creates every hotel recorded (after its
-// createDelay); hotelPostsOf counts them from the moment they arrive.
+// hotelCreatesOf counts creates the hotels answered (after createDelay);
+// hotelPostsOf counts them from the moment they arrive.
 func hotelCreatesOf(tc *testChain) int {
 	n := 0
 	for _, c := range createsOn(tc) {
@@ -73,10 +109,8 @@ func hotelRoomDeletesOf(tc *testChain) int {
 	return n
 }
 
-func idemEntryIn(tc *testChain, guest, key string) *idemEntry {
-	tc.b.compat.mu.Lock()
-	defer tc.b.compat.mu.Unlock()
-	return tc.b.compat.idem[replayKey(guest, key)]
+func nidemHas(tc *testChain, guest, key string) bool {
+	return tc.b.nidem.has(replayKey(guest, key), time.Now())
 }
 
 func setCreateDelay(tc *testChain, d time.Duration) {
@@ -87,10 +121,23 @@ func setCreateDelay(tc *testChain, d time.Duration) {
 	}
 }
 
+// Off by default: a guest without the switch keeps today's native create,
+// which ignores the key, and the store holds nothing for it.
+func TestNativeIdemOffByDefault(t *testing.T) {
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
+	one := idemNative(context.Background(), t, tc, "key2", "K", idemBody("a"))
+	two := idemNative(context.Background(), t, tc, "key2", "K", idemBody("a"))
+	if one.status != 202 || two.status != 202 || docOf(one)["id"] == docOf(two)["id"] || nidemHas(tc, "g2", "K") {
+		t.Fatalf("g2 without the switch: %s and %s, held %v; want two rooms and nothing held", one.body, two.body, nidemHas(tc, "g2", "K"))
+	}
+}
+
 // The same key and body get the first room's answer, live and after a
-// restart, and no second hotel create (so no second meter sighting).
+// restart, with no second hotel create (so no second meter sighting). The
+// answer is not in client-state.json.
 func TestNativeIdemReplaysSameRoom(t *testing.T) {
-	tc := newChainState(t, t.TempDir())
+	dir := t.TempDir()
+	tc := idemChain(t, dir, nativeIdemConfig{}, "g1")
 	ctx := context.Background()
 	first := idemNative(ctx, t, tc, "key1", "K", idemBody("a"))
 	if first.status != 202 || first.hdr.Get("X-Room-Receipt") == "" {
@@ -99,7 +146,7 @@ func TestNativeIdemReplaysSameRoom(t *testing.T) {
 	check := func(when string) {
 		t.Helper()
 		again := idemNative(ctx, t, tc, "key1", "K", idemBody("a"))
-		if again.status != 202 || !bytes.Equal(again.body, first.body) || !sameRoomHeaders(first.hdr, again.hdr) {
+		if again.status != 202 || !bytes.Equal(again.body, first.body) || !sameRoomHeaders(first.hdr, again.hdr) || again.hdr.Get("X-Broker-Hotel") != first.hdr.Get("X-Broker-Hotel") {
 			t.Fatalf("%s: replay %d %v %s, want %v %s", when, again.status, again.hdr, again.body, first.hdr, first.body)
 		}
 		if n := hotelCreatesOf(tc); n != 1 {
@@ -107,8 +154,14 @@ func TestNativeIdemReplaysSameRoom(t *testing.T) {
 		}
 	}
 	check("live")
+	if err := tc.b.nidem.flush(time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	if err := tc.b.saveCompat(); err != nil {
 		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dir, stateFile)); bytes.Contains(raw, []byte("|K")) {
+		t.Fatalf("the native answer is in %s", stateFile)
 	}
 	tc.start(t)
 	check("after a restart")
@@ -117,7 +170,7 @@ func TestNativeIdemReplaysSameRoom(t *testing.T) {
 // A request with the key of a create in flight waits for it and gets its
 // answer; only the first makes a hotel create.
 func TestNativeIdemConcurrentRetryWaits(t *testing.T) {
-	tc := newChain(t)
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
 	setCreateDelay(tc, 500*time.Millisecond)
 	waiting := waitingHook(t)
 	owner := make(chan claimReply, 1)
@@ -137,15 +190,12 @@ func TestNativeIdemConcurrentRetryWaits(t *testing.T) {
 
 // A 5xx is not kept: the next request with the same key and body runs again.
 func TestNativeIdem5xxFreesKey(t *testing.T) {
-	tc := newChain(t)
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
 	bad := mustMarshal(map[string]any{"image": "nosuch/x:1"}) // the fake hotel's 502 image_pull_failed
 	for i := 1; i <= 2; i++ {
 		r := idemNative(context.Background(), t, tc, "key1", "K", bad)
-		if r.status != 502 {
-			t.Fatalf("try %d: %d %s, want 502", i, r.status, r.body)
-		}
-		if e := idemEntryIn(tc, "g1", "K"); e != nil {
-			t.Fatalf("try %d: the 502 was kept", i)
+		if r.status != 502 || nidemHas(tc, "g1", "K") {
+			t.Fatalf("try %d: %d %s, held %v; want 502, not kept", i, r.status, r.body, nidemHas(tc, "g1", "K"))
 		}
 		if n := hotelPostsOf(tc); n != i {
 			t.Fatalf("try %d: %d hotel creates, want %d (the retry runs again)", i, n, i)
@@ -153,23 +203,23 @@ func TestNativeIdem5xxFreesKey(t *testing.T) {
 	}
 }
 
-// A 4xx is not kept on the native door: it left no room, so the key is free
-// for the corrected create, which gets a room (no 422).
+// A 4xx is not kept: it left no room, so the key is free for the corrected
+// create, which gets a room (no 422).
 func TestNativeIdem4xxFreesKey(t *testing.T) {
-	tc := newChain(t)
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
 	r := idemNative(context.Background(), t, tc, "key1", "K", mustMarshal(map[string]any{"image": "alpine:3.20", "count": 0}))
-	if r.status != 400 || errCode(docOf(r)) != "invalid_count" || idemEntryIn(tc, "g1", "K") != nil {
-		t.Fatalf("count 0: %d %s, entry kept %v; want 400 invalid_count, not kept", r.status, r.body, idemEntryIn(tc, "g1", "K") != nil)
+	if r.status != 400 || errCode(docOf(r)) != "invalid_count" || nidemHas(tc, "g1", "K") {
+		t.Fatalf("count 0: %d %s, held %v; want 400 invalid_count, not kept", r.status, r.body, nidemHas(tc, "g1", "K"))
 	}
 	if ok := idemNative(context.Background(), t, tc, "key1", "K", idemBody("a")); ok.status != 202 || hotelCreatesOf(tc) != 1 {
 		t.Fatalf("the corrected create: %d %s, %d hotel creates; want one room", ok.status, ok.body, hotelCreatesOf(tc))
 	}
 }
 
-// Another body under a kept key answers 422 in the native envelope, and so
-// does the compat door under the same key; neither makes a room.
+// Another body under a held key answers 422 in the native envelope and makes
+// no room. Keys are per door: the compat door's replay is its own.
 func TestNativeIdemOtherBody422(t *testing.T) {
-	tc := newChain(t)
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
 	if first := idemNative(context.Background(), t, tc, "key1", "K", idemBody("a")); first.status != 202 {
 		t.Fatalf("first: %d %s", first.status, first.body)
 	}
@@ -177,19 +227,18 @@ func TestNativeIdemOtherBody422(t *testing.T) {
 	if other.status != 422 || nativeCodeOf(other) != "idempotency_key_reused" {
 		t.Fatalf("another body: %d %s, want 422 idempotency_key_reused", other.status, other.body)
 	}
-	compat := postCreate(context.Background(), t, tc.srv.URL, "key1", "K", mustMarshal(map[string]any{"template": "room-1x4"}))
-	if compat.status != 422 || compatCodeOf(compat) != "idempotency_key_reused" {
-		t.Fatalf("compat door: %d %s, want 422 in the compat envelope", compat.status, compat.body)
-	}
 	if n := hotelCreatesOf(tc); n != 1 {
 		t.Fatalf("%d hotel creates, want 1", n)
+	}
+	if compat := postCreate(context.Background(), t, tc.srv.URL, "key1", "K", mustMarshal(map[string]any{"template": "room-1x4"})); compat.status >= 300 {
+		t.Fatalf("compat door, same key: %d %s; want its own create", compat.status, compat.body)
 	}
 }
 
 // One guest's key is its own: g2 sending g1's key and body gets its own
 // room, and each replay returns that guest's room.
 func TestNativeIdemPerGuest(t *testing.T) {
-	tc := newChain(t)
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1", "g2")
 	ctx := context.Background()
 	one := idemNative(ctx, t, tc, "key1", "K", idemBody("a"))
 	two := idemNative(ctx, t, tc, "key2", "K", idemBody("a"))
@@ -206,11 +255,10 @@ func TestNativeIdemPerGuest(t *testing.T) {
 	}
 }
 
-// A keyed bulk create is kept whole and replayed; a keyed count above 1000
-// is refused before anything runs, while a create without a key keeps the
-// 10000 bound.
+// A keyed bulk create is kept whole and replayed. A keyed count above 1000
+// is refused before anything runs, for a guest with the switch only.
 func TestNativeIdemBulk(t *testing.T) {
-	tc := newChain(t)
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
 	ctx := context.Background()
 	body := mustMarshal(map[string]any{"image": "alpine:3.20", "count": 3})
 	first := idemNative(ctx, t, tc, "key1", "B", body)
@@ -223,16 +271,20 @@ func TestNativeIdemBulk(t *testing.T) {
 	if n := hotelCreatesOf(tc); n != 3 {
 		t.Fatalf("%d hotel creates, want 3", n)
 	}
-	big := idemNative(ctx, t, tc, "key1", "C", mustMarshal(map[string]any{"image": "alpine:3.20", "count": 1001}))
-	if big.status != 400 || errCode(docOf(big)) != "invalid_count" || !strings.Contains(string(big.body), "Idempotency-Key") || idemEntryIn(tc, "g1", "C") != nil {
-		t.Fatalf("keyed count 1001: %d %s, want 400 invalid_count, nothing kept", big.status, big.body)
+	big := mustMarshal(map[string]any{"image": "alpine:3.20", "count": 1001})
+	r := idemNative(ctx, t, tc, "key1", "C", big)
+	if r.status != 400 || errCode(docOf(r)) != "invalid_count" || !strings.Contains(string(r.body), "Idempotency-Key") || nidemHas(tc, "g1", "C") {
+		t.Fatalf("g1 keyed count 1001: %d %s, want 400 invalid_count, nothing held", r.status, r.body)
+	}
+	// g2 has no switch: today's path answers, here its room limit (5).
+	if status, doc := tc.call(t, "operator-key", "PATCH", "/v1/broker/guests/g2", map[string]any{"max_rooms": 5}); status != 200 {
+		t.Fatalf("PATCH g2: %d %v", status, doc)
+	}
+	if r := idemNative(ctx, t, tc, "key2", "C", big); r.status != 400 || errCode(docOf(r)) != "count_over_room_limit" {
+		t.Fatalf("g2 keyed count 1001: %d %s, want today's count_over_room_limit", r.status, r.body)
 	}
 	if n := hotelCreatesOf(tc); n != 3 {
-		t.Fatalf("the refused count made %d hotel creates", n-3)
-	}
-	over := idemNative(ctx, t, tc, "key1", "", mustMarshal(map[string]any{"image": "alpine:3.20", "count": 10001}))
-	if over.status != 400 || !strings.Contains(string(over.body), "between 1 and 10000") {
-		t.Fatalf("unkeyed count 10001: %d %s, want today's bound", over.status, over.body)
+		t.Fatalf("the refused counts made %d hotel creates", n-3)
 	}
 	for _, c := range []struct {
 		body string
@@ -244,11 +296,10 @@ func TestNativeIdemBulk(t *testing.T) {
 	}
 }
 
-// A guest without ready_rooms keeps today's caller-gone path under a key:
-// the caller leaves, its room is reaped, nothing is kept, and the retry
-// with the key makes a new room.
+// Caller gone keeps today's path under a key: the room is reaped, nothing
+// is kept, and the retry with the key makes a new room.
 func TestNativeIdemCallerGoneReaps(t *testing.T) {
-	tc := newChain(t)
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
 	setCreateDelay(tc, 600*time.Millisecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	gone := make(chan claimReply, 1)
@@ -257,7 +308,7 @@ func TestNativeIdemCallerGoneReaps(t *testing.T) {
 	cancel()
 	<-gone
 	waitFor(t, "the reap of the first room", func() bool { return hotelRoomDeletesOf(tc) == 1 })
-	waitFor(t, "the key freed", func() bool { return idemEntryIn(tc, "g1", "K") == nil })
+	waitFor(t, "the key freed", func() bool { return !nidemHas(tc, "g1", "K") })
 	setCreateDelay(tc, 0)
 	again := idemNative(context.Background(), t, tc, "key1", "K", idemBody("a"))
 	if again.status != 202 || hotelCreatesOf(tc) != 2 || hotelRoomDeletesOf(tc) != 1 {
@@ -269,7 +320,7 @@ func TestNativeIdemCallerGoneReaps(t *testing.T) {
 // A request waiting on a create whose caller left does not get that
 // caller's 499: it runs its own create and gets a room, which is then kept.
 func TestNativeIdemWaiterRunsAfterOwnerLeft(t *testing.T) {
-	tc := newChain(t)
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
 	setCreateDelay(tc, 600*time.Millisecond)
 	waiting := waitingHook(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -292,10 +343,9 @@ func TestNativeIdemWaiterRunsAfterOwnerLeft(t *testing.T) {
 }
 
 // A create the guest's own delete by label removed ran: its 409
-// deleted_during_create is kept, and the retry with the key gets it rather
-// than a new room.
+// deleted_during_create is kept, and the retry gets it, not a new room.
 func TestNativeIdemDeletedDuringCreateKept(t *testing.T) {
-	tc := newChain(t)
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
 	setCreateDelay(tc, 500*time.Millisecond)
 	first := make(chan claimReply, 1)
 	go func() { first <- idemNative(context.Background(), t, tc, "key1", "K", idemBody("a")) }()
@@ -310,5 +360,229 @@ func TestNativeIdemDeletedDuringCreateKept(t *testing.T) {
 	setCreateDelay(tc, 0)
 	if again := idemNative(context.Background(), t, tc, "key1", "K", idemBody("a")); again.status != 409 || !bytes.Equal(again.body, r.body) || hotelPostsOf(tc) != 1 {
 		t.Fatalf("retry: %d %s, %d hotel creates; want the kept 409 and no new create", again.status, again.body, hotelPostsOf(tc))
+	}
+}
+
+// Switching the guest off keeps its held keys replaying; a new key goes back
+// to today's path.
+func TestNativeIdemKeyStaysAfterSwitchOff(t *testing.T) {
+	tc := idemChain(t, "", nativeIdemConfig{}, "g1")
+	ctx := context.Background()
+	first := idemNative(ctx, t, tc, "key1", "K", idemBody("a"))
+	if status, doc := tc.call(t, "operator-key", "PATCH", "/v1/broker/guests/g1", map[string]any{"native_idempotency": false}); status != 200 || doc["native_idempotency"] != nil {
+		t.Fatalf("PATCH off: %d %v", status, doc)
+	}
+	if again := idemNative(ctx, t, tc, "key1", "K", idemBody("a")); !bytes.Equal(again.body, first.body) || hotelCreatesOf(tc) != 1 {
+		t.Fatalf("held key after the switch is off: %s, %d creates; want the first answer", again.body, hotelCreatesOf(tc))
+	}
+	idemNative(ctx, t, tc, "key1", "N", idemBody("a"))
+	idemNative(ctx, t, tc, "key1", "N", idemBody("a"))
+	if n := hotelCreatesOf(tc); n != 3 || nidemHas(tc, "g1", "N") {
+		t.Fatalf("a new key with the switch off: %d hotel creates, want 3 (today's path)", n)
+	}
+}
+
+// A guest with ready_rooms and native_idempotency both on keeps the
+// ready-room path (#947): the create claims, and its outcome is in the
+// claim map, not this store.
+func TestNativeIdemReadyRoomsWins(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, func(c *config) { c.Guests[0].NativeIdempotency = true })
+	r := cc.native(context.Background(), "key1", "K", nativeBody("a"))
+	if r.status != 202 || docOf(r)["run_id"] == nil {
+		t.Fatalf("both flags: %d %s, want a claim", r.status, r.body)
+	}
+	if held, claimed := cc.b.nidem.has(replayKey("g1", "K"), time.Now()), cc.b.pool.claimOutcome(replayKey("g1", "K")) != nil; held || !claimed {
+		t.Fatalf("both flags: held here %v, a claim outcome %v; want the claim outcome only", held, claimed)
+	}
+}
+
+// A save never holds up a create: with a save held mid-write, a new keyed
+// create and a replay both answer, and the held batch is written after.
+func TestNativeIdemCreateNotBlockedBySave(t *testing.T) {
+	dir := t.TempDir()
+	tc := idemChain(t, dir, nativeIdemConfig{}, "g1")
+	ctx := context.Background()
+	first := idemNative(ctx, t, tc, "key1", "K1", idemBody("a"))
+	inWrite, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := closeOnCleanup(t, release)
+	var once sync.Once
+	old := nativeIdemDuringWrite
+	nativeIdemDuringWrite = func() { once.Do(func() { close(inWrite) }); <-release }
+	t.Cleanup(func() { nativeIdemDuringWrite = old })
+	saved := make(chan error, 1)
+	go func() { saved <- tc.b.nidem.flush(time.Now()) }()
+	within(t, "the save mid-write", inWrite)
+	done := make(chan [2]claimReply, 1)
+	go func() {
+		done <- [2]claimReply{idemNative(ctx, t, tc, "key1", "K2", idemBody("b")), idemNative(ctx, t, tc, "key1", "K1", idemBody("a"))}
+	}()
+	select {
+	case got := <-done:
+		if got[0].status != 202 || !bytes.Equal(got[1].body, first.body) {
+			t.Fatalf("during the save: new %d %s, replay %s", got[0].status, got[0].body, got[1].body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a create waited for the save")
+	}
+	releaseOnce()
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+	nativeIdemDuringWrite = old
+	if err := tc.b.nidem.flush(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	s2 := loadNativeIdemStore(nativeIdemConfig{}, dir, time.Now())
+	if !s2.has(replayKey("g1", "K1"), time.Now()) || !s2.has(replayKey("g1", "K2"), time.Now()) {
+		t.Fatalf("after the saves: %d answers on disk, want K1 and K2", len(s2.m))
+	}
+}
+
+// keepN puts n kept answers of guest into s, at times from at, one ms apart.
+func keepN(s *nativeIdemStore, guest string, n int, at time.Time, body, receipt []byte) {
+	for i := 0; i < n; i++ {
+		k := fmt.Sprintf("%s|/v1/sandboxes|k%d", guest, i)
+		e, _ := s.begin(k, guest, "f", at)
+		s.finish(e, 202, body, http.Header{"X-Room-Receipt": {string(receipt)}, "X-Broker-Hotel": {"a"}}, true, at.Add(time.Duration(i)*time.Millisecond))
+	}
+}
+
+// The TTL and the per-guest cap: oldest first, live and after a load, and a
+// segment goes once its successor is older than the TTL.
+func TestNativeIdemStoreTTLAndCap(t *testing.T) {
+	dir := t.TempDir()
+	cfg := nativeIdemConfig{TTLSeconds: 3600, MaxPerGuest: 3}
+	s := newNativeIdemStore(cfg, dir)
+	t0 := time.Now().Add(-30 * time.Minute)
+	keepN(s, "ga", 5, t0, []byte(`{"id":"x"}`), []byte("r"))
+	keepN(s, "gb", 1, t0, []byte(`{"id":"y"}`), []byte("r"))
+	want := func(s *nativeIdemStore, when string, now time.Time, held ...string) {
+		t.Helper()
+		for _, k := range []string{"ga|/v1/sandboxes|k0", "ga|/v1/sandboxes|k1", "ga|/v1/sandboxes|k2", "ga|/v1/sandboxes|k3", "ga|/v1/sandboxes|k4", "gb|/v1/sandboxes|k0"} {
+			in := false
+			for _, h := range held {
+				in = in || h == k
+			}
+			if s.has(k, now) != in {
+				t.Fatalf("%s: %s held %v, want %v", when, k, s.has(k, now), in)
+			}
+		}
+	}
+	all := []string{"ga|/v1/sandboxes|k2", "ga|/v1/sandboxes|k3", "ga|/v1/sandboxes|k4", "gb|/v1/sandboxes|k0"}
+	want(s, "live", time.Now(), all...)
+	if err := s.flush(t0); err != nil {
+		t.Fatal(err)
+	}
+	want(loadNativeIdemStore(cfg, dir, time.Now()), "loaded", time.Now(), all...)
+	later := t0.Add(61 * time.Minute)
+	want(s, "after the TTL", later)
+	want(loadNativeIdemStore(cfg, dir, later), "loaded after the TTL", later)
+	s.sweep(later)
+	if len(s.m) != 0 || len(s.guests) != 0 {
+		t.Fatalf("sweep left %d answers, %d guests", len(s.m), len(s.guests))
+	}
+	// Two more segments; the first goes once the second is older than the TTL.
+	keepN(s, "ga", 1, later, []byte(`{"id":"z"}`), []byte("r"))
+	if err := s.flush(later); err != nil {
+		t.Fatal(err)
+	}
+	keepN(s, "gb", 1, later.Add(2*time.Hour), []byte(`{"id":"w"}`), []byte("r"))
+	if err := s.flush(later.Add(2 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	segs, _ := s.segments()
+	if len(segs) != 2 || !segs[0].start.Equal(time.Unix(0, later.UnixNano())) {
+		t.Fatalf("segments %v, want the last two", segs)
+	}
+}
+
+// TestNativeIdemScale fills the store with 1M answers and reports the
+// create step, the save, the load, the file size and the memory, and the
+// create step while a save of 200k answers runs against one with no save.
+// Heavy: set NATIVE_IDEM_SCALE=1 to run it.
+func TestNativeIdemScale(t *testing.T) {
+	if os.Getenv("NATIVE_IDEM_SCALE") == "" {
+		t.Skip("set NATIVE_IDEM_SCALE=1 (about 3 GB of memory and 2.5 GB of disk)")
+	}
+	const guests, perGuest = 10, 100000
+	dir := t.TempDir()
+	cfg := nativeIdemConfig{MaxPerGuest: perGuest}
+	s := newNativeIdemStore(cfg, dir)
+	// A native 202 of about 600 bytes and a receipt header of about 1.5 KB.
+	body := []byte(`{"expires_at":"2026-12-03T12:00:00Z","hotel":"nc-sealed-3","id":"nc-sealed-3.sbx_7d9a7fd54d39","isolation":{"kind":"sealed","tee":"sev-snp","measurement":"` + strings.Repeat("ab", 48) + `","binding_sha256":"` + strings.Repeat("cd", 32) + `"},"labels":{"job":"job42","cathedral.guest":"g","cathedral.batch":"` + strings.Repeat("e", 36) + `"},"resources":{"vcpu":1,"memory_gib":2,"disk_gib":10},"state":"running"}` + "\n")
+	receipt := []byte(strings.Repeat("R", 1500))
+	runtime.GC()
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	now := time.Now()
+	began := time.Now()
+	for g := 0; g < guests; g++ {
+		keepN(s, fmt.Sprintf("guest%d", g), perGuest, now, body, receipt)
+	}
+	fill := time.Since(began)
+	began = time.Now()
+	if err := s.flush(now); err != nil {
+		t.Fatal(err)
+	}
+	save := time.Since(began)
+	runtime.GC()
+	runtime.ReadMemStats(&m1)
+	var size int64
+	segs, _ := s.segments()
+	for _, sg := range segs {
+		if fi, err := os.Stat(sg.path); err == nil {
+			size += fi.Size()
+		}
+	}
+	// The create step (begin + finish, as a create does) with no save, then
+	// while a save of a 200k-answer batch runs.
+	step := func(i int, tag string) time.Duration {
+		t0 := time.Now()
+		e, _ := s.begin(fmt.Sprintf("guest0|/v1/sandboxes|%s%d", tag, i), "guest0", "f", time.Now())
+		s.finish(e, 202, body, http.Header{"X-Room-Receipt": {string(receipt)}}, true, time.Now())
+		return time.Since(t0)
+	}
+	pct := func(d []time.Duration) string {
+		sort.Slice(d, func(i, j int) bool { return d[i] < d[j] })
+		return fmt.Sprintf("p50 %s, p99 %s, max %s (%d steps)", d[len(d)/2], d[len(d)*99/100], d[len(d)-1], len(d))
+	}
+	var quiet []time.Duration
+	for i := 0; i < 200000; i++ {
+		quiet = append(quiet, step(i, "quiet"))
+	}
+	if err := s.flush(now); err != nil { // the quiet steps' own records
+		t.Fatal(err)
+	}
+	keepN(s, "guest10", 200000, now, body, receipt) // a 200k-answer batch for the save below
+	saveDone := make(chan time.Duration, 1)
+	go func() {
+		t0 := time.Now()
+		if err := s.flush(now); err != nil {
+			t.Error(err)
+		}
+		saveDone <- time.Since(t0)
+	}()
+	var during []time.Duration
+	var batchSave time.Duration
+	for running := true; running; {
+		select {
+		case batchSave = <-saveDone:
+			running = false
+		default:
+			during = append(during, step(len(during), "during"))
+		}
+	}
+	began = time.Now()
+	s2 := loadNativeIdemStore(cfg, dir, time.Now())
+	load := time.Since(began)
+	t.Logf("1M answers (%d guests x %d): fill %s (%.1f us per create step), heap after the save %d MB",
+		guests, perGuest, fill.Round(time.Millisecond), float64(fill.Microseconds())/float64(guests*perGuest), (m1.HeapAlloc-m0.HeapAlloc)>>20)
+	t.Logf("save of 1M in one batch: %s, %d MB on disk in %d segments", save.Round(time.Millisecond), size>>20, len(segs))
+	t.Logf("create step, no save: %s", pct(quiet))
+	t.Logf("create step, during a %s save of 200k: %s", batchSave.Round(time.Millisecond), pct(during))
+	t.Logf("load: %s for %d answers", load.Round(time.Millisecond), len(s2.m))
+	// Each guest at its cap: guest0 to guest9, and guest10's 200k cut to 100k.
+	if len(s2.m) != (guests+1)*perGuest {
+		t.Fatalf("loaded %d answers, want %d", len(s2.m), (guests+1)*perGuest)
 	}
 }

@@ -26,9 +26,6 @@ const (
 	stateFile      = "client-state.json"
 	stateKeep      = 48 * time.Hour // idempotency answers and tombstones
 	stateSaveEvery = time.Second
-	// A save above either bound is logged (saveCompat).
-	stateSaveWarnBytes = 32 << 20
-	stateSaveWarnTime  = 100 * time.Millisecond
 )
 
 type savedIdem struct {
@@ -64,6 +61,10 @@ func (b *broker) saveLoop(ctx context.Context) {
 	if b.cfg.StateDir == "" {
 		return
 	}
+	// The native idempotency store saves in its own goroutine and never
+	// under compat.mu (native_idem.go); its last batch is written at stop.
+	nidemDone := b.nidem.start(ctx)
+	defer func() { <-nidemDone }()
 	t := time.NewTicker(stateSaveEvery)
 	defer t.Stop()
 	for {
@@ -96,7 +97,6 @@ func (b *broker) saveCompat() error {
 	// save must never be overwritten by an older snapshot.
 	b.stateSaveMu.Lock()
 	defer b.stateSaveMu.Unlock()
-	began := time.Now()
 	st := savedState{
 		UUIDs: map[string]string{}, Idem: map[string]savedIdem{}, Tombs: map[string]savedTomb{},
 		Images: map[string]*compatImage{}, GuestRooms: map[string]map[string]map[string]bool{},
@@ -170,15 +170,7 @@ func (b *broker) saveCompat() error {
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, filepath.Join(b.cfg.StateDir, stateFile)); err != nil {
-		return err
-	}
-	// The snapshot is taken under compat.mu, which every keyed create and
-	// exec start waits for: a large file is latency (spec 2c, state file).
-	if took := time.Since(began); len(raw) > stateSaveWarnBytes || took > stateSaveWarnTime {
-		log.Printf("client state save is large or slow: %d bytes, %d replay entries, %s", len(raw), len(st.Idem), took.Round(time.Millisecond))
-	}
-	return nil
+	return os.Rename(tmp, filepath.Join(b.cfg.StateDir, stateFile))
 }
 
 // afterStateSnapshot runs between a save's snapshot and its write. Tests use
