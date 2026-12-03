@@ -78,6 +78,7 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 | 4 | Fred confirms S on the hotel numbers (F is the fallback) | Fred | step 3 |
 | 5 | PRs for 2a to 2c, each with a review at its head | me, Spock, Reviewbot | review, CI green |
 | 6 | Build the chosen image, one digest. Pinned templates per size | me | Fred: "build it" |
+| 6a | **Switch room-1x4, 2x8 and 4x16 from alpine:3.20 to the one desktop image** (pool keys = room-* plus the receipt 1 body hash; no desktop-* family). The old alpine room-* stay as the rollback, one broker swap back. Our largest customer creates about 7k rooms a day, all room-1x4, on alpine (Spock, 7-day broker logs) | Toby | the bench numbers (cold start, disk per room, idle memory per room), then Toby's word on timing |
 | 7 | Hotel PR for 2a, plus a roll with the image prefetched and the port WebSocket on every hotel; and a broker swap, because new templates change catalog.digest | Toby | Toby's word per roll (freeze lifted 3 Dec) |
 | 8 | Selling: per-account caps for 2x8 and 4x16, key minting (AB#1089), direct pricing per size (AB#1095) | Toby, Fred | prices: Fred |
 | 9 | Switch on: one size and one guest, then n of at least 25 per size, then all sizes, then all customers. **Pool math first** (below) | Toby | the under-1 s gate (section 4) |
@@ -108,6 +109,7 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 ## 5. Decisions
 
 - **Decided:** Fred, 3 Dec (Core 20815), verbatim: "1  unfreeze / 2  on / 4 yes use on all". (1) The 29 Nov kit freeze is lifted. (2) nc-miner-test goes on for the desktop bench at 3 vCPU / 12 GiB; Spock starts it only when the bench is ready, and stops it after each test (at 3 vCPU Frankfurt is at 188 of 188, which blocks the last 2x4 VM slot). (4) Ready rooms for every order path: step 2c goes ahead.
+- **Decided (stated by Spock in Core from Fred's earlier words, 3 Dec):** (Q1) the console reaches instant sandboxes through the direct path (Fred 30 Nov: "everything sohuld go through direct path"; Core 20815 "use on all"). (Q2) one image: room-* move to the desktop image, with no separate desktop-* sizes (Fred 1 Dec: "not many images but one"), at the gated step 6a. Pending in Core: internet on by default for every create, or desktops only.
 - **Decided:** network after claim. Fred, 3 Dec (Core 20813), verbatim: "On, unless they say off. Default mode shoild be on with no auto switch off". A claimed room gets egress ON by default, OFF only on the customer's request, and nothing switches it off on its own. This settles spec 2a option A (egress opened at the claim); 2a still has to say what the claim receipt proves once egress is open.
 - **Fred:**
   - S, F, O or V. **Status: S is Fred's focus ("lets first focus on sway", 2 Dec), confirmed on the hotel numbers (step 4).**
