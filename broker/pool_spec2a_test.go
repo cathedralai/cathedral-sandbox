@@ -6,6 +6,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -270,5 +273,100 @@ func TestClaimOfADeadReadyRoomGoesCold(t *testing.T) {
 	}
 	if got := cc.claimedRooms("a"); len(got) != 0 {
 		t.Fatalf("claims %v: the dead room was claimed", got)
+	}
+}
+
+// readyRoomsFileOfMain is state_dir/ready-rooms.json as main's broker (before
+// spec 2a) writes it for a node-22 target of 2: the file a first restart
+// after the update loads. Byte-equal to what this build writes.
+const readyRoomsFileOfMain = `{
+  "version": 1,
+  "per_hotel": {
+    "node-22": 2
+  },
+  "refill_per_second": 4,
+  "refill_during_claims": 1,
+  "reserve_share": 0.25
+}`
+
+// Spock's condition 1 on r3: the first restart after the update finds
+// node-22 pool rooms the old broker made, and filed by image, and files them
+// under node-22 by their receipt 1 body hash. Their receipt 1 hashes the
+// exact bytes main's broker sent (node22PoolBody, captured on main), so
+// nothing about them depends on this build. With the old broker's targets
+// file, the pool is at target: no room is deleted or remade, and a claim
+// takes one.
+func TestPoolFirstRestartAfterTheUpdateFilesOldNode22Rooms(t *testing.T) {
+	pc := newPoolChain(t, []string{"a"}, nil)
+	f := pc.hotels["a"]
+	// Before the update: two node-22 rooms the old broker made, and its
+	// targets file.
+	f.addRoomBody("r-old-1", []byte(node22PoolBody), "pool")
+	f.addRoomBody("r-old-2", []byte(node22PoolBody), "pool")
+	if err := os.MkdirAll(pc.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pc.stateDir, readyRoomsFile), []byte(readyRoomsFileOfMain), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pc.start() // the first start of this build
+	pc.up("a")
+	pc.steps("a", 3)
+	pc.b.mu.Lock()
+	ph := pc.b.pool.hotel("a")
+	for _, id := range []string{"r-old-1", "r-old-2"} {
+		if pr := ph.rooms[id]; pr == nil || pr.state != poolReady || pr.key != "node-22" {
+			pc.b.mu.Unlock()
+			t.Fatalf("room %s: %+v, want ready under node-22\n%s", id, pr, pc.debug("a"))
+		}
+	}
+	pc.b.mu.Unlock()
+	if d, c := f.roomDeletes(), f.creates(); len(d) != 0 || len(c) != 0 {
+		t.Fatalf("%d deletes, %d creates: the old rooms meet the old target", len(d), len(c))
+	}
+	_, view := pc.operator("GET", "/v1/broker/ready-rooms", nil)
+	per, _ := view["settings"].(map[string]any)["per_hotel"].(map[string]any)
+	if len(per) != 1 || per["node-22"] != float64(2) {
+		t.Fatalf("targets %v, want node-22 at 2 from the old file", per)
+	}
+	take := pc.b.takeReadyRoom(pc.b.guests["g1"], pc.b.pool.key("node-22"), placement{}, map[*hotel]bool{})
+	if take == nil || (take.hid != "r-old-1" && take.hid != "r-old-2") {
+		t.Fatalf("a node-22 claim took %+v, want an old room", take)
+	}
+}
+
+// Spock's condition 2 on r3: this build reaches production through a broker
+// swap whose rehearsal loads it in -trial mode on a copy of the live state.
+// After that load the pool keys and targets are what they were: GET
+// ready-rooms before and after, node-22's target equal. The targets file is
+// main's format, byte for byte, and the trial load leaves it as it was.
+func TestReadyRoomsKeysAndTargetsSurviveATrialLoad(t *testing.T) {
+	pc := newPoolChain(t, []string{"a"}, nil)
+	pc.up("a")
+	pc.target(2)
+	path := filepath.Join(pc.stateDir, readyRoomsFile)
+	file, err := os.ReadFile(path)
+	if err != nil || string(file) != readyRoomsFileOfMain {
+		t.Fatalf("targets file %q (%v), want main's bytes", file, err)
+	}
+	_, before := pc.operator("GET", "/v1/broker/ready-rooms", nil)
+	setTrial(t)
+	pc.start()
+	st, after := pc.operator("GET", "/v1/broker/ready-rooms", nil)
+	if st != 200 {
+		t.Fatalf("GET ready-rooms in trial mode: %d %v", st, after)
+	}
+	for _, field := range []string{"guest", "keys", "settings"} {
+		b, _ := json.Marshal(before[field])
+		a, _ := json.Marshal(after[field])
+		if string(b) != string(a) {
+			t.Fatalf("%s before the trial load %s, after %s", field, b, a)
+		}
+	}
+	if per := after["settings"].(map[string]any)["per_hotel"].(map[string]any); per["node-22"] != float64(2) {
+		t.Fatalf("node-22 target after the trial load %v, want 2", per["node-22"])
+	}
+	if again, _ := os.ReadFile(path); string(again) != readyRoomsFileOfMain {
+		t.Fatalf("the trial load changed the targets file: %q", again)
 	}
 }
