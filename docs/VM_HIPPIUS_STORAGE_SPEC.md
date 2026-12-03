@@ -126,7 +126,7 @@
   - Sync (timer, 30 s): on a new `seq`, make the crypt key once (`/var/lib/cathedral-storage/key`), write `rclone.conf`, restart the mount; on the first record, move local `/storage` files into the mount.
   - Mount: rclone crypt over `hippius:<bucket>/vm/<id>/` at `/storage`, retried every 30 s while Hippius is down or the key is dead. Config per step 0 (`vmstorage/rclone.go`): path style, region `decentralized`, `no_check_bucket`, `list_version = 2`, remote ending in `/`.
   - `sudo cathedral-storage export-key` prints the crypt section. Cathedral never holds the key.
-- **Image (step 3):** `rclone` and `fuse3` join BASE_PKGS (`build-bundle.sh:35`), pinned by the snapshot and `packages.lock`; the units are enabled with the others (`build-bundle.sh:248`). [U] rclone 1.60 against Hippius on a real VM (Q10).
+- **Image (step 3):** `rclone` and `fuse3` join BASE_PKGS (`build-bundle.sh:35`), pinned by the snapshot and `packages.lock`; the units are enabled with the others (`build-bundle.sh:248`). [M] rclone 1.60 against Hippius on a real VM (Q10, 3 Dec): every upload refused, 400 AccessControlListNotSupported, because 1.60.1 always sends x-amz-acl. Fix: rclone leaves BASE_PKGS and the base root takes upstream v1.76.0 at `/usr/bin/rclone` (`RCLONE_ZIP`, sha256 from rclone's signed SHA256SUMS); 1.61.0 and 1.76.0 passed a 1 MiB put and a 300 MiB multipart on Hippius with sha256 match.
 - **Local `/storage`:** first boot makes it (0755, the VM user's) in `internal/vmroot/tree.go`, beside the user it creates (line 117).
 
 ## 6. Admin API (new `broker/vm_storage_admin.go`)
