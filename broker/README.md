@@ -724,8 +724,10 @@ Every other create goes cold with today's answer, unchanged.
 - **The shape** (`native_claim.go`, `nativeReadyKeyOf`): `count` 1; no
   `X-Broker-Return-Create-Request` and no owner-signature header; only the
   fields `image`, `resources`, `network`, `ttl_seconds`, `labels`, `sealed`,
-  `create_timeout_seconds`, `count` and `start` (a `template` is expanded
-  first); no client `auto:` key; `sealed` absent or true; `start` equal to
+  `create_timeout_seconds`, `count`, `start`, `hotels` and `placement` (a
+  `template` is expanded first); no client `auto:` key; `sealed` absent or
+  true; `placement` absent or `"require"` (the claim and a cold miss both
+  stay on the listed `hotels`; `"prefer"` goes cold); `start` equal to
   the key's (absent is none, so a create without a start key's command never
   takes its room; a template adds its own); labels of the hotel's grammar and
   none of the broker's own; network absent, `"deny_all"`, or
@@ -739,7 +741,11 @@ Every other create goes cold with today's answer, unchanged.
 - **The answer:** 202 in the cold shape, with `id` `<hotel>.<room>` and
   `run_id`, the claim's attempt id. `run_id` names the room's usage rows and
   receipts (`verify_receipts.py --cathedral-sandbox <run_id>`). A cold answer
-  has no `run_id`. The receipt headers (`X-Room-*`) are the claim's.
+  has no `run_id`. The receipt headers (`X-Room-*`) are the claim's, plus
+  `X-Room-Pool-Receipt`: the room's receipt 1 (base64url, as
+  `X-Room-Receipt`), which the claim receipt's `pooled_from` names. The
+  broker sets it from the receipt 1 it verified; a hotel's own is
+  overwritten. Replays, live and after a restart, carry it.
 - **Errors** use the native envelope `{"error": {"code", "message"}}`, with
   `Retry-After` as a header: 503 `sold_out` (the claim journal is not read
   yet, or a won claim was not recorded), 409 `deleted_during_create`, 409
