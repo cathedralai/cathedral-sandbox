@@ -364,8 +364,12 @@ func (c *hippiusClient) createSubToken(ctx context.Context, name, bucket, prefix
 	for _, ip := range ipAllowlist {
 		ip = strings.TrimSpace(ip)
 		if net.ParseIP(ip) == nil {
-			if _, _, err := net.ParseCIDR(ip); err != nil {
+			_, n, err := net.ParseCIDR(ip)
+			if err != nil {
 				return "", "", "", fmt.Errorf("hippius %s: ip_allowlist entry %q is not an IP or CIDR", op, ip)
+			}
+			if ones, _ := n.Mask.Size(); ones == 0 {
+				return "", "", "", fmt.Errorf("hippius %s: ip_allowlist entry %q is open to every address", op, ip)
 			}
 		}
 		ips = append(ips, ip)
@@ -600,9 +604,9 @@ func (c *hippiusClient) gammaBalance(ctx context.Context) (float64, error) {
 
 // ---- Folders ----
 
-// bucketFolderBytes lists a whole bucket once and sums bytes per VM folder
-// ("vm/<id>/"), for the daily size pass (spec 8). Keys outside any VM folder
-// are summed under "".
+// bucketFolderBytes lists a whole bucket once and sums bytes per folder, VM
+// ("vm/<id>/") and sandbox ("sbx/<room id>/", room_storage.go), for the
+// daily size pass (spec 8). Keys outside any folder are summed under "".
 func (c *hippiusClient) bucketFolderBytes(ctx context.Context, bucket string) (map[string]int64, error) {
 	if !hippiusBucketRe.MatchString(bucket) {
 		return nil, fmt.Errorf("hippius S3 ListObjectsV2: bad bucket name %q", bucket)
@@ -614,6 +618,10 @@ func (c *hippiusClient) bucketFolderBytes(ctx context.Context, bucket string) (m
 			if rest, ok := strings.CutPrefix(o.Key, "vm/"); ok {
 				if id, _, ok := strings.Cut(rest, "/"); ok && vmIDRE.MatchString(id) {
 					folder = "vm/" + id + "/"
+				}
+			} else if rest, ok := strings.CutPrefix(o.Key, "sbx/"); ok {
+				if id, _, ok := strings.Cut(rest, "/"); ok && roomStorageIDRe.MatchString(id) {
+					folder = "sbx/" + id + "/"
 				}
 			}
 			out[folder] += o.Size

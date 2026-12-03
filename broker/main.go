@@ -1454,6 +1454,10 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 	}
 	asked, fellBack := pl, false
 	wantTunables := createHasTunables(body)
+	// hip: the Hippius fallback (room_storage.go) re-placed this create at a
+	// local disk; body and pl are then the local ones, origBody the guest's.
+	var hip *roomFallback
+	origBody := body
 	// size: read from body at the first retry of a metered create (allowance.go).
 	var size *createSize
 	for attempt := 0; attempt < 3; attempt++ {
@@ -1471,7 +1475,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			return finish(createTimedOut())
 		}
 		if attempt > 0 && size == nil && g.limits.Metered { // Metered is set once, at load
-			s := createSizeOf(body)
+			s := createSizeOf(origBody) // the ordered size, also after a Hippius fallback
 			size = &s
 		}
 		b.mu.Lock()
@@ -1510,7 +1514,17 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				return finish(last)
 			}
 			if diskOnly {
-				return finish(diskSoldOut(pl.diskGiB))
+				if hip == nil {
+					// Disk short only: the rest of the disk from Hippius when
+					// its gate is open, as the same attempt (room_storage.go).
+					if hp := b.roomStorageFallback(g, pl, body); hp != nil {
+						hip, pl, body = hp, hp.pl, hp.body
+						attempt--
+						continue
+					}
+					return finish(diskSoldOut(pl.diskGiB))
+				}
+				return finish(diskSoldOut(hip.ordered))
 			}
 			return finish(b.noRoom(asked))
 		}
@@ -1612,6 +1626,22 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		status, hdr, out, err := h.doHeaders(withCreateDeadline(context.WithoutCancel(ctx), pl), h.cfg.API, "POST", "/v1/sandboxes", nil, body, hotelCreateTimeout, extra)
 		<-h.sem
 		tDone := time.Now()
+		// A Hippius room's folder is recorded before the room is placed, outside
+		// b.mu (a durable write); hipID stays "" when it could not be, and the
+		// room is then reaped below.
+		hipID := ""
+		if hip != nil && err == nil && (status == 200 || status == 202) {
+			var started struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(out, &started) == nil && started.ID != "" {
+				if ferr := b.vms.newRoomStorage(h.cfg.ID+"."+started.ID, g.cfg.ID, hip.ordered, hip.local); ferr != nil {
+					log.Printf("sandboxes: Hippius room %s.%s not kept: %v", h.cfg.ID, started.ID, ferr)
+				} else {
+					hipID = h.cfg.ID + "." + started.ID
+				}
+			}
+		}
 
 		b.mu.Lock()
 		h.creating--
@@ -1646,6 +1676,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			turned := b.registerReapedLocked(h, rm) // same hold as creating--: the hotel is never seen empty
 			b.mu.Unlock()
 			b.finishReap(h, rm, turned)
+			b.dropRoomStorage(hipID)
 			if gone {
 				return finish(clientGone())
 			}
@@ -1661,9 +1692,21 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			turned := b.registerReapedLocked(h, rm) // same hold as creating--: the hotel is never seen empty
 			b.mu.Unlock()
 			b.finishReap(h, rm, turned)
+			b.dropRoomStorage(hipID)
 			last = createResult{status: 409, doc: errDoc("tunables_unavailable",
 				"hotel "+h.cfg.ID+" does not apply per-room tunables (room kit without them)")}
 			continue
+		}
+		if started && hip != nil && hipID == "" {
+			// The room holds only its local disk and its folder was not
+			// recorded: the guest never gets it, and the answer is the one a
+			// shut gate gives.
+			h.release(rm)
+			rm.hid, rm.id = hid, h.cfg.ID+"."+hid
+			turned := b.registerReapedLocked(h, rm) // same hold as creating--: the hotel is never seen empty
+			b.mu.Unlock()
+			b.finishReap(h, rm, turned)
+			return finish(diskSoldOut(hip.ordered))
 		}
 		switch {
 		case started:
@@ -1699,6 +1742,10 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			h.lat.hotel = append(h.lat.hotel, ms(call))
 			h.noteCreate(call)
 			b.mu.Unlock()
+			if hipID != "" {
+				b.roomStorageDocs([]map[string]any{doc}) // the ordered disk_gib and storage
+				go b.roomStorageStart(hipID)             // its first key and rclone, off the answer
+			}
 			hdrs := http.Header{}
 			copyRoomHeaders(hdrs, hdr)
 			hdrs.Set("X-Broker-Hotel", h.cfg.ID)
@@ -2521,6 +2568,12 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		writeNativeRevokeAnswer(w, bid, b.revokeClaimed(rm, nil))
 		return
 	}
+	// A Hippius room's storage for its own guest (room_storage.go); no
+	// hotel has this route.
+	if gate == "storage" && tail == "storage" && r.Method == "GET" {
+		b.handleRoomStorage(w, bid)
+		return
+	}
 	// The proof lives on the guest's receipts front, not its sandbox API.
 	// Resolve the route's room under this guest before selecting that endpoint.
 	if gate == "release-proof" {
@@ -2659,6 +2712,7 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 	}
 	if r.Method == "DELETE" && tail == "" && (status == 204 || status == 404) {
 		b.roomDeleteAnswered(rm, status)
+		b.roomStorageDeleted(bid) // a Hippius room's folder ends (room_storage.go)
 	}
 	for _, k := range []string{"Content-Type", "Content-Range", "Content-Length", "Retry-After", "Accept-Ranges"} {
 		if v := hdr.Get(k); v != "" {
@@ -2680,6 +2734,17 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 				doc["hotel"] = h.cfg.ID
 				doc["isolation"] = isolationDoc(h, doc)
 				b.claimedView(doc, rm) // a claimed room: the customer's labels and the win time
+				b.roomStorageDocs([]map[string]any{doc})
+				if re, err := json.Marshal(doc); err == nil {
+					out = re
+				}
+			}
+		} else if status < 300 && b.roomHasStorage(bid) {
+			// Any other answer that carries the room's resources keeps the
+			// ordered disk_gib of a Hippius room (room_storage.go).
+			var doc map[string]any
+			if json.Unmarshal(out, &doc) == nil && doc["resources"] != nil {
+				b.roomStorageDocAs(bid, doc)
 				if re, err := json.Marshal(doc); err == nil {
 					out = re
 				}
@@ -2995,6 +3060,7 @@ func (b *broker) handleList(w http.ResponseWriter, r *http.Request, g *guestStat
 			errs[hid] = e
 		}
 	}
+	b.roomStorageDocs(all) // Hippius rooms: the ordered disk_gib and storage (room_storage.go)
 	sort.Slice(all, func(i, j int) bool { return fmt.Sprint(all[i]["id"]) < fmt.Sprint(all[j]["id"]) })
 	writeJSON(w, 200, map[string]any{"sandboxes": all, "count": len(all), "hotel_errors": errs})
 }
@@ -4131,6 +4197,7 @@ func main() {
 		}
 		if b.vms.st != nil {
 			go b.vms.storageLoop(ctx) // Hippius folders: tokens, teardown, master key, balance (vm_storage_wiring.go)
+			go b.roomStorageLoop(ctx) // sandbox folders: keys and gone rooms (room_storage.go)
 		}
 	}
 	if err := b.loadCompat(); err != nil {

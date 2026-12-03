@@ -82,7 +82,7 @@ func TestVMStorageTokenExpiryAndRenewal(t *testing.T) {
 		{"short: fresh", vmStorage{TokenID: "t", ExpiresAt: short + 43200}, short, false},
 		{"short: renew", vmStorage{TokenID: "t", ExpiresAt: short + 43199}, short, true},
 	} {
-		if got := storageNeedsTokenLocked(&tc.e, &vmRecord{PaidThrough: tc.pt}, now); got != tc.want {
+		if got := storageNeedsTokenLocked(&tc.e, tc.pt, now); got != tc.want {
 			t.Errorf("%s: %v", tc.name, got)
 		}
 	}
