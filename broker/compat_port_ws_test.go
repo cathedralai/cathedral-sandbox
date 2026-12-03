@@ -271,6 +271,20 @@ func TestRevokeClosesACompatPortSocket(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the hotel socket stayed open after the revoke")
 	}
+	// The revoke gave the socket's slot in the cap back (spec 2b r3, 3.1).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pc.b.mu.Lock()
+		live := len(pc.b.portSockets)
+		pc.b.mu.Unlock()
+		if live == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d guest and hotel pairs still hold port socket slots after the revoke", live)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	// A new socket on the revoked room is refused before the hotel.
 	_, _, resp = portWSDial(t, pc.srv, "/v1/sandboxes/"+uuid+"/ports/6080/ws", map[string]string{"User-Agent": "ctcli/test"}, "")
 	if resp.StatusCode != 409 && resp.StatusCode != 410 {

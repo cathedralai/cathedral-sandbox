@@ -769,8 +769,14 @@ One policy for every hotel in the pool, sealed or shared, operator or miner:
   refusals come in the native error format (`{"error": {"code", "message"}}`),
   not the client envelope. An ended room is the native 410 `sandbox_gone`.
   `ctcli desktop` uses it for `ports/6080/ws`. The bytes pass through
-  Cathedral's broker host, which can read them: this is not a sealed stream.
-  Any other
+  Cathedral's broker host, which can read them. One guest holds at most 32
+  live port sockets on one hotel, every kind counted together (native, compat
+  and, later, the viewer). The slot is taken before any hotel call and held
+  until the socket ends or is refused; a client that leaves mid-handshake
+  holds it at most the 30 s handshake bound. Past it: 429
+  `port_sockets_guest_limit` with `Retry-After: 5`, before the hotel, and a
+  log line naming the guest and hotel. There is no per-guest override yet:
+  add one only if those log lines show a guest needs it. Any other
   ticketed WebSocket route that reaches a hotel arrives as a plain GET,
   so a ticket minted through `/access-tickets` opens no other stream through
   the broker.
