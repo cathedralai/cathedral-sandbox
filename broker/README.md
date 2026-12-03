@@ -740,11 +740,21 @@ Every other create goes cold with today's answer, unchanged.
   yet, or a won claim was not recorded), 409 `deleted_during_create`, 409
   `request_outcome_unknown`, 422 `idempotency_key_reused`.
 - **The would-claim counter:** while ready rooms are configured, every native
-  create that reaches admission is counted per guest, flag on or off, by the
-  key it matches or the first rule it breaks, and by the template or image it
-  named. `GET /v1/broker/ready-rooms` shows it under `would_claim`
-  (`since`, then per guest `creates`, `would_claim`, `claim` and `cold`). It
-  is in memory only, at most 32 names per guest, and changes no answer.
+  create that reaches admission is counted per guest, flag on or off, so one
+  day of counts shows which fix would let a guest's creates claim.
+  `GET /v1/broker/ready-rooms` shows it under `would_claim`: `since`, then
+  per guest `creates`, `would_claim`, `gates` and `body`.
+  - `gates`: the gates a create fails, joined by `+` in this order:
+    `flag_off` (no `ready_rooms`), `no_pool_hotel` (none of the hotels the
+    guest and the create allow is a pool hotel: sealed, not a miner, not
+    reserved for any guest, the guest's own included), `no_key` (the body
+    matches no key). A create that fails none counts as `would_claim`.
+    Whether a room is ready at that moment is not a gate.
+  - `body`: `key` (the key the body matches) or `no_key` (the first rule it
+    breaks), each by the template or image it named.
+  - In memory only, at most 32 names per guest, and it changes no answer. A
+    create refused before admission (bad JSON, a hotel list the guest cannot
+    use) is not counted.
 
 **Idempotency-Key on native creates.** For a guest with `ready_rooms` on, a
 native create runs on the same replay runner as compat creates:

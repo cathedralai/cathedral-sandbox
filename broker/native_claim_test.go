@@ -632,7 +632,7 @@ func TestNativeIneligibleColdByteForByte(t *testing.T) {
 			want[c.rule]++
 		}
 	}
-	cold := cc.wouldOf("g1")["cold"].(map[string]any)
+	cold := cc.wouldOf("g1")["body"].(map[string]any)["no_key"].(map[string]any)
 	for rule, n := range want {
 		var got int64
 		for _, v := range cold[rule].(map[string]int64) {
@@ -773,9 +773,9 @@ func TestAbsentResourcesMatchHotelDefault(t *testing.T) {
 }
 
 // Test 11. The would-claim counter counts every native create that reaches
-// admission, flag on or off, by key or first failing rule and by what it
-// named, on GET /v1/broker/ready-rooms; it changes no answer (g2's
-// node-22 create stays cold, the ready room stays for g1).
+// admission, flag on or off, by the gates it fails, by key or first failing
+// rule and by what it named, on GET /v1/broker/ready-rooms; it changes no
+// answer (g2's node-22 create stays cold, the ready room stays for g1).
 func TestWouldClaimCounter(t *testing.T) {
 	cc := newClaimChain(t, []string{"a"}, 1, nil)
 	ctx := context.Background()
@@ -797,17 +797,72 @@ func TestWouldClaimCounter(t *testing.T) {
 		t.Fatalf("GET ready-rooms: %d %v", st, doc["would_claim"])
 	}
 	at := func(g map[string]any, side, result, named string) float64 {
-		m, _ := g[side].(map[string]any)
+		body, _ := g["body"].(map[string]any)
+		m, _ := body[side].(map[string]any)
 		n, _ := m[result].(map[string]any)
 		v, _ := n[named].(float64)
 		return v
 	}
-	if g2["creates"] != 3.0 || g2["would_claim"] != 1.0 || at(g2, "claim", "node-22", "template:node-22") != 1 ||
-		at(g2, "cold", "fields", "template:node-22") != 1 || at(g2, "cold", "image", "image:alpine:3.20") != 1 {
+	gates := func(g map[string]any) map[string]any { m, _ := g["gates"].(map[string]any); return m }
+	if g2["creates"] != 3.0 || g2["would_claim"] != 0.0 || at(g2, "key", "node-22", "template:node-22") != 1 ||
+		at(g2, "no_key", "fields", "template:node-22") != 1 || at(g2, "no_key", "image", "image:alpine:3.20") != 1 ||
+		!reflect.DeepEqual(gates(g2), map[string]any{"flag_off": 1.0, "flag_off+no_key": 2.0}) {
 		t.Fatalf("g2 counted %v", g2)
 	}
-	if g1["creates"] != 1.0 || g1["would_claim"] != 1.0 || at(g1, "claim", "node-22", "template:node-22") != 1 {
+	if g1["creates"] != 1.0 || g1["would_claim"] != 1.0 || at(g1, "key", "node-22", "template:node-22") != 1 ||
+		!reflect.DeepEqual(gates(g1), map[string]any{"would_claim": 1.0}) {
 		t.Fatalf("g1 counted %v", g1)
+	}
+}
+
+// The counter names which gate a create fails, per guest, so the fix that
+// matters shows. Spock's case: a guest with no flag whose only hotel is
+// reserved for it (the pool skips reserved hotels) counts
+// flag_off+no_pool_hotel even for a body of a key's shape. A flagged guest
+// in the same place counts no_pool_hotel; a create that passes all three
+// counts would_claim. The answers are today's. No room is ready: supply is
+// not a gate.
+func TestWouldClaimCounterGates(t *testing.T) {
+	cc := newClaimChain(t, []string{"a", "b"}, 0, nil)
+	ctx := context.Background()
+	if st, doc := cc.operator("PATCH", "/v1/broker/hotels/b", map[string]any{"reserved_for": "g2"}); st != 200 {
+		t.Fatalf("reserve b for g2: %d %v", st, doc)
+	}
+	gatesOfGuest := func(g string) map[string]int64 {
+		m, _ := cc.wouldOf(g)["gates"].(map[string]int64)
+		return m
+	}
+	// a is a pool hotel both reach; b, g2's own, is not a pool hotel.
+	cc.native(ctx, "key2", "", nativeBodyWith(map[string]any{"hotels": []string{"b"}}))
+	cc.native(ctx, "key2", "", nativeBody("a"))
+	cc.native(ctx, "key1", "", nativeBody("a"))
+	cc.native(ctx, "key1", "", nativeBodyWith(map[string]any{"env": map[string]string{"A": "b"}}))
+	if got, want := gatesOfGuest("g2"), map[string]int64{"flag_off+no_pool_hotel+no_key": 1, "flag_off": 1}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("g2 gates %v, want %v", got, want)
+	}
+	if got, want := gatesOfGuest("g1"), map[string]int64{"would_claim": 1, "no_key": 1}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("g1 gates %v, want %v", got, want)
+	}
+	// Now a is g1's own: each guest reaches only its own reserved hotel.
+	ha := cc.b.hotelByID("a")
+	ha.cfgMu.Lock()
+	ha.cfg.ReservedFor = "g1" // set directly: a holds g2's rooms, which a PATCH refuses
+	ha.cfgMu.Unlock()
+	t.Cleanup(func() {
+		ha.cfgMu.Lock()
+		ha.cfg.ReservedFor = ""
+		ha.cfgMu.Unlock()
+	})
+	r2 := cc.native(ctx, "key2", "", nativeBody("a"))
+	r1 := cc.native(ctx, "key1", "", nativeBody("a"))
+	if r2.status != 202 || docOf(r2)["hotel"] != "b" || r1.status != 202 || docOf(r1)["hotel"] != "a" {
+		t.Fatalf("creates: g2 %d %s, g1 %d %s; want each cold on its own hotel", r2.status, r2.body, r1.status, r1.body)
+	}
+	if got := gatesOfGuest("g2")["flag_off+no_pool_hotel"]; got != 1 {
+		t.Fatalf("g2 (Spock's case) gates %v, want flag_off+no_pool_hotel once", gatesOfGuest("g2"))
+	}
+	if got := gatesOfGuest("g1")["no_pool_hotel"]; got != 1 {
+		t.Fatalf("g1 gates %v, want no_pool_hotel once", gatesOfGuest("g1"))
 	}
 }
 
@@ -816,11 +871,11 @@ func TestWouldClaimCounter(t *testing.T) {
 func TestWouldClaimCounterBounds(t *testing.T) {
 	var c wouldClaims
 	for i := 0; i < wouldNamedMax+5; i++ {
-		c.record("g", nil, "image", fmt.Sprintf("image:%d", i))
+		c.record("g", gateNoKey, nil, "image", fmt.Sprintf("image:%d", i))
 	}
-	c.record("g", nil, "image", "image:"+strings.Repeat("x", 4*wouldNamedLen))
+	c.record("g", gateNoKey, nil, "image", "image:"+strings.Repeat("x", 4*wouldNamedLen))
 	g := c.view()["guests"].(map[string]any)["g"].(map[string]any)
-	names := g["cold"].(map[string]any)["image"].(map[string]int64)
+	names := g["body"].(map[string]any)["no_key"].(map[string]any)["image"].(map[string]int64)
 	if len(names) != wouldNamedMax+1 || names["other"] != 6 || g["creates"] != int64(wouldNamedMax+6) {
 		t.Fatalf("%d names, other %d, creates %v; want %d names and 6 others", len(names), names["other"], g["creates"], wouldNamedMax+1)
 	}

@@ -2334,7 +2334,8 @@ func (b *broker) createNative(w http.ResponseWriter, r *http.Request, g *guestSt
 		// gives up.
 		k, rule := b.nativeReadyKeyOf(nativeClaimInput{view: view, payload: payload, count: count,
 			header: present || fresh != nil || wantBytes || ownerHeadersFrom(ctx) != nil, key: r.Header.Get("Idempotency-Key")})
-		b.pool.would.record(g.cfg.ID, k, rule, named)
+		flagOff, noPoolHotel := b.nativeGates(g, pl)
+		b.pool.would.record(g.cfg.ID, gatesOf(flagOff, noPoolHotel, k == nil), k, rule, named)
 		if k != nil && rq != nil && b.claimsOpen() {
 			if b.claimReady(ctx, w, g, rq, payload, payload, k, pl, tRecv, &claimReservation{b: b, g: g}) {
 				return

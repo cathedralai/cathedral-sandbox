@@ -20,8 +20,11 @@ package main
 //
 // The would-claim counter (wouldClaims) counts every native create that
 // reaches admission while the pool is configured, whatever the guest's
-// flag: the key it would claim from, or the first rule that sends it cold,
-// and the template or image it named. It changes no answer.
+// flag: which of the three gates it fails (the flag, a reachable pool
+// hotel, a body that matches a key), the key its body matches or the first
+// rule that sends it cold, and the template or image it named. One day of
+// counts shows per guest which fix would let its creates claim. It changes
+// no answer.
 
 import (
 	"context"
@@ -275,6 +278,53 @@ const (
 	wouldNamedLen = 160 // bytes of one name kept
 )
 
+// The gates a native create passes to claim, in the order the counter names
+// them. A create that passes all three counts as would_claim; whether a
+// ready room is there at that moment is supply, not a gate.
+const (
+	gateFlagOff     = "flag_off"      // the guest has no ready_rooms
+	gateNoPoolHotel = "no_pool_hotel" // no pool hotel the create can reach
+	gateNoKey       = "no_key"        // the body matches no key
+	gateWouldClaim  = "would_claim"
+)
+
+// gatesOf names the gates a create fails, joined by "+" in gate order, or
+// would_claim when it fails none.
+func gatesOf(flagOff, noPoolHotel, noKey bool) string {
+	var out []string
+	for _, g := range []struct {
+		failed bool
+		name   string
+	}{{flagOff, gateFlagOff}, {noPoolHotel, gateNoPoolHotel}, {noKey, gateNoKey}} {
+		if g.failed {
+			out = append(out, g.name)
+		}
+	}
+	if len(out) == 0 {
+		return gateWouldClaim
+	}
+	return strings.Join(out, "+")
+}
+
+// nativeGates is which of the first two gates a native create of g, placed
+// by pl, fails. A pool hotel is one the pool fills by its fixed rules
+// (poolCreateRefusalLocked: strict attestation, not a miner, not reserved
+// for any guest); the create reaches it when g's hotels and the create's
+// placement allow it (takeReadyRoom's g.allowsHotel and pl.allows). A pool
+// hotel's state now (attestation, free slots, ready rooms) is supply and
+// not counted here.
+func (b *broker) nativeGates(g *guestState, pl placement) (flagOff, noPoolHotel bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	flagOff = !g.limits.ReadyRooms
+	for _, h := range b.hotelList() {
+		if strictAttestation(h) && h.cfg.MinerHotkey == "" && h.reservedFor() == "" && g.allowsHotel(h) && pl.allows(h) {
+			return flagOff, false
+		}
+	}
+	return flagOff, true
+}
+
 // wouldClaims is the would-claim counter (spec 2c 3.3), shown on GET
 // /v1/broker/ready-rooms. Its mutex is a leaf: nothing is taken under it.
 type wouldClaims struct {
@@ -285,14 +335,15 @@ type wouldClaims struct {
 
 type wouldGuest struct {
 	creates int64
-	claim   map[string]map[string]int64 // key -> named -> creates that would claim
-	cold    map[string]map[string]int64 // first failing rule -> named -> creates
+	gates   map[string]int64            // gatesOf -> creates
+	key     map[string]map[string]int64 // key the body matches -> named -> creates
+	noKey   map[string]map[string]int64 // first rule the body fails -> named -> creates
 	names   map[string]bool
 }
 
-// record counts one native create of guest: key k it would claim from, or
-// rule, and what it named.
-func (c *wouldClaims) record(guest string, k *poolKey, rule, named string) {
+// record counts one native create of guest: the gates it fails (gatesOf),
+// the key k its body matches or the rule it fails, and what it named.
+func (c *wouldClaims) record(guest, gates string, k *poolKey, rule, named string) {
 	if len(named) > wouldNamedLen {
 		named = named[:wouldNamedLen]
 	}
@@ -303,7 +354,7 @@ func (c *wouldClaims) record(guest string, k *poolKey, rule, named string) {
 	}
 	wg := c.guests[guest]
 	if wg == nil {
-		wg = &wouldGuest{claim: map[string]map[string]int64{}, cold: map[string]map[string]int64{}, names: map[string]bool{}}
+		wg = &wouldGuest{gates: map[string]int64{}, key: map[string]map[string]int64{}, noKey: map[string]map[string]int64{}, names: map[string]bool{}}
 		c.guests[guest] = wg
 	}
 	if !wg.names[named] {
@@ -312,14 +363,15 @@ func (c *wouldClaims) record(guest string, k *poolKey, rule, named string) {
 		}
 		wg.names[named] = true
 	}
-	by, result := wg.cold, rule
+	by, result := wg.noKey, rule
 	if k != nil {
-		by, result = wg.claim, k.name
+		by, result = wg.key, k.name
 	}
 	if by[result] == nil {
 		by[result] = map[string]int64{}
 	}
 	by[result][named]++
+	wg.gates[gates]++
 	wg.creates++
 }
 
@@ -335,23 +387,23 @@ func (c *wouldClaims) view() map[string]any {
 	sort.Strings(ids)
 	for _, id := range ids {
 		wg := c.guests[id]
-		var would int64
-		copyBy := func(src map[string]map[string]int64, sum bool) map[string]any {
+		copyBy := func(src map[string]map[string]int64) map[string]any {
 			out := map[string]any{}
 			for result, byName := range src {
 				names := map[string]int64{}
 				for n, v := range byName {
 					names[n] = v
-					if sum {
-						would += v
-					}
 				}
 				out[result] = names
 			}
 			return out
 		}
-		claim := copyBy(wg.claim, true)
-		guests[id] = map[string]any{"creates": wg.creates, "would_claim": would, "claim": claim, "cold": copyBy(wg.cold, false)}
+		gates := map[string]int64{}
+		for g, v := range wg.gates {
+			gates[g] = v
+		}
+		guests[id] = map[string]any{"creates": wg.creates, "would_claim": wg.gates[gateWouldClaim], "gates": gates,
+			"body": map[string]any{"key": copyBy(wg.key), "no_key": copyBy(wg.noKey)}}
 	}
 	out := map[string]any{"guests": guests}
 	if !c.since.IsZero() {
