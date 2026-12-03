@@ -112,6 +112,14 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   10 GiB. When a
   hotel would take the room but none has the disk, the create gets 429
   `disk_sold_out` with `Retry-After: 60` (native and compat).
+- Big rooms (AB#1156, `disk.go`). On a hotel with `disk_admit_used_pct` and
+  `"scratch_gib": N` (the size of the volume `room_data_used_pct` is read on,
+  the sealed guest's `SEALED_SCRATCH_GIB`), a room above 50 GiB is taken only
+  while `N x (disk_admit_used_pct - room_data_used_pct) / 100`, less the whole
+  disk of the hotel's other rooms above 50 GiB (queued and creating
+  included), is at least its disk. Rooms of 50 GiB or less keep the
+  admit-by-use rule. Without `scratch_gib` a big room is admitted by use as
+  before. `scratch_gib` needs a restart.
 
 ## Hotel choice
 
@@ -485,8 +493,10 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
 
 - Operator key: every hotel with `id`, `class`, `labels`, `up`, `drain`,
   `free_rooms`, `slots`, `reserved_for`, `lent_from`, `down_since`, `source`,
-  `admission`, `disk_extra_gib` (null: no disk limit), `disk_extra_used_gib`
-  and `room_data_used_pct` (null: no reading yet), plus `classes`: for the one class (`sealed`) the totals
+  `admission`, `disk_extra_gib` (null: no disk limit), `disk_extra_used_gib`,
+  `room_data_used_pct` (null: no reading yet), `scratch_gib` (null: not set),
+  `big_room_free_gib` (the largest room above 50 GiB the hotel takes now;
+  null: no `scratch_gib`, admit line or reading) and `big_room_held_gib`, plus `classes`: for the one class (`sealed`) the totals
   `hotels`, `joined`, `up`, `placeable`, `pending_admission`, `draining`,
   `slots` and `free_rooms`.
 - Guest key: only the hotels the guest can reach, each with `tier`
