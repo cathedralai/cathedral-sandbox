@@ -459,8 +459,9 @@ func (h *hotel) uncertainStartsLocked() int {
 	return n
 }
 
-// noteLostCreate records that a create sent to h got no usable answer, so
-// the hotel may still start its room until t. It keeps the drain anchor
+// noteLostCreate records that a create sent to h (any POST /v1/sandboxes,
+// from doHeadersMax) got no usable answer, so the hotel may still start its
+// room until t. It keeps the drain anchor
 // unknown (a hotel that is not pin_only forgets the request after an empty
 // list). Never shortens.
 func (h *hotel) noteLostCreate(t time.Time) {
@@ -621,6 +622,7 @@ func (b *broker) loadConfigLends() error {
 	}
 	b.lendsOnDisk = map[string]lendEntry{}
 	cleared := false
+	var clearedHotels []*hotel
 	for id, e := range entries {
 		if err := lendConfigError(hotelConfig{LentFrom: e.LentFrom, LentReportID: e.LentReportID}); err != nil || e.LentFrom == "" {
 			return fmt.Errorf("%s: hotel %q: lent_from and lent_report_id must both be set", path, id)
@@ -636,17 +638,25 @@ func (b *broker) loadConfigLends() error {
 		}
 		h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = e.LentFrom, e.LentReportID, "", false
 		h.cfg.DrainLaunchID = e.DrainLaunchID
-		if e.DrainLaunchID != "" && !h.cfg.Drain {
-			// The drain it anchored is gone (hotel-drains.json lost, or the
-			// file's drain changed): rooms may have started since.
-			log.Printf("hotel %s: drain_launch_id dropped: the hotel is not drained; drain it again before the reclaim", id)
+		// An anchor stands only with a drain a PATCH saved (hotel-drains.json,
+		// loaded before this): a drain from the config file, or one lost with
+		// that record, says nothing about the time since the anchor.
+		if rec, ok := b.drains[id]; e.DrainLaunchID != "" && !(ok && rec.Drain && h.cfg.Drain) {
+			log.Printf("hotel %s: drain_launch_id dropped: no saved drain backs it; drain it again before the reclaim", id)
 			h.cfg.DrainLaunchID = ""
 			cleared = true
+			clearedHotels = append(clearedHotels, h)
 		}
 	}
 	if cleared {
 		if err := b.saveConfigLendsLocked(); err != nil {
-			log.Printf("%s not rewritten: %v", lendsFile, err)
+			// The stale anchor stays on disk. Keep every such hotel drained
+			// until a write works: it must not reopen on a record a later
+			// restart could trust again.
+			log.Printf("%s not rewritten: %v; hotels with a dropped anchor stay drained", lendsFile, err)
+			for _, h := range clearedHotels {
+				h.cfg.Drain = true
+			}
 		}
 	}
 	return nil

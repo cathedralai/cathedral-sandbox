@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -403,5 +404,67 @@ func TestLostCreateKeepsTheDrainAnchorUnknown(t *testing.T) {
 	}
 	if doc := setDrain(t, tc, "nc", true); doc["drain_launch_id"] != drainLaunchUnknown {
 		t.Fatalf("drain right after a lost create: %v", doc)
+	}
+}
+
+// A probe create whose POST a proxy holds: handleProbe releases its claim,
+// and the room may still start. The transport records it, so the anchor
+// stays unknown (Codex P1 on 8cb52941).
+func TestProbeCreateWithNoAnswerKeepsTheDrainAnchorUnknown(t *testing.T) {
+	tc := lendChain(t)
+	lend(t, tc, "nc")
+	hn := tc.b.hotelByID("nc")
+	hold := make(chan struct{})
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && r.URL.Path == "/v1/sandboxes" {
+			select { // the proxy keeps the POST after the broker gave up
+			case <-hold:
+			case <-r.Context().Done():
+			}
+			hijackClose(w)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		status, hdr, out := forwardTo(hn.cfg.API, r, body)
+		passThrough(w, status, hdr, out)
+	}))
+	t.Cleanup(func() { close(hold); proxy.Close() })
+	upstream := hn.cfg.API
+	hn.cfg.API = proxy.URL
+	_ = upstream
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	g := tc.b.guestFromKey(keyedRequest("key1"))
+	if _, err := tc.b.probeCreate(ctx, hn, g, "alpine:3.20"); err == nil {
+		t.Fatal("the probe create was meant to get no answer")
+	}
+	if doc := setDrain(t, tc, "nc", true); doc["drain_launch_id"] != drainLaunchUnknown {
+		t.Fatalf("drain right after a probe create with no answer: %v", doc)
+	}
+}
+
+// Startup: a stale anchor that cannot be cleared on disk keeps the hotel
+// drained (Codex P1 on 8cb52941), and an anchor with no saved drain behind
+// it is dropped.
+func TestStartupKeepsTheHotelDrainedWhenTheStaleAnchorCannotBeCleared(t *testing.T) {
+	dir := t.TempDir()
+	tc := configReserved(t, dir)
+	listSync(tc, "a")
+	setLaunch(t, tc, "a", 0x11)
+	lend(t, tc, "a")
+	setDrain(t, tc, "a", true)                                        // anchor on disk, drain record saved
+	if err := os.Remove(filepath.Join(dir, drainsFile)); err != nil { // the saved drain is lost
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, lendsFile+".tmp"), 0o700); err != nil { // the rewrite fails
+		t.Fatal(err)
+	}
+	tc.start(t)
+	h := tc.b.hotelByID("a")
+	if !h.cfgDrain() || h.drainLaunchID() != "" || h.lentFrom() != "g2" {
+		t.Fatalf("hotel after the restart: drain %v id %q lent %q", h.cfgDrain(), h.drainLaunchID(), h.lentFrom())
+	}
+	if status, doc := ownerOnA(tc, t); status == 202 {
+		t.Fatalf("a create started on the hotel: %v", doc)
 	}
 }

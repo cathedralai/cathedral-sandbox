@@ -1171,6 +1171,18 @@ type answerRead struct {
 // never a cut-off body to parse. The release it returns gives the reserved
 // bytes back; the caller calls it once it no longer holds the body.
 func (h *hotel) doHeadersMax(ctx context.Context, base, method, path string, query url.Values, body []byte, timeout time.Duration, extra http.Header, lim answerRead) (int, http.Header, []byte, func(), error) {
+	sent := time.Now()
+	status, hdr, out, release, err := h.doHeadersMaxSend(ctx, base, method, path, query, body, timeout, extra, lim)
+	if method == "POST" && path == "/v1/sandboxes" && (err != nil || status < 200 || status >= 500) {
+		// The one choke point of every room start (a create, a pool create,
+		// a probe): a create with no usable answer may still start its room,
+		// whoever sent it and whatever forgets it (lend.go noteLostCreate).
+		h.noteLostCreate(sent.Add(hotelCreateTimeout + lostMargin))
+	}
+	return status, hdr, out, release, err
+}
+
+func (h *hotel) doHeadersMaxSend(ctx context.Context, base, method, path string, query url.Values, body []byte, timeout time.Duration, extra http.Header, lim answerRead) (int, http.Header, []byte, func(), error) {
 	noop := func() {}
 	if err := trialHotelCall(h.cfg.ID, method, path); err != nil {
 		return 0, nil, nil, noop, err
@@ -1853,7 +1865,6 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 					h.guardedLost++
 					lostGuarded = append(lostGuarded, h)
 				}
-				h.noteLostCreate(tDispatch.Add(hotelCreateTimeout + lostMargin))
 				h.lostPending++ // same hold as creating--: until createMany's cleanup confirms (reapOrphans)
 				if u := tDispatch.Add(hotelCreateTimeout + lostMargin); u.After(lostUntil) {
 					lostUntil = u
