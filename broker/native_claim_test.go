@@ -604,6 +604,8 @@ func TestNativeIneligibleColdByteForByte(t *testing.T) {
 		{"field workspace", "", "", nativeBodyWith(map[string]any{"workspace": "ws-none"}), nil},
 		{"field snapshot_id", "fields", "", nativeBodyWith(map[string]any{"snapshot_id": "a.snap-none"}), nil},
 		{"field placement", "", "", nativeBodyWith(map[string]any{"placement": "any"}), nil},
+		{"placement prefer", "placement", "", nativeBodyWith(map[string]any{"placement": "prefer"}), nil},
+		{"field hotel_labels", "fields", "", nativeBodyWith(map[string]any{"hotel_labels": map[string]string{"sealed": "true"}}), nil},
 		{"field tunables", "", "", nativeBodyWith(map[string]any{"tunables": map[string]any{}}), nil},
 		{"header create bytes", "header", "", nativeBody("a"), []string{returnCreateHeader, "1"}},
 		{"header owner signature", "header", "", nativeBody("a"), []string{"X-Cathedral-Owner-Signature", "sig", "X-Cathedral-Owner-Timestamp", "1"}},
@@ -838,7 +840,7 @@ func TestWouldClaimCounterGates(t *testing.T) {
 	cc.native(ctx, "key2", "", nativeBody("a"))
 	cc.native(ctx, "key1", "", nativeBody("a"))
 	cc.native(ctx, "key1", "", nativeBodyWith(map[string]any{"env": map[string]string{"A": "b"}}))
-	if got, want := gatesOfGuest("g2"), map[string]int64{"flag_off+no_pool_hotel+no_key": 1, "flag_off": 1}; !reflect.DeepEqual(got, want) {
+	if got, want := gatesOfGuest("g2"), map[string]int64{"flag_off+no_pool_hotel": 1, "flag_off": 1}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("g2 gates %v, want %v", got, want)
 	}
 	if got, want := gatesOfGuest("g1"), map[string]int64{"would_claim": 1, "no_key": 1}; !reflect.DeepEqual(got, want) {
@@ -859,8 +861,10 @@ func TestWouldClaimCounterGates(t *testing.T) {
 	if r2.status != 202 || docOf(r2)["hotel"] != "b" || r1.status != 202 || docOf(r1)["hotel"] != "a" {
 		t.Fatalf("creates: g2 %d %s, g1 %d %s; want each cold on its own hotel", r2.status, r2.body, r1.status, r1.body)
 	}
-	if got := gatesOfGuest("g2")["flag_off+no_pool_hotel"]; got != 1 {
-		t.Fatalf("g2 (Spock's case) gates %v, want flag_off+no_pool_hotel once", gatesOfGuest("g2"))
+	// The hotels [b] create above (hotels is on the native allowlist, so its
+	// body matches the key) and this one.
+	if got := gatesOfGuest("g2")["flag_off+no_pool_hotel"]; got != 2 {
+		t.Fatalf("g2 (Spock's case) gates %v, want flag_off+no_pool_hotel twice", gatesOfGuest("g2"))
 	}
 	if got := gatesOfGuest("g1")["no_pool_hotel"]; got != 1 {
 		t.Fatalf("g1 gates %v, want no_pool_hotel once", gatesOfGuest("g1"))
@@ -1226,5 +1230,120 @@ func TestNativeDenyAllForms(t *testing.T) {
 	r := cc.native(context.Background(), "key1", "", nativeBodyWith(map[string]any{"network": map[string]any{"mode": "deny_all"}}))
 	if r.status != 202 || docOf(r)["id"] != "a."+hid || docOf(r)["run_id"] == nil {
 		t.Fatalf("API Desktop shape: %d %s, want a claim of a.%s", r.status, r.body, hid)
+	}
+}
+
+// receipt1Of is the receipt 1 of hotel id's room hid, as its front signed
+// it, base64url as X-Room-Receipt carries it.
+func (cc *claimChain) receipt1Of(id, hid string) string {
+	f := cc.hotels[id]
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rm := f.rooms[hid]
+	if rm == nil || len(rm.receipts) == 0 {
+		cc.t.Fatalf("room %s.%s has no receipt 1", id, hid)
+	}
+	return base64.URLEncoding.EncodeToString(rm.receipts[0])
+}
+
+// G4 (spec 2d). A native claim answer carries X-Room-Pool-Receipt, the
+// claimed room's receipt 1, next to the claim receipt in X-Room-Receipt:
+// live, on the in-process replay and on the replay after a restart. A
+// hotel that sends its own X-Room-Pool-Receipt is overwritten. A room
+// proven again after a restart (receipt 1 from the receipts list) carries
+// it too.
+func TestNativeClaimCarriesPoolReceipt(t *testing.T) {
+	for _, c := range []struct {
+		name                    string
+		hotelSends, provenAgain bool
+	}{
+		{"hotel sends none", false, false},
+		{"hotel sends its own", true, false},
+		{"room proven after a restart", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cc := newClaimChain(t, []string{"a"}, 1, nil)
+			hid := cc.readyHids("a")[0]
+			want := cc.receipt1Of("a", hid)
+			if c.provenAgain {
+				cc.restartUp()
+				cc.fill("a", 1)
+				if got := cc.readyHids("a"); len(got) != 1 || got[0] != hid {
+					t.Fatalf("after the restart ready %v, want %s proven again", got, hid)
+				}
+			}
+			if c.hotelSends {
+				fr := cc.fronts["a"]
+				fr.mu.Lock()
+				fr.poolHeader = base64.URLEncoding.EncodeToString([]byte(`{"forged":true}`))
+				fr.mu.Unlock()
+			}
+			first := cc.native(context.Background(), "key1", "K", nativeBody("a"))
+			fc := cc.frontClaimOf("a", hid)
+			if first.status != 202 || docOf(first)["id"] != "a."+hid || fc.cid == "" {
+				t.Fatalf("native create: %d %s, want a claim of a.%s", first.status, first.body, hid)
+			}
+			check := func(when string, r claimReply) {
+				t.Helper()
+				if got := r.hdr.Values("X-Room-Pool-Receipt"); len(got) != 1 || got[0] != want {
+					t.Fatalf("%s: X-Room-Pool-Receipt %q, want the room's receipt 1 %q", when, got, want)
+				}
+				if r.hdr.Get("X-Room-Receipt") != base64.URLEncoding.EncodeToString(fc.receipt) {
+					t.Fatalf("%s: X-Room-Receipt %q, want the claim receipt", when, r.hdr.Get("X-Room-Receipt"))
+				}
+				if r.status != 202 || !bytes.Equal(r.body, first.body) {
+					t.Fatalf("%s: %d %s, want %s", when, r.status, r.body, first.body)
+				}
+			}
+			check("live", first)
+			check("in-process replay", cc.native(context.Background(), "key1", "K", nativeBody("a")))
+			if err := cc.b.saveCompat(); err != nil {
+				t.Fatal(err)
+			}
+			cc.restartUp()
+			check("replay after a restart", cc.native(context.Background(), "key1", "K", nativeBody("a")))
+			if cc.claimsOn("a") != 1 || cc.wons() != 1 {
+				t.Fatalf("%d claims and %d wons, want one each", cc.claimsOn("a"), cc.wons())
+			}
+		})
+	}
+}
+
+// Spec 2d, with G4: a native create may name hotels, with placement
+// "require" or none. The claim takes a ready room only on a listed hotel,
+// and a miss goes cold only to a listed hotel. Placement "prefer" goes cold
+// as "placement" and claims nothing.
+func TestNativeClaimObeysHotels(t *testing.T) {
+	cc := newClaimChain(t, []string{"a", "b"}, 1, nil)
+	ctx := context.Background()
+	ha, hb := cc.readyHids("a")[0], cc.readyHids("b")[0]
+	r := cc.native(ctx, "key1", "", nativeBodyWith(map[string]any{"hotels": []string{"b"}}))
+	if r.status != 202 || docOf(r)["id"] != "b."+hb || docOf(r)["run_id"] == nil || cc.claimsOn("a") != 0 {
+		t.Fatalf("hotels [b]: %d %s; %d claims on a; want a claim of b.%s", r.status, r.body, cc.claimsOn("a"), hb)
+	}
+	// prefer: cold, though a still holds a ready room.
+	createsA := cc.hotelCreates("a", "b")
+	r = cc.native(ctx, "key1", "", nativeBodyWith(map[string]any{"hotels": []string{"a"}, "placement": "prefer"}))
+	if r.status != 202 || docOf(r)["run_id"] != nil || cc.claimsOn("a") != 0 || cc.hotelCreates("a", "b")-createsA != 1 {
+		t.Fatalf("placement prefer: %d %s; %d claims on a; want a cold create", r.status, r.body, cc.claimsOn("a"))
+	}
+	// b has no ready room left: the miss goes cold to b, never to a.
+	creates := cc.hotelCreates("a")
+	createsB := cc.hotelCreates("b")
+	r = cc.native(ctx, "key1", "", nativeBodyWith(map[string]any{"hotels": []string{"b"}, "placement": "require"}))
+	if r.status != 202 || docOf(r)["run_id"] != nil || docOf(r)["hotel"] != "b" || cc.hotelCreates("b")-createsB != 1 {
+		t.Fatalf("hotels [b], b empty: %d %s; %d creates on b; want a cold create on b", r.status, r.body, cc.hotelCreates("b")-createsB)
+	}
+	if cc.claimsOn("a") != 0 || cc.hotelCreates("a") != creates || len(cc.readyHids("a")) != 1 || cc.readyHids("a")[0] != ha {
+		t.Fatalf("a: %d claims, %d new creates, ready %v; want its room %s left ready", cc.claimsOn("a"), cc.hotelCreates("a")-creates, cc.readyHids("a"), ha)
+	}
+	// require on a claims a's room.
+	r = cc.native(ctx, "key1", "", nativeBodyWith(map[string]any{"hotels": []string{"a"}, "placement": "require"}))
+	if r.status != 202 || docOf(r)["id"] != "a."+ha || docOf(r)["run_id"] == nil {
+		t.Fatalf("hotels [a] require: %d %s, want a claim of a.%s", r.status, r.body, ha)
+	}
+	cold := cc.wouldOf("g1")["body"].(map[string]any)["no_key"].(map[string]any)
+	if _, ok := cold["placement"]; !ok {
+		t.Fatalf("counter no_key %v: want the prefer create counted as placement", cold)
 	}
 }

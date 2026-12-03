@@ -40,11 +40,17 @@ import (
 // after template expansion (spec 2c rule 4; template is gone by then): the
 // claim sends the front only the attempt id and the lifetime, so any other
 // field (env, entrypoint, user, workdir, registry_auth, workspace,
-// snapshot_id, placement, tunables) sends the create cold. A field added to
-// the native create later goes cold until it is listed here.
+// snapshot_id, hotel_labels, tunables) sends the create cold. A field added
+// to the native create later goes cold until it is listed here.
+//
+// hotels and placement (spec 2d, with G4): the claim and the cold miss both
+// take only the listed hotels (takeReadyRoom's pl.allows, createMany's pl).
+// Only placement "require" (or none, the same) claims: "prefer" may fall
+// back to other hotels on a cold create, so it goes cold as "placement".
 var nativeReadyFields = map[string]bool{
 	"image": true, "resources": true, "network": true, "ttl_seconds": true, "labels": true,
 	"sealed": true, "create_timeout_seconds": true, "count": true, "start": true,
+	"hotels": true, "placement": true,
 }
 
 // hotelDefaultResources are the hotel's Resources defaults
@@ -108,6 +114,9 @@ func (b *broker) nativeReadyKeyOf(in nativeClaimInput) (*poolKey, string) {
 	}
 	if v, ok := in.view["sealed"]; ok && v != true {
 		return nil, "sealed"
+	}
+	if v, ok := in.view["placement"]; ok && v != nil && v != "require" {
+		return nil, "placement"
 	}
 	// A start that is there must be a start; absent is none. It must be
 	// the key's (spec 2a): a key's room ran its start at pool create, so a

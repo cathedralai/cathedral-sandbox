@@ -60,6 +60,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -347,15 +348,29 @@ func claimAnswerOf(c *claimWin, fingerprint string, at time.Time) *claimAnswer {
 	return &claimAnswer{status: 201, body: buf.Bytes(), hdr: hdr, fingerprint: fingerprint, at: at}
 }
 
+// poolReceiptHeader carries a claimed room's receipt 1 on the native claim
+// answer (spec 2d G4), encoded as X-Room-Receipt is: base64url, padded.
+const poolReceiptHeader = "X-Room-Pool-Receipt"
+
 // nativeClaimAnswerOf is the 202 of claim win c on the native door (spec 2c
 // 3.3): the cold native create's shape, with id the broker room id
 // <hotel>.<room>, plus run_id, the winning attempt id. The usage meter's run
 // and the claim receipt's cathedral_sandbox_id name run_id, never the room
 // id, so the customer needs it to match usage rows and receipts. Byte for
 // byte what writeJSON would send.
+//
+// X-Room-Pool-Receipt is the room's receipt 1, the one the broker verified
+// at pool create or recovery and the claim receipt's pooled_from names, so
+// the caller can check the pair (spec 2d N2). It is set after the hotel's
+// X-Room-* headers are copied: a hotel never supplies it. The answer is
+// stored in the claim map and the won record, so both replays carry it.
 func nativeClaimAnswerOf(c *claimWin, fingerprint string, at time.Time) *claimAnswer {
 	hdr := http.Header{}
 	copyRoomHeaders(hdr, c.hdr) // the signed claim receipt
+	hdr.Del(poolReceiptHeader)
+	if len(c.receipt1) > 0 {
+		hdr.Set(poolReceiptHeader, base64.URLEncoding.EncodeToString(c.receipt1))
+	}
 	hdr.Set("X-Broker-Hotel", c.h.cfg.ID)
 	doc := make(map[string]any, len(c.doc)+2)
 	for k, v := range c.doc {
