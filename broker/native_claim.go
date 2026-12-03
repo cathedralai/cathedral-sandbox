@@ -187,19 +187,35 @@ func nativeLabelsOK(v any) bool {
 }
 
 // nativeDenyAll: the network after nativeNetwork is deny_all with no allow
-// list. Native accepts "deny_all", {"mode": "deny_all"} or no network for
-// it (spec 2c rule 6). A claimed room starts deny_all and may change its
-// network later (spec 2a). An internet create stays cold even on a
-// claim_internet key: the claim's network switch (claimWantsInternet) reads
-// only the object form, and native may send the string (follow-up, Spock
-// F3).
+// list (spec 2c rule 6): the string "deny_all", or the object with mode
+// deny_all and allow absent or empty (no network at all becomes the latter
+// in nativeNetwork). The API sends {"mode": "deny_all"} with no allow (Spock
+// N1); the hotel reads a missing allow as an empty one, the same policy
+// (cathedral/sandbox_server.py _network_spec and _allow_list). Any other
+// member, a null or non-empty allow, or another mode goes cold. A claimed
+// room starts deny_all and may change its network later (spec 2a). An
+// internet create stays cold even on a claim_internet key: the claim's
+// network switch (claimWantsInternet) reads only the object form, and
+// native may send the string (follow-up, Spock F3).
 func nativeDenyAll(v any) bool {
 	switch n := v.(type) {
 	case string:
 		return n == "deny_all"
 	case map[string]any:
-		l, isList := n["allow"].([]any)
-		return len(n) == 2 && n["mode"] == "deny_all" && isList && len(l) == 0
+		if n["mode"] != "deny_all" {
+			return false
+		}
+		for k := range n {
+			if k != "mode" && k != "allow" {
+				return false
+			}
+		}
+		a, has := n["allow"]
+		if !has {
+			return true
+		}
+		l, isList := a.([]any)
+		return isList && len(l) == 0
 	}
 	return false
 }

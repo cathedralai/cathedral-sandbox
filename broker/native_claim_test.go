@@ -1192,3 +1192,39 @@ func TestNativeClaimsAStartKey(t *testing.T) {
 		t.Fatalf("counter %v: want the no-start create under rule resources", cc.wouldOf("g1"))
 	}
 }
+
+// N1 (Spock, spec 2d r2): the API sends {"mode": "deny_all"} with no allow
+// list. The hotel reads a missing allow as an empty one, the same policy
+// (cathedral/sandbox_server.py _network_spec, _allow_list), so the string,
+// the object without allow and the object with allow [] each match a key;
+// a non-empty or null allow, another member, or another mode goes cold as
+// network. End to end, a native create with {"mode": "deny_all"} claims.
+func TestNativeDenyAllForms(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	nodeRes := map[string]any{"vcpu": 1.0, "memory_gib": 4.0, "disk_gib": 10.0}
+	for _, c := range []struct {
+		name     string
+		network  any
+		wantRule string
+	}{
+		{"string", "deny_all", "node-22"},
+		{"object without allow", map[string]any{"mode": "deny_all"}, "node-22"},
+		{"object with allow []", map[string]any{"mode": "deny_all", "allow": []any{}}, "node-22"},
+		{"allow not empty", map[string]any{"mode": "deny_all", "allow": []any{"x"}}, "network"},
+		{"allow null", map[string]any{"mode": "deny_all", "allow": nil}, "network"},
+		{"another member", map[string]any{"mode": "deny_all", "allow": []any{}, "credentials": []any{}}, "network"},
+		{"another mode", map[string]any{"mode": "internet"}, "network"},
+	} {
+		view := map[string]any{"image": nodeImage(), "resources": nodeRes, "ttl_seconds": 600.0, "network": c.network}
+		payload := map[string]any{"image": nodeImage(), "resources": nodeRes, "ttl_seconds": 600.0, "network": c.network}
+		_, rule := cc.b.nativeReadyKeyOf(nativeClaimInput{view: view, payload: payload, count: 1})
+		if rule != c.wantRule {
+			t.Fatalf("%s: rule %q, want %q", c.name, rule, c.wantRule)
+		}
+	}
+	hid := cc.readyHids("a")[0]
+	r := cc.native(context.Background(), "key1", "", nativeBodyWith(map[string]any{"network": map[string]any{"mode": "deny_all"}}))
+	if r.status != 202 || docOf(r)["id"] != "a."+hid || docOf(r)["run_id"] == nil {
+		t.Fatalf("API Desktop shape: %d %s, want a claim of a.%s", r.status, r.body, hid)
+	}
+}
