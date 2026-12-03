@@ -15,6 +15,12 @@
       "image_digest": "sha256:20f01a7562ed9ec894dbb6fb8904ff92b64d9b6c810d5bd3307fa063c2e2ec72",
       "argv": ["desktop-up", "--tunnel", "--foreground"],
       "note": "cathedral-desktop 3a7bbe71 (desktop PR32, quick tunnel retry until room egress opens, publish run 45485629321) (AB#709); same argv as aa77f919 and d1a0e45c, which stay until no pinned room uses them"
+    },
+    {
+      "image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "argv": ["desktop-up", "--foreground", "--vnc-auth", "none"],
+      "ready": {"argv": ["sh", "-c", "grep -qx ready /run/desktop/state"], "timeout_seconds": 30},
+      "note": "PLACEHOLDER digest until publish: the :pool- digest of cathedral-desktop's pool variant (desktop PR62: the desktop image by digest, only CMD changed, no tunnel, no VNC password) (AB#894); ready probe 30 s, 3x the ~10 s cold desktop on nc-sealed-4 and past desktop-up's own ~21 s give-up"
     }
   ]
 }
