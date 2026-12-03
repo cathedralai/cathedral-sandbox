@@ -830,7 +830,7 @@ func loadBroker(path string) (*broker, error) {
 	}
 	b := &broker{cfgPath: path, cfg: c, alerts: alerts, guests: map[string]*guestState{}, byKey: map[string]*guestState{}, byUUID: map[string]*room{}, compat: newCompat(), answers: newAnswerPool(), nexec: newNativeExecs(), shares: map[string]*liveShare{}, started: time.Now()}
 	b.freshEnforcement = freshGuestEnforcementFor(c)
-	b.nidem = loadNativeIdemStore(c.NativeIdemStore, c.StateDir, time.Now())
+	b.nidem = openNativeIdemStore(c.NativeIdemStore, c.StateDir) // reads its answers in the background
 	for _, gc := range c.Guests {
 		if gc.EscapeFreshGuest != nil && !b.freshEnforcement.complete() {
 			log.Printf("guest %s: escape_fresh_guest configured, but escape_fresh_measurements is empty: no fresh guest kit is known, not advertised (AB#683)", gc.ID)

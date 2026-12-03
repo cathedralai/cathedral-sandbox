@@ -865,10 +865,22 @@ code is native_idem.go; TestNativeIdemScale measures it at 1M answers.
   kept answer, appended about once a second by its own writer, never in
   `client-state.json` and never under the compat lock. Config
   `"native_idempotency_store": {"ttl_seconds": 86400, "max_per_guest":
-  100000}`: answers older than the TTL go, and past the cap a guest's oldest
-  answers go first. A new segment starts every TTL/24 and is deleted once
-  the next one is older than the TTL. A start reads the segments before it
-  serves (about 12 s for 1.1M answers on an Apple M4).
+  100000, "max_bytes_per_guest": 268435456}`: answers older than the TTL go
+  (also at load), and past `max_per_guest` a guest's oldest answers go first.
+  `max_bytes_per_guest` (body, headers, keys; default 256 MiB) never drops a
+  live answer: at the bound the guest's expired answers go first, then a
+  create with a new key answers 503 `idempotency_store_full` (Retry-After
+  60); a held key still replays and a create without a key is unaffected.
+  A create in flight is never evicted. A new segment starts every TTL/24 and
+  is deleted once the next one is older than the TTL.
+- A start does not wait for the store: the answers on disk load in the
+  background (about 12 s for 1.1M answers on an Apple M4). Until then a
+  keyed create for a guest with the switch on answers 503
+  `idempotency_store_loading` (Retry-After 2); creates without a key, and
+  guests without the switch, are unaffected.
+- Rollback: set `native_idempotency` back to false for the guest (config
+  edit and reload, or PATCH). Held keys still replay until the TTL; the
+  files in `state_dir/native-idempotency/` can be deleted after.
 
 ## Room terminals
 

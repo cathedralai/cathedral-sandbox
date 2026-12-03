@@ -33,7 +33,11 @@ package main
 //   - In memory: one map under s.mu, held only for a lookup or an insert,
 //     never across I/O. A per-guest list in answer order bounds each guest to
 //     max_per_guest answers, the oldest evicted first, and expired answers
-//     are swept from its front.
+//     are swept from its front. max_bytes_per_guest (body, headers, keys) is
+//     a refusal, not an eviction: at the bound, expired answers go first, then
+//     a create with a NEW key gets 503 idempotency_store_full (answers in
+//     flight add their bytes when kept, so the bound overshoots by them). No
+//     cap or TTL ever removes a create in flight, so its retry always waits.
 //   - On disk: state_dir/native-idempotency/seg-<start>.jsonl, one JSON line
 //     per kept answer, appended. A create marshals its own record and adds it
 //     to a pending batch (s.pmu, a slice append); the writer goroutine swaps
@@ -41,13 +45,19 @@ package main
 //     so a create never waits for one. A new segment starts every TTL/24 (or
 //     at 256 MB), and a segment is deleted once the next one started more
 //     than a TTL ago: nothing is ever rewritten. A load applies the TTL and
-//     the cap in file order, as the live store did.
+//     both caps in file order, as the live store did, so an answer evicted
+//     before a restart stays evicted.
+//   - A start reads the segments in the background (openNativeIdemStore):
+//     every route serves at once, and until the read ends a keyed create the
+//     store would take answers 503 idempotency_store_loading, Retry-After 2.
 //
 // Not covered: a create in flight is never saved, so a broker restart in the
 // middle of one forgets its key, and a retry after it can make a second room
 // (the first is listed as the guest's). Labels and the delete by label stay
-// the way to find and remove it. Answers written in the last second before a
-// crash (not a stop) are lost the same way.
+// the way to find and remove it. Answers are written in batches about once a
+// second: a crash (not a stop) loses the answers of its last second the same
+// way. While a start reads the segments, a guest switched off since its keys
+// were kept gets today's create for a key not read yet.
 
 import (
 	"bufio"
@@ -69,18 +79,25 @@ import (
 
 // nativeIdemConfig is the config's "native_idempotency_store".
 type nativeIdemConfig struct {
-	TTLSeconds  int `json:"ttl_seconds,omitempty"`   // how long an answer is kept; 0: 86400
-	MaxPerGuest int `json:"max_per_guest,omitempty"` // answers kept per guest, oldest evicted first; 0: 100000
+	TTLSeconds       int   `json:"ttl_seconds,omitempty"`         // how long an answer is kept; 0: 86400
+	MaxPerGuest      int   `json:"max_per_guest,omitempty"`       // answers kept per guest, oldest evicted first; 0: 100000
+	MaxBytesPerGuest int64 `json:"max_bytes_per_guest,omitempty"` // bytes of answers kept per guest, oldest evicted first; 0: 256 MiB
 }
 
 const (
 	nativeIdemDefaultTTL = 24 * time.Hour
 	nativeIdemDefaultMax = 100000
-	nativeIdemDirName    = "native-idempotency"
-	nativeIdemSaveEvery  = time.Second
-	nativeIdemSegmentMax = 256 << 20 // bytes in one segment before the next starts
-	nativeIdemSweepMax   = 10000     // expired answers removed in one hold of s.mu
-	nativeIdemLineMax    = 16 << 20  // longest record a load reads (a 1000-room answer is about 1 MB)
+	// nativeIdemDefaultBytes bounds a guest's answers in memory: a 1000-room
+	// answer is about 600 KB, a one-room answer about 2 KB.
+	nativeIdemDefaultBytes   = 256 << 20
+	nativeIdemDirName        = "native-idempotency"
+	nativeIdemSaveEvery      = time.Second
+	nativeIdemSegmentMax     = 256 << 20 // bytes in one segment before the next starts
+	nativeIdemSweepMax       = 10000     // expired answers removed in one hold of s.mu
+	nativeIdemLineMax        = 16 << 20  // longest record a load reads (a 1000-room answer is about 1 MB)
+	nativeIdemLoadChunk      = 1024      // answers a load inserts in one hold of s.mu
+	nativeIdemFullRetryAfter = 60        // seconds, on the 503 when a guest's store is full
+	nativeIdemRetryAfter     = 2         // seconds, on the 503 while the store loads
 	// nativeKeyedCountMax bounds count on a keyed create here, as
 	// compatMaxCount bounds every compat create.
 	nativeKeyedCountMax = compatMaxCount
@@ -90,14 +107,21 @@ const (
 // it is written. Tests hold a save there.
 var nativeIdemDuringWrite = func() {}
 
+// nativeIdemDuringLoad runs in a load after the segments are listed and
+// before they are read. Tests hold a load there.
+var nativeIdemDuringLoad = func() {}
+
 type nativeIdemStore struct {
-	ttl time.Duration
-	max int
-	dir string // "": answers live in memory only
+	ttl      time.Duration
+	max      int
+	maxBytes int64
+	dir      string        // "": answers live in memory only
+	loaded   chan struct{} // closed when the answers on disk are read
 
 	mu     sync.Mutex
 	m      map[string]*nidemEntry // replay key -> answer or create in flight
 	guests map[string]*list.List  // guest -> kept answers, oldest first
+	bytes  map[string]int64       // guest -> answerSize of its kept answers
 
 	pmu     sync.Mutex
 	pending [][]byte // records not yet written
@@ -116,9 +140,10 @@ type nidemEntry struct {
 	kept   bool
 	status int
 	body   []byte
-	header http.Header // replayHeaders of the answer
-	at     time.Time   // when it was kept
-	elem   *list.Element
+	header http.Header   // replayHeaders of the answer
+	at     time.Time     // when it was kept
+	size   int64         // answerSize, set when kept
+	elem   *list.Element // in its guest's list; nil while in flight
 }
 
 // nidemRecord is one kept answer on disk.
@@ -135,13 +160,18 @@ type nidemRecord struct {
 
 var nidemClosed = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
 
+// newNativeIdemStore is an empty store, loaded: nothing on disk is read.
 func newNativeIdemStore(cfg nativeIdemConfig, stateDir string) *nativeIdemStore {
-	s := &nativeIdemStore{ttl: nativeIdemDefaultTTL, max: nativeIdemDefaultMax, m: map[string]*nidemEntry{}, guests: map[string]*list.List{}}
+	s := &nativeIdemStore{ttl: nativeIdemDefaultTTL, max: nativeIdemDefaultMax, maxBytes: nativeIdemDefaultBytes, loaded: nidemClosed,
+		m: map[string]*nidemEntry{}, guests: map[string]*list.List{}, bytes: map[string]int64{}}
 	if cfg.TTLSeconds > 0 {
 		s.ttl = time.Duration(cfg.TTLSeconds) * time.Second
 	}
 	if cfg.MaxPerGuest > 0 {
 		s.max = cfg.MaxPerGuest
+	}
+	if cfg.MaxBytesPerGuest > 0 {
+		s.maxBytes = cfg.MaxBytesPerGuest
 	}
 	if stateDir != "" {
 		s.dir = filepath.Join(stateDir, nativeIdemDirName)
@@ -149,20 +179,68 @@ func newNativeIdemStore(cfg nativeIdemConfig, stateDir string) *nativeIdemStore 
 	return s
 }
 
-// loadNativeIdemStore is newNativeIdemStore with the answers on disk that
-// are still within the TTL. A line that does not parse (a write cut by a
-// crash) is skipped; appends always go to a new segment after a start.
+// openNativeIdemStore is the broker's store: it reads the answers on disk in
+// the background, and isLoaded reports when it has. A start never waits for
+// it (1M answers take about 12 s).
+func openNativeIdemStore(cfg nativeIdemConfig, stateDir string) *nativeIdemStore {
+	s := newNativeIdemStore(cfg, stateDir)
+	if s.dir != "" {
+		s.loaded = make(chan struct{})
+		go s.load(time.Now())
+	}
+	return s
+}
+
+// loadNativeIdemStore is openNativeIdemStore read as of now, returned once
+// read.
 func loadNativeIdemStore(cfg nativeIdemConfig, stateDir string, now time.Time) *nativeIdemStore {
 	s := newNativeIdemStore(cfg, stateDir)
-	if s.dir == "" {
-		return s
+	if s.dir != "" {
+		s.loaded = make(chan struct{})
+		s.load(now)
 	}
+	return s
+}
+
+// isLoaded reports whether the answers on disk are read.
+func (s *nativeIdemStore) isLoaded() bool {
+	if s == nil {
+		return true
+	}
+	select {
+	case <-s.loaded:
+		return true
+	default:
+		return false
+	}
+}
+
+// load reads the answers on disk still within the TTL at now, in file order,
+// through insertKeptLocked: both caps apply as they did live. It holds s.mu
+// for one chunk of answers at a time, and closes s.loaded when it ends. A
+// line that does not parse (a write cut by a crash) is skipped; appends
+// always go to a new segment after a start.
+func (s *nativeIdemStore) load(now time.Time) {
+	defer close(s.loaded)
 	segs, err := s.segments()
 	if err != nil {
 		if !os.IsNotExist(err) {
 			log.Printf("native idempotency: answers not read: %v", err)
 		}
-		return s
+		return
+	}
+	nativeIdemDuringLoad()
+	chunk := make([]*nidemEntry, 0, nativeIdemLoadChunk)
+	put := func() {
+		s.mu.Lock()
+		for _, e := range chunk {
+			if old := s.m[e.k]; old != nil && old.elem == nil {
+				continue // a create in flight is newer than any line (none starts before the load ends)
+			}
+			s.insertKeptLocked(e, true) // a load applies the byte bound as an eviction (the config may have shrunk it)
+		}
+		s.mu.Unlock()
+		chunk = chunk[:0]
 	}
 	began, lines, bad := time.Now(), 0, 0
 	for _, sg := range segs {
@@ -188,17 +266,23 @@ func loadNativeIdemStore(cfg nativeIdemConfig, stateDir string, now time.Time) *
 			if body == nil && rec.B != "" {
 				body = []byte(rec.B)
 			}
-			s.insertKeptLocked(&nidemEntry{k: rec.K, guest: rec.G, fp: rec.F, done: nidemClosed, kept: true,
+			chunk = append(chunk, &nidemEntry{k: rec.K, guest: rec.G, fp: rec.F, done: nidemClosed, kept: true,
 				status: rec.S, body: body, header: rec.H, at: at})
+			if len(chunk) == nativeIdemLoadChunk {
+				put()
+			}
 		}
 		if err := sc.Err(); err != nil {
 			log.Printf("native idempotency: segment %s read to an error: %v", filepath.Base(sg.path), err)
 		}
 		_ = f.Close()
 	}
+	put()
+	s.mu.Lock()
+	n := len(s.m)
+	s.mu.Unlock()
 	log.Printf("native idempotency: %d answers kept from %d lines in %d segments (%d unreadable) in %s",
-		len(s.m), lines, len(segs), bad, time.Since(began).Round(time.Millisecond))
-	return s
+		n, lines, len(segs), bad, time.Since(began).Round(time.Millisecond))
 }
 
 type nidemSegment struct {
@@ -229,8 +313,10 @@ func (s *nativeIdemStore) segments() ([]nidemSegment, error) {
 }
 
 // insertKeptLocked adds kept answer e as its guest's newest and evicts the
-// guest's oldest answers past the cap. Caller holds s.mu (or owns s).
-func (s *nativeIdemStore) insertKeptLocked(e *nidemEntry) {
+// guest's oldest answers past either cap. The newest stays even when it alone
+// is over max_bytes_per_guest. Creates in flight are in no list, so this never
+// evicts one. Caller holds s.mu.
+func (s *nativeIdemStore) insertKeptLocked(e *nidemEntry, evictBytes bool) {
 	if old := s.m[e.k]; old != nil && old != e && old.elem != nil {
 		s.removeLocked(old)
 	}
@@ -240,18 +326,35 @@ func (s *nativeIdemStore) insertKeptLocked(e *nidemEntry) {
 		l = list.New()
 		s.guests[e.guest] = l
 	}
+	e.size = answerSize(e)
 	e.elem = l.PushBack(e)
-	for l.Len() > s.max {
+	s.bytes[e.guest] += e.size
+	for l.Len() > 1 && (l.Len() > s.max || (evictBytes && s.bytes[e.guest] > s.maxBytes)) {
 		s.removeLocked(l.Front().Value.(*nidemEntry))
 	}
+}
+
+// answerSize is what max_bytes_per_guest counts of kept answer e: its body,
+// headers and keys.
+func answerSize(e *nidemEntry) int64 {
+	n := len(e.k) + len(e.fp) + len(e.body)
+	for k, vs := range e.header {
+		n += len(k)
+		for _, v := range vs {
+			n += len(v)
+		}
+	}
+	return int64(n)
 }
 
 // removeLocked drops kept answer e. Caller holds s.mu.
 func (s *nativeIdemStore) removeLocked(e *nidemEntry) {
 	if l := s.guests[e.guest]; l != nil && e.elem != nil {
 		l.Remove(e.elem)
+		s.bytes[e.guest] -= e.size
 		if l.Len() == 0 {
 			delete(s.guests, e.guest)
+			delete(s.bytes, e.guest)
 		}
 	}
 	e.elem = nil
@@ -277,7 +380,9 @@ func (s *nativeIdemStore) has(k string, now time.Time) bool {
 }
 
 // begin is the entry of replay key k: the one there (owner false), or a new
-// create in flight that the caller owns and must end with finish.
+// create in flight that the caller owns and must end with finish. A new key
+// for a guest at max_bytes_per_guest, after its expired answers are dropped,
+// gets (nil, false): the store is full, and no live answer is evicted.
 func (s *nativeIdemStore) begin(k, guest, fp string, now time.Time) (*nidemEntry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -286,6 +391,19 @@ func (s *nativeIdemStore) begin(k, guest, fp string, now time.Time) (*nidemEntry
 			return e, false
 		}
 		s.removeLocked(e)
+	}
+	if s.bytes[guest] >= s.maxBytes {
+		if l := s.guests[guest]; l != nil {
+			for f := l.Front(); f != nil && s.expired(f.Value.(*nidemEntry), now); f = l.Front() {
+				s.removeLocked(f.Value.(*nidemEntry))
+				if s.guests[guest] == nil {
+					break
+				}
+			}
+		}
+		if s.bytes[guest] >= s.maxBytes {
+			return nil, false
+		}
 	}
 	e := &nidemEntry{k: k, guest: guest, fp: fp, done: make(chan struct{})}
 	s.m[k] = e
@@ -306,7 +424,7 @@ func (s *nativeIdemStore) finish(e *nidemEntry, status int, body []byte, header 
 	}
 	s.mu.Lock()
 	if kept {
-		s.insertKeptLocked(e)
+		s.insertKeptLocked(e, false) // the byte bound is checked at begin: a live answer is never dropped for it
 	} else if s.m[e.k] == e {
 		delete(s.m, e.k)
 	}
@@ -546,9 +664,19 @@ func (b *broker) nativeIdemCreate(w http.ResponseWriter, r *http.Request, g *gue
 		writeAPIErr(w, e)
 		return
 	}
+	if !b.nidem.isLoaded() {
+		writeLimitErr(w, &apiErr{503, "idempotency_store_loading",
+			"the broker is reading its Idempotency-Key answers after a start; retry with the same key and body"}, nativeIdemRetryAfter)
+		return
+	}
 	k, fp := nativeIdemKeyOf(g, r), nativeFingerprintOf(raw)
 	for {
 		e, owner := b.nidem.begin(k, g.cfg.ID, fp, time.Now())
+		if e == nil {
+			writeLimitErr(w, &apiErr{503, "idempotency_store_full",
+				"this guest's Idempotency-Key answers are at max_bytes_per_guest; retry later, or create without a key"}, nativeIdemFullRetryAfter)
+			return
+		}
 		if owner {
 			// Today's create, the caller's context included: a caller that
 			// leaves gets its room reaped (createOne) and the 499 is not kept.
