@@ -179,7 +179,7 @@ func TestRoomStorageFallbackPlacesLocalDiskAndWritesTheKey(t *testing.T) {
 		t.Fatalf("create answer storage %v", doc["storage"])
 	}
 	e := rt.entry(id)
-	if e == nil || !e.Room || e.Prefix != "sandbox/"+id+"/" || e.OrderedDiskGiB != 50 || e.LocalDiskGiB != 10 || e.Guest != "g1" {
+	if e == nil || !e.Room || e.Prefix != "sbx/"+id+"/" || e.OrderedDiskGiB != 50 || e.LocalDiskGiB != 10 || e.Guest != "g1" {
 		t.Fatalf("entry %+v", e)
 	}
 	// The first key: minted for the folder only, written into the room.
@@ -192,18 +192,22 @@ func TestRoomStorageFallbackPlacesLocalDiskAndWritesTheKey(t *testing.T) {
 		t.Fatalf("want one live key named csb-%s-, got %v", id, act)
 	}
 	tok := rt.api.token(rt.api.active("csb-" + id + "-")[0])
-	if tok.Prefix != "sandbox/"+id+"/" || tok.Bucket != hippiusTestBucket {
+	if tok.Prefix != "sbx/"+id+"/" || tok.Bucket != hippiusTestBucket {
 		t.Fatalf("key scope %s %s", tok.Bucket, tok.Prefix)
 	}
 	f.mu.Lock()
 	puts := append([]fakeFilePut(nil), f.filePuts...)
 	f.mu.Unlock()
-	if len(puts) != 1 || puts[0].path != roomStoragePath || puts[0].mode != "600" || "a."+puts[0].room != id && "b."+puts[0].room != id && "c."+puts[0].room != id {
+	hid := strings.SplitN(id, ".", 2)[1]
+	if len(puts) != 2 || puts[0].room != hid || puts[1].room != hid ||
+		puts[0].path != roomStorageHelper || puts[0].mode != "755" || string(puts[0].body) != roomStorageHelperScript ||
+		puts[1].path != roomStoragePath || puts[1].mode != "600" {
 		t.Fatalf("file writes %+v", puts)
 	}
-	conf := string(puts[0].body)
+	conf := string(puts[1].body)
 	for _, want := range []string{"[hippius]\ntype = s3\n", "endpoint = https://s3.hippius.com\n", "[storage]\ntype = crypt\n",
-		"remote = hippius:" + hippiusTestBucket + "/sandbox/" + id + "/\n", "This sandbox has 50 GiB of disk: 10 GiB local"} {
+		"remote = hippius:" + hippiusTestBucket + "/sbx/" + id + "/\n", "This sandbox has 50 GiB of disk: 10 GiB local",
+		"Storage is not a mounted folder", roomStorageHelper + " copy /work/data storage:data"} {
 		if !strings.Contains(conf, want) {
 			t.Fatalf("config lacks %q:\n%s", want, conf)
 		}
@@ -238,7 +242,46 @@ func TestRoomStorageFallbackPlacesLocalDiskAndWritesTheKey(t *testing.T) {
 	if res["disk_gib"] != 50.0 || one["storage"] == nil {
 		t.Fatalf("list entry %v", one)
 	}
+	// The broker's own records count the local part only (disk.go, #949).
+	setHotel(rt.testChain, strings.SplitN(id, ".", 2)[0], func(h *hotel) {
+		if rm := h.rooms[hid]; rm == nil || rm.diskGiB != 10 || h.diskExtraUsed() != 0 || h.diskPending != 0 {
+			t.Fatalf("room record disk %v, hotel extra %d pending %d", rm, h.diskExtraUsed(), h.diskPending)
+		}
+	})
 }
+
+func TestRoomStorageOwnerReadsStorage(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	_, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	id, _ := doc["id"].(string)
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+	rt.idle(t)
+	// The fake hotel serves no file GET: the block comes, the config is null.
+	status, got := rt.call(t, "key1", "GET", "/v1/sandboxes/"+id+"/storage", nil)
+	sv, _ := got["storage"].(map[string]any)
+	if status != 200 || got["id"] != id || sv["kind"] != "hippius" || sv["ordered_disk_gib"] != 50.0 || sv["local_gib"] != 10.0 ||
+		sv["remote"] != "storage" || sv["egress_host"] != "s3.hippius.com" || sv["key_expires_at"] == nil || got["rclone_config"] != nil {
+		t.Fatalf("owner GET: %d %v", status, got)
+	}
+	if strings.Contains(storageJSONText(got), hippiusTestBucket) {
+		t.Fatalf("the block names the bucket: %v", got)
+	}
+	// Another guest: 404, as for any room it does not own.
+	if status, _ := rt.call(t, "key2", "GET", "/v1/sandboxes/"+id+"/storage", nil); status != 404 {
+		t.Fatalf("another guest read the storage: %d", status)
+	}
+	// A room without storage: 404 storage_not_found.
+	status, plain := rt.call(t, "key1", "POST", "/v1/sandboxes", diskBody(10, nil))
+	pid, _ := plain["id"].(string)
+	if status != 202 {
+		t.Fatalf("small create: %d", status)
+	}
+	if status, got := rt.call(t, "key1", "GET", "/v1/sandboxes/"+pid+"/storage", nil); status != 404 || errCode(got) != "storage_not_found" {
+		t.Fatalf("room without storage: %d %v", status, got)
+	}
+}
+
+func storageJSONText(v any) string { raw, _ := json.Marshal(v); return string(raw) }
 
 func TestRoomStorageDeleteEndsTheFolder(t *testing.T) {
 	rt := newRoomStorageTest(t, "g1")

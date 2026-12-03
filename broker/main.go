@@ -2514,6 +2514,12 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		writeNativeRevokeAnswer(w, bid, b.revokeClaimed(rm, nil))
 		return
 	}
+	// A Hippius room's storage for its own guest (room_storage.go); no
+	// hotel has this route.
+	if gate == "storage" && tail == "storage" && r.Method == "GET" {
+		b.handleRoomStorage(w, r, h, hid, bid)
+		return
+	}
 	// The proof lives on the guest's receipts front, not its sandbox API.
 	// Resolve the route's room under this guest before selecting that endpoint.
 	if gate == "release-proof" {

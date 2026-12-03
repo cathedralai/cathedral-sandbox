@@ -5,7 +5,7 @@
 // (diskOnly in createOne) takes the Hippius fallback when the VM storage gate
 // is open (storageGateLocked) and the guest is on the sandbox switch: the
 // room is placed again with a local disk of baseRoomDiskGiB, and the rest of
-// its ordered disk is a Hippius folder, sandbox/<room id>/, in the same
+// its ordered disk is a Hippius folder, sbx/<room id>/, in the same
 // spaces, with the same signer, master key and scoped key rules as a VM
 // folder (vm_storage.go, vm_storage_wiring.go). Gate shut, guest not listed,
 // or a room that cannot reach the S3 endpoint: 429 disk_sold_out, as before.
@@ -52,9 +52,14 @@ const (
 	roomStorageFile     = "sandbox-storage.json"
 	roomStorageLocalGiB = baseRoomDiskGiB // the local disk of a Hippius sandbox: every hotel takes it
 	roomStorageMaxGiB   = 4096
-	// roomStoragePath is where the room finds its config. In /work, the only
-	// path the files API reaches (cathedral/sandbox_guest.py _in_work).
-	roomStoragePath = "/work/.cathedral/storage/rclone.conf"
+	// The room's config and helper. In /work, the only path the hotel files
+	// API reaches (cathedral/sandbox_guest.py _in_work refuses any other with
+	// 400 path_outside_work), so not /root/.config/rclone or /usr/local/bin;
+	// the helper links /root/.config/rclone/rclone.conf to the config when
+	// that path is free.
+	roomStorageDir    = "/work/.cathedral/storage"
+	roomStoragePath   = roomStorageDir + "/rclone.conf"
+	roomStorageHelper = roomStorageDir + "/cathedral-storage"
 	// roomStorageUnknownLife stands in for a room's stop time before the
 	// sync loop has listed it: its first key lapses a day after this.
 	roomStorageUnknownLife = 3600
@@ -122,8 +127,8 @@ func (l roomStorageLine) check() error {
 		return errors.New("bad guest")
 	case !hippiusBucketRe.MatchString(l.Bucket):
 		return errors.New("bad bucket")
-	case l.Prefix != "sandbox/"+l.Room+"/":
-		return errors.New("prefix must be sandbox/<room>/")
+	case l.Prefix != "sbx/"+l.Room+"/":
+		return errors.New("prefix must be sbx/<room>/")
 	case l.State != vmStorageAttaching && l.State != vmStorageAttached && l.State != vmStorageDeleting:
 		return errors.New("bad state")
 	case l.Seq < 0 || l.LocalDiskGiB < 1 || l.OrderedDiskGiB <= l.LocalDiskGiB || l.OrderedDiskGiB > roomStorageMaxGiB:
@@ -330,7 +335,7 @@ func (s *vmStore) newRoomStorage(id, guest string, ordered, local int) error {
 	if bucket == "" {
 		return errors.New("sandbox storage: no open space")
 	}
-	st.entries[id] = &vmStorage{VM: id, Kind: vmStorageKindHippius, Bucket: bucket, Prefix: "sandbox/" + id + "/",
+	st.entries[id] = &vmStorage{VM: id, Kind: vmStorageKindHippius, Bucket: bucket, Prefix: "sbx/" + id + "/",
 		Created: s.now().Unix(), OrderedDiskGiB: ordered, State: vmStorageAttaching, Room: true, Guest: guest, LocalDiskGiB: local}
 	st.roomsSeen.Store(true) // before the save: an answer may read it at once
 	if err := s.saveStorageLocked(); err != nil {
@@ -367,7 +372,7 @@ func (b *broker) dropRoomStorage(id string) {
 // local part and where the config is. Bucket, prefix and token ids never
 // leave the broker.
 func roomStorageView(e *vmStorage) map[string]any {
-	return map[string]any{"kind": e.Kind, "state": e.State, "local_gib": e.LocalDiskGiB, "config_path": roomStoragePath}
+	return map[string]any{"kind": e.Kind, "state": e.State, "local_gib": e.LocalDiskGiB, "config_path": roomStoragePath, "helper_path": roomStorageHelper}
 }
 
 // roomStorageDocs gives each listed room with a folder its ordered disk_gib
@@ -439,12 +444,32 @@ func (b *broker) roomStorageDeleted(id string) {
 	}
 }
 
-// roomStorageIP is the ip_allowlist of a room's key. Hippius stores it and
-// does not enforce it (spec row 6), and the API refuses an empty one. The
-// hotel's API address when it is a public IP, else any address.
-func roomStorageIP(h *hotel) string {
-	if u, err := url.Parse(h.cfg.API); err == nil {
-		if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+// roomStorageIP is the ip_allowlist of a room's key: the public IP of the
+// hotel's host, where room egress leaves, as a VM key names its host's IP.
+// Hippius stores it and does not enforce it (spec row 6); createSubToken
+// refuses an empty list. In order: the hotel's "egress_ip" label, its API
+// host when that is a public IP or a name that resolves to one, else any
+// address (a hotel reached over a private path names none).
+func roomStorageIP(ctx context.Context, h *hotel) string {
+	public := func(ip net.IP) bool { return ip != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() }
+	if ip := net.ParseIP(strings.TrimSpace(h.labels()["egress_ip"])); public(ip) {
+		return ip.String()
+	}
+	u, err := url.Parse(h.cfg.API)
+	if err != nil || u.Hostname() == "" {
+		return "0.0.0.0/0"
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil {
+		if public(ip) {
+			return ip.String()
+		}
+		return "0.0.0.0/0"
+	}
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ips, _ := net.DefaultResolver.LookupIP(lctx, "ip4", u.Hostname())
+	for _, ip := range ips {
+		if public(ip) {
 			return ip.String()
 		}
 	}
@@ -491,7 +516,7 @@ func roomStorageConfig(id string, seq int64, endpoint, region, bucket, prefix, a
 		return fail("region")
 	case !vmStorageBucketRe.MatchString(bucket):
 		return fail("bucket")
-	case prefix != "sandbox/"+id+"/":
+	case prefix != "sbx/"+id+"/":
 		return fail("prefix")
 	case !vmStorageAccessKeyRe.MatchString(accessKeyID):
 		return fail("access_key_id")
@@ -501,18 +526,17 @@ func roomStorageConfig(id string, seq int64, endpoint, region, bucket, prefix, a
 		return fail("expires_at")
 	}
 	exp := time.Unix(expiresAt, 0).UTC().Format("2006-01-02T15:04:05Z")
-	dir := filepath.Dir(roomStoragePath)
 	return []byte(fmt.Sprintf(`# Cathedral sandbox storage, key %d. Cathedral rewrites this file when the key renews: do not edit it.
-# This sandbox has %d GiB of disk: %d GiB local, the rest in a Hippius folder for this sandbox only.
-# A sandbox cannot mount storage. Copy with rclone (apt-get install -y rclone), as root:
-#   rclone --config %s copy /work/data storage:data
-#   rclone --config %s ls storage:
-# "storage" encrypts names and contents with a key only this sandbox holds; Cathedral has no copy.
-# Make the key once, keep it safe (without it the folder cannot be read), then set it in each shell:
-#   umask 077; rclone obscure "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > %s/key
-#   export RCLONE_CONFIG_STORAGE_PASSWORD="$(cat %s/key)"
+# This sandbox has %d GiB of disk: %d GiB local, the rest is storage on Hippius for this sandbox only.
+# Storage is not a mounted folder: copy files to and from it with one command, as root:
+#   %s copy /work/data storage:data     (up)
+#   %s copy storage:data /work/data     (down)
+#   %s ls storage:
+# The helper installs rclone if it is missing and makes the storage key on first use.
+# "storage" encrypts names and contents with that key, which only this sandbox holds
+# (%s/key): Cathedral has no copy, so keep one.
 # "hippius" is the same folder unencrypted: hippius:%s/%s
-# The key below reaches only that folder and lapses at %s. Never share it.
+# The access key below reaches only that folder and lapses at %s. Never share it.
 [hippius]
 type = s3
 provider = Other
@@ -529,9 +553,53 @@ type = crypt
 remote = hippius:%s/%s
 filename_encryption = standard
 directory_name_encryption = true
-`, seq, ordered, local, roomStoragePath, roomStoragePath, dir, dir, bucket, prefix, exp,
+`, seq, ordered, local, roomStorageHelper, roomStorageHelper, roomStorageHelper, roomStorageDir, bucket, prefix, exp,
 		accessKeyID, string(secret), endpoint, region, bucket, prefix)), nil
 }
+
+// roomStorageHelperScript is the room's one command. Any rclone command
+// works; the helper sets the config and the crypt key. The key is made in
+// the room on first use and never leaves it. CATHEDRAL_STORAGE_DIR is for
+// tests.
+const roomStorageHelperScript = `#!/bin/sh
+# cathedral-storage: copy files to and from this sandbox's storage on Hippius.
+# Written by Cathedral with the storage access key. Run it as root:
+#   cathedral-storage copy /work/data storage:data     (up)
+#   cathedral-storage copy storage:data /work/data     (down)
+#   cathedral-storage ls storage:
+# The arguments go to rclone as they are.
+set -eu
+dir=${CATHEDRAL_STORAGE_DIR:-` + roomStorageDir + `}
+key="$dir/key"
+if [ $# -eq 0 ]; then
+  sed -n '2,7p' "$0" | sed 's/^# //' >&2
+  exit 2
+fi
+if ! command -v rclone >/dev/null 2>&1; then
+  echo "cathedral-storage: installing rclone" >&2
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends rclone ca-certificates >/dev/null
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache rclone ca-certificates >/dev/null
+  else
+    echo "cathedral-storage: install rclone first: https://rclone.org/install/" >&2
+    exit 1
+  fi
+fi
+if [ ! -s "$key" ]; then
+  # The key that encrypts the storage: made here, kept here, never sent to Cathedral.
+  (umask 077 && rclone obscure "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > "$key.new" && mv "$key.new" "$key")
+  echo "cathedral-storage: made the storage key $key; the storage cannot be read without it, so keep a copy" >&2
+fi
+if [ "$(id -u)" = 0 ] && [ ! -e /root/.config/rclone/rclone.conf ] && [ ! -L /root/.config/rclone/rclone.conf ]; then
+  mkdir -p /root/.config/rclone && ln -s "$dir/rclone.conf" /root/.config/rclone/rclone.conf
+fi
+RCLONE_CONFIG="$dir/rclone.conf"
+RCLONE_CONFIG_STORAGE_PASSWORD="$(cat "$key")"
+export RCLONE_CONFIG RCLONE_CONFIG_STORAGE_PASSWORD
+exec rclone "$@"
+`
 
 // roomStorageEnsure mints and writes a key when the room needs one: the VM
 // rules (storageEnsure, spec 4.1 and 4.4) with the room's stop time as its
@@ -607,7 +675,7 @@ func (b *broker) roomStorageEnsure(ctx context.Context, id string) error {
 	name := fmt.Sprintf("csb-%s-%d", id, now)
 	bucket, prefix := e.Bucket, e.Prefix
 	s.mu.Unlock()
-	tokID, akid, secret, err := st.client.createSubToken(ctx, name, bucket, prefix, []string{roomStorageIP(h)}, time.Unix(exp, 0))
+	tokID, akid, secret, err := st.client.createSubToken(ctx, name, bucket, prefix, []string{roomStorageIP(ctx, h)}, time.Unix(exp, 0))
 	if err != nil {
 		s.noteHippiusErr(err)
 		if serr := s.storageSweep(ctx, id, false); serr != nil {
@@ -647,9 +715,17 @@ func (b *broker) roomStorageEnsure(ctx context.Context, id string) error {
 		return serr
 	}
 
-	// 3. The write: the hotel's files API, mode 0600 (the room's root reads it).
-	q := url.Values{"path": {roomStoragePath}, "mode": {"600"}}
-	status, _, _, perr := h.do(ctx, http.MethodPut, "/v1/sandboxes/"+url.PathEscape(hid)+"/files", q, body, roomStorageWriteWait)
+	// 3. The writes: the hotel's files API. The helper (0755), then the
+	// config (0600: the room's root reads it).
+	put := func(path, mode string, data []byte) (int, error) {
+		status, _, _, err := h.do(ctx, http.MethodPut, "/v1/sandboxes/"+url.PathEscape(hid)+"/files",
+			url.Values{"path": {path}, "mode": {mode}}, data, roomStorageWriteWait)
+		return status, err
+	}
+	status, perr := put(roomStorageHelper, "755", []byte(roomStorageHelperScript))
+	if perr == nil && status == 200 {
+		status, perr = put(roomStoragePath, "600", body)
+	}
 	if perr != nil || status != 200 {
 		s.storageRetryLater(id, revokeNew("a failed room write"))
 		if perr != nil {
@@ -685,6 +761,55 @@ func (b *broker) roomStorageEnsure(ctx context.Context, id string) error {
 		log.Printf("sandboxes: %s not saved after writing key %d to %s: %v", roomStorageFile, seq, id, err)
 	}
 	return nil
+}
+
+// handleRoomStorage is GET /v1/sandboxes/{id}/storage, for the room's own
+// guest (handleRoom checked ownership): the storage block and the rclone
+// config the room holds now, read back from the room, so the broker keeps no
+// secret to serve it. rclone_config is null before the first key is in the
+// room or when the read fails. 404 storage_not_found: no Hippius storage.
+func (b *broker) handleRoomStorage(w http.ResponseWriter, r *http.Request, h *hotel, hid, bid string) {
+	if !b.roomStorageAny() {
+		writeErr(w, 404, "storage_not_found", "sandbox "+bid+" has no Hippius storage")
+		return
+	}
+	s := b.vms
+	s.mu.Lock()
+	var e vmStorage
+	found := false
+	if cur := s.st.entries[bid]; cur != nil && cur.Room && cur.State != vmStorageDeleting {
+		e, found = *cur, true
+	}
+	endpoint := s.st.cfg.S3Endpoint
+	s.mu.Unlock()
+	if !found {
+		writeErr(w, 404, "storage_not_found", "sandbox "+bid+" has no Hippius storage")
+		return
+	}
+	var keyExpires any
+	if e.TokenID != "" {
+		keyExpires = time.Unix(e.ExpiresAt, 0).UTC().Format(time.RFC3339)
+	}
+	egress := ""
+	if u, err := url.Parse(endpoint); err == nil {
+		egress = u.Hostname()
+	}
+	block := roomStorageView(&e)
+	block["ordered_disk_gib"] = e.OrderedDiskGiB
+	block["remote"] = "storage"
+	block["endpoint"] = endpoint
+	block["egress_host"] = egress
+	block["key_expires_at"] = keyExpires
+	var conf any
+	if e.TokenID != "" {
+		status, _, out, err := h.do(r.Context(), http.MethodGet, "/v1/sandboxes/"+url.PathEscape(hid)+"/files",
+			url.Values{"path": {roomStoragePath}}, nil, 30*time.Second)
+		if err == nil && status == 200 {
+			conf = string(out)
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]any{"id": bid, "storage": block, "rclone_config": conf})
 }
 
 // roomStorageLoop renews keys and ends the folders of gone rooms. The
