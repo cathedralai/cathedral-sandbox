@@ -106,6 +106,26 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   that is pin_only, held or at its disk line. A ready-room claim never waits
   for a pull. With it on, a cold create's pull time is in
   `X-Broker-Queue-Ms`, not `X-Broker-Hotel-Ms`.
+- `refill_images` (hotel config, 0 = off by default; a config reload sets it,
+  no join can): after the hotel comes up again (a sealed hotel's image store
+  is empty after every reboot), the broker pulls back up to this many of the
+  images its guests used there, newest use first (`refill.go`). The list
+  holds the guest prefetches (as before) and the image of every room a
+  create started there, except an image with `registry_auth`, a fork, a fresh
+  or owner-signed create, and an image built on the hotel. It is saved in
+  `state_dir/refill-lists.json` within a second of a new image (a use of a
+  listed image refreshes it at most every 10 minutes), so it outlives a
+  broker that died with the hotel. For each image the broker asks
+  the hotel, as that guest, whether it still holds it, and pulls it, as that
+  guest, only when not: a hotel that kept its store costs one GET per image.
+  The refill uses the hotel's pull slots (at most 2, never more than half,
+  and none while a create's pull waits), never a create slot, so it never
+  delays a create. A sealed hotel must be admitted again first (up to 10
+  minutes). It stops at `refill_stop_used_pct` of the scratch (default 70,
+  under the image cleanup's 85 start and 70 or 75 end, so a refill never
+  starts a cleanup) or the prefetch line if lower, on `image_store_full`, or
+  when the hotel goes down again. Each run logs one line:
+  `hotel <id>: refill: <n> held, <n> pulled, <n> failed of <n> listed`.
 - A compat exec (`/exec`, `/execs`) without `timeout_seconds` runs under 600 s
   (`default_exec_seconds` in the catalog), not `max_exec_seconds`.
 - A hotel whose host memory use is at or above `mem_full_pct` (config,
@@ -1060,7 +1080,8 @@ whether it still holds each image the guest prefetched there in the last
 pull; a missing one (a reboot wiped the scratch) is pulled again. Images
 pulled with `registry_auth` are not pulled again: the broker never keeps
 the login, so prefetch those again after a hotel restart. A broker restart
-forgets the list.
+forgets the list, unless the hotel has `refill_images` set (above), which
+also saves the list and adds the images creates used.
 
 `"pin": true` also asks each hotel to keep the images from its image
 cleanup. It needs the guest limit `pin_max_gib` (else 403

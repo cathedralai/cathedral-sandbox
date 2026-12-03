@@ -90,6 +90,7 @@ type createPulls struct {
 	flights    map[createPullKey]*createPullFlight
 	warm       map[createPullKey]time.Time
 	notedEarly bool // the not-done answer below was logged for this hotel
+	refills    int  // refill pulls holding a slot (refill.go); they never wait ahead of a create's pull
 }
 
 // forget drops every warm mark: the hotel went down (hotelWentDown, b.mu held).

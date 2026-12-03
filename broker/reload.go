@@ -20,7 +20,8 @@
 //   - a new hotel; drain and disk_admit_used_pct of a config file hotel
 //     (disk_admit_used_pct may be set, changed or removed: the hotel then
 //     admits by the disk_extra_gib rule again); pull_outside_slot of a
-//     config file hotel (create_pull.go).
+//     config file hotel (create_pull.go); refill_images and
+//     refill_stop_used_pct of a config file hotel (refill.go).
 //
 // A guest or hotel removed from the file, and every other field, needs a
 // restart: they have start-time state (allowances, the usage meter, the pool,
@@ -111,10 +112,11 @@ type reloadSummary struct {
 	HotelsDrainChanged    []string `json:"hotels_drain_changed"`
 	HotelsDiskLineChanged []string `json:"hotels_disk_admit_changed"`
 	HotelsPullChanged     []string `json:"hotels_pull_outside_slot_changed"`
+	HotelsRefillChanged   []string `json:"hotels_refill_changed"`
 }
 
 func (s reloadSummary) empty() bool {
-	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
+	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
 		!s.HostDataChanged && !s.MinerCapsChanged
 }
 
@@ -268,7 +270,8 @@ func changedFields(a, b any, skip map[string]bool) []string {
 func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	// Lists are [] when empty, never null: readers index them.
 	sum := reloadSummary{GuestsAdded: []string{}, GuestKeysChanged: []string{}, GuestLimitsChanged: []string{},
-		HotelsAdded: []string{}, HotelsDrainChanged: []string{}, HotelsDiskLineChanged: []string{}, HotelsPullChanged: []string{}}
+		HotelsAdded: []string{}, HotelsDrainChanged: []string{}, HotelsDiskLineChanged: []string{}, HotelsPullChanged: []string{},
+		HotelsRefillChanged: []string{}}
 	if raw, err := hex.DecodeString(wantSHA); err != nil || len(raw) != sha256.Size {
 		return sum, &reloadErr{400, "invalid_sha256", "sha256 must be the hex SHA-256 of the config file"}
 	}
@@ -308,7 +311,8 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	for _, hc := range nc.Hotels {
 		newHotelCfg[hc.ID] = true
 		if o, ok := oldHotels[hc.ID]; ok {
-			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "pull_outside_slot": true}) {
+			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "pull_outside_slot": true,
+				"refill_images": true, "refill_stop_used_pct": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
 		}
@@ -489,6 +493,25 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		h.cfgMu.Unlock()
 		sum.HotelsPullChanged = append(sum.HotelsPullChanged, hc.ID)
 	}
+	// refill_images, refill_stop_used_pct: read under h.cfgMu or b.mu
+	// (refill.go). A refill already running keeps its list; the saved lists
+	// follow the switch at the next save.
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || (o.RefillImages == hc.RefillImages && diskLineEqual(o.RefillStopUsedPct, hc.RefillStopUsedPct)) {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.RefillImages = hc.RefillImages
+		h.cfg.RefillStopUsedPct = copyDiskLine(hc.RefillStopUsedPct)
+		h.cfgMu.Unlock()
+		b.refill.dirty.Store(true)
+		sum.HotelsRefillChanged = append(sum.HotelsRefillChanged, hc.ID)
+	}
 	reservationsChanged := false
 	for _, h := range added {
 		h.roomsUnchecked = true // a reserved hotel waits for its first room list (lend.go)
@@ -520,15 +543,15 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		sum.HotelsAdded = append(sum.HotelsAdded, h.cfg.ID)
 	}
 	b.fileCfg.Store(&nc)
-	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged} {
+	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged} {
 		sort.Strings(l)
 	}
 	if sum.empty() {
 		log.Printf("config reload %s: no change", wantSHA[:12])
 	} else {
-		log.Printf("config reload %s: guests added %v, keys changed %v, limits changed %v, measurements +%d -%d, host data changed %v, miner caps changed %v, hotels added %v, drains changed %v, disk lines changed %v, pull outside slot changed %v",
+		log.Printf("config reload %s: guests added %v, keys changed %v, limits changed %v, measurements +%d -%d, host data changed %v, miner caps changed %v, hotels added %v, drains changed %v, disk lines changed %v, pull outside slot changed %v, refill changed %v",
 			wantSHA[:12], sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.MeasurementsAdded, sum.MeasurementsGone,
-			sum.HostDataChanged, sum.MinerCapsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged)
+			sum.HostDataChanged, sum.MinerCapsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged)
 	}
 	return sum, nil
 }

@@ -141,6 +141,15 @@ type hotelConfig struct {
 	// create takes a create slot (create_pull.go). Off by default: the hotel
 	// create pulls it inside the slot, as before. A config reload changes it.
 	PullOutsideSlot bool `json:"pull_outside_slot,omitempty"`
+	// RefillImages: when this hotel comes up again (a sealed hotel's image
+	// store is empty after a reboot), pull back up to this many of the images
+	// its guests used here, newest use first, each as its guest (refill.go).
+	// 0: off, the default. A config reload changes it.
+	RefillImages int `json:"refill_images,omitempty"`
+	// RefillStopUsedPct: the refill pulls nothing once the scratch is this
+	// full, nor past the prefetch line. Nil: 70, under the image cleanup's
+	// lines, so a refill never starts a cleanup. A config reload changes it.
+	RefillStopUsedPct *float64 `json:"refill_stop_used_pct,omitempty"`
 	// MemFullPct: this hotel's memory limit for new rooms, in place of the
 	// broker-wide mem_full_pct (placement.go memFull, AB#855). A sealed hotel
 	// that holds many rooms needs a lower mark than a plain one. Nil: the
@@ -603,7 +612,8 @@ type hotel struct {
 	// Guarded by broker.mu. guestWarm: per guest, the images that guest
 	// prefetched here since the hotel last came up. guestWant: per guest,
 	// the refs to pull again when the hotel comes back (prefetched without a
-	// login, prewarm.go). AB#859.
+	// login, prewarm.go; on a refill_images hotel also the images of the
+	// rooms creates started, refill.go). AB#859.
 	guestWarm map[string]map[string]bool
 	guestWant map[string]map[string]time.Time
 	// guestPinned: per guest, the refs this hotel pinned for it, so the replay
@@ -693,6 +703,7 @@ type broker struct {
 	answers          *answerPool  // bytes of hotel exec answers being read on the compat routes (AB#752)
 	nexec            *nativeExecs // background execs on the native route (nativeexec.go)
 	prefetch         prefetchJobs
+	refill           refillState // the saved refill lists (refill.go)
 	started          time.Time
 	alerts           *alerter // missed heartbeat and drop alerts (alerts.go)
 	// requireAttestationNoted logs the require_attestation deprecation once
@@ -889,6 +900,7 @@ func loadBroker(path string) (*broker, error) {
 		h.roomsUnchecked = true
 	}
 	b.loadConfigDrains() // PATCHed drains of config file hotels (drains.go, AB#946)
+	b.loadRefillLists()  // the images to pull back after a reboot (refill.go)
 	// PATCHed reservations of config file hotels (reservations.go, AB#982),
 	// before the lend state below, which wins over reserved_for.
 	b.loadConfigReservations()
@@ -1045,6 +1057,9 @@ func prepareConfigHotel(c config, hc hotelConfig) (*hotel, error) {
 		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
 	}
 	if err := checkDiskConfig(hc); err != nil {
+		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
+	}
+	if err := checkRefillConfig(hc); err != nil {
 		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
 	}
 	if err := checkMemFullPct(hc.MemFullPct); err != nil {
@@ -1729,6 +1744,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			h.created++
 			g.created++
 			g.recent = append(g.recent, tDone)
+			b.noteCreateImage(ctx, h, g, pl) // pulled back after a reboot (refill.go)
 			doc["id"] = rm.id
 			doc["hotel"] = h.cfg.ID
 			// A fallback create can still end on a named hotel (waitSlot,

@@ -71,8 +71,10 @@ func (b *broker) saveLoop(ctx context.Context) {
 					log.Printf("client state not saved at stop: %v", err)
 				}
 			}
+			b.saveRefillListsIfChanged()
 			return
 		case <-t.C:
+			b.saveRefillListsIfChanged() // refill.go
 			if b.dirty.Swap(false) {
 				if err := b.saveCompat(); err != nil {
 					b.markDirty()

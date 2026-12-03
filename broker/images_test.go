@@ -42,6 +42,16 @@ type fakeHotel struct {
 	pulled        map[string]bool // images a prefetch or a create pulled here (with pullOnCreate)
 	createPulls   int             // creates that had to pull their image (with pullOnCreate)
 	prefetchState string          // "status" of a prefetch answer; "": done
+	// Refill (refill_test.go): imageGets is "guest ref" of every GET
+	// /v1/images/<ref>; holdsPulled answers that GET cached for an image a
+	// prefetch or create pulled here; onPrefetch runs on each prefetch, under
+	// f.mu; prefetchNow and prefetchPeak count prefetches at once.
+	imageGets     []string
+	holdsPulled   bool
+	prefetchFull  bool // answer every prefetch 507 image_store_full
+	onPrefetch    func(ref string)
+	prefetchNow   int
+	prefetchPeak  int
 	n             int
 	execs         []map[string]any
 	builds        []map[string]any
@@ -181,6 +191,9 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.mu.Unlock()
 			time.Sleep(f.pullOnCreate)
 			f.mu.Lock()
+			f.markPulled(img)
+		}
+		if img, _ := req["image"].(string); f.holdsPulled && img != "" {
 			f.markPulled(img)
 		}
 		f.creates = append(f.creates, req)
@@ -501,12 +514,20 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"deleted": true})
 	case strings.HasPrefix(p, "/v1/images/") && r.Method == "GET" && !strings.HasPrefix(p, "/v1/images/prefetch"):
 		ref := strings.TrimPrefix(p, "/v1/images/")
-		writeJSON(w, 200, map[string]any{"ref": ref, "cached": f.cached[ref]})
+		f.imageGets = append(f.imageGets, r.Header.Get(guestHeader)+" "+ref)
+		writeJSON(w, 200, map[string]any{"ref": ref, "cached": f.cached[ref] || (f.holdsPulled && f.pulled[ref])})
 	case p == "/v1/images/prefetch":
 		f.prefetch = append(f.prefetch, req)
 		f.prefetchGuest = append(f.prefetchGuest, r.Header.Get(guestHeader))
+		f.prefetchNow++
+		f.prefetchPeak = max(f.prefetchPeak, f.prefetchNow)
+		defer func() { f.prefetchNow-- }() // before the deferred f.mu.Unlock: under f.mu
 		if refs, _ := req["images"].([]any); f.failRef != "" && len(refs) > 0 && refs[0] == f.failRef {
 			writeErr(w, 502, "image_pull_failed", "manifest unknown")
+			return
+		}
+		if f.prefetchFull {
+			writeErr(w, 507, "image_store_full", "no room for another image")
 			return
 		}
 		if f.pullDelay > 0 {
@@ -523,6 +544,9 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			images = append(images, map[string]any{"ref": ref, "size_bytes": 3640000})
 			s, _ := ref.(string)
 			f.markPulled(s)
+			if f.onPrefetch != nil {
+				f.onPrefetch(s)
+			}
 		}
 		state := "done"
 		if f.prefetchState != "" {
