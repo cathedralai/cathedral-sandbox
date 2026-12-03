@@ -117,6 +117,18 @@ type fakeHotel struct {
 	// upgrade answers WebSocket handshakes when set (terminal_ws_test.go). It
 	// runs without f.mu so it may hijack and hold the connection.
 	upgrade http.HandlerFunc
+	// Files API writes (PUT /v1/sandboxes/{id}/files, room_storage_test.go):
+	// every write, and a status to answer instead of 200.
+	filePuts    []fakeFilePut
+	filePutFail int
+	// roomResources: a room GET carries the resources the create sent, as
+	// the real hotel's room document does (room_storage_test.go).
+	roomResources bool
+}
+
+type fakeFilePut struct {
+	room, path, mode string
+	body             []byte
 }
 
 // snapGuestOK is whether a snapshot call may see snapshot doc d.
@@ -491,6 +503,14 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			images = append(images, map[string]any{"ref": ref, "size_bytes": 3640000})
 		}
 		writeJSON(w, 202, map[string]any{"operation_id": "op_2", "status": "done", "result": map[string]any{"images": images}})
+	case strings.HasPrefix(p, "/v1/sandboxes/") && strings.HasSuffix(p, "/files") && r.Method == "PUT":
+		id := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/sandboxes/"), "/files")
+		f.filePuts = append(f.filePuts, fakeFilePut{room: id, path: r.URL.Query().Get("path"), mode: r.URL.Query().Get("mode"), body: body})
+		if f.filePutFail != 0 {
+			writeErr(w, f.filePutFail, "write_failed", "the room is not running")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"path": r.URL.Query().Get("path"), "written": len(body)})
 	case strings.HasPrefix(p, "/v1/sandboxes/") && strings.Count(p, "/") == 3 && r.Method == "GET":
 		id := strings.TrimPrefix(p, "/v1/sandboxes/")
 		if f.getStatus != nil {
@@ -511,6 +531,9 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"network": map[string]any{"mode": "deny_all", "allow": []any{}}}
 				if rm["state"] == "frozen" { // after a freeze, as the hotel lists it (#704)
 					doc["state"] = "frozen"
+				}
+				if f.roomResources && rm["resources"] != nil {
+					doc["resources"] = rm["resources"]
 				}
 				if f.healthRuntime != "" {
 					delete(doc, "runtime") // the real hotel's room document has none

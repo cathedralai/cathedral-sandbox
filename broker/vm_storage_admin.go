@@ -6,6 +6,7 @@
 //	POST /v1/broker/storage/assign    {vm, space}: only before the folder has a token
 //	POST /v1/broker/storage/revoke    {vm}: end every key of the VM, deliver a new one
 //	POST /v1/broker/storage/fallback  {on}: the switch (spec 9); no restart, no config.json write
+//	POST /v1/broker/storage/sandbox-fallback {guests}: the sandbox switch (room_storage.go); [] is off
 //	GET  /v1/broker/storage/balance   the signed balance, the floor, the signer's count and cap
 //	POST /v1/broker/storage/topup     {usd, by}: a request for Fred; the broker never spends Gamma
 package main
@@ -51,6 +52,8 @@ func (b *broker) handleStorageAdmin(w http.ResponseWriter, r *http.Request, rest
 		b.storageRevokeRoute(w, r)
 	case rest == "fallback" && r.Method == "POST":
 		b.storageFallbackSwitch(w, r)
+	case rest == "sandbox-fallback" && r.Method == "POST":
+		b.storageRoomFallbackSwitch(w, r) // room_storage.go
 	case rest == "balance" && r.Method == "GET":
 		b.storageBalanceGet(w, r)
 	case rest == "topup" && r.Method == "POST":
@@ -69,11 +72,14 @@ func (b *broker) storageSpacesGet(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	st := s.st
 	folders := map[string]int{}
-	vms := 0
+	vms, rooms := 0, 0
 	for id, e := range st.entries {
 		folders[e.Bucket]++
 		if e.State != vmStorageDeleting && s.recs[id] != nil {
 			vms++
+		}
+		if e.State != vmStorageDeleting && e.Room {
+			rooms++
 		}
 	}
 	spaces := []map[string]any{}
@@ -89,7 +95,8 @@ func (b *broker) storageSpacesGet(w http.ResponseWriter, r *http.Request) {
 		spaces = append(spaces, map[string]any{"name": bk.Name, "open": bk.Open, "created": bk.Created,
 			"folders": folders[bk.Name], "gib_used": float64(used) / (1 << 30), "read_at": readAt})
 	}
-	writeJSON(w, 200, map[string]any{"spaces": spaces, "fallback_on": st.buckets.FallbackOn, "hippius_vms": vms})
+	writeJSON(w, 200, map[string]any{"spaces": spaces, "fallback_on": st.buckets.FallbackOn, "hippius_vms": vms,
+		"sandbox_fallback_guests": append([]string{}, st.roomGuests...), "hippius_sandboxes": rooms})
 }
 
 func (b *broker) storageSpacesPost(w http.ResponseWriter, r *http.Request) {

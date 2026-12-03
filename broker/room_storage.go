@@ -1,0 +1,804 @@
+// Sandbox storage on Hippius: the VM fallback, pointed at sandboxes (Core
+// 20877).
+//
+// A sandbox create that no hotel can place only because of its disk
+// (diskOnly in createOne) takes the Hippius fallback when the VM storage gate
+// is open (storageGateLocked) and the guest is on the sandbox switch: the
+// room is placed again with a local disk of baseRoomDiskGiB, and the rest of
+// its ordered disk is a Hippius folder, sandbox/<room id>/, in the same
+// spaces, with the same signer, master key and scoped key rules as a VM
+// folder (vm_storage.go, vm_storage_wiring.go). Gate shut, guest not listed,
+// or a room that cannot reach the S3 endpoint: 429 disk_sold_out, as before.
+//
+// No hotel or kit change: a gVisor room cannot mount (no CAP_SYS_ADMIN, probe
+// of 3 Dec 2026), so there is no /storage mount. The broker writes an rclone
+// config with the folder's scoped key into the room through the hotel's
+// files API (roomStoragePath), and the customer copies with rclone. The file
+// is rewritten at each key renewal.
+//
+// Encryption mirrors the VM path: the config's "storage" remote is rclone
+// crypt over the folder, and its key is made in the room and never leaves
+// it; Cathedral never holds it. The "hippius" remote is the same folder
+// unencrypted, for a customer who chooses that.
+//
+// State: state_dir/sandbox-storage.json, its own file (the sandbox switch and
+// one line per folder), so vm-storage.json keeps its shape and an older
+// broker still reads it. In memory the folders share the VM entries map
+// (Room set), so the storage loop's teardown, sweeps, sizes and the master
+// key serve both. Every answer for such a room keeps resources.disk_gib at
+// the ordered size and adds storage {kind: "hippius", ...}.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	roomStorageFile     = "sandbox-storage.json"
+	roomStorageLocalGiB = baseRoomDiskGiB // the local disk of a Hippius sandbox: every hotel takes it
+	roomStorageMaxGiB   = 4096
+	// roomStoragePath is where the room finds its config. In /work, the only
+	// path the files API reaches (cathedral/sandbox_guest.py _in_work).
+	roomStoragePath = "/work/.cathedral/storage/rclone.conf"
+	// roomStorageUnknownLife stands in for a room's stop time before the
+	// sync loop has listed it: its first key lapses a day after this.
+	roomStorageUnknownLife = 3600
+	roomStorageTickEvery   = 10 * time.Minute
+	roomStorageWriteWait   = time.Minute
+)
+
+var (
+	// A broker room id: <hotel>.<hotel room id>, the hotel room id sbx_<hex>.
+	// No "-" after the dot, so csb-<id>- is never a prefix of another room's
+	// token names.
+	roomStorageIDRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.sbx_[A-Za-z0-9]{1,32}$`)
+	roomStorageGuestRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	errRoomStorageOff  = errors.New("sandbox storage: off or not loaded")
+)
+
+// roomStorageLine is one folder in sandbox-storage.json: a vmStorage entry
+// under the names a sandbox has. Token ids only, never a secret.
+type roomStorageLine struct {
+	Room             string `json:"room"`
+	Guest            string `json:"guest"`
+	Bucket           string `json:"bucket"`
+	Prefix           string `json:"prefix"`
+	TokenID          string `json:"token_id,omitempty"`
+	ExpiresAt        int64  `json:"expires_at,omitempty"`
+	PendingTokenID   string `json:"pending_token_id,omitempty"`
+	PendingExpiresAt int64  `json:"pending_expires_at,omitempty"`
+	PrevTokenID      string `json:"prev_token_id,omitempty"`
+	Seq              int64  `json:"seq"`
+	Created          int64  `json:"created"`
+	OrderedDiskGiB   int    `json:"ordered_disk_gib"`
+	LocalDiskGiB     int    `json:"local_disk_gib"`
+	State            string `json:"state"`
+	RetryAt          int64  `json:"retry_at,omitempty"`
+	DeletingSince    int64  `json:"deleting_since,omitempty"`
+}
+
+type roomStorageDoc struct {
+	Version int `json:"version"`
+	// FallbackGuests: the sandbox switch. Empty: no sandbox takes the
+	// fallback, whatever the VM switch says.
+	FallbackGuests []string          `json:"fallback_guests"`
+	Rooms          []roomStorageLine `json:"rooms"`
+}
+
+func (l roomStorageLine) entry() *vmStorage {
+	return &vmStorage{VM: l.Room, Kind: vmStorageKindHippius, Bucket: l.Bucket, Prefix: l.Prefix,
+		TokenID: l.TokenID, ExpiresAt: l.ExpiresAt, PendingTokenID: l.PendingTokenID, PendingExpiresAt: l.PendingExpiresAt,
+		PrevTokenID: l.PrevTokenID, Seq: l.Seq, Created: l.Created, OrderedDiskGiB: l.OrderedDiskGiB, State: l.State,
+		RetryAt: l.RetryAt, DeletingSince: l.DeletingSince, Room: true, Guest: l.Guest, LocalDiskGiB: l.LocalDiskGiB}
+}
+
+func roomStorageLineOf(e *vmStorage) roomStorageLine {
+	return roomStorageLine{Room: e.VM, Guest: e.Guest, Bucket: e.Bucket, Prefix: e.Prefix, TokenID: e.TokenID,
+		ExpiresAt: e.ExpiresAt, PendingTokenID: e.PendingTokenID, PendingExpiresAt: e.PendingExpiresAt,
+		PrevTokenID: e.PrevTokenID, Seq: e.Seq, Created: e.Created, OrderedDiskGiB: e.OrderedDiskGiB,
+		LocalDiskGiB: e.LocalDiskGiB, State: e.State, RetryAt: e.RetryAt, DeletingSince: e.DeletingSince}
+}
+
+func (l roomStorageLine) check() error {
+	switch {
+	case !roomStorageIDRe.MatchString(l.Room):
+		return errors.New("bad room id")
+	case !roomStorageGuestRe.MatchString(l.Guest):
+		return errors.New("bad guest")
+	case !hippiusBucketRe.MatchString(l.Bucket):
+		return errors.New("bad bucket")
+	case l.Prefix != "sandbox/"+l.Room+"/":
+		return errors.New("prefix must be sandbox/<room>/")
+	case l.State != vmStorageAttaching && l.State != vmStorageAttached && l.State != vmStorageDeleting:
+		return errors.New("bad state")
+	case l.Seq < 0 || l.LocalDiskGiB < 1 || l.OrderedDiskGiB <= l.LocalDiskGiB || l.OrderedDiskGiB > roomStorageMaxGiB:
+		return errors.New("bad seq or sizes")
+	}
+	for _, id := range []string{l.TokenID, l.PendingTokenID, l.PrevTokenID} {
+		if id != "" && !hippiusTokenIDRe.MatchString(id) {
+			return errors.New("bad token id")
+		}
+	}
+	return nil
+}
+
+func parseRoomStorageDoc(raw []byte) (roomStorageDoc, error) {
+	var doc roomStorageDoc
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil || dec.More() {
+		return doc, errors.New("not a version 1 sandbox-storage document")
+	}
+	if doc.Version != 1 {
+		return doc, fmt.Errorf("version %d", doc.Version)
+	}
+	for _, g := range doc.FallbackGuests {
+		if !roomStorageGuestRe.MatchString(g) {
+			return doc, errors.New("bad fallback guest")
+		}
+	}
+	seen := map[string]bool{}
+	for _, l := range doc.Rooms {
+		if seen[l.Room] {
+			return doc, errors.New("duplicate room")
+		}
+		seen[l.Room] = true
+		if err := l.check(); err != nil {
+			return doc, fmt.Errorf("%s: %w", l.Room, err)
+		}
+	}
+	return doc, nil
+}
+
+// loadRoomStorage reads sandbox-storage.json into the shared entries map.
+// An unreadable file fences the sandbox fallback only. Run by
+// loadStorageAtStart, before anything else can reach the state.
+func (s *vmStore) loadRoomStorage() {
+	st := s.st
+	raw, err := os.ReadFile(filepath.Join(s.dir, roomStorageFile))
+	if os.IsNotExist(err) {
+		return
+	}
+	var doc roomStorageDoc
+	if err == nil {
+		doc, err = parseRoomStorageDoc(raw)
+	}
+	if err != nil {
+		st.roomErr = fmt.Errorf("%s: %w", roomStorageFile, err)
+		s.opsAlert(fmt.Sprintf("SANDBOX STORAGE NOT LOADED: %v; the sandbox Hippius fallback stays off and the file is not overwritten until it is fixed and the broker restarts. VMs are not affected.", st.roomErr))
+		return
+	}
+	st.roomFile = true
+	st.roomGuests = doc.FallbackGuests
+	for _, l := range doc.Rooms {
+		st.entries[l.Room] = l.entry()
+	}
+	st.roomsSeen.Store(len(doc.Rooms) > 0)
+	log.Printf("sandboxes: Hippius storage: %d folders, fallback guests %v", len(doc.Rooms), doc.FallbackGuests)
+}
+
+// saveRoomStorageLocked writes sandbox-storage.json. Never while fenced.
+// Caller holds s.mu (saveStorageLocked calls it).
+func (s *vmStore) saveRoomStorageLocked() error {
+	st := s.st
+	if st.roomErr != nil {
+		return nil // nothing of it is in memory; the file stays as it is
+	}
+	if st.saveHook != nil {
+		if err := st.saveHook(roomStorageFile); err != nil {
+			return err
+		}
+	}
+	doc := roomStorageDoc{Version: 1, FallbackGuests: append([]string{}, st.roomGuests...), Rooms: []roomStorageLine{}}
+	for _, e := range st.entries {
+		if e.Room {
+			doc.Rooms = append(doc.Rooms, roomStorageLineOf(e))
+		}
+	}
+	sort.Slice(doc.Rooms, func(i, j int) bool { return doc.Rooms[i].Room < doc.Rooms[j].Room })
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := writeFileDurable(filepath.Join(s.dir, roomStorageFile), raw); err != nil {
+		return err
+	}
+	st.roomFile = true
+	return nil
+}
+
+// roomStorageGateLocked is the VM gate plus the sandbox switch. Caller holds s.mu.
+func (s *vmStore) roomStorageGateLocked(guest string, ordered int) bool {
+	st := s.st
+	if st == nil || st.err != nil || st.roomErr != nil || !slices.Contains(st.roomGuests, guest) ||
+		ordered <= roomStorageLocalGiB || ordered > roomStorageMaxGiB {
+		return false
+	}
+	ok, why := s.storageGateLocked()
+	if !ok {
+		log.Printf("sandboxes: Hippius fallback not taken for guest %s: %s", guest, why)
+	}
+	return ok
+}
+
+// roomFallback is a disk-short create placed again on Hippius: the local
+// placement and body, and the ordered size the guest asked for.
+type roomFallback struct {
+	ordered, local int
+	pl             placement
+	body           []byte
+}
+
+// roomStorageFallback answers the fallback for a create no hotel takes only
+// because of its disk, or nil (429 disk_sold_out as before). Never for a
+// create bound to one hotel or one body (fresh, fork, workspace, dedicated),
+// and never for a room whose network cannot reach the S3 endpoint. Caller
+// holds no lock.
+func (b *broker) roomStorageFallback(g *guestState, pl placement, body []byte) *roomFallback {
+	s := b.vms
+	if s == nil || s.st == nil || pl.diskGiB <= roomStorageLocalGiB ||
+		pl.fresh != nil || pl.only != nil || pl.snapshotRef != "" || pl.hotelWorkspace != "" || pl.dedicated != "" {
+		return nil
+	}
+	var payload map[string]any
+	if json.Unmarshal(body, &payload) != nil {
+		return nil
+	}
+	res, ok := payload["resources"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	s.mu.Lock()
+	endpoint := s.st.cfg.S3Endpoint
+	open := s.roomStorageGateLocked(g.cfg.ID, pl.diskGiB)
+	s.mu.Unlock()
+	if !open {
+		return nil
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || !roomNetworkReaches(payload["network"], u.Hostname()) {
+		log.Printf("sandboxes: Hippius fallback not taken for guest %s: the room's network does not reach %s", g.cfg.ID, endpoint)
+		return nil
+	}
+	res["disk_gib"] = roomStorageLocalGiB
+	local, err := json.Marshal(payload)
+	if err != nil {
+		return nil
+	}
+	lpl := pl
+	lpl.diskGiB = roomStorageLocalGiB
+	return &roomFallback{ordered: pl.diskGiB, local: roomStorageLocalGiB, pl: lpl, body: local}
+}
+
+// roomNetworkReaches: the room's network lets it reach host. internet does;
+// an allowlist does when it names host or a *.parent of it; deny_all never.
+func roomNetworkReaches(n any, host string) bool {
+	if host == "" {
+		return false
+	}
+	mode, allow := "", []any(nil)
+	switch v := n.(type) {
+	case string:
+		mode = v
+	case map[string]any:
+		mode, _ = v["mode"].(string)
+		allow, _ = v["allow"].([]any)
+	}
+	switch mode {
+	case "internet":
+		return true
+	case "allowlist":
+		for _, a := range allow {
+			name, _ := a.(string)
+			name = strings.ToLower(strings.TrimSpace(name))
+			if name == host || (strings.HasPrefix(name, "*.") && strings.HasSuffix(host, name[1:])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// newRoomStorage records the folder of a room the fallback just started.
+// Nothing reaches Hippius here: the first key is minted by roomStorageEnsure.
+func (s *vmStore) newRoomStorage(id, guest string, ordered, local int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.st
+	if st == nil || st.err != nil || st.roomErr != nil {
+		return errRoomStorageOff
+	}
+	if !roomStorageIDRe.MatchString(id) || st.entries[id] != nil {
+		return fmt.Errorf("sandbox storage: bad or duplicate room id %q", id)
+	}
+	bucket := s.pickBucketLocked("")
+	if bucket == "" {
+		return errors.New("sandbox storage: no open space")
+	}
+	st.entries[id] = &vmStorage{VM: id, Kind: vmStorageKindHippius, Bucket: bucket, Prefix: "sandbox/" + id + "/",
+		Created: s.now().Unix(), OrderedDiskGiB: ordered, State: vmStorageAttaching, Room: true, Guest: guest, LocalDiskGiB: local}
+	st.roomsSeen.Store(true) // before the save: an answer may read it at once
+	if err := s.saveStorageLocked(); err != nil {
+		delete(st.entries, id)
+		return fmt.Errorf("sandbox storage: %s not saved: %w", roomStorageFile, err)
+	}
+	return nil
+}
+
+// roomStorageAny: a sandbox folder may exist. No lock.
+func (b *broker) roomStorageAny() bool {
+	return b.vms != nil && b.vms.st != nil && b.vms.st.roomsSeen.Load()
+}
+
+// dropRoomStorage forgets the folder of a room reaped before its guest got
+// it: no key was minted for it. "" is a no-op.
+func (b *broker) dropRoomStorage(id string) {
+	if id == "" || b.vms == nil {
+		return
+	}
+	s := b.vms
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.st == nil || s.st.entries[id] == nil || !s.st.entries[id].Room {
+		return
+	}
+	delete(s.st.entries, id)
+	if err := s.saveStorageLocked(); err != nil {
+		log.Printf("sandboxes: %s not saved after dropping the folder of reaped room %s: %v", roomStorageFile, id, err)
+	}
+}
+
+// roomStorageView is the storage field of a room's answers: kind, state, the
+// local part and where the config is. Bucket, prefix and token ids never
+// leave the broker.
+func roomStorageView(e *vmStorage) map[string]any {
+	return map[string]any{"kind": e.Kind, "state": e.State, "local_gib": e.LocalDiskGiB, "config_path": roomStoragePath}
+}
+
+// roomStorageDocs gives each listed room with a folder its ordered disk_gib
+// and storage. Caller holds no lock.
+func (b *broker) roomStorageDocs(docs []map[string]any) {
+	if !b.roomStorageAny() {
+		return
+	}
+	s := b.vms
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.st == nil {
+		return
+	}
+	for _, d := range docs {
+		id, _ := d["id"].(string)
+		s.roomStorageDocLocked(id, d)
+	}
+}
+
+// roomStorageDocAs is roomStorageDocs for one answer of room id, which may
+// not name the room itself. Caller holds no lock.
+func (b *broker) roomStorageDocAs(id string, doc map[string]any) {
+	if !b.roomStorageAny() {
+		return
+	}
+	s := b.vms
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.st != nil {
+		s.roomStorageDocLocked(id, doc)
+	}
+}
+
+// roomStorageDocLocked: resources.disk_gib, when present, is the ordered
+// size, and storage is added. Caller holds s.mu.
+func (s *vmStore) roomStorageDocLocked(id string, d map[string]any) {
+	e := s.st.entries[id]
+	if e == nil || !e.Room || e.State == vmStorageDeleting {
+		return
+	}
+	if res, ok := d["resources"].(map[string]any); ok {
+		res["disk_gib"] = e.OrderedDiskGiB
+	}
+	d["storage"] = roomStorageView(e)
+}
+
+// roomHasStorage: room id has a live folder. Caller holds no lock.
+func (b *broker) roomHasStorage(id string) bool {
+	if !b.roomStorageAny() {
+		return false
+	}
+	s := b.vms
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.st == nil {
+		return false
+	}
+	e := s.st.entries[id]
+	return e != nil && e.Room && e.State != vmStorageDeleting
+}
+
+// roomStorageDeleted: the guest's delete of the room was answered. The
+// folder goes to deleting and its keys are revoked (storageOnDelete, off the
+// request); the storage loop empties it.
+func (b *broker) roomStorageDeleted(id string) {
+	if b.roomHasStorage(id) {
+		go b.vms.storageOnDelete(id)
+	}
+}
+
+// roomStorageIP is the ip_allowlist of a room's key. Hippius stores it and
+// does not enforce it (spec row 6), and the API refuses an empty one. The
+// hotel's API address when it is a public IP, else any address.
+func roomStorageIP(h *hotel) string {
+	if u, err := url.Parse(h.cfg.API); err == nil {
+		if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+			return ip.String()
+		}
+	}
+	return "0.0.0.0/0"
+}
+
+// roomStorageTarget is the room as the broker holds it now: its hotel, hotel
+// room id, stop time (0: not listed yet) and whether it is live.
+func (b *broker) roomStorageTarget(id string) (h *hotel, hid string, stop int64, live bool) {
+	hotelID, hid, _ := strings.Cut(id, ".")
+	h = b.hotelByID(hotelID)
+	if h == nil {
+		return nil, hid, 0, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rm := h.rooms[hid]
+	if rm == nil || rm.state != stRunning || rm.deleteSent {
+		return h, hid, 0, false
+	}
+	if !rm.expiresAt.IsZero() {
+		stop = rm.expiresAt.Unix()
+	}
+	return h, hid, stop, true
+}
+
+// roomStorageConfig is the file the room gets: the "hippius" S3 remote with
+// the folder's scoped key and the "storage" crypt remote over the folder,
+// with the options the VM guest uses (vmstorage/rclone.go). The crypt
+// password is not in it: it is made in the room. Errors name the field,
+// never its value.
+func roomStorageConfig(id string, seq int64, endpoint, region, bucket, prefix, accessKeyID string, secret hippiusSecret, expiresAt int64, ordered, local int) ([]byte, error) {
+	fail := func(field string) ([]byte, error) {
+		return nil, fmt.Errorf("sandbox storage config: %s invalid", field)
+	}
+	switch {
+	case !roomStorageIDRe.MatchString(id):
+		return fail("room")
+	case seq < 1:
+		return fail("seq")
+	case !vmStorageEndpointRe.MatchString(endpoint):
+		return fail("endpoint")
+	case !vmStorageRegionRe.MatchString(region):
+		return fail("region")
+	case !vmStorageBucketRe.MatchString(bucket):
+		return fail("bucket")
+	case prefix != "sandbox/"+id+"/":
+		return fail("prefix")
+	case !vmStorageAccessKeyRe.MatchString(accessKeyID):
+		return fail("access_key_id")
+	case !vmStorageSecretRe.MatchString(string(secret)):
+		return fail("secret_access_key")
+	case expiresAt <= 0:
+		return fail("expires_at")
+	}
+	exp := time.Unix(expiresAt, 0).UTC().Format("2006-01-02T15:04:05Z")
+	dir := filepath.Dir(roomStoragePath)
+	return []byte(fmt.Sprintf(`# Cathedral sandbox storage, key %d. Cathedral rewrites this file when the key renews: do not edit it.
+# This sandbox has %d GiB of disk: %d GiB local, the rest in a Hippius folder for this sandbox only.
+# A sandbox cannot mount storage. Copy with rclone (apt-get install -y rclone), as root:
+#   rclone --config %s copy /work/data storage:data
+#   rclone --config %s ls storage:
+# "storage" encrypts names and contents with a key only this sandbox holds; Cathedral has no copy.
+# Make the key once, keep it safe (without it the folder cannot be read), then set it in each shell:
+#   umask 077; rclone obscure "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > %s/key
+#   export RCLONE_CONFIG_STORAGE_PASSWORD="$(cat %s/key)"
+# "hippius" is the same folder unencrypted: hippius:%s/%s
+# The key below reaches only that folder and lapses at %s. Never share it.
+[hippius]
+type = s3
+provider = Other
+access_key_id = %s
+secret_access_key = %s
+endpoint = %s
+region = %s
+force_path_style = true
+no_check_bucket = true
+list_version = 2
+
+[storage]
+type = crypt
+remote = hippius:%s/%s
+filename_encryption = standard
+directory_name_encryption = true
+`, seq, ordered, local, roomStoragePath, roomStoragePath, dir, dir, bucket, prefix, exp,
+		accessKeyID, string(secret), endpoint, region, bucket, prefix)), nil
+}
+
+// roomStorageEnsure mints and writes a key when the room needs one: the VM
+// rules (storageEnsure, spec 4.1 and 4.4) with the room's stop time as its
+// paid_through and the hotel's files API as the delivery. A failure leaves
+// the old key in place and RetryAt set; the loop tries again.
+func (b *broker) roomStorageEnsure(ctx context.Context, id string) error {
+	s := b.vms
+	if s == nil {
+		return errRoomStorageOff
+	}
+	h, hid, stop, live := b.roomStorageTarget(id)
+	if !live {
+		return nil // not running here (yet, or any more): the tick ends a gone room's folder
+	}
+	s.mu.Lock()
+	if !s.storageLiveLocked() || s.st.roomErr != nil {
+		s.mu.Unlock()
+		return errRoomStorageOff
+	}
+	st := s.st
+	if st.busy[id] {
+		s.mu.Unlock()
+		return errStorageBusy
+	}
+	e := st.entries[id]
+	if e == nil || !e.Room || e.State == vmStorageDeleting {
+		s.mu.Unlock()
+		return nil
+	}
+	now := s.now().Unix()
+	if stop == 0 {
+		stop = now + roomStorageUnknownLife
+	}
+	if !storageNeedsTokenLocked(e, stop, now) {
+		s.mu.Unlock()
+		return nil
+	}
+	st.busy[id] = true
+	pending := e.PendingTokenID
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(st.busy, id)
+		s.mu.Unlock()
+	}()
+
+	// 1. A pending key from a failed or interrupted write: never delivered.
+	if pending != "" {
+		if err := st.client.revokeSubToken(ctx, pending); err != nil {
+			s.noteHippiusErr(err)
+			s.storageRetryLater(id, "")
+			return err
+		}
+		s.mu.Lock()
+		if e := st.entries[id]; e != nil && e.PendingTokenID == pending {
+			e.PendingTokenID, e.PendingExpiresAt = "", 0
+			if err := s.saveStorageLocked(); err != nil {
+				log.Printf("sandboxes: %s not saved after revoking the pending key of %s: %v", roomStorageFile, id, err)
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	// 2. Mint.
+	s.mu.Lock()
+	e = st.entries[id]
+	if e == nil || e.State == vmStorageDeleting {
+		s.mu.Unlock()
+		return nil
+	}
+	now = s.now().Unix()
+	exp := storageTokenExpiry(stop, now)
+	name := fmt.Sprintf("csb-%s-%d", id, now)
+	bucket, prefix := e.Bucket, e.Prefix
+	s.mu.Unlock()
+	tokID, akid, secret, err := st.client.createSubToken(ctx, name, bucket, prefix, []string{roomStorageIP(h)}, time.Unix(exp, 0))
+	if err != nil {
+		s.noteHippiusErr(err)
+		if serr := s.storageSweep(ctx, id, false); serr != nil {
+			log.Printf("sandboxes: storage sweep of %s after a failed mint: %v", id, serr)
+		}
+		s.storageRetryLater(id, "")
+		return err
+	}
+	revokeNew := func(why string) string {
+		if rerr := st.client.revokeSubToken(context.WithoutCancel(ctx), tokID); rerr != nil {
+			log.Printf("sandboxes: storage key %s of %s not revoked after %s: %v; the next try, the teardown sweep or its expiry ends it", tokID, id, why, rerr)
+			return ""
+		}
+		return tokID
+	}
+	s.mu.Lock()
+	e = st.entries[id]
+	if e == nil || e.State == vmStorageDeleting {
+		s.mu.Unlock()
+		revokeNew("a delete")
+		return nil
+	}
+	e.PendingTokenID, e.PendingExpiresAt = tokID, exp
+	e.Seq++
+	seq := e.Seq
+	body, berr := roomStorageConfig(id, seq, st.cfg.S3Endpoint, st.cfg.S3Region, e.Bucket, e.Prefix, akid, secret, exp, e.OrderedDiskGiB, e.LocalDiskGiB)
+	var serr error
+	if berr == nil {
+		serr = s.saveStorageLocked() // before the write: a restart finds the key
+	}
+	s.mu.Unlock()
+	if berr != nil || serr != nil {
+		s.storageRetryLater(id, revokeNew("a failed save or a key the config cannot take"))
+		if berr != nil {
+			return berr
+		}
+		return serr
+	}
+
+	// 3. The write: the hotel's files API, mode 0600 (the room's root reads it).
+	q := url.Values{"path": {roomStoragePath}, "mode": {"600"}}
+	status, _, _, perr := h.do(ctx, http.MethodPut, "/v1/sandboxes/"+url.PathEscape(hid)+"/files", q, body, roomStorageWriteWait)
+	if perr != nil || status != 200 {
+		s.storageRetryLater(id, revokeNew("a failed room write"))
+		if perr != nil {
+			return fmt.Errorf("sandbox storage: write to %s: %v", id, perr)
+		}
+		return fmt.Errorf("sandbox storage: write to %s: hotel answered %d", id, status)
+	}
+	s.mu.Lock()
+	e = st.entries[id]
+	if e == nil || e.State == vmStorageDeleting {
+		s.mu.Unlock()
+		revokeNew("a delete")
+		return nil
+	}
+	oldPrev := e.PrevTokenID
+	s.mu.Unlock()
+	if oldPrev != "" && oldPrev != tokID {
+		if err := st.client.revokeSubToken(ctx, oldPrev); err != nil {
+			log.Printf("sandboxes: storage key %s of %s not revoked: %v; it lapses at its expiry and the teardown sweep ends it", oldPrev, id, err)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e = st.entries[id]
+	if e == nil || e.State == vmStorageDeleting {
+		return nil
+	}
+	e.PrevTokenID, e.TokenID, e.ExpiresAt = e.TokenID, tokID, exp
+	e.PendingTokenID, e.PendingExpiresAt = "", 0
+	e.State, e.RetryAt = vmStorageAttached, 0
+	delete(st.retry, "deliver/"+id)
+	if err := s.saveStorageLocked(); err != nil {
+		log.Printf("sandboxes: %s not saved after writing key %d to %s: %v", roomStorageFile, seq, id, err)
+	}
+	return nil
+}
+
+// roomStorageLoop renews keys and ends the folders of gone rooms. The
+// emptying of a deleting folder is the VM storage loop's (storageTeardown).
+func (b *broker) roomStorageLoop(ctx context.Context) {
+	if trialSkips("Hippius sandbox storage loop") {
+		return
+	}
+	missing := map[string]bool{}
+	t := time.NewTicker(roomStorageTickEvery)
+	defer t.Stop()
+	for {
+		missing = b.roomStorageTick(ctx, missing)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// roomStorageTick is one pass. A folder ends (deleting, keys revoked) when
+// its room has an end record, or when the room is missing from its hotel's
+// read room list at two ticks in a row (a room that ended while the broker
+// was down gets no end record). missing is what the last tick saw missing.
+func (b *broker) roomStorageTick(ctx context.Context, missing map[string]bool) map[string]bool {
+	s := b.vms
+	s.mu.Lock()
+	if !s.storageLiveLocked() || s.st.roomErr != nil {
+		s.mu.Unlock()
+		return missing
+	}
+	guests := map[string]string{}
+	for id, e := range s.st.entries {
+		if e.Room && e.State != vmStorageDeleting {
+			guests[id] = e.Guest
+		}
+	}
+	s.mu.Unlock()
+	now := map[string]bool{}
+	var gone, live []string
+	for id, guest := range guests {
+		h, hid, _, ok := b.roomStorageTarget(id)
+		if ok {
+			live = append(live, id)
+			continue
+		}
+		if b.endedRecord(guest, id) != nil {
+			gone = append(gone, id)
+			continue
+		}
+		if h == nil {
+			continue
+		}
+		b.mu.Lock()
+		absent := !h.roomsUnchecked && h.rooms[hid] == nil
+		b.mu.Unlock()
+		if absent && missing[id] {
+			gone = append(gone, id)
+		} else if absent {
+			now[id] = true
+		}
+	}
+	for _, id := range gone {
+		log.Printf("sandboxes: room %s is gone; its Hippius folder is ended", id)
+		s.storageOnDelete(id)
+	}
+	for _, id := range live {
+		if err := b.roomStorageEnsure(ctx, id); err != nil && !errors.Is(err, errStorageBusy) {
+			log.Printf("sandboxes: storage key of %s: %v", id, err)
+		}
+	}
+	return now
+}
+
+// storageRoomFallbackSwitch is POST /v1/broker/storage/sandbox-fallback
+// {guests}: the guests whose disk-short sandboxes may take the fallback. []
+// turns it off. Saved in sandbox-storage.json: no restart, no config write.
+func (b *broker) storageRoomFallbackSwitch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Guests []string `json:"guests"`
+	}
+	if !readVMBody(w, r, &req, false) {
+		return
+	}
+	if req.Guests == nil {
+		writeErr(w, 400, "invalid_guests", "guests is required: [] turns the sandbox fallback off")
+		return
+	}
+	for _, g := range req.Guests {
+		if !roomStorageGuestRe.MatchString(g) {
+			writeErr(w, 400, "invalid_guests", "a guest id must match "+roomStorageGuestRe.String())
+			return
+		}
+	}
+	s := b.vms
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.st
+	if st.roomErr != nil {
+		writeErr(w, 503, "storage_state_not_loaded", roomStorageFile+" did not read at start; fix it and restart the broker")
+		return
+	}
+	guests := slices.Clone(req.Guests)
+	slices.Sort(guests)
+	guests = slices.Compact(guests)
+	prev := st.roomGuests
+	st.roomGuests = guests
+	if err := s.saveRoomStorageLocked(); err != nil {
+		st.roomGuests = prev
+		log.Printf("sandboxes: %s not saved: %v", roomStorageFile, err)
+		writeErr(w, 500, "state_not_saved", "the switch could not be recorded")
+		return
+	}
+	log.Printf("sandboxes: Hippius fallback guests %v (were %v)", guests, prev)
+	writeJSON(w, 200, map[string]any{"fallback_guests": guests, "fallback_on": st.buckets.FallbackOn})
+}

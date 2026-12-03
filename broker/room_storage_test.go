@@ -1,0 +1,387 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Sandbox storage on Hippius (room_storage.go): a fake Hippius behind the VM
+// storage state, fake hotels a, b and c with no disk extra (a 50 GiB room is
+// disk-short everywhere, a 10 GiB room fits).
+
+type roomStorageTest struct {
+	*testChain
+	api *fakeHippiusAPI
+	s   *vmStore
+}
+
+func newRoomStorageTest(t *testing.T, guests ...string) *roomStorageTest {
+	t.Helper()
+	tc := newChain(t)
+	for _, id := range []string{"a", "b", "c"} {
+		setDiskBudget(tc, id, intp(0))
+	}
+	s := &vmStore{dir: t.TempDir(), recs: map[string]*vmRecord{}, busy: map[string]bool{}, now: time.Now}
+	s.loadStorageAtStart(&hippiusConfig{HotkeySS58: hippiusTestHotkey, SignerSocket: "/run/hippius-signer/sign.sock"}, nil)
+	api := &fakeHippiusAPI{t: t, balance: "5.000000000"}
+	apiSrv := httptest.NewServer(api)
+	t.Cleanup(apiSrv.Close)
+	_, s3Srv := newFakeHippiusS3(t)
+	c := newHippiusClientWith(apiSrv.URL, s3Srv.URL, hippiusRegion, hippiusTestHotkey, &fakeHippiusSigner{}, hippiusTestCred())
+	c.backoffBase, c.backoffCap = time.Millisecond, 2*time.Millisecond
+	s.mu.Lock()
+	st := s.st
+	st.client, st.masterErr = c, nil
+	st.buckets.FallbackOn = true
+	st.buckets.Buckets = []hippiusBucket{{Name: hippiusTestBucket, Open: true, Created: time.Now().Unix()}}
+	st.signer = hippiusSignerStatus{Hotkey: hippiusTestHotkey, Receiver: hippiusReceiver, Day: "2026-12-03", Cap: 500}
+	st.signerOK, st.signerAt = true, time.Now().Unix()
+	st.balanceOK, st.balanceUSD, st.balanceAt = true, 5, time.Now().Unix()
+	st.roomGuests = guests
+	s.mu.Unlock()
+	tc.b.vms = s
+	return &roomStorageTest{testChain: tc, api: api, s: s}
+}
+
+func (rt *roomStorageTest) entry(id string) *vmStorage {
+	rt.s.mu.Lock()
+	defer rt.s.mu.Unlock()
+	if e := rt.s.st.entries[id]; e != nil {
+		c := *e
+		return &c
+	}
+	return nil
+}
+
+func (rt *roomStorageTest) idle(t *testing.T) {
+	t.Helper()
+	waitFor(t, "storage idle", func() bool {
+		rt.s.mu.Lock()
+		defer rt.s.mu.Unlock()
+		return len(rt.s.st.busy) == 0
+	})
+}
+
+func roomStorageBody(disk int, network any) map[string]any {
+	return diskBody(disk, map[string]any{"network": network})
+}
+
+// sentDisk is resources.disk_gib of the last create hotel id received.
+func sentDisk(t *testing.T, f *fakeHotel) float64 {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.creates) == 0 {
+		t.Fatal("no create reached the hotel")
+	}
+	res, _ := f.creates[len(f.creates)-1]["resources"].(map[string]any)
+	d, _ := res["disk_gib"].(float64)
+	return d
+}
+
+func roomHotel(tc *testChain, id string) *fakeHotel {
+	h, _, _ := strings.Cut(id, ".")
+	return tc.hotels[h]
+}
+
+func TestRoomStorageGateShutAnswersDiskSoldOutAsBefore(t *testing.T) {
+	cases := map[string]func(*roomStorageTest){
+		"guest not listed": func(*roomStorageTest) {},
+		"vm switch off": func(rt *roomStorageTest) {
+			rt.s.mu.Lock()
+			rt.s.st.roomGuests = []string{"g1"}
+			rt.s.st.buckets.FallbackOn = false
+			rt.s.mu.Unlock()
+		},
+		"no open space": func(rt *roomStorageTest) {
+			rt.s.mu.Lock()
+			rt.s.st.roomGuests = []string{"g1"}
+			rt.s.st.buckets.Buckets[0].Open = false
+			rt.s.mu.Unlock()
+		},
+		"room file fenced": func(rt *roomStorageTest) {
+			rt.s.mu.Lock()
+			rt.s.st.roomGuests = []string{"g1"}
+			rt.s.st.roomErr = errors.New("unreadable")
+			rt.s.mu.Unlock()
+		},
+	}
+	// The answer without any storage state at all, as before this change.
+	plain := newChain(t)
+	for _, id := range []string{"a", "b", "c"} {
+		setDiskBudget(plain, id, intp(0))
+	}
+	wantStatus, wantHdr, wantDoc := diskCall(t, plain, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"), "")
+	wantDiskSoldOut(t, wantStatus, wantHdr, wantDoc)
+	wantRaw, _ := json.Marshal(wantDoc)
+	for name, shut := range cases {
+		t.Run(name, func(t *testing.T) {
+			rt := newRoomStorageTest(t)
+			shut(rt)
+			status, hdr, doc := diskCall(t, rt.testChain, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"), "")
+			wantDiskSoldOut(t, status, hdr, doc)
+			if raw, _ := json.Marshal(doc); string(raw) != string(wantRaw) {
+				t.Fatalf("answer changed:\n got %s\nwant %s", raw, wantRaw)
+			}
+			if on := createsOn(rt.testChain); on["a"]+on["b"]+on["c"] != 0 {
+				t.Fatalf("a refused create reached a hotel: %v", on)
+			}
+			if rt.api.minted() != 0 {
+				t.Fatal("a refused create called Hippius")
+			}
+		})
+	}
+}
+
+func TestRoomStorageNetworkMustReachHippius(t *testing.T) {
+	for name, network := range map[string]any{
+		"deny_all":            "deny_all",
+		"default":             nil,
+		"allowlist elsewhere": map[string]any{"mode": "allowlist", "allow": []any{"example.com"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := newRoomStorageTest(t, "g1")
+			wantDiskRefused(t, rt.testChain, roomStorageBody(50, network))
+		})
+	}
+	for _, allow := range []string{"s3.hippius.com", "*.hippius.com"} {
+		rt := newRoomStorageTest(t, "g1")
+		status, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, map[string]any{"mode": "allowlist", "allow": []any{allow}}))
+		if status != 202 {
+			t.Fatalf("allowlist %s: want 202, got %d %v", allow, status, doc)
+		}
+		id, _ := doc["id"].(string)
+		waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+		rt.idle(t)
+	}
+}
+
+func TestRoomStorageFallbackPlacesLocalDiskAndWritesTheKey(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	status, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	if status != 202 {
+		t.Fatalf("want 202, got %d %v", status, doc)
+	}
+	id, _ := doc["id"].(string)
+	f := roomHotel(rt.testChain, id)
+	if d := sentDisk(t, f); d != 10 {
+		t.Fatalf("the hotel got disk_gib %v, want the local 10", d)
+	}
+	sv, _ := doc["storage"].(map[string]any)
+	if sv["kind"] != "hippius" || sv["local_gib"] != 10.0 || sv["config_path"] != roomStoragePath {
+		t.Fatalf("create answer storage %v", doc["storage"])
+	}
+	e := rt.entry(id)
+	if e == nil || !e.Room || e.Prefix != "sandbox/"+id+"/" || e.OrderedDiskGiB != 50 || e.LocalDiskGiB != 10 || e.Guest != "g1" {
+		t.Fatalf("entry %+v", e)
+	}
+	// The first key: minted for the folder only, written into the room.
+	waitFor(t, "key written", func() bool {
+		e := rt.entry(id)
+		return e != nil && e.State == vmStorageAttached
+	})
+	rt.idle(t)
+	if act := rt.api.active("csb-" + id + "-"); len(act) != 1 {
+		t.Fatalf("want one live key named csb-%s-, got %v", id, act)
+	}
+	tok := rt.api.token(rt.api.active("csb-" + id + "-")[0])
+	if tok.Prefix != "sandbox/"+id+"/" || tok.Bucket != hippiusTestBucket {
+		t.Fatalf("key scope %s %s", tok.Bucket, tok.Prefix)
+	}
+	f.mu.Lock()
+	puts := append([]fakeFilePut(nil), f.filePuts...)
+	f.mu.Unlock()
+	if len(puts) != 1 || puts[0].path != roomStoragePath || puts[0].mode != "600" || "a."+puts[0].room != id && "b."+puts[0].room != id && "c."+puts[0].room != id {
+		t.Fatalf("file writes %+v", puts)
+	}
+	conf := string(puts[0].body)
+	for _, want := range []string{"[hippius]\ntype = s3\n", "endpoint = https://s3.hippius.com\n", "[storage]\ntype = crypt\n",
+		"remote = hippius:" + hippiusTestBucket + "/sandbox/" + id + "/\n", "This sandbox has 50 GiB of disk: 10 GiB local"} {
+		if !strings.Contains(conf, want) {
+			t.Fatalf("config lacks %q:\n%s", want, conf)
+		}
+	}
+	if strings.Contains(conf, "password =") || strings.Contains(conf, "password2 =") {
+		t.Fatal("the config carries a crypt password: it must be made in the room")
+	}
+	// State: its own file; vm-storage.json names no sandbox.
+	raw, err := os.ReadFile(filepath.Join(rt.s.dir, roomStorageFile))
+	if err != nil || !strings.Contains(string(raw), `"room": "`+id+`"`) || strings.Contains(string(raw), "secret") {
+		t.Fatalf("sandbox-storage.json: %v %s", err, raw)
+	}
+	if vm, _ := os.ReadFile(filepath.Join(rt.s.dir, vmStorageFile)); strings.Contains(string(vm), id) {
+		t.Fatalf("vm-storage.json names the sandbox: %s", vm)
+	}
+	// Every answer keeps the ordered size.
+	f.mu.Lock()
+	f.roomResources = true
+	f.mu.Unlock()
+	status, got := rt.call(t, "key1", "GET", "/v1/sandboxes/"+id, nil)
+	res, _ := got["resources"].(map[string]any)
+	if status != 200 || res["disk_gib"] != 50.0 || got["storage"] == nil {
+		t.Fatalf("GET: %d %v", status, got)
+	}
+	status, list := rt.call(t, "key1", "GET", "/v1/sandboxes", nil)
+	rooms, _ := list["sandboxes"].([]any)
+	if status != 200 || len(rooms) != 1 {
+		t.Fatalf("list: %d %v", status, list)
+	}
+	one, _ := rooms[0].(map[string]any)
+	res, _ = one["resources"].(map[string]any)
+	if res["disk_gib"] != 50.0 || one["storage"] == nil {
+		t.Fatalf("list entry %v", one)
+	}
+}
+
+func TestRoomStorageDeleteEndsTheFolder(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	status, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	if status != 202 {
+		t.Fatalf("create: %d %v", status, doc)
+	}
+	id, _ := doc["id"].(string)
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+	rt.idle(t)
+	if status, _ := rt.call(t, "key1", "DELETE", "/v1/sandboxes/"+id, nil); status != 204 {
+		t.Fatalf("delete: %d", status)
+	}
+	waitFor(t, "keys revoked", func() bool {
+		e := rt.entry(id)
+		return e != nil && e.State == vmStorageDeleting && len(rt.api.active("csb-"+id+"-")) == 0
+	})
+	rt.idle(t)
+	if err := rt.s.storageTeardown(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	if rt.entry(id) != nil {
+		t.Fatal("the teardown kept the entry")
+	}
+	if raw, _ := os.ReadFile(filepath.Join(rt.s.dir, roomStorageFile)); strings.Contains(string(raw), id) {
+		t.Fatalf("sandbox-storage.json still names the room: %s", raw)
+	}
+}
+
+func TestRoomStorageGoneRoomEndsAtTheTick(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	_, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	id, _ := doc["id"].(string)
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+	rt.idle(t)
+	// The room leaves the hotel (TTL) and the broker forgets it, as after a
+	// restart: no end record, so two ticks see it missing first.
+	hid := strings.SplitN(id, ".", 2)[1]
+	setHotel(rt.testChain, strings.SplitN(id, ".", 2)[0], func(h *hotel) {
+		if rm := h.rooms[hid]; rm != nil {
+			rt.b.release(h, rm)
+			delete(h.rooms, hid)
+		}
+	})
+	missing := rt.b.roomStorageTick(context.Background(), map[string]bool{})
+	if e := rt.entry(id); e.State != vmStorageAttached || !missing[id] {
+		t.Fatalf("one tick ended the folder: %+v %v", e, missing)
+	}
+	rt.b.roomStorageTick(context.Background(), missing)
+	if e := rt.entry(id); e.State != vmStorageDeleting {
+		t.Fatalf("two ticks kept the folder: %+v", e)
+	}
+}
+
+func TestRoomStorageUnsavedFolderReapsTheRoom(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	rt.s.mu.Lock()
+	rt.s.st.saveHook = func(file string) error {
+		if file == vmStorageFile {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	rt.s.mu.Unlock()
+	wantDiskRefused(t, rt.testChain, roomStorageBody(50, "internet"))
+	deleted := 0
+	for _, f := range rt.hotels {
+		f.mu.Lock()
+		deleted += len(f.roomDeletes)
+		f.mu.Unlock()
+	}
+	if deleted != 1 {
+		t.Fatalf("want the started room reaped, got %d deletes", deleted)
+	}
+	rt.s.mu.Lock()
+	n := len(rt.s.st.entries)
+	rt.s.mu.Unlock()
+	if n != 0 || rt.api.minted() != 0 {
+		t.Fatalf("entries %d, minted %d", n, rt.api.minted())
+	}
+}
+
+func TestRoomStorageFailedWriteRevokesAndRetriesLater(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	for _, f := range rt.hotels {
+		f.filePutFail = 409
+	}
+	_, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	id, _ := doc["id"].(string)
+	waitFor(t, "retry set", func() bool { e := rt.entry(id); return e != nil && e.RetryAt > 0 })
+	rt.idle(t)
+	e := rt.entry(id)
+	if e.State != vmStorageAttaching || e.TokenID != "" || e.PendingTokenID != "" || len(rt.api.active("csb-"+id+"-")) != 0 {
+		t.Fatalf("after a failed write: %+v, live keys %v", e, rt.api.active("csb-"+id+"-"))
+	}
+}
+
+func TestRoomStorageUnreadableFileFencesSandboxesOnly(t *testing.T) {
+	dir := t.TempDir()
+	bad := []byte(`{"version":1,"rooms":[{"room":"nope"}]}`)
+	if err := os.WriteFile(filepath.Join(dir, roomStorageFile), bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &vmStore{dir: dir, recs: map[string]*vmRecord{}, busy: map[string]bool{}, now: time.Now}
+	s.loadStorageAtStart(&hippiusConfig{HotkeySS58: hippiusTestHotkey, SignerSocket: "/run/hippius-signer/sign.sock"}, nil)
+	if s.st.err != nil || s.st.roomErr == nil {
+		t.Fatalf("want only the sandbox state fenced: err %v roomErr %v", s.st.err, s.st.roomErr)
+	}
+	s.mu.Lock()
+	err := s.saveStorageLocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("a VM save failed because of the sandbox file: %v", err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dir, roomStorageFile)); string(raw) != string(bad) {
+		t.Fatal("the unreadable sandbox file was overwritten")
+	}
+}
+
+func TestRoomStorageFileRoundTrip(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	_, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	id, _ := doc["id"].(string)
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+	rt.idle(t)
+	want := rt.entry(id)
+	s := &vmStore{dir: rt.s.dir, recs: map[string]*vmRecord{}, busy: map[string]bool{}, now: time.Now}
+	s.loadStorageAtStart(&hippiusConfig{HotkeySS58: hippiusTestHotkey, SignerSocket: "/run/hippius-signer/sign.sock"}, nil)
+	got := s.st.entries[id]
+	if s.st.roomErr != nil || got == nil || *got != *want || len(s.st.roomGuests) != 1 {
+		t.Fatalf("reload: %v\n got %+v\nwant %+v", s.st.roomErr, got, want)
+	}
+	// A sandbox entry with no VM record is not an orphan VM: it stays attached.
+	if got.State != vmStorageAttached {
+		t.Fatalf("state %s after reload", got.State)
+	}
+}
+
+func TestStorageTokenPrefixKeepsVMNames(t *testing.T) {
+	if got := storageTokenPrefix("vm-0123456789ab"); got != "cvm-vm-0123456789ab-" {
+		t.Fatalf("VM prefix %q", got)
+	}
+	if got := storageTokenPrefix("nc-sealed-2.sbx_0123456789ab"); got != "csb-nc-sealed-2.sbx_0123456789ab-" {
+		t.Fatalf("room prefix %q", got)
+	}
+}

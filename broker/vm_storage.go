@@ -35,6 +35,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -162,6 +163,13 @@ type vmStorage struct {
 	State            string `json:"state"`
 	RetryAt          int64  `json:"retry_at,omitempty"`
 	DeletingSince    int64  `json:"deleting_since,omitempty"` // for the 24 h OPS-ALERT
+
+	// A sandbox's folder (room_storage.go): VM is then the broker room id.
+	// Memory only: a sandbox entry is saved in sandbox-storage.json, never
+	// in vm-storage.json, so an older broker still reads vm-storage.json.
+	Room         bool   `json:"-"`
+	Guest        string `json:"-"`
+	LocalDiskGiB int    `json:"-"`
 }
 
 type vmStorageDoc struct {
@@ -218,6 +226,18 @@ type vmStorageState struct {
 	swept      map[string]bool         // deleting VMs whose tokens are all revoked: the teardown lists them no more
 
 	topup *hippiusTopup // the open top-up request, from hippius-topups.jsonl
+
+	// Sandboxes (room_storage.go). roomErr: sandbox-storage.json did not read
+	// at start; the sandbox fallback stays shut and the file is never
+	// overwritten, VMs are not affected. roomGuests: the guests whose
+	// disk-short sandboxes may take the fallback (empty: none). roomFile: the
+	// file exists, so every save writes it.
+	roomErr    error
+	roomGuests []string
+	roomFile   bool
+	// roomsSeen: a sandbox folder has existed since start. Read without
+	// s.mu, so a room answer of a broker with none never takes the lock.
+	roomsSeen atomic.Bool
 
 	post            func(chat, text string) // Core and top-up posts (b.alerts.send)
 	saveHook        func(file string) error // tests: fail a save before it writes
@@ -280,6 +300,7 @@ func (s *vmStore) loadStorageAtStart(cfg *hippiusConfig, post func(chat, text st
 		return
 	}
 	st.topup = topup
+	s.loadRoomStorage() // sandbox folders: its own file and fence (room_storage.go)
 	orphans := 0
 	for id, e := range entries {
 		st.entries[id] = e
@@ -416,7 +437,12 @@ func (s *vmStore) saveStorageLocked() error {
 		}
 	}
 	doc := vmStorageDoc{Version: 1, VMs: []*vmStorage{}}
+	rooms := false
 	for _, e := range st.entries {
+		if e.Room {
+			rooms = true
+			continue
+		}
 		doc.VMs = append(doc.VMs, e)
 	}
 	sort.Slice(doc.VMs, func(i, j int) bool { return doc.VMs[i].VM < doc.VMs[j].VM })
@@ -424,7 +450,13 @@ func (s *vmStore) saveStorageLocked() error {
 	if err != nil {
 		return err
 	}
-	return writeFileDurable(filepath.Join(s.dir, vmStorageFile), raw)
+	if err := writeFileDurable(filepath.Join(s.dir, vmStorageFile), raw); err != nil {
+		return err
+	}
+	if rooms || st.roomFile {
+		return s.saveRoomStorageLocked()
+	}
+	return nil
 }
 
 // saveBucketsLocked writes hippius-buckets.json. Caller holds s.mu.
