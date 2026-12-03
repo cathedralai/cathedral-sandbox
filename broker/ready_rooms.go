@@ -554,7 +554,7 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 	tried := map[*hotel]bool{}
 	var attempts []claimAttempt
 	for n := 0; n < claimMaxAttempts; n++ {
-		if n > 0 && b.claimRetryRefused(w, g, size, own) {
+		if n > 0 && b.claimRetryRefused(w, g, rq, size, own) {
 			return true
 		}
 		t := b.takeReadyRoom(g, k, pl, tried, internet)
@@ -566,9 +566,20 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 			b.untakeReadyRoom(t)
 			if ctx.Err() != nil {
 				own.release()
-				writeCreateEnd(w, clientGone())
+				rq.writeEnd(w, clientGone())
 				return true
 			}
+			continue
+		}
+		if !b.claimHotelStillFits(t.h) {
+			// #898 P1: the hotel's checks ran at the take, and a queued
+			// claim may have waited claimQueueWait since. A hotel whose
+			// attestation lapsed, or that takes no room now, gets no claim:
+			// the slot goes back, the room is ready again (no claim was
+			// sent), and the next hotel or the hand-off follows (t.h is in
+			// tried).
+			b.poolClaimEnd(t.h)
+			b.untakeReadyRoom(t)
 			continue
 		}
 		attempt := newUUID()
@@ -616,7 +627,7 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 			b.loseClaim(t, attempt, res)
 			if ctx.Err() != nil { // the client went away: the request ends as today's would
 				own.release()
-				writeCreateEnd(w, clientGone())
+				rq.writeEnd(w, clientGone())
 				return true
 			}
 			continue
@@ -637,7 +648,7 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 			own.releaseLocked()
 			b.mu.Unlock()
 			b.abandonClaim(t, attempt, "the create ended before its won: "+fmt.Sprint(end.status))
-			writeCreateEnd(w, end)
+			rq.writeEnd(w, end)
 			return true
 		}
 		b.mu.Unlock()
@@ -651,14 +662,14 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 	if ctx.Err() != nil {
 		own.releaseLocked()
 		b.mu.Unlock()
-		writeCreateEnd(w, clientGone())
+		rq.writeEnd(w, clientGone())
 		return true
 	}
 	if len(attempts) > 0 {
 		if e, retry := b.retryRefusalLocked(g, size); e != nil {
 			own.releaseLocked()
 			b.mu.Unlock()
-			compatErr(w, e.status, e.code, e.msg, retry)
+			rq.errOut(w, e.status, e.code, e.msg, retry)
 			return true
 		}
 	}
@@ -669,9 +680,9 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 }
 
 // claimRetryRefused checks the allowance of this moment before a next claim
-// attempt (design 8.3). A refusal ends the request with it and releases the
-// reservation.
-func (b *broker) claimRetryRefused(w http.ResponseWriter, g *guestState, size createSize, own *claimReservation) bool {
+// attempt (design 8.3). A refusal ends the request with it, in the envelope
+// of its door, and releases the reservation.
+func (b *broker) claimRetryRefused(w http.ResponseWriter, g *guestState, rq *claimRequest, size createSize, own *claimReservation) bool {
 	b.mu.Lock()
 	e, retry := b.retryRefusalLocked(g, size)
 	if e != nil {
@@ -679,9 +690,27 @@ func (b *broker) claimRetryRefused(w http.ResponseWriter, g *guestState, size cr
 	}
 	b.mu.Unlock()
 	if e != nil {
-		compatErr(w, e.status, e.code, e.msg, retry)
+		rq.errOut(w, e.status, e.code, e.msg, retry)
 	}
 	return e != nil
+}
+
+// claimHotelStillFits re-runs, after a claim's slot wait, the hotel checks
+// takeReadyRoom ran at the take (#898 P1): a verified attestation the pool
+// may use, and room for a create now (admissibleFreeIn, with the miner caps
+// as the cold placer reads them).
+func (b *broker) claimHotelStillFits(h *hotel) bool {
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ph := b.pool.hotels[h.cfg.ID]
+	if ph == nil {
+		return false
+	}
+	if _, ok := b.poolAttestLocked(h, ph, now); !ok {
+		return false
+	}
+	return b.admissibleFreeIn(h, now, b.minerBudgetNow()) > 0
 }
 
 // writeCreateEnd answers a create the way compatCreate answers createMany's

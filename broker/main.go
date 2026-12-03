@@ -2155,11 +2155,30 @@ func (b *broker) handleCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 		writeErr(w, 400, "bad_body", "cannot read body")
 		return
 	}
+	if b.nativeReplays(g, r) {
+		// A keyed create on the native door's replay (spec 2c section 2,
+		// native_claim.go): the runner owns the key, and its owner runs
+		// the create below past its caller.
+		b.idemRun(w, r, g, raw, true, idemDoorNative, func(w http.ResponseWriter, body []byte, rq *claimRequest) {
+			b.createNative(w, r, g, body, rq, true, tRecv)
+		})
+		return
+	}
+	b.createNative(w, r, g, raw, b.nativeUnkeyedRequest(g, r, raw), false, tRecv)
+}
+
+// createNative runs one native create. rq: its request record when it may
+// claim a ready room (spec 2c; nil otherwise). keyed: it runs under the
+// native runner and outlives its caller (keyedCreateContext).
+func (b *broker) createNative(w http.ResponseWriter, r *http.Request, g *guestState, raw []byte, rq *claimRequest, keyed bool, tRecv time.Time) {
 	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+		// A JSON null is no object either: it would fail the first write
+		// to payload, and under the runner leave its key in flight.
 		writeErr(w, 400, "invalid_json", "request body is not JSON")
 		return
 	}
+	named := nativeNamed(payload) // before the template is expanded (would-claim counter)
 	// The dedicated marker (pin_only.go) is checked against the hotel as it is
 	// now, before anything is placed; placement.selects holds it from here on.
 	mark, present, merr := parseDedicatedHeader(r)
@@ -2221,6 +2240,12 @@ func (b *broker) handleCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 		return
 	}
 	payload["network"] = net
+	// The fields as the customer sent them, template expanded, for the
+	// native rule: the clamps and pl.apply below change the payload.
+	view := make(map[string]any, len(payload))
+	for k, v := range payload {
+		view[k] = v
+	}
 	deadline, derr := createDeadline(payload, tRecv)
 	if derr != nil {
 		writeErr(w, derr.status, derr.code, derr.msg)
@@ -2295,6 +2320,25 @@ func (b *broker) handleCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 			// Bounded without the caller: wait for the pinned hotel's slot
 			// at most this long, then answer create_timeout (nothing sent).
 			pl.deadline = tRecv.Add(freshSlotWait)
+		}
+	}
+	if keyed {
+		ctx = keyedCreateContext(ctx, &pl, tRecv)
+	}
+	if b.pool != nil {
+		// Spec 2c: the native rule, counted for every guest (the
+		// would-claim counter); a match claims only for a request on the
+		// claim path (rq: the guest has ready_rooms on) while the claim
+		// journal takes wons. The claim path's reservation owner holds
+		// admitCreate's reservation and hands it to createMany when it
+		// gives up.
+		k, rule := b.nativeReadyKeyOf(nativeClaimInput{view: view, payload: payload, count: count,
+			header: present || fresh != nil || wantBytes || ownerHeadersFrom(ctx) != nil, key: r.Header.Get("Idempotency-Key")})
+		b.pool.would.record(g.cfg.ID, k, rule, named)
+		if k != nil && rq != nil && b.claimsOpen() {
+			if b.claimReady(ctx, w, g, rq, payload, payload, k, pl, tRecv, &claimReservation{b: b, g: g}) {
+				return
+			}
 		}
 	}
 	results := b.createMany(ctx, g, payload, count, tRecv, pl)

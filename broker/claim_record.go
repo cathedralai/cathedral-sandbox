@@ -92,7 +92,11 @@ var (
 // (design 2.1). The handler that owns the request is the only writer.
 type claimRequest struct {
 	key         string // the Idempotency-Key, or auto:<uuid> when there is none
-	fingerprint string // sha256 of the request body, hex
+	fingerprint string // sha256 of the request body, hex; salted by door on the native door
+	// native: the request came by the native create (spec 2c). Its answers
+	// and errors use the native envelope and its fingerprint is
+	// nativeFingerprintOf.
+	native bool
 	// answer is set once the request's answer is a claim outcome, that is
 	// once its won is durable.
 	answer *claimAnswer
@@ -105,6 +109,10 @@ type claimAnswer struct {
 	hdr         http.Header // every X-Room-* header and X-Broker-Placement-Tier
 	fingerprint string      // of the body of the request that won
 	at          time.Time   // kept stateKeep from here, as today's replay answers
+	// unknown: the fixed 409 request_outcome_unknown recovery rebuilds
+	// (claim_recovery.go). Its text is the same for every request, so a
+	// native retry gets it in the native envelope.
+	unknown bool
 }
 
 // claimAttempt is one claim attempt of a request, as its won lists it.
@@ -187,6 +195,35 @@ func claimFingerprintOf(body []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// nativeFingerprintOf is the fingerprint of a native create body:
+// sha256("native\x00" + body), hex (spec 2c section 2). The salt keeps the
+// doors apart in the claim map, which keeps no door: the same key and body
+// sent by the other door never match, so it answers 422, never the other
+// door's answer.
+func nativeFingerprintOf(body []byte) string {
+	h := sha256.New()
+	h.Write([]byte("native\x00"))
+	h.Write(body)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// errOut writes a claim-path error in the request's envelope (doorErr).
+func (rq *claimRequest) errOut(w http.ResponseWriter, status int, code, msg string, retryAfter int) {
+	doorErr(w, rq != nil && rq.native, status, code, msg, retryAfter)
+}
+
+// writeEnd answers a create the claim path ended (client gone, a delete by
+// label) as today's create path of the request's door would: compat as
+// compatCreate answers createMany's failure, native as finishCreate writes
+// the result's document.
+func (rq *claimRequest) writeEnd(w http.ResponseWriter, out createResult) {
+	if rq != nil && rq.native {
+		writeJSON(w, out.status, out.doc)
+		return
+	}
+	writeCreateEnd(w, out)
+}
+
 // claimOutcome is the claim outcome of replay key k, or nil. It never takes
 // b.mu or b.compat.mu.
 func (p *readyRooms) claimOutcome(k string) *claimAnswer {
@@ -240,8 +277,20 @@ func (b *broker) publishClaimAnswer(k string, e *idemEntry, a *claimAnswer) {
 // writeClaimReplay answers a request with claim outcome a: the same status,
 // body and headers, or 422 when the request's body is another one.
 func writeClaimReplay(w http.ResponseWriter, a *claimAnswer, fingerprint string) {
+	writeClaimReplayDoor(w, a, fingerprint, false)
+}
+
+// writeClaimReplayDoor is writeClaimReplay for the request's door: the 422
+// and the fixed 409 request_outcome_unknown in its envelope. A claim answer
+// itself is replayed as it was sent; another door's answer never reaches a
+// request, since the salted fingerprints differ (nativeFingerprintOf).
+func writeClaimReplayDoor(w http.ResponseWriter, a *claimAnswer, fingerprint string, native bool) {
 	if fingerprint != a.fingerprint {
-		writeKeyReused(w)
+		writeKeyReusedDoor(w, native)
+		return
+	}
+	if native && a.unknown {
+		writeErr(w, a.status, "request_outcome_unknown", claimUnknownMessage)
 		return
 	}
 	writeClaimAnswer(w, a)
@@ -250,7 +299,14 @@ func writeClaimReplay(w http.ResponseWriter, a *claimAnswer, fingerprint string)
 // writeKeyReused is the answer to another body under a key that has a claim
 // outcome (design 2.6). The outcome stays as it was.
 func writeKeyReused(w http.ResponseWriter) {
-	compatErr(w, 422, "idempotency_key_reused", "this Idempotency-Key was used for a create with another body; send this create with a new Idempotency-Key", 0)
+	writeKeyReusedDoor(w, false)
+}
+
+// writeKeyReusedDoor is writeKeyReused in the envelope of the request's
+// door. The native door also gets it for a key first used by the other door
+// or with another body, whether its answer was a claim or cold (spec 2c).
+func writeKeyReusedDoor(w http.ResponseWriter, native bool) {
+	doorErr(w, native, 422, "idempotency_key_reused", "this Idempotency-Key was used for a create with another body; send this create with a new Idempotency-Key", 0)
 }
 
 func writeClaimAnswer(w http.ResponseWriter, a *claimAnswer) {
@@ -284,6 +340,31 @@ func claimAnswerOf(c *claimWin, fingerprint string, at time.Time) *claimAnswer {
 	var buf bytes.Buffer
 	_ = json.NewEncoder(&buf).Encode(view)
 	return &claimAnswer{status: 201, body: buf.Bytes(), hdr: hdr, fingerprint: fingerprint, at: at}
+}
+
+// nativeClaimAnswerOf is the 202 of claim win c on the native door (spec 2c
+// 3.3): the cold native create's shape, with id the broker room id
+// <hotel>.<room>, plus run_id, the winning attempt id. The usage meter's run
+// and the claim receipt's cathedral_sandbox_id name run_id, never the room
+// id, so the customer needs it to match usage rows and receipts. Byte for
+// byte what writeJSON would send.
+func nativeClaimAnswerOf(c *claimWin, fingerprint string, at time.Time) *claimAnswer {
+	hdr := http.Header{}
+	copyRoomHeaders(hdr, c.hdr) // the signed claim receipt
+	hdr.Set("X-Broker-Hotel", c.h.cfg.ID)
+	doc := make(map[string]any, len(c.doc)+2)
+	for k, v := range c.doc {
+		doc[k] = v
+	}
+	doc["id"] = c.h.cfg.ID + "." + c.hid
+	doc["run_id"] = c.attemptID
+	if c.tier != "" {
+		hdr.Set("X-Broker-Placement-Tier", c.tier)
+		doc["placement_tier"] = c.tier
+	}
+	var buf bytes.Buffer
+	_ = json.NewEncoder(&buf).Encode(doc)
+	return &claimAnswer{status: 202, body: buf.Bytes(), hdr: hdr, fingerprint: fingerprint, at: at}
 }
 
 // claimWonRecord is the body of a won (design 2.1). Recovery reads it back
@@ -394,6 +475,9 @@ func waitClaimRecord(done <-chan error, bound time.Duration) error {
 func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimRequest, c *claimWin, own *claimReservation, tRecv time.Time) {
 	now := time.Now()
 	a := claimAnswerOf(c, rq.fingerprint, now)
+	if rq.native {
+		a = nativeClaimAnswerOf(c, rq.fingerprint, now)
+	}
 	body, err := claimWonBody(g, rq, c, a, now)
 	if err == nil {
 		err = waitClaimRecord(b.appendClaimRecord("won", body), claimWonWait)
@@ -402,7 +486,7 @@ func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimR
 		log.Printf("ready rooms: claim %s of guest %s (room %s.%s): won not acknowledged: %v; the claim is cancelled", c.attemptID, g.cfg.ID, c.h.cfg.ID, c.hid, err)
 		b.cancelClaim(c)
 		own.release()
-		compatErr(w, 503, "sold_out", "the room could not be recorded in time, so it was given back and nothing was billed; retry", 1)
+		rq.errOut(w, 503, "sold_out", "the room could not be recorded in time, so it was given back and nothing was billed; retry", 1)
 		return
 	}
 	b.mu.Lock()
@@ -428,7 +512,7 @@ func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimR
 		b.mu.Unlock()
 		log.Printf("ready rooms: claim %s of guest %s: room %s.%s left the room map before its install; the claim is cancelled", c.attemptID, g.cfg.ID, c.h.cfg.ID, c.hid)
 		b.cancelClaim(c)
-		compatErr(w, 503, "sold_out", "the room could not be handed over, so it was given back and nothing was billed; retry", 1)
+		rq.errOut(w, 503, "sold_out", "the room could not be handed over, so it was given back and nothing was billed; retry", 1)
 		return
 	}
 	b.mapRoomLocked(c.h, rm, g.cfg.ID, winMapping(c, now))
@@ -448,7 +532,7 @@ func (b *broker) answerClaimWin(w http.ResponseWriter, g *guestState, rq *claimR
 		b.usageMeter.end(c.attemptID, time.Now(), false)
 		b.mu.Unlock()
 		b.cancelClaim(c)
-		compatErr(w, 503, "sold_out", "the room could not be recorded in time, so it was given back; retry", 1)
+		rq.errOut(w, 503, "sold_out", "the room could not be recorded in time, so it was given back; retry", 1)
 		return
 	}
 	rq.answer = a
@@ -489,7 +573,7 @@ func (b *broker) claimReadingDurable(bound time.Duration) error {
 func (b *broker) revokeWonClaim(w http.ResponseWriter, g *guestState, rq *claimRequest, c *claimWin, rm *room, calls []*roomCall, out *claimOutcomeRecord) {
 	if res := b.finishRevoke(rm, calls); !res.durable {
 		log.Printf("ready rooms: claim %s of guest %s: revoked not acknowledged; the room is fenced and its cleanup goes on", c.attemptID, g.cfg.ID)
-		compatErr(w, 503, "sold_out", "the room could not be recorded in time, so it was given back; retry", 1)
+		rq.errOut(w, 503, "sold_out", "the room could not be recorded in time, so it was given back; retry", 1)
 		return
 	}
 	a := &claimAnswer{status: out.Answer.Status, body: out.Answer.Body, hdr: http.Header{}, fingerprint: rq.fingerprint, at: time.UnixMilli(out.At)}
@@ -499,12 +583,11 @@ func (b *broker) revokeWonClaim(w http.ResponseWriter, g *guestState, rq *claimR
 
 // deletedDuringCreateOutcome is the new outcome of a won create that a
 // delete by label caught (design 2.4): 409 deleted_during_create in the
-// create's envelope, kept in the revoked record.
+// create's envelope (its door's), kept in the revoked record.
 func deletedDuringCreateOutcome(g *guestState, rq *claimRequest) *claimOutcomeRecord {
 	end := deletedDuringCreate()
-	code, msg := compatCreateErr(end)
 	cp := &capture{hdr: http.Header{}, status: 200}
-	compatErr(cp, end.status, code, msg, 0)
+	rq.writeEnd(cp, end)
 	return &claimOutcomeRecord{Guest: g.cfg.ID, RequestKey: rq.key, Fingerprint: rq.fingerprint, At: time.Now().UnixMilli(),
 		Answer: claimAnswerRecord{Status: end.status, Body: cp.buf.Bytes(), Headers: map[string][]string{}}}
 }
