@@ -64,7 +64,9 @@ def key_quota_for(api_key: str, default: int | None = None) -> int | None:
 # ---------------------------------------------------------------- §3.6 resource classes
 VCPU_MIN, VCPU_MAX = 1, 16
 MEMORY_GIB_MIN, MEMORY_GIB_MAX = 1, 64
-DISK_GIB_MIN, DISK_GIB_MAX = 5, 100
+# A room's disk is a ceiling on thin scratch, not a reservation (broker/disk.go admits by real use).
+# 150: the largest sealed sandbox disk sold at create (Toby, 3 Dec 2026).
+DISK_GIB_MIN, DISK_GIB_MAX = 5, 150
 
 # §3.4 lifecycle: default 1 h, max ≥ 48 h; auto-GC within 5 min of expiry.
 TTL_DEFAULT_SECONDS = 3600
