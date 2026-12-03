@@ -1,0 +1,83 @@
+# M-S bench (desktop plan r3.1, section 4): does option S (Sway headless + pixman + wayvnc)
+# start under real gVisor on x86, and is Chromium usable, at room-1x4 and room-2x8 limits.
+# GitHub runner numbers are not hotel numbers. Runs only on pushes to bench/sway-ms; never on main.
+name: sway-ms-bench
+on:
+  push:
+    branches: [bench/sway-ms]
+    paths: [bench/sway-ms/**, .github/workflows/sway-ms-bench.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ms:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install gVisor (runsc) as a Docker runtime
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          U=https://storage.googleapis.com/gvisor/releases/release/20261123/x86_64
+          curl -fsSLO $U/gvisor.tar.zstd && curl -fsSLO $U/gvisor.tar.zstd.sha512
+          sha512sum -c gvisor.tar.zstd.sha512
+          mkdir gv && zstd -dc gvisor.tar.zstd | tar x -C gv
+          sudo install -m 755 "$(find gv -name runsc -type f | head -1)" /usr/local/bin/runsc
+          sudo runsc install && sudo systemctl restart docker
+          runsc --version | head -1; nproc; free -g | head -2; lscpu | grep -m1 "Model name"
+      - name: Build the S image
+        run: docker build -t sway-s bench/sway-ms
+      - name: Five cold starts per size under runsc
+        run: |
+          mkdir -p ev
+          for size in "1x4 1 4g" "2x8 2 8g"; do
+            set -- $size
+            for i in 1 2 3 4 5; do
+              d=ev/$1-$i; mkdir -p $d
+              name=ms-$1-$i
+              # Host-side memory of the whole sandbox (per-process RSS double-counts Chromium's shared pages).
+              # The sampler must survive `docker stats` failing before the container exists (the step runs with -e).
+              ( while [ ! -f $d/done ]; do docker stats --no-stream --format '{{.MemUsage}}' $name 2>/dev/null >> $d/mem.txt || true; sleep 1; done ) &
+              S=$!
+              t0=$(date +%s.%N)
+              docker run --rm --name $name --runtime=runsc --cpus $2 --memory $3 --shm-size 1g \
+                -e HOST_T0=$t0 -v "$PWD/$d:/ev" sway-s /usr/local/bin/ms.sh \
+                | tail -1 | tee $d/result.json
+              touch $d/done; wait $S || true
+              python3 - "$d" "$1" "$i" >> ev/all.jsonl <<'PY'
+          import json, re, sys
+          d, size, run = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          r = json.load(open(f"{d}/result.json")); r["size"] = size; r["run"] = run
+          unit = {"B": 1 / 2**20, "KiB": 1 / 1024, "MiB": 1, "GiB": 1024}
+          peak = 0.0
+          for line in open(f"{d}/mem.txt"):
+              m = re.match(r"\s*([0-9.]+)(B|KiB|MiB|GiB)", line)
+              if m: peak = max(peak, float(m.group(1)) * unit[m.group(2)])
+          r["host_peak_mem_mib"] = round(peak) if peak else None
+          print(json.dumps(r))
+          PY
+            done
+          done
+      - name: Summary
+        run: |
+          python3 - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, statistics as st
+          rows = [json.loads(l) for l in open("ev/all.jsonl")]
+          keys = ["container_to_frame_s","first_frame_s","chromium_ready_s","idle_cpu_pct","idle_rss_kb",
+                  "scroll_fps","scroll_cpu_sway","scroll_cpu_wayvnc","scroll_cpu_chromium","host_peak_mem_mib"]
+          print("| size | n | scroll ok | " + " | ".join(keys) + " |")
+          print("|---" * (len(keys) + 3) + "|")
+          for size in ("1x4", "2x8"):
+              rs = [r for r in rows if r["size"] == size]
+              def med(k):
+                  v = [r[k] for r in rs if isinstance(r.get(k), (int, float))]
+                  return f"{st.median(v):g} ({min(v):g}-{max(v):g})" if v else "n/a"
+              ok = sum(1 for r in rs if r.get("scroll_ok"))
+              print(f"| {size} | {len(rs)} | {ok}/{len(rs)} | " + " | ".join(med(k) for k in keys) + " |")
+          print("\nMedian (min-max). GitHub x86 runner under gVisor; not hotel numbers.")
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: sway-ms-evidence, path: ev }
