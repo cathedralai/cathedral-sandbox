@@ -614,6 +614,7 @@ func TestNativeIneligibleColdByteForByte(t *testing.T) {
 		{"no ttl", "ttl", "", nativeBodyWith(map[string]any{"ttl_seconds": nil}), nil},
 		{"label value", "labels", "", nativeBodyWith(map[string]any{"labels": map[string]string{"job": "a b"}}), nil},
 		{"start", "start", "", nativeBodyWith(map[string]any{"start": "image"}), nil},
+		{"start empty", "start", "", nativeBodyWith(map[string]any{"start": ""}), nil},
 		{"resources", "resources", "", nativeBodyWith(map[string]any{"resources": map[string]any{"vcpu": 2, "memory_gib": 4, "disk_gib": 10}}), nil},
 		{"image", "image", "", mustMarshal(map[string]any{"image": "alpine:3.20", "ttl_seconds": 600}), nil},
 	}
@@ -1004,8 +1005,9 @@ func TestNativeErrorsUseNativeEnvelope(t *testing.T) {
 }
 
 // Test 13b. A room a native create claimed answers the native routes as
-// the guest's room: GET, list and exec; another guest gets 404; network
-// changes 409 ready_room_network_fixed; delete ends it.
+// the guest's room: GET, list and exec; another guest gets 404; a network
+// change goes to its hotel and expose answers 409 ready_room_network_fixed
+// (spec 2a); delete ends it.
 func TestNativeClaimedRoomRoutes(t *testing.T) {
 	cc := newClaimChain(t, []string{"a"}, 1, nil)
 	r := cc.native(context.Background(), "key1", "K", nativeBody("a"))
@@ -1033,9 +1035,16 @@ func TestNativeClaimedRoomRoutes(t *testing.T) {
 	if st, doc := cc.as("key1", "POST", "/v1/sandboxes/"+bid+"/exec", false); st != 200 {
 		t.Fatalf("exec on %s: %d %v", bid, st, doc)
 	}
+	// Spec 2a option A (#945): a claimed room changes its network like any
+	// room (the hotel sets it), and only expose is refused. Before 2a both
+	// answered 409.
 	allow := map[string]any{"mode": "allowlist", "allow": []string{"pypi.org"}}
-	if n := cc.call("key1", "PUT", "/v1/sandboxes/"+bid+"/network", false, allow); n.status != 409 || n.code() != "ready_room_network_fixed" {
-		t.Fatalf("network change: %d %s", n.status, n.body)
+	puts := cc.fronts["a"].seen("PUT /v1/sandboxes/" + hid + "/network")
+	if n := cc.call("key1", "PUT", "/v1/sandboxes/"+bid+"/network", false, allow); n.status != 200 || cc.fronts["a"].seen("PUT /v1/sandboxes/"+hid+"/network") != puts+1 {
+		t.Fatalf("network change: %d %s, want 200 from the room's hotel", n.status, n.body)
+	}
+	if x := cc.call("key1", "POST", "/v1/sandboxes/"+bid+"/expose", false, map[string]any{"port": 8080}); x.status != 409 || x.code() != "ready_room_network_fixed" {
+		t.Fatalf("expose: %d %s", x.status, x.body)
 	}
 	if st, doc := cc.as("key1", "DELETE", "/v1/sandboxes/"+bid, false); st != 204 && st != 202 {
 		t.Fatalf("DELETE %s: %d %v", bid, st, doc)
@@ -1101,5 +1110,85 @@ func TestClaimHonoursCreateDeadline(t *testing.T) {
 				t.Fatalf("ready a %d, b %d: want every room left ready", cc.counts("a").ready, cc.counts("b").ready)
 			}
 		})
+	}
+}
+
+// With spec 2a's per-key start, a native create takes a key's room only
+// with the key's start: none for node-22, "image" for a start key. A start
+// that is not a string, or empty, or that no key of the image has, goes
+// cold as start; a start some key of the image has, at another size, as
+// resources. Native internet stays cold. (t-desk runs node-22's image.)
+func TestNativeReadyKeyOfStart(t *testing.T) {
+	withStartTemplate(t, "")
+	pc := newPoolChain(t, []string{"a"}, func(c *config) {
+		c.ReadyRooms.Keys = []readyRoomKeyEntry{{Template: "node-22"}, {Template: "t-desk", ClaimInternet: true}}
+	})
+	desk, _ := templateByName("t-desk")
+	nodeRes := map[string]any{"vcpu": 1.0, "memory_gib": 4.0, "disk_gib": 10.0}
+	deskRes := map[string]any{"vcpu": 2.0, "memory_gib": 8.0, "disk_gib": 10.0}
+	for _, c := range []struct {
+		name              string
+		image             string
+		res               map[string]any
+		start             any
+		network           any
+		wantKey, wantRule string
+	}{
+		{"node-22", nodeImage(), nodeRes, nil, "deny_all", "node-22", "node-22"},
+		{"node-22 size with t-desk's start", nodeImage(), nodeRes, "image", "deny_all", "", "resources"},
+		{"desk with its start", desk.Image, deskRes, "image", "deny_all", "t-desk", "t-desk"},
+		{"desk size without its start", desk.Image, deskRes, nil, "deny_all", "", "resources"},
+		{"desk with another start", desk.Image, deskRes, "sleep", "deny_all", "", "start"},
+		{"start not a string", desk.Image, deskRes, 1.0, "deny_all", "", "start"},
+		{"empty start", desk.Image, deskRes, "", "deny_all", "", "start"},
+		{"desk internet", desk.Image, deskRes, "image", "internet", "", "network"},
+	} {
+		view := map[string]any{"image": c.image, "resources": c.res, "ttl_seconds": 600.0}
+		if c.start != nil {
+			view["start"] = c.start
+		}
+		payload := map[string]any{"image": c.image, "resources": c.res, "ttl_seconds": 600.0, "network": c.network}
+		k, rule := pc.b.nativeReadyKeyOf(nativeClaimInput{view: view, payload: payload, count: 1})
+		got := ""
+		if k != nil {
+			got = k.name
+		}
+		if got != c.wantKey || rule != c.wantRule {
+			t.Fatalf("%s: key %q rule %q, want %q %q", c.name, got, rule, c.wantKey, c.wantRule)
+		}
+	}
+}
+
+// End to end on a start key (spec 2a's gated switch, Spock F2; the test
+// pair): a native create of template t-desk, whose expansion adds start
+// "image", claims the key's room; a create of the same image and size with
+// no start goes cold and leaves the room ready. Its counter rule is
+// resources: node-22, the key of that image with no start, has another
+// size.
+func TestNativeClaimsAStartKey(t *testing.T) {
+	name := withStartTemplate(t, "")
+	cc := newClaimChain(t, []string{"a"}, 0, func(c *config) {
+		c.ReadyRooms.Keys = []readyRoomKeyEntry{{Template: "node-22"}, {Template: name}}
+	})
+	cc.hotels["a"].set(func(f *fakePoolHotel) { f.poolStart = true })
+	cc.sync("a")
+	if st, doc := cc.operator("PUT", "/v1/broker/ready-rooms", map[string]any{"per_hotel": map[string]int{name: 1},
+		"refill_per_second": 4, "refill_during_claims": 1, "reserve_share": 0.25}); st != 200 {
+		t.Fatalf("PUT: %d %v", st, doc)
+	}
+	cc.fill("a", 1)
+	hid := cc.readyHids("a")[0]
+	desk, _ := templateByName(name)
+	noStart := mustMarshal(map[string]any{"image": desk.Image, "resources": map[string]any{"vcpu": 2, "memory_gib": 8, "disk_gib": 10},
+		"ttl_seconds": 600, "labels": map[string]string{"job": "a"}})
+	if r := cc.native(context.Background(), "key1", "", noStart); r.status != 202 || docOf(r)["run_id"] != nil || cc.claimsOn("a") != 0 || cc.counts("a").ready != 1 {
+		t.Fatalf("no start: %d %s, %d claims: want cold, the start key's room left ready", r.status, r.body, cc.claimsOn("a"))
+	}
+	r := cc.native(context.Background(), "key1", "", mustMarshal(map[string]any{"template": name, "ttl_seconds": 600, "labels": map[string]string{"job": "a"}}))
+	if r.status != 202 || docOf(r)["id"] != "a."+hid || docOf(r)["run_id"] == nil || cc.claimsOn("a") != 1 {
+		t.Fatalf("template %s: %d %s, %d claims: want a claim of a.%s", name, r.status, r.body, cc.claimsOn("a"), hid)
+	}
+	if got := cc.wouldOf("g1")["body"].(map[string]any)["no_key"].(map[string]any)["resources"]; got == nil {
+		t.Fatalf("counter %v: want the no-start create under rule resources", cc.wouldOf("g1"))
 	}
 }

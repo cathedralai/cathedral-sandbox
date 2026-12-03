@@ -725,10 +725,13 @@ Every other create goes cold with today's answer, unchanged.
   `X-Broker-Return-Create-Request` and no owner-signature header; only the
   fields `image`, `resources`, `network`, `ttl_seconds`, `labels`, `sealed`,
   `create_timeout_seconds`, `count` and `start` (a `template` is expanded
-  first); no client `auto:` key; `sealed` absent or true; no `start` (until
-  the keys carry one); labels of the hotel's grammar and none of the broker's
-  own; network `deny_all` with no allow list; `ttl_seconds` a whole number
-  from 1 to 48 hours; the key's image and resources. An absent resource field
+  first); no client `auto:` key; `sealed` absent or true; `start` equal to
+  the key's (absent is none, so a create without a start key's command never
+  takes its room; a template adds its own); labels of the hotel's grammar and
+  none of the broker's own; network `deny_all` with no allow list (an
+  internet create goes cold, even on a `claim_internet` key, for now);
+  `ttl_seconds` a whole number from 1 to 48 hours; the key's image and
+  resources. An absent resource field
   is the hotel's default (vcpu 1, memory_gib 4, disk_gib 10; a test reads
   them from `cathedral/sandbox_api.py`).
 - **The answer:** 202 in the cold shape, with `id` `<hotel>.<room>` and

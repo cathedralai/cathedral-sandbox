@@ -109,10 +109,16 @@ func (b *broker) nativeReadyKeyOf(in nativeClaimInput) (*poolKey, string) {
 	if v, ok := in.view["sealed"]; ok && v != true {
 		return nil, "sealed"
 	}
-	if _, ok := in.view["start"]; ok {
-		// No key carries a start until spec 2a's per-key start lands; a
-		// create that names one never matches a key's room.
-		return nil, "start"
+	// A start that is there must be a start; absent is none. It must be
+	// the key's (spec 2a): a key's room ran its start at pool create, so a
+	// create without that start, or with another, never takes it.
+	start := ""
+	if v, ok := in.view["start"]; ok {
+		s, isStr := v.(string)
+		if !isStr || s == "" {
+			return nil, "start"
+		}
+		start = s
 	}
 	if !nativeLabelsOK(in.view["labels"]) {
 		return nil, "labels"
@@ -135,15 +141,24 @@ func (b *broker) nativeReadyKeyOf(in nativeClaimInput) (*poolKey, string) {
 	if b.pool == nil || image == "" {
 		return nil, "image"
 	}
-	imageSeen := false
+	// The first rule a miss fails, in key order: the image, then the start
+	// (no key of that image has this start), then the resources.
+	imageSeen, startSeen := false, false
 	for _, k := range b.pool.keys {
 		if k.image != image {
 			continue
 		}
 		imageSeen = true
+		if k.start != start {
+			continue
+		}
+		startSeen = true
 		if sameResources(res, k.resources) {
 			return &k, k.name
 		}
+	}
+	if imageSeen && !startSeen {
+		return nil, "start"
 	}
 	if imageSeen {
 		return nil, "resources"
@@ -173,7 +188,11 @@ func nativeLabelsOK(v any) bool {
 
 // nativeDenyAll: the network after nativeNetwork is deny_all with no allow
 // list. Native accepts "deny_all", {"mode": "deny_all"} or no network for
-// it (spec 2c rule 6); a claimed room keeps deny_all for its life.
+// it (spec 2c rule 6). A claimed room starts deny_all and may change its
+// network later (spec 2a). An internet create stays cold even on a
+// claim_internet key: the claim's network switch (claimWantsInternet) reads
+// only the object form, and native may send the string (follow-up, Spock
+// F3).
 func nativeDenyAll(v any) bool {
 	switch n := v.(type) {
 	case string:
