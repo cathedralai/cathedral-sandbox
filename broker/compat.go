@@ -175,6 +175,12 @@ func (c *capture) Header() http.Header         { return c.hdr }
 func (c *capture) WriteHeader(s int)           { c.status = s }
 func (c *capture) Write(p []byte) (int, error) { return c.buf.Write(p) }
 
+// compatPortSocket reports whether a compat room request is a WebSocket on
+// the guest port socket (ports/<p>/ws), which `ctcli desktop` opens.
+func compatPortSocket(r *http.Request, tail string) bool {
+	return isWebSocketUpgrade(r) && guestPortWSTail(tail)
+}
+
 func (b *broker) roomByUUID(g *guestState, id string) *room {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -905,10 +911,25 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 				"gone_at": rec.GoneAt.UTC().Format(time.RFC3339Nano)})
 			return
 		}
+		// A port socket on an ended room answers the native 410, as on the
+		// native route (handleRoom's writeGone), so a viewer stops retrying.
+		if rec := b.endedByUUID(g.cfg.ID, id); rec != nil && compatPortSocket(r, tail) && b.writeGone(w, g, rec.ID) {
+			return
+		}
 		compatErr(w, 404, "sandbox_not_found", "no sandbox "+id, 0)
 		return
 	}
 	bid := rm.id
+	// The guest port socket (ctcli desktop): the capture in the default branch
+	// cannot hijack, so it goes to handleRoom with the real writer, which
+	// enters the room itself. Native gates, pump, 5 s recheck and revoke; its
+	// refusals come in the native error format (spec 2b r2, P1).
+	if compatPortSocket(r, tail) {
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = "/v1/sandboxes/" + bid + "/" + tail
+		b.handleRoom(w, r2, g, bid+"/"+tail)
+		return
+	}
 	// A background command's poll checks the room's revocation itself
 	// (compatExecPoll): a result finished before the revoke stays readable.
 	if strings.HasPrefix(tail, "execs/") {

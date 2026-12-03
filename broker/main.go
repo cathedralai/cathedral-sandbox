@@ -655,6 +655,9 @@ type broker struct {
 	escDestroyWait   time.Duration                   // escape-destroy wait for the host's stop; 0: defaultEscapeDestroyWait
 	portWSRecheck    time.Duration                   // room re-check period of a live port socket; 0: guestPortWSRecheck
 	portWSMaxSession time.Duration                   // session bound of a guest port socket; 0: guestPortWSMaxSession (guest_port_ws.go)
+	portWSHandshake  time.Duration                   // the hotel's handshake answer bound for a port socket; 0: terminalWSHandshakeTimeout
+	portSocketCap    int                             // live port sockets per guest per hotel; 0: guestPortSocketsPerHotel (guest_port_ws.go)
+	portSockets      map[portSocketKey]int           // live port sockets by guest and hotel (guest_port_ws.go); guarded by mu
 	terminalWSIdle   time.Duration                   // idle close of a terminal socket; 0: defaultTerminalWSIdle (terminal_ws.go)
 	hostProbes       hostProbes                      // the last ledger read of each VM host (host_probe.go)
 	mu               sync.Mutex
@@ -2479,7 +2482,7 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		return
 	}
 	if isWebSocketUpgrade(r) && guestPortWSTail(tail) {
-		b.proxyGuestPortWS(w, r, h, hid, bid, tail)
+		b.proxyGuestPortWS(w, r, h, g.cfg.ID, hid, bid, tail)
 		return
 	}
 	if b.networkFixedRefusal(w, rm, gate, r.Method) { // a claimed room keeps deny_all (ready_rooms.go)
