@@ -46,8 +46,29 @@ SEALED_DATA_STATUS = Path(os.environ.get("ROOM_SEALED_DATA_STATUS", "/run/sealed
 GUEST_PORT_WS_VERSION = 1
 # Version of pool creates with a start this hotel serves (spec 2a, AB#894): the front
 # takes start "image" on a pool create and the API waits on the entry's ready probe.
-# The broker sends a start key's pool create only to a hotel that says 1 or more.
+# The broker sends a start key's pool create only to a hotel that says 1 or more, so it is
+# sent only when the installed API serves it (pool_start_version).
 POOL_START_VERSION = 1
+# The installed API: the tarball room-kit/versions.lock pins, not this kit (room_receipts.py imports it too).
+CATHEDRAL_SRC = os.environ.get("ROOM_CATHEDRAL_SRC", "/opt/pool-room/src")
+_POOL_START_CHECK = ("import sys; sys.path.insert(0, sys.argv[1]); from cathedral.start_commands import "
+                     "load_start_commands; print(int(any(getattr(e, 'ready', None) for e in load_start_commands().entries)))")
+_pool_start: dict = {}
+
+
+def pool_start_version(src: str | None = None) -> int:
+    """POOL_START_VERSION when the installed API's start-command loader reads ready probes and its
+    allowlist has an entry with one (#946 and an entry like #953's), else 0. An older API (af6bf3f)
+    refuses those creates. Checked in a child process, once per installed commit."""
+    src = src or CATHEDRAL_SRC
+    try:
+        key = (src, Path(src, "COMMIT").stat().st_mtime)
+    except OSError:
+        key = (src, None)
+    if key not in _pool_start:
+        rc, out = run([sys.executable, "-I", "-c", _POOL_START_CHECK, src], timeout=30)
+        _pool_start[key] = POOL_START_VERSION if rc == 0 and out == "1" else 0
+    return _pool_start[key]
 
 
 def run(argv: list[str], timeout: float = 60) -> tuple[int, str]:
@@ -198,7 +219,7 @@ def document() -> dict:
         "runtime": "runsc" if probe.get("default_runtime") == "runsc" else probe.get("default_runtime"),
         "kernel_isolation": probe.get("kernel_isolation"),
         "guest_port_ws": GUEST_PORT_WS_VERSION,
-        "pool_start": POOL_START_VERSION,
+        "pool_start": pool_start_version(),
         "isolation_probe": probe,
         "machine": {
             "cpu_model": machine["cpu"]["model"], "threads": machine["cpu"]["threads"],

@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import importlib.util
 import json
+import shutil
 import sys
 import threading
 import time
@@ -196,7 +197,37 @@ def test_health_advertises_the_guest_port_ws_version(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(health, "_cached", lambda path, parse: files[path.name])
     monkeypatch.setattr(health, "meminfo", lambda: {"MemTotal": 2**34, "MemAvailable": 2**33})  # no /proc off Linux
     health._live.update(containers=0, containers_at=1.0)
+    monkeypatch.setattr(health, "pool_start_version", lambda: 1)
     doc = health.document()
     assert doc["guest_port_ws"] == 1
     # Spec 2a: the broker sends a start key's pool create only where this is 1 or more.
     assert doc["pool_start"] == 1
+
+
+def test_pool_start_follows_the_installed_api_not_the_kit(monkeypatch, tmp_path) -> None:
+    """Spec 2a: 1 only where the installed cathedral/ reads ready probes and allowlists an entry with one."""
+    monkeypatch.setenv("ROOM_DOCKER_SOCK", "/nonexistent.sock")
+    health = _load("room_health")
+    repo = KIT.parent
+    assert health.pool_start_version(str(repo)) == 1  # this API, with the pool desktop's probe
+    shipped = json.loads((repo / "cathedral" / "start_commands.json").read_text())
+    probed = [e for e in shipped["entries"] if "ready" in e]
+    assert probed
+    # This loader, with af6bf3f's rows: none has a probe.
+    shutil.copytree(repo / "cathedral", tmp_path / "rows" / "cathedral")
+    no_probe = {**shipped, "entries": [e for e in shipped["entries"] if "ready" not in e]}
+    (tmp_path / "rows" / "cathedral" / "start_commands.json").write_text(json.dumps(no_probe))
+    assert health.pool_start_version(str(tmp_path / "rows")) == 0
+    # af6bf3f's loader: entries without a ready field, so a probed row in the file counts for nothing.
+    old = tmp_path / "old" / "cathedral"
+    old.mkdir(parents=True)
+    (old / "__init__.py").write_text("")
+    (old / "start_commands.json").write_text(json.dumps(shipped))
+    (old / "start_commands.py").write_text(
+        "import json, pathlib\nfrom dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass StartCommandEntry:\n"
+        "    image_digest: str\n    argv: tuple\n    note: str = ''\n\nclass StartCommandAllowlist:\n"
+        "    def __init__(self, entries):\n        self.entries = entries\n\ndef load_start_commands(path=None):\n"
+        "    raw = json.loads((pathlib.Path(__file__).parent / 'start_commands.json').read_text())\n"
+        "    return StartCommandAllowlist([StartCommandEntry(e['image_digest'], tuple(e['argv'])) for e in raw['entries']])\n")
+    assert health.pool_start_version(str(tmp_path / "old")) == 0
+    assert health.pool_start_version(str(tmp_path / "missing")) == 0
