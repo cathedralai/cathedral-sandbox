@@ -25,7 +25,21 @@
 // and a fresh attestation shows a REPORT_ID other than lent_report_id (else
 // 409 reseal_required): the firmware sets REPORT_ID at SNP launch, so a new
 // one means the old guest VM, with everything pool guests left in it, is
-// gone. reserved_for is set, lent_from and lent_report_id are cleared. Any
+// gone.
+//
+// lent_report_id is the last launch pool rooms may have run in, not only the
+// launch at lend time (#952). A lent hotel can be relaunched while lent (a
+// roll, a reboot); the rooms placed after that run in the new launch, and a
+// reclaim on that launch would hand the owner a machine pool guests used.
+// So every room start on a lent hotel (hotel.place: a create, a pool create,
+// a room the hotel lists) records the running launch: the attested REPORT_ID
+// when the hotel passed attestation since it last went down, else the
+// REPORT_ID a direct fetch saw since then, else "unknown" (fail closed: the
+// next attestation fills it). createOne and the pool keeper write it to disk
+// before the hotel call. An attestation that finds a new launch while the
+// hotel never went down, with rooms started since the last pass, records
+// that launch too. A relaunch with no room start (after drain, for the
+// reclaim) does not move it, so the reclaim then passes. reserved_for is set, lent_from and lent_report_id are cleared. Any
 // guest may be named; the re-seal is what makes it safe. "reserved_for": null
 // on a lent hotel is refused (409 hotel_lent): reclaim is the only way out.
 //
@@ -110,7 +124,15 @@ func ownerBusy(h *hotel, owner string) int {
 // launchReportID fetches h's attestation now and checks it as admission does
 // (checkAttestation). It returns the REPORT_ID of the current SNP launch.
 func (b *broker) launchReportID(ctx context.Context, h *hotel) (string, *apiErr) {
+	b.mu.Lock()
+	downs := h.downs // read before the fetch: a down during it makes the result stale
+	b.mu.Unlock()
 	res, err := b.checkAttestation(ctx, h)
+	if err == nil && res.reportID != "" {
+		b.mu.Lock()
+		h.launchSeen, h.launchSeenDowns = res.reportID, downs
+		b.mu.Unlock()
+	}
 	var fe attestFetchErr
 	switch {
 	case errors.As(err, &fe):
@@ -344,10 +366,103 @@ func (b *broker) checkReservedRooms(h *hotel) bool {
 	return changed
 }
 
+// runningLaunchLocked is the REPORT_ID of the SNP launch h runs now, as far
+// as the broker can tell, or "" when it cannot. A relaunch always takes the
+// hotel down (minutes with no health or room answer), and a down clears the
+// admission pass and makes launchSeen stale. Caller holds b.mu.
+func (h *hotel) runningLaunchLocked() string {
+	if !h.adm.attestedAt.IsZero() && h.adm.reportID != "" {
+		return h.adm.reportID
+	}
+	if h.launchSeen != "" && h.launchSeenDowns == h.downs {
+		return h.launchSeen
+	}
+	return ""
+}
+
+// noteLentRoomLocked runs for every room that takes a slot on h (place). On
+// a lent hotel that room runs in the running launch, which becomes
+// lent_report_id; "unknown" when the launch is not known (fail closed:
+// fillLentBaseline and the next attestation fill it, and reclaim waits).
+// lendSaveDue asks saveLendIfDue to write it. Caller holds b.mu.
+func (h *hotel) noteLentRoomLocked() {
+	h.cfgMu.Lock()
+	defer h.cfgMu.Unlock()
+	if h.cfg.LentFrom == "" {
+		return
+	}
+	h.lentPlacedAt = time.Now()
+	want := h.runningLaunchLocked()
+	if want == "" {
+		want = lentReportUnknown
+	}
+	if h.cfg.LentReportID == want {
+		return
+	}
+	log.Printf("hotel %s (lent from %s): a room starts in launch %s; reclaim now needs a newer launch than this one (was %s)",
+		h.cfg.ID, h.cfg.LentFrom, short(want), short(h.cfg.LentReportID))
+	h.cfg.LentReportID = want
+	h.lendSaveDue.Store(true)
+}
+
+// noteLentLaunchLocked runs when an attestation of h passes with REPORT_ID
+// id, before h.adm takes it. On a lent hotel it records id as lent_report_id
+// when the baseline is unknown (as fillLentBaseline does), or when the
+// launch changed although the hotel was never seen down since the last pass
+// and a room started since then: that room may run in this launch. Caller
+// holds b.mu.
+func (b *broker) noteLentLaunchLocked(h *hotel, id string) {
+	if id == "" {
+		return
+	}
+	prev, prevAt := h.adm.reportID, h.adm.attestedAt
+	h.cfgMu.Lock()
+	defer h.cfgMu.Unlock()
+	if h.cfg.LentFrom == "" || h.cfg.LentReportID == id {
+		return
+	}
+	switch {
+	case h.cfg.LentReportID == lentReportUnknown:
+	case !prevAt.IsZero() && prev != "" && prev != id && h.lentPlacedAt.After(prevAt):
+		log.Printf("hotel %s (lent from %s): launch %s replaced %s with no down seen, and rooms started since; reclaim needs a newer launch",
+			h.cfg.ID, h.cfg.LentFrom, short(id), short(prev))
+	default:
+		return
+	}
+	h.cfg.LentReportID = id
+	h.lendSaveDue.Store(true)
+}
+
+// saveLendIfDue writes h's lend state when a room start or an attestation
+// moved its reclaim baseline (lendSaveDue). createOne and the pool keeper
+// call it after place and before the hotel call, so the baseline is on disk
+// before a room can run in that launch; the sync loop calls it for the rest.
+// Call with neither hotelsMutationMu nor b.mu held.
+func (b *broker) saveLendIfDue(h *hotel) {
+	if !h.lendSaveDue.Load() {
+		return
+	}
+	b.hotelsMutationMu.Lock()
+	defer b.hotelsMutationMu.Unlock()
+	b.mu.Lock()
+	if !h.lendSaveDue.Load() {
+		b.mu.Unlock()
+		return // another caller wrote it
+	}
+	h.lendSaveDue.Store(false)
+	err := b.saveLendStateLocked(h)
+	b.mu.Unlock()
+	if err != nil {
+		log.Printf("LEND STATE NOT SAVED: hotel %s: %v; a restart would lose its reclaim baseline", h.cfg.ID, err)
+	}
+}
+
 // fillLentBaseline records the running launch's REPORT_ID for a hotel the
-// fail-closed check made lent. A launch seen after that check is the one
-// pool rooms ran in, or a later one; either way reclaim needs a newer one.
+// fail-closed check made lent, or one whose room started in a launch the
+// broker did not know (noteLentRoomLocked). A launch seen after that is the
+// one pool rooms ran in, or a later one; either way reclaim needs a newer one.
 func (b *broker) fillLentBaseline(ctx context.Context, h *hotel, healthOK bool) {
+	b.saveLendIfDue(h) // a baseline this sync step moved (a listed room, an attestation)
 	if !healthOK || h.lentReportID() != lentReportUnknown {
 		return
 	}

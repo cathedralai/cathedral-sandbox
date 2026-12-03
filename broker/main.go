@@ -580,6 +580,17 @@ type hotel struct {
 	stop           context.CancelFunc // stops the sync loop when the hotel leaves
 	syncDone       chan struct{}      // closed when the sync loop has returned: its last step is stored
 	alerts         hotelAlerts        // missed heartbeat and drop alerts sent (alerts.go)
+	// The SNP launch rooms run in while the hotel is lent (lend.go, #952).
+	// downs counts the times the sync loop saw the hotel go down (a relaunch
+	// always does); launchSeen is the REPORT_ID of the last direct
+	// attestation fetch, good while downs is still launchSeenDowns.
+	// lentPlacedAt: the last room start on the hotel while lent.
+	// lendSaveDue: the reclaim baseline changed and is not on disk yet.
+	downs           uint64
+	launchSeen      string
+	launchSeenDowns uint64
+	lentPlacedAt    time.Time
+	lendSaveDue     atomic.Bool
 	// unreaped: create requests (by batch id) whose rooms on this hotel were
 	// not confirmed removed after the hotel failed the create. The sync loop
 	// keeps those rooms out of the guest's rooms and retries their removal
@@ -1293,6 +1304,7 @@ func (h *hotel) resize(slots int) {
 }
 
 func (h *hotel) place(r *room) {
+	h.noteLentRoomLocked() // a room on a lent hotel moves the reclaim baseline (lend.go)
 	r.slot = -1
 	for i, x := range h.grid {
 		if x == nil {
@@ -1617,6 +1629,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		guarded := h.pinGuardedLocked()
 		h.place(rm)
 		b.mu.Unlock()
+		b.saveLendIfDue(h) // a lent hotel's new reclaim baseline is on disk before the room starts (lend.go)
 
 		// The hotel does not stop a create when the guest goes away. Keep the
 		// call open, so the broker learns the room id and can delete the room.
@@ -3463,6 +3476,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.downSince = time.Time{}
 	case h.downSince.IsZero():
 		h.downSince = now
+		h.downs++ // a relaunch always goes down: a launch seen before is not the running one (lend.go)
 		b.hotelWentDown(h)
 		b.noteMinerDown(h, now)
 		// A hotel that comes back must pass attestation again: it may have

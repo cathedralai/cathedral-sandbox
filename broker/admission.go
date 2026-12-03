@@ -586,6 +586,7 @@ func (b *broker) noteAttestation(h *hotel, res admission, err error, now time.Ti
 	var fe attestFetchErr
 	switch {
 	case err == nil:
+		b.noteLentLaunchLocked(h, res.reportID) // before h.adm moves on: it compares with the last pass (lend.go)
 		res.checkedAt, res.attestedAt = now, now
 		h.adm = res
 		if !was {

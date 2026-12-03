@@ -488,6 +488,17 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   `lent_report_id` (else 409 `reseal_required`: destroy and relaunch the
   sealed machine first). `reserved_for: null` on a lent hotel is 409
   `hotel_lent`: reclaim is the only way back.
+- Relaunch while lent (#952): `lent_report_id` is the last launch a pool
+  room may have run in, not only the launch at lend. Every room start on a
+  lent hotel (a create, a pool create, a room the hotel lists) records the
+  running launch: the attested REPORT_ID when the hotel passed attestation
+  since it last went down, else the one a direct fetch saw since then, else
+  `unknown` (the next attestation fills it; reclaim waits). Creates and pool
+  creates write it to `state_dir` before the hotel call. An attestation that
+  finds a new launch although the hotel was never seen down, with rooms
+  started since the last pass, records that launch too. So a hotel rolled
+  while lent and used by pool rooms needs one more relaunch, after drain and
+  with no room start, before the reclaim passes.
 - Other refusals: 409 `hotel_not_reserved`, 409 `hotel_not_sealed`, 422
   `attestation_failed` (also for a report with no REPORT_ID), 502
   `hotel_unreachable`, 400 `invalid_lend` (`lend: false`, or `lend` with
