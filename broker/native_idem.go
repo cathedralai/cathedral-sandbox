@@ -65,6 +65,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -249,12 +250,19 @@ func (s *nativeIdemStore) load(now time.Time) {
 			log.Printf("native idempotency: segment not read: %v", err)
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64<<10), nativeIdemLineMax)
-		for sc.Scan() {
+		rd := bufio.NewReaderSize(f, 64<<10)
+		var rerr error
+		for {
+			line, err := rd.ReadBytes('\n') // a line over the limit is skipped, never the lines after it
+			if len(line) == 0 && err != nil {
+				if err != io.EOF {
+					rerr = err
+				}
+				break
+			}
 			lines++
 			var rec nidemRecord
-			if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.K == "" || rec.G == "" {
+			if len(line) > nativeIdemLineMax || json.Unmarshal(line, &rec) != nil || rec.K == "" || rec.G == "" {
 				bad++
 				continue
 			}
@@ -271,9 +279,12 @@ func (s *nativeIdemStore) load(now time.Time) {
 			if len(chunk) == nativeIdemLoadChunk {
 				put()
 			}
+			if err != nil {
+				break
+			}
 		}
-		if err := sc.Err(); err != nil {
-			log.Printf("native idempotency: segment %s read to an error: %v", filepath.Base(sg.path), err)
+		if rerr != nil {
+			log.Printf("native idempotency: segment %s read to an error: %v", filepath.Base(sg.path), rerr)
 		}
 		_ = f.Close()
 	}
@@ -419,7 +430,11 @@ func (s *nativeIdemStore) finish(e *nidemEntry, status int, body []byte, header 
 	if kept {
 		e.at = now
 		if s.dir != "" {
-			rec = recordOf(e) // marshalled here, outside every lock
+			rec = recordOf(e)                 // marshalled here, outside every lock
+			if len(rec) > nativeIdemLineMax { // a load could not read it: kept in memory only
+				log.Printf("native idempotency: answer of %d bytes is over the %d line limit, not saved", len(rec), nativeIdemLineMax)
+				rec = nil
+			}
 		}
 	}
 	s.mu.Lock()
@@ -462,6 +477,9 @@ func (s *nativeIdemStore) start(ctx context.Context) <-chan struct{} {
 		defer close(done)
 		t := time.NewTicker(nativeIdemSaveEvery)
 		defer t.Stop()
+		s.wmu.Lock()
+		s.removeExpiredSegmentsLocked(time.Now())
+		s.wmu.Unlock()
 		for {
 			select {
 			case <-ctx.Done():
@@ -553,6 +571,13 @@ func (s *nativeIdemStore) rotateLocked(now time.Time) {
 	}
 	_ = s.seg.Close()
 	s.seg = nil
+	s.removeExpiredSegmentsLocked(now)
+}
+
+// removeExpiredSegmentsLocked deletes every segment whose successor started
+// more than a TTL ago. It runs at a rotation and at a start (a broker that
+// restarts before its segment rotates would otherwise never clean up).
+func (s *nativeIdemStore) removeExpiredSegmentsLocked(now time.Time) {
 	segs, err := s.segments()
 	if err != nil {
 		return
@@ -610,7 +635,26 @@ func nativeKept(status int, body []byte) bool {
 	if status >= 200 && status < 300 {
 		return true
 	}
-	return status == 409 && errCodeOf(body) == "deleted_during_create"
+	return status == 409 && (errCodeOf(body) == "deleted_during_create" || bulkDeletedDuringCreate(body))
+}
+
+// bulkDeletedDuringCreate reports whether body is the bulk answer of a count
+// above 1 whose rooms were all removed by a delete by label: its errors map
+// holds only "409 deleted_during_create" and nothing was created.
+func bulkDeletedDuringCreate(body []byte) bool {
+	var doc struct {
+		Count  int            `json:"count"`
+		Errors map[string]int `json:"errors"`
+	}
+	if json.Unmarshal(body, &doc) != nil || doc.Count != 0 || len(doc.Errors) == 0 {
+		return false
+	}
+	for k := range doc.Errors {
+		if k != "409 deleted_during_create" {
+			return false
+		}
+	}
+	return true
 }
 
 // nativeKeyedCountRefusal is the 400 of a keyed create whose count is above

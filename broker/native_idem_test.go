@@ -1033,3 +1033,76 @@ func scaleMix(t *testing.T) {
 		}
 	}
 }
+
+// The bulk answer of a keyed count>1 whose rooms a delete by label removed
+// mid-create is kept like the single one: a retry cannot undo the delete.
+func TestNativeIdemBulkDeletedDuringCreateKept(t *testing.T) {
+	body := []byte(`{"count":0,"errors":{"409 deleted_during_create":2},"sandboxes":null}`)
+	if !nativeKept(409, body) {
+		t.Fatal("bulk 409 deleted_during_create not kept")
+	}
+	for _, b := range []string{`{"count":0,"errors":{"409 deleted_during_create":1,"500 hotel_error":1},"sandboxes":null}`, `{"count":1,"errors":{"409 deleted_during_create":1},"sandboxes":[{}]}`, `{"count":0,"errors":{"500 hotel_error":2}}`} {
+		if nativeKept(409, []byte(b)) {
+			t.Fatalf("kept %s", b)
+		}
+	}
+}
+
+// A record over the line limit is not written, and every answer after it
+// still loads (a Scanner stopped at the first long line).
+func TestNativeIdemLoadSurvivesLongLine(t *testing.T) {
+	dir := t.TempDir()
+	s := newNativeIdemStore(nativeIdemConfig{}, dir)
+	now := time.Now()
+	keepOne(s, "g", "small1", now, []byte(`{"id":"a"}`), []byte("r"))
+	keepOne(s, "g", "huge", now, bytes.Repeat([]byte("x"), nativeIdemLineMax+1), []byte("r"))
+	keepOne(s, "g", "small2", now, []byte(`{"id":"b"}`), []byte("r"))
+	if err := s.flush(now); err != nil {
+		t.Fatal(err)
+	}
+	if !s.has("g|/v1/sandboxes|huge", now) {
+		t.Fatal("the huge answer is not live")
+	}
+	// A line over the limit written by something else is skipped, too.
+	segs, _ := s.segments()
+	f, err := os.OpenFile(segs[0].path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.Write(append(bytes.Repeat([]byte("y"), nativeIdemLineMax+10), '\n'))
+	_ = f.Close()
+	keepOne(s, "g", "small3", now, []byte(`{"id":"c"}`), []byte("r"))
+	if err := s.flush(now); err != nil {
+		t.Fatal(err)
+	}
+	st := loadNativeIdemStore(nativeIdemConfig{}, dir, now)
+	for k, want := range map[string]bool{"small1": true, "small2": true, "small3": true, "huge": false} {
+		if st.has("g|/v1/sandboxes|"+k, now) != want {
+			t.Fatalf("loaded: %s held %v, want %v", k, !want, want)
+		}
+	}
+}
+
+// A writer start deletes the segments past the TTL even when it never
+// rotates (a broker that restarts often).
+func TestNativeIdemStartRemovesExpiredSegments(t *testing.T) {
+	dir := t.TempDir()
+	sd := filepath.Join(dir, nativeIdemDirName)
+	if err := os.MkdirAll(sd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, age := range []time.Duration{5 * time.Hour, 3 * time.Hour, 90 * time.Minute, 10 * time.Minute} {
+		name := fmt.Sprintf("seg-%d.jsonl", now.Add(-age).UnixNano())
+		if err := os.WriteFile(filepath.Join(sd, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := newNativeIdemStore(nativeIdemConfig{TTLSeconds: 3600}, dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := s.start(ctx)
+	waitFor(t, "expired segments removed", func() bool { segs, _ := s.segments(); return len(segs) == 2 })
+	cancel()
+	<-done
+	// 5h and 3h go (their successors started over 1h ago); 90m stays (its successor is 10m old), so does 10m.
+}
