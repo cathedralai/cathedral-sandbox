@@ -242,20 +242,33 @@ def daemon(monkeypatch, rundir, swaps):
 
 
 def test_a9_a_failed_save_answers_500_and_no_line_carries_a_value(daemon, monkeypatch, capfd) -> None:
+    """No value in any reply or log line, even when the failure's own text carries one (r1 P3)."""
     url = f"/secrets/{OWNER}/PIP_TOKEN"
     assert control(daemon.path, "PUT", url, {"value": VALUE})[0] == 200
     original = eg.SecretStore.__dict__["_write"]
-    monkeypatch.setattr(eg.SecretStore, "_write", staticmethod(failing_write))
+
+    def failing_with_values(path, entries):
+        raise OSError(28, f"No space left on device writing {VALUE} and {VALUE2}")
+
+    monkeypatch.setattr(eg.SecretStore, "_write", staticmethod(failing_with_values))
+    replies = []
     status, doc = control(daemon.path, "PUT", url, {"value": VALUE2})
+    replies.append(doc)
     assert status == 500 and doc["error"]["code"] == "secret_store_failed"
     status, doc = control(daemon.path, "DELETE", url)
+    replies.append(doc)
     assert status == 500 and doc["error"]["code"] == "secret_store_failed"
     assert daemon.srv.secrets.get(OWNER, "PIP_TOKEN") == VALUE
     monkeypatch.setattr(eg.SecretStore, "_write", original)
-    assert control(daemon.path, "DELETE", url)[0] == 200
-    assert control(daemon.path, "DELETE", url)[0] == 404
+    status, doc = control(daemon.path, "DELETE", url)
+    replies.append(doc)
+    assert status == 200
+    status, doc = control(daemon.path, "DELETE", url)
+    replies.append(doc)
+    assert status == 404
     out = capfd.readouterr()
-    assert "runtime-secret-value" not in out.out + out.err
+    for text in (json.dumps(replies), out.out, out.err):
+        assert VALUE not in text and VALUE2 not in text
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux") or not os.path.isdir("/dev/shm"),
