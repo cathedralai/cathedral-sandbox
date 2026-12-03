@@ -6,7 +6,7 @@
 //	POST /v1/broker/storage/assign    {vm, space}: only before the folder has a token
 //	POST /v1/broker/storage/revoke    {vm}: end every key of the VM, deliver a new one
 //	POST /v1/broker/storage/fallback  {on}: the switch (spec 9); no restart, no config.json write
-//	POST /v1/broker/storage/sandbox-fallback {guests}: the sandbox switch (room_storage.go); [] is off
+//	POST /v1/broker/storage/sandbox-fallback {on, guests}: the sandbox switch, apart from the VM switch, and who may take it (room_storage.go); either or both
 //	GET  /v1/broker/storage/balance   the signed balance, the floor, the signer's count and cap
 //	POST /v1/broker/storage/topup     {usd, by}: a request for Fred; the broker never spends Gamma
 package main
@@ -96,7 +96,7 @@ func (b *broker) storageSpacesGet(w http.ResponseWriter, r *http.Request) {
 			"folders": folders[bk.Name], "gib_used": float64(used) / (1 << 30), "read_at": readAt})
 	}
 	writeJSON(w, 200, map[string]any{"spaces": spaces, "fallback_on": st.buckets.FallbackOn, "hippius_vms": vms,
-		"sandbox_fallback_guests": append([]string{}, st.roomGuests...), "hippius_sandboxes": rooms})
+		"sandbox_fallback_on": st.roomOn, "sandbox_fallback_guests": append([]string{}, st.roomGuests...), "hippius_sandboxes": rooms})
 }
 
 func (b *broker) storageSpacesPost(w http.ResponseWriter, r *http.Request) {

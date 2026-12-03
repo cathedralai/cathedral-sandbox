@@ -591,7 +591,9 @@ func (s *vmStore) storageLoop(ctx context.Context) {
 func (s *vmStore) storageTick(ctx context.Context) {
 	s.mu.Lock()
 	live := s.storageLiveLocked()
-	on := live && s.st.buckets.FallbackOn
+	// Either switch needs the gate's inputs read: the sandbox switch is its
+	// own (room_storage.go), the VM switch may be off.
+	on := live && (s.st.buckets.FallbackOn || s.st.roomOn)
 	serving := live && len(s.st.entries) > 0
 	s.mu.Unlock()
 	if !on && !serving {

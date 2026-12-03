@@ -67,7 +67,9 @@ func newRoomStorageTest(t *testing.T, guests ...string) *roomStorageTest {
 	s.mu.Lock()
 	st := s.st
 	st.client, st.masterErr = c, nil
-	st.buckets.FallbackOn = true
+	// The VM switch stays off: the sandbox switch is its own.
+	st.buckets.FallbackOn = false
+	st.roomOn = true
 	st.buckets.Buckets = []hippiusBucket{{Name: hippiusTestBucket, Open: true, Created: time.Now().Unix()}}
 	st.signer = hippiusSignerStatus{Hotkey: hippiusTestHotkey, Receiver: hippiusReceiver, Day: "2026-12-03", Cap: 500}
 	st.signerOK, st.signerAt = true, time.Now().Unix()
@@ -192,10 +194,11 @@ func roomHotel(tc *testChain, id string) *fakeHotel {
 func TestRoomStorageGateShutAnswersDiskSoldOutAsBefore(t *testing.T) {
 	cases := map[string]func(*roomStorageTest){
 		"guest not listed": func(*roomStorageTest) {},
-		"vm switch off": func(rt *roomStorageTest) {
+		"sandbox switch off": func(rt *roomStorageTest) {
 			rt.s.mu.Lock()
 			rt.s.st.roomGuests = []string{"g1"}
-			rt.s.st.buckets.FallbackOn = false
+			rt.s.st.roomOn = false
+			rt.s.st.buckets.FallbackOn = true // the VM switch does not open it
 			rt.s.mu.Unlock()
 		},
 		"no open space": func(rt *roomStorageTest) {
@@ -816,5 +819,249 @@ func TestRoomStorageFolderSizeIsMeasured(t *testing.T) {
 	rt.s.mu.Unlock()
 	if len(got) != 1 || !strings.Contains(got[0], id) || !strings.Contains(got[0], "56.0 GiB, over 110% of its 50 GiB") {
 		t.Fatalf("alerts %q", got)
+	}
+}
+
+// The sandbox switch is its own: on with the VM switch off, sandboxes take
+// the fallback and VMs do not; off, sandboxes do not. The guest list stays
+// the per-guest gate. Both survive a restart.
+func TestRoomStorageOwnSwitchApartFromVMs(t *testing.T) {
+	rt := newRoomStorageTest(t) // sandbox switch on, VM switch off, no guest listed
+	rt.s.mu.Lock()
+	if ok, why := rt.s.storageGateLocked(); ok || why != "switch off" {
+		t.Fatalf("VM gate: %v %q, want shut by its switch", ok, why)
+	}
+	rt.s.mu.Unlock()
+	op := func(body map[string]any) (int, map[string]any) {
+		return rt.call(t, "operator-key", "POST", "/v1/broker/storage/sandbox-fallback", body)
+	}
+	if code, doc := op(map[string]any{}); code != 400 {
+		t.Fatalf("empty switch body: %d %v", code, doc)
+	}
+	if code, doc := op(map[string]any{"guests": []string{"g1"}}); code != 200 || doc["on"] != true || doc["vm_fallback_on"] != false {
+		t.Fatalf("list g1: %d %v", code, doc)
+	}
+	_, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	id, _ := doc["id"].(string)
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+	rt.settled(t)
+
+	// Off: the list stays, no new sandbox takes it.
+	if code, doc := op(map[string]any{"on": false}); code != 200 || doc["on"] != false || fmt.Sprint(doc["fallback_guests"]) != "[g1]" {
+		t.Fatalf("switch off: %d %v", code, doc)
+	}
+	minted := rt.api.minted()
+	status, hdr, doc2 := diskCall(t, rt.testChain, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"), "")
+	wantDiskSoldOut(t, status, hdr, doc2)
+	if rt.api.minted() != minted {
+		t.Fatal("a key was minted with the sandbox switch off")
+	}
+	if code, sp := rt.call(t, "operator-key", "GET", "/v1/broker/storage/spaces", nil); code != 200 || sp["sandbox_fallback_on"] != false {
+		t.Fatalf("spaces: %d %v", code, sp)
+	}
+	raw, _ := os.ReadFile(filepath.Join(rt.s.dir, roomStorageFile))
+	if strings.Contains(string(raw), `"on"`) {
+		t.Fatalf("an off switch is written; an older broker would fence the file:\n%s", raw)
+	}
+
+	// On again, and a restart keeps it.
+	if code, doc := op(map[string]any{"on": true}); code != 200 || doc["on"] != true {
+		t.Fatalf("switch on: %d %v", code, doc)
+	}
+	s := &vmStore{dir: rt.s.dir, recs: map[string]*vmRecord{}, busy: map[string]bool{}, now: time.Now}
+	s.loadStorageAtStart(&hippiusConfig{HotkeySS58: hippiusTestHotkey, SignerSocket: "/run/hippius-signer/sign.sock"}, nil)
+	if s.st.roomErr != nil || !s.st.roomOn || fmt.Sprint(s.st.roomGuests) != "[g1]" || s.st.buckets.FallbackOn {
+		t.Fatalf("after a restart: err %v on %v guests %v vm %v", s.st.roomErr, s.st.roomOn, s.st.roomGuests, s.st.buckets.FallbackOn)
+	}
+}
+
+// A hotel that admits by use refuses a normal room at disk_admit_used_pct;
+// a Hippius room (local 10 GiB) is still admitted up to its
+// hippius_admit_used_pct, and not past it. Without that line, nothing changes.
+func TestRoomStorageHippiusAdmitLine(t *testing.T) {
+	setLines := func(rt *roomStorageTest, hip *float64, used float64) {
+		for _, id := range []string{"a", "b", "c"} {
+			setAdmitByUse(rt.testChain, id, 86, pctp(used))
+			setHotel(rt.testChain, id, func(h *hotel) { h.cfg.HippiusAdmitUsedPct = hip })
+		}
+	}
+	t.Run("normal rooms refused at 86, Hippius room admitted under 92", func(t *testing.T) {
+		rt := newRoomStorageTest(t, "g1")
+		setLines(rt, pctp(92), 88)
+		// A normal room, any size, is still refused at 86%: g2 is not on the
+		// sandbox switch, and a 10 GiB room never takes the fallback.
+		for _, req := range []struct {
+			key  string
+			body map[string]any
+		}{{"key2", roomStorageBody(50, "internet")}, {"key1", roomStorageBody(10, "internet")}, {"key2", roomStorageBody(10, "internet")}} {
+			status, hdr, doc := diskCall(t, rt.testChain, req.key, "POST", "/v1/sandboxes", req.body, "")
+			wantDiskSoldOut(t, status, hdr, doc)
+		}
+		if on := createsOn(rt.testChain); on["a"]+on["b"]+on["c"] != 0 {
+			t.Fatalf("a normal room reached a hotel at 88%%: %v", on)
+		}
+		status, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+		id, _ := doc["id"].(string)
+		if status != 202 || id == "" {
+			t.Fatalf("Hippius room at 88%% under a 92%% line: %d %v", status, doc)
+		}
+		if sent := sentDisk(t, roomHotel(rt.testChain, id)); sent != float64(roomStorageLocalGiB) {
+			t.Fatalf("the hotel was asked for %v GiB, want %d", sent, roomStorageLocalGiB)
+		}
+		waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+	})
+	t.Run("not past the Hippius line", func(t *testing.T) {
+		rt := newRoomStorageTest(t, "g1")
+		setLines(rt, pctp(92), 92)
+		status, hdr, doc := diskCall(t, rt.testChain, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"), "")
+		wantDiskSoldOut(t, status, hdr, doc)
+		if rt.api.minted() != 0 {
+			t.Fatal("a key was minted for a refused room")
+		}
+	})
+	t.Run("no Hippius line: refused as before", func(t *testing.T) {
+		rt := newRoomStorageTest(t, "g1")
+		setLines(rt, nil, 88)
+		status, hdr, doc := diskCall(t, rt.testChain, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"), "")
+		wantDiskSoldOut(t, status, hdr, doc)
+	})
+	t.Run("only the base disk of a Hippius pick uses the line", func(t *testing.T) {
+		tc := newChain(t)
+		setAdmitByUse(tc, "a", 86, pctp(88))
+		setHotel(tc, "a", func(h *hotel) { h.cfg.HippiusAdmitUsedPct = pctp(92) })
+		tc.b.mu.Lock()
+		defer tc.b.mu.Unlock()
+		h := tc.b.hotelByID("a")
+		for _, c := range []struct {
+			pl   placement
+			want bool
+		}{
+			{placement{diskGiB: baseRoomDiskGiB}, false},               // a normal base room
+			{placement{diskGiB: 50, hippius: true}, false},             // never more than the base disk
+			{placement{diskGiB: baseRoomDiskGiB, hippius: true}, true}, // a Hippius room
+			{placement{diskGiB: 0, hippius: true}, true},               // the hotel default disk
+		} {
+			if got := tc.b.diskFitsPlaced(h, c.pl); got != c.want {
+				t.Fatalf("diskFitsPlaced(%+v) = %v, want %v", c.pl, got, c.want)
+			}
+		}
+	})
+}
+
+func TestHippiusAdmitLineConfigChecks(t *testing.T) {
+	for _, c := range []struct {
+		disk, hip *float64
+		ok        bool
+	}{
+		{nil, nil, true},
+		{pctp(86), nil, true},
+		{pctp(86), pctp(86), true},
+		{pctp(86), pctp(92), true},
+		{nil, pctp(92), false},       // a disk_extra_gib hotel always takes a base room
+		{pctp(86), pctp(80), false},  // under the normal line
+		{pctp(86), pctp(100), false}, // out of range
+	} {
+		err := checkDiskConfig(hotelConfig{DiskAdmitUsedPct: c.disk, HippiusAdmitUsedPct: c.hip})
+		if (err == nil) != c.ok {
+			t.Fatalf("disk %v hip %v: %v", c.disk, c.hip, err)
+		}
+	}
+}
+
+// hippius_admit_used_pct is set, changed and removed by a config reload, like
+// disk_admit_used_pct; a line under disk_admit_used_pct refuses the reload.
+func TestReloadSetsTheHippiusAdmitLine(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].DiskAdmitUsedPct = pctp(86)
+	rg := newReloadRig(t, c)
+	line := func() *float64 {
+		rg.b.mu.Lock()
+		defer rg.b.mu.Unlock()
+		return rg.b.hotelByID("h1").cfg.HippiusAdmitUsedPct
+	}
+	c.Hotels[0].HippiusAdmitUsedPct = pctp(92)
+	if code, doc := rg.reload(c, "operator-key"); code != 200 || fmt.Sprint(doc["hotels_disk_admit_changed"]) != "[h1]" {
+		t.Fatalf("reload to 92: %d %v", code, doc)
+	}
+	if l := line(); l == nil || *l != 92 {
+		t.Fatalf("live line %v, want 92", l)
+	}
+	c.Hotels[0].HippiusAdmitUsedPct = pctp(80)
+	if code, _ := rg.reload(c, "operator-key"); code == 200 {
+		t.Fatal("a Hippius line under disk_admit_used_pct was accepted")
+	}
+	if l := line(); l == nil || *l != 92 {
+		t.Fatalf("a refused reload changed the line: %v", l)
+	}
+	c.Hotels[0].HippiusAdmitUsedPct = nil
+	if code, doc := rg.reload(c, "operator-key"); code != 200 {
+		t.Fatalf("reload removing the line: %d %v", code, doc)
+	}
+	if l := line(); l != nil {
+		t.Fatalf("live line %v after removal, want none", *l)
+	}
+}
+
+// Turning the VM switch ON must not turn the sandbox fallback on: with the
+// sandbox switch at its default (off) and the guest listed, the VM switch
+// POST opens the VM gate and leaves the sandbox gate shut; a sandbox create
+// that needs the fallback still gets today's disk sold-out answer and no key
+// is minted.
+func TestRoomStorageVMSwitchOnLeavesSandboxOff(t *testing.T) {
+	rt := newRoomStorageTest(t)
+	rt.s.mu.Lock()
+	rt.s.st.roomOn = false // the default
+	rt.s.st.roomGuests = []string{"g1"}
+	rt.s.mu.Unlock()
+	if code, doc := rt.call(t, "operator-key", "POST", "/v1/broker/storage/fallback", map[string]any{"on": true}); code != 200 {
+		t.Fatalf("VM switch on: %d %v", code, doc)
+	}
+	rt.s.mu.Lock()
+	vmOK, why := rt.s.storageGateLocked()
+	sbxOK := rt.s.roomStorageGateLocked("g1", 50)
+	on := rt.s.st.roomOn
+	rt.s.mu.Unlock()
+	if !vmOK {
+		t.Fatalf("VM gate shut after its switch went on: %q", why)
+	}
+	if sbxOK || on {
+		t.Fatalf("sandbox gate open %v, switch on %v after the VM switch went on; want both off", sbxOK, on)
+	}
+	minted := rt.api.minted()
+	status, hdr, doc := diskCall(t, rt.testChain, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"), "")
+	wantDiskSoldOut(t, status, hdr, doc)
+	if rt.api.minted() != minted {
+		t.Fatal("a key was minted for a sandbox with its switch off")
+	}
+}
+
+// The sandbox switch alone (VM switch off) makes the loop read the gate's
+// inputs: signer status and balance start unknown, one tick opens the gate,
+// and turning the switch on kicks that tick.
+func TestRoomStorageSandboxSwitchAloneRefreshesHealth(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	rt.s.mu.Lock()
+	rt.s.st.signerOK, rt.s.st.signerAt = false, 0
+	rt.s.st.balanceOK, rt.s.st.balanceAt = false, 0
+	rt.s.st.roomOn = false
+	if ok, _ := rt.s.storageHealthLocked(); ok {
+		rt.s.mu.Unlock()
+		t.Fatal("health open with signer and balance unknown")
+	}
+	rt.s.mu.Unlock()
+	if code, doc := rt.call(t, "operator-key", "POST", "/v1/broker/storage/sandbox-fallback", map[string]any{"on": true}); code != 200 {
+		t.Fatalf("switch on: %d %v", code, doc)
+	}
+	select {
+	case <-rt.s.st.kick:
+	default:
+		t.Fatal("turning the sandbox switch on did not kick the loop")
+	}
+	rt.s.storageTick(context.Background())
+	rt.s.mu.Lock()
+	ok, why := rt.s.storageHealthLocked()
+	rt.s.mu.Unlock()
+	if !ok {
+		t.Fatalf("health after a tick with only the sandbox switch on: %q", why)
 	}
 }

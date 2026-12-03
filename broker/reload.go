@@ -17,11 +17,12 @@
 //     policy, own_hosts_only, pin_max_gib);
 //   - sealed_measurements, sealed_host_data, miner_hotkey_caps and
 //     miner_max_hotels;
-//   - a new hotel; drain and disk_admit_used_pct of a config file hotel
-//     (disk_admit_used_pct may be set, changed or removed: the hotel then
-//     admits by the disk_extra_gib rule again); pull_outside_slot of a
-//     config file hotel (create_pull.go); refill_images and
-//     refill_stop_used_pct of a config file hotel (refill.go).
+//   - a new hotel; drain, disk_admit_used_pct and hippius_admit_used_pct of
+//     a config file hotel (disk_admit_used_pct may be set, changed or
+//     removed: the hotel then admits by the disk_extra_gib rule again);
+//     pull_outside_slot of a config file hotel (create_pull.go);
+//     refill_images and refill_stop_used_pct of a config file hotel
+//     (refill.go).
 //
 // A guest or hotel removed from the file, and every other field, needs a
 // restart: they have start-time state (allowances, the usage meter, the pool,
@@ -311,8 +312,8 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	for _, hc := range nc.Hotels {
 		newHotelCfg[hc.ID] = true
 		if o, ok := oldHotels[hc.ID]; ok {
-			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "pull_outside_slot": true,
-				"refill_images": true, "refill_stop_used_pct": true}) {
+			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "hippius_admit_used_pct": true,
+				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
 		}
@@ -465,7 +466,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	// write takes it too (the same pair lend.go and the reservation writers take).
 	for _, hc := range nc.Hotels {
 		o, ok := oldHotels[hc.ID]
-		if !ok || diskLineEqual(o.DiskAdmitUsedPct, hc.DiskAdmitUsedPct) {
+		if !ok || (diskLineEqual(o.DiskAdmitUsedPct, hc.DiskAdmitUsedPct) && diskLineEqual(o.HippiusAdmitUsedPct, hc.HippiusAdmitUsedPct)) {
 			continue
 		}
 		h := b.hotelByID(hc.ID)
@@ -474,6 +475,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		}
 		h.cfgMu.Lock()
 		h.cfg.DiskAdmitUsedPct = copyDiskLine(hc.DiskAdmitUsedPct)
+		h.cfg.HippiusAdmitUsedPct = copyDiskLine(hc.HippiusAdmitUsedPct)
 		h.cfgMu.Unlock()
 		sum.HotelsDiskLineChanged = append(sum.HotelsDiskLineChanged, hc.ID)
 	}

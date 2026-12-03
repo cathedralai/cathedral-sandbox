@@ -235,6 +235,7 @@ type vmStorageState struct {
 	// file exists, so every save writes it.
 	roomErr    error
 	roomGuests []string
+	roomOn     bool // the sandbox switch (room_storage.go), apart from FallbackOn
 	roomFile   bool
 	// roomsSeen: a sandbox folder has existed since start. Read without
 	// s.mu, so a room answer of a broker with none never takes the lock.
@@ -517,6 +518,17 @@ func (s *vmStore) pickBucketLocked(pin string) string {
 // master key live, an open space and the balance at or over the floor. It
 // answers why not, for the log. Caller holds s.mu.
 func (s *vmStore) storageGateLocked() (bool, string) {
+	if st := s.st; st != nil && st.err == nil && !st.buckets.FallbackOn {
+		return false, "switch off"
+	}
+	return s.storageHealthLocked()
+}
+
+// storageHealthLocked is the gate without the VM switch: config and state
+// loaded, master key, signer under its cap, an open space, balance over the
+// floor. The sandbox fallback asks this under its own switch
+// (room_storage.go roomStorageGateLocked). Caller holds s.mu.
+func (s *vmStore) storageHealthLocked() (bool, string) {
 	st := s.st
 	now := s.now().Unix()
 	switch {
@@ -524,8 +536,6 @@ func (s *vmStore) storageGateLocked() (bool, string) {
 		return false, "no hippius config"
 	case st.err != nil:
 		return false, "state not loaded"
-	case !st.buckets.FallbackOn:
-		return false, "switch off"
 	case st.client == nil || st.masterErr != nil:
 		return false, "master key file unreadable"
 	case !st.signerOK || now-st.signerAt > vmStorageSignerFresh:

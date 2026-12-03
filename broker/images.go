@@ -97,6 +97,9 @@ type placement struct {
 	// noLent: a workspace create. A lent hotel is destroyed at reclaim, so it
 	// never holds a workspace (lend.go).
 	noLent bool
+	// hippius: a Hippius fallback room (room_storage.go), base local disk;
+	// it may use the hotel's hippius_admit_used_pct (disk.go diskFitsPlaced).
+	hippius bool
 	// ownHostsOnly: "own_hosts_only": true. No miner hotel (isMinerHotel)
 	// matches, whatever the guest policy says, so no retry, fallback or
 	// queue move can reach one either.
