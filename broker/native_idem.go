@@ -267,6 +267,9 @@ func (s *nativeIdemStore) expired(e *nidemEntry, now time.Time) bool {
 // has reports whether the store holds replay key k: a kept answer within the
 // TTL, or a create in flight.
 func (s *nativeIdemStore) has(k string, now time.Time) bool {
+	if s == nil { // a broker built without loadBroker
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.m[k]
@@ -333,6 +336,9 @@ func recordOf(e *nidemEntry) []byte {
 // start runs the writer until ctx ends, then writes the last batch; the
 // channel closes when it has. It also sweeps expired answers.
 func (s *nativeIdemStore) start(ctx context.Context) <-chan struct{} {
+	if s == nil { // a broker built without loadBroker
+		return nidemClosed
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -526,7 +532,7 @@ func (b *broker) nativeIdemFirst(g *guestState, r *http.Request) bool {
 // nativeIdemOn reports whether keyed create r goes to the store: the guest
 // has native_idempotency on. handleCreate asks after the ready-room replay.
 func (b *broker) nativeIdemOn(g *guestState, r *http.Request) bool {
-	if nativeIdemKeyOf(g, r) == "" {
+	if b.nidem == nil || nativeIdemKeyOf(g, r) == "" {
 		return false
 	}
 	b.mu.Lock()
