@@ -131,14 +131,14 @@ The switch commit changes one catalog line: `room-1x4` (1 vCPU, 4 GiB, 10 GiB di
 ```json
 "ready_rooms": {"guest": "cathedral-pool", "keys": [
   {"template": "node-22"},
-  {"template": "room-1x4", "idle_mib": <idle MiB from chain step 6>, "claim_internet": true}
+  {"template": "room-1x4", "idle_mib": <idle MiB from chain step 6>}
 ]},
 "prewarm_catalog": true,
 "prewarm_catalog_hotels": ["nc-sealed", "nc-sealed-2", "nc-sealed-3", "nc-sealed-4", "chi-ur"]
 ```
 
 - `idle_mib`: a whole number from 1 to 65,536; absent means 35, which is node-22's and far too low for a desktop. The pool bound per hotel is the smaller of 20% of slots and 5% of memory at each key's `idle_mib`.
-- `claim_internet: true`: a create that names `internet` claims a `room-1x4` room, whose egress is switched on through the front before the win (spec 2a 3.3 item 7). Native creates naming the string `"internet"` still go cold (follow-up F3, broker/native_claim.go `nativeDenyAll`).
+- `claim_internet` stays off in this block (TestNode22ClaimInternetStaysOffInEveryExample: no doc or example sets it true until Fred answers). Setting `claim_internet` on the `room-1x4` key later (after Fred answers) makes a create that names `internet` claim a `room-1x4` room, whose egress is switched on through the front before the win (spec 2a 3.3 item 7). Native creates naming the string `"internet"` still go cold (follow-up F3, broker/native_claim.go `nativeDenyAll`).
 
 ### 2. Swap
 
