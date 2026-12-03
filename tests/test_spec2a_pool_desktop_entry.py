@@ -1,7 +1,8 @@
 """Spec 2a (AB#894): the allowlist entry of cathedral-desktop's pool variant.
 
-The pool variant is the desktop image by digest with only CMD changed: desktop-up --foreground
---vnc-auth none, no tunnel and no VNC password (cathedral-desktop pool/Dockerfile). A pool create with a
+The pool variant is the live desktop by digest plus one layer with desktop-up, and the CMD
+desktop-up --foreground --vnc-auth none --web-listen 127.0.0.1: no tunnel, no VNC password, the page on
+localhost (cathedral-desktop pool/Dockerfile). A pool create with a
 start needs a ready probe; this entry's passes once /run/desktop/state reads ready, which the desktop's
 supervisor writes after the display, the page on 6080 and an RFB greeting on 5901 answer. The digest is
 a placeholder until the variant is published. The API's tunnel desktop entries stay as they are.
@@ -23,7 +24,7 @@ from cathedral.start_commands import READY_TIMEOUT_MAX_SECONDS, ReadyProbe, load
 from tests.fake_docker_cli import FakeDocker, install
 
 SHIPPED = Path(__file__).resolve().parents[1] / "cathedral" / "start_commands.json"
-POOL_ARGV = ("desktop-up", "--foreground", "--vnc-auth", "none")
+POOL_ARGV = ("desktop-up", "--foreground", "--vnc-auth", "none", "--web-listen", "127.0.0.1")
 TUNNEL_ARGV = ("desktop-up", "--tunnel", "--foreground")
 PROBE = ("sh", "-c", "grep -qx ready /run/desktop/state")  # spec 2a r3 3.1
 TUNNEL_DIGESTS = {

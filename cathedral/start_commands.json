@@ -18,9 +18,9 @@
     },
     {
       "image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-      "argv": ["desktop-up", "--foreground", "--vnc-auth", "none"],
+      "argv": ["desktop-up", "--foreground", "--vnc-auth", "none", "--web-listen", "127.0.0.1"],
       "ready": {"argv": ["sh", "-c", "grep -qx ready /run/desktop/state"], "timeout_seconds": 30},
-      "note": "PLACEHOLDER digest until publish: the :pool- digest of cathedral-desktop's pool variant (desktop PR62: the desktop image by digest, only CMD changed, no tunnel, no VNC password) (AB#894); ready probe 30 s, 3x the ~10 s cold desktop on nc-sealed-4 and past desktop-up's own ~21 s give-up"
+      "note": "PLACEHOLDER digest until publish: cathedral-desktop :pool- image (desktop PR62: the live desktop 20f01a75 by digest plus desktop-up; no tunnel, no VNC password, page on 127.0.0.1) (AB#894); ready probe 30 s, 3x the ~10 s cold desktop on nc-sealed-4 and past desktop-up's own ~21 s give-up"
     }
   ]
 }
