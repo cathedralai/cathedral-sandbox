@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,7 +159,9 @@ func TestDrainWithAFailedAttestationRefusesTheReclaim(t *testing.T) {
 func TestCreateAdmittedBeforeTheDrainBlocksTheAnchorAndTheReclaim(t *testing.T) {
 	tc := lendChain(t)
 	lend(t, tc, "nc")
-	setHotel(tc, "a", func(h *hotel) { h.slots = 0 })
+	for _, id := range []string{"a", "b", "c"} {
+		setHotel(tc, id, func(h *hotel) { h.slots = 0 })
+	}
 	f := tc.hotels["nc"]
 	f.mu.Lock()
 	f.createDelay = 1500 * time.Millisecond
@@ -324,5 +328,80 @@ func TestDrainWithAClaimInFlightLeavesTheAnchorUnknown(t *testing.T) {
 	setDrain(t, tc, "nc", true)
 	if h.drainLaunchID() != launchID(0x11) {
 		t.Fatalf("anchor after the claim ended: %q", h.drainLaunchID())
+	}
+}
+
+// A reload that un-drains a lent hotel clears its anchor first. When that
+// cannot be written, the hotel stays drained and anchored: it must not
+// reopen with the old anchor still on disk (Codex P1 on 468f3639).
+func TestReloadUndrainKeepsTheHotelClosedWhenTheAnchorCannotBeCleared(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].Drain = true
+	rg := newReloadRig(t, c)
+	h := rg.b.hotelByID("h1")
+	rg.b.mu.Lock()
+	h.cfgMu.Lock()
+	h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.DrainLaunchID = "g1", "r1", "d1"
+	h.cfgMu.Unlock()
+	err := rg.b.saveConfigLendsLocked()
+	rg.b.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := filepath.Join(c.StateDir, lendsFile+".tmp")
+	if err := os.Mkdir(block, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.Hotels[0].Drain = false
+	if code, doc := rg.reload(c, "operator-key"); code != 200 {
+		t.Fatalf("reload: %d %v", code, doc)
+	}
+	if !h.cfgDrain() || h.drainLaunchID() != "d1" {
+		t.Fatalf("hotel reopened or lost its anchor: drain %v id %q", h.cfgDrain(), h.drainLaunchID())
+	}
+	// The write works again: a PATCH un-drain clears the anchor and persists it.
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
+	patchDrain(t, rg.b, "h1", false)
+	raw, _ := os.ReadFile(filepath.Join(c.StateDir, lendsFile))
+	if h.cfgDrain() || h.drainLaunchID() != "" || strings.Contains(string(raw), "d1") {
+		t.Fatalf("after the PATCH: drain %v id %q file %s", h.cfgDrain(), h.drainLaunchID(), raw)
+	}
+}
+
+// A create that got no answer may still start its room (a proxy keeps the
+// POST). The reaper forgets it after an empty list on a hotel that is not
+// pin_only, so the drain must not record an anchor while it can still start
+// (Codex P1 on 468f3639).
+func TestLostCreateKeepsTheDrainAnchorUnknown(t *testing.T) {
+	tc := lendChain(t)
+	lend(t, tc, "nc")
+	setHotel(tc, "a", func(h *hotel) { h.slots = 0 })
+	hn := tc.b.hotelByID("nc")
+	upstream := hn.cfg.API
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		status, hdr, out := forwardTo(upstream, r, body)
+		if r.Method == "POST" && r.URL.Path == "/v1/sandboxes" {
+			hijackClose(w) // the hotel has the room; the answer never reaches the broker
+			return
+		}
+		passThrough(w, status, hdr, out)
+	}))
+	t.Cleanup(proxy.Close)
+	hn.cfg.API = proxy.URL
+	if status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20", "hotels": []string{"nc"}}); status != 502 {
+		t.Fatalf("the create was meant to lose its answer: %d %v", status, doc)
+	}
+	h := tc.b.hotelByID("nc")
+	tc.b.mu.Lock()
+	n := h.creating + h.queued
+	tc.b.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("create still counted: %d", n)
+	}
+	if doc := setDrain(t, tc, "nc", true); doc["drain_launch_id"] != drainLaunchUnknown {
+		t.Fatalf("drain right after a lost create: %v", doc)
 	}
 }

@@ -446,6 +446,33 @@ func (b *broker) fillLentBaseline(ctx context.Context, h *hotel, healthOK bool) 
 	}
 }
 
+// uncertainStartsLocked counts what may still start a room on h after a
+// fetch: creates and queued creates, calls that can start one (a probe holds
+// a claim), creates whose outcome is unknown (a lost reply, a record not yet
+// reaped) and, until their create deadline, lost creates a proxy may still
+// forward (noteLostCreate). Caller holds b.mu.
+func (h *hotel) uncertainStartsLocked() int {
+	n := h.creating + h.queued + h.claims + h.lostPending + len(h.unreaped)
+	if time.Now().UnixNano() < h.lostCreateUntil.Load() {
+		n++
+	}
+	return n
+}
+
+// noteLostCreate records that a create sent to h got no usable answer, so
+// the hotel may still start its room until t. It keeps the drain anchor
+// unknown (a hotel that is not pin_only forgets the request after an empty
+// list). Never shortens.
+func (h *hotel) noteLostCreate(t time.Time) {
+	n := t.UnixNano()
+	for {
+		cur := h.lostCreateUntil.Load()
+		if cur >= n || h.lostCreateUntil.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
 // setDrainAnchorLocked moves h's drain_launch_id after a PATCH set its fields.
 // old is the config before the PATCH. It reports whether the caller must now
 // fetch the launch (anchorDrain). Caller holds b.mu and h.cfgMu (write).
@@ -467,7 +494,7 @@ func (h *hotel) setDrainAnchorLocked(old hotelConfig, drain *bool) (fetch bool) 
 		return false
 	}
 	h.cfg.DrainLaunchID = drainLaunchUnknown
-	if n := h.creating + h.queued + h.claims; n > 0 {
+	if n := h.uncertainStartsLocked(); n > 0 {
 		log.Printf("hotel %s: drain set with %d creates or calls in flight; its launch is not recorded: set drain again when they have ended", h.cfg.ID, n)
 		return false
 	}
@@ -490,7 +517,7 @@ func (b *broker) anchorDrain(ctx context.Context, h *hotel) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h.cfgMu.Lock()
-	if h.cfg.LentFrom == "" || !h.cfg.Drain || h.cfg.DrainLaunchID != drainLaunchUnknown || h.creating+h.queued+h.claims > 0 {
+	if h.cfg.LentFrom == "" || !h.cfg.Drain || h.cfg.DrainLaunchID != drainLaunchUnknown || h.uncertainStartsLocked() > 0 {
 		h.cfgMu.Unlock()
 		return nil // changed meanwhile: the anchor stays unknown
 	}

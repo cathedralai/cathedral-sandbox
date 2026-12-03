@@ -1383,6 +1383,9 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	}
 	hid, _ := doc["id"].(string)
 	if err != nil || (status != 200 && status != 201 && status != 202) || hid == "" {
+		if err != nil || status >= 500 {
+			h.noteLostCreate(tStart.Add(poolCreateTimeout + lostMargin)) // the room may still start (lend.go)
+		}
 		ph.backoff = time.Now().Add(poolRetryFirst) // a failing hotel is not asked again for 5 s
 		h.release(rm)
 		// A hotel that refuses every pool create (a start not on its

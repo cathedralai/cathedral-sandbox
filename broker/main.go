@@ -596,6 +596,9 @@ type hotel struct {
 	// never seen empty in between (pin_only.go occupancyKnown). Guarded by
 	// broker.mu.
 	lostPending int
+	// lostCreateUntil: until when a create sent here with no usable answer may
+	// still start a room (UnixNano; lend.go noteLostCreate).
+	lostCreateUntil atomic.Int64
 	// guardedLost: of those, the attempts that were guarded (pin_only, held or
 	// quarantined) when sent. They keep the hotel guarded until reapOrphans
 	// installs the record, in the same b.mu hold (pin_only.go).
@@ -1850,6 +1853,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 					h.guardedLost++
 					lostGuarded = append(lostGuarded, h)
 				}
+				h.noteLostCreate(tDispatch.Add(hotelCreateTimeout + lostMargin))
 				h.lostPending++ // same hold as creating--: until createMany's cleanup confirms (reapOrphans)
 				if u := tDispatch.Add(hotelCreateTimeout + lostMargin); u.After(lostUntil) {
 					lostUntil = u
