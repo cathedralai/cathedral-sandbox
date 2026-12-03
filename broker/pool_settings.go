@@ -39,6 +39,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,6 +107,10 @@ type poolKey struct {
 	image     string
 	resources map[string]any
 	diskGiB   int
+	// bodySHA is the sha256 of poolCreateBody(k), lower-case hex: the
+	// customer_request_sha256 of every pool room of this key's receipt 1.
+	// It names a room's key at create and at recovery (spec 2a, bug 1).
+	bodySHA string
 }
 
 func (p *readyRooms) key(name string) *poolKey {
@@ -127,13 +133,25 @@ func (p *readyRooms) keysWithTarget() []string {
 	return out
 }
 
-func (p *readyRooms) keyByImage(image string) *poolKey {
+// keyByRequest is the key whose pool create body hashes to sha, the
+// customer_request_sha256 of a room's receipt 1, or nil. Several keys may
+// share one image; no two share a body (loadReadyRooms).
+func (p *readyRooms) keyByRequest(sha string) *poolKey {
+	if sha == "" {
+		return nil
+	}
 	for i := range p.keys {
-		if p.keys[i].image == image {
+		if p.keys[i].bodySHA == sha {
 			return &p.keys[i]
 		}
 	}
 	return nil
+}
+
+// poolBodySHA is the sha256 of k's pool create body, lower-case hex.
+func poolBodySHA(k poolKey) string {
+	sum := sha256.Sum256(poolCreateBody(k))
+	return hex.EncodeToString(sum[:])
 }
 
 // loadReadyRooms checks the ready_rooms config, loads the targets and opens
@@ -177,7 +195,12 @@ func (b *broker) loadReadyRooms() error {
 		if p.key(t.Name) != nil {
 			return fmt.Errorf("config: ready_rooms key %q appears twice", k.Template)
 		}
-		p.keys = append(p.keys, poolKey{name: t.Name, image: t.Image, resources: t.resources(), diskGiB: t.DiskGiB})
+		pk := poolKey{name: t.Name, image: t.Image, resources: t.resources(), diskGiB: t.DiskGiB}
+		pk.bodySHA = poolBodySHA(pk)
+		if other := p.keyByRequest(pk.bodySHA); other != nil {
+			return fmt.Errorf("config: ready_rooms keys %q and %q make the same pool create: a room's receipt 1 could not name its key", other.name, pk.name)
+		}
+		p.keys = append(p.keys, pk)
 	}
 	if b.cfg.ReadyRoomsUnsealedForTests {
 		if err := checkLoopbackRig(b.cfg); err != nil {

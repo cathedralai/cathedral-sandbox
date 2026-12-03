@@ -212,7 +212,7 @@ func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried ma
 		if _, ok := b.poolAttestLocked(h, ph, now); !ok {
 			continue
 		}
-		ready := b.pool.readyOfLocked(ph, k.name)
+		ready := b.pool.readyOfLocked(h, ph, k.name)
 		if n := ready - ph.claims - len(ph.claimQueue); ready > 0 && (best == nil || n > most) {
 			best, most = h, n
 		}
@@ -223,9 +223,16 @@ func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried ma
 	ph := b.pool.hotels[best.cfg.ID]
 	var pick *poolRoom
 	for _, pr := range ph.rooms {
-		if pr.state == poolReady && pr.key == k.name && (pick == nil || pr.since.Before(pick.since)) {
+		// The same test as the count above: a room whose container ended since
+		// the last plan step is never taken (spec 2a, bug 2).
+		if pr.key == k.name && liveReadyLocked(best, pr) && (pick == nil || pr.since.Before(pick.since)) {
 			pick = pr
 		}
+	}
+	if pick == nil {
+		// Not reached while the count and the pick share liveReadyLocked under
+		// b.mu; kept so a later change cannot panic here. The create goes cold.
+		return nil
 	}
 	pick.state, pick.why = poolQuarantined, "claiming"
 	gk := g.cfg.ID + "|" + k.name
@@ -242,7 +249,7 @@ func (b *broker) claimShareAllowsLocked(g *guestState, k *poolKey, now time.Time
 	for _, h := range b.hotelList() {
 		if ph := b.pool.hotels[h.cfg.ID]; ph != nil {
 			target += b.pool.settings.target(k.name)
-			ready += b.pool.readyOfLocked(ph, k.name)
+			ready += b.pool.readyOfLocked(h, ph, k.name)
 		}
 	}
 	share := b.pool.settings.ReserveShare

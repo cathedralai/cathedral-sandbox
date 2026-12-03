@@ -44,10 +44,12 @@
 //
 //	ready        receipt 1 verified under the current binding (design 6.5)
 //	stale        proven never claimed and leaving: its binding changed, it is
-//	             retired (20 min left), over target, or its create had no
-//	             verified pool receipt. Also a claim room this process lost
-//	             or cancelled whose front delete was refused (room_busy,
-//	             ready_rooms.go). Never ready again; deleted.
+//	             retired (20 min left), over target, its container ended
+//	             (the hotel lists it as not running, or names a container
+//	             death), or its create had no verified pool receipt. Also a
+//	             claim room this process lost or cancelled whose front delete
+//	             was refused (room_busy, ready_rooms.go). Never ready again;
+//	             deleted.
 //	unverified   a pool-labelled room this process did not make or prove (a
 //	             broker restart, a lost create answer): its receipts are read
 //	             through the front, at most 20 a second per hotel and at most
@@ -56,6 +58,15 @@
 //	             receipt 1: kept, never handed out, never deleted, alarmed,
 //	             and counted in the hotel's pool bound. It ends at its hotel
 //	             lifetime.
+//
+// A room's key (spec 2a, bug 1) is the key whose pool create body hashes to
+// its receipt 1's customer_request_sha256, at create and at recovery alike:
+// keys may share an image, never a body.
+//
+// A ready room whose container ended is not ready (spec 2a, bug 2): the room
+// list's state and container death are kept on the room (noteListed), and
+// liveReadyLocked serves the ready count, the refill plan and the claim's
+// pick. poolPlan then turns such a room stale.
 //
 // What may be deleted (design 6.5, 9.6): only a room the manager proved
 // never claimed, one it made in this process or one whose receipts read
@@ -489,22 +500,49 @@ func (b *broker) poolRateLocked(h *hotel, ph *poolHotel, now time.Time) float64 
 		// A key below a quarter of its target refills at the full rate, claims
 		// or not; a key whose image is cold here gets no create here, so it
 		// does not count.
-		if t := p.settings.target(k.name); t > 0 && h.warm[k.image] && float64(p.readyOfLocked(ph, k.name)) < poolBelowQuarter*float64(t) {
+		if t := p.settings.target(k.name); t > 0 && h.warm[k.image] && float64(p.readyOfLocked(h, ph, k.name)) < poolBelowQuarter*float64(t) {
 			return fast
 		}
 	}
 	return min(p.settings.RefillDuringClaims, fast)
 }
 
-// readyOfLocked is ph's ready rooms of key name. Caller holds b.mu.
-func (p *readyRooms) readyOfLocked(ph *poolHotel, name string) int {
+// readyOfLocked is the live ready rooms of key name that h holds (ph is h's
+// pool state). Caller holds b.mu.
+func (p *readyRooms) readyOfLocked(h *hotel, ph *poolHotel, name string) int {
 	n := 0
 	for _, pr := range ph.rooms {
-		if pr.state == poolReady && pr.key == name {
+		if pr.key == name && liveReadyLocked(h, pr) {
 			n++
 		}
 	}
 	return n
+}
+
+// liveReadyLocked reports whether pr, a pool room of h, is ready and its
+// container still runs as far as the hotel's room list says: the ready
+// count, the refill plan and the claim's pick all use it, so a room that
+// died since the last plan step is neither counted nor handed out (spec 2a,
+// bug 2). Caller holds b.mu.
+func liveReadyLocked(h *hotel, pr *poolRoom) bool {
+	return pr.state == poolReady && poolRoomEnded(h.rooms[pr.hid]) == ""
+}
+
+// poolRoomEnded is why the hotel's room list says rm's container ended, or ""
+// while it runs. An empty listed state (a hotel that sends none) counts as
+// running: such a hotel gets no start key (spec 2a 3.3 item 6). A room the
+// room map no longer holds is left to poolPlan, which drops it at its next
+// step, as before. Caller holds b.mu.
+func poolRoomEnded(rm *room) string {
+	switch {
+	case rm == nil:
+		return ""
+	case rm.listedState != "" && rm.listedState != "running":
+		return "container ended: listed " + rm.listedState
+	case rm.hotelDeath != "":
+		return "container ended: " + rm.hotelDeath
+	}
+	return ""
 }
 
 // poolCreateSpacing is how far apart pool creates start at rate.
@@ -785,6 +823,16 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 			}
 		}
 	}
+	// A ready room whose container ended is never handed out: it is stale
+	// and deleted, and refill replaces it (spec 2a, bug 2).
+	for _, pr := range ph.rooms {
+		if pr.state != poolReady {
+			continue
+		}
+		if why := poolRoomEnded(h.rooms[pr.hid]); why != "" {
+			pr.state, pr.why = poolStale, why
+		}
+	}
 	b.poolAlarmLocked(h, ph, now)
 	if w.attOK {
 		for _, pr := range sortedPoolRooms(ph) {
@@ -871,7 +919,7 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 			return w // the receipts reads come first, after a restart or a late journal open
 		}
 	}
-	for _, k := range b.poolKeysByNeedLocked(ph) {
+	for _, k := range b.poolKeysByNeedLocked(h, ph) {
 		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) {
 			if at.Before(now) {
 				at = now
@@ -892,7 +940,7 @@ func (b *broker) poolNeedsLocked(h *hotel, ph *poolHotel, k *poolKey) bool {
 	if p.countsLocked(h.cfg.ID).held >= b.poolBoundsLocked(h).bound {
 		return false
 	}
-	return ph.creating[k.name]+p.readyOfLocked(ph, k.name) < p.settings.target(k.name)
+	return ph.creating[k.name]+p.readyOfLocked(h, ph, k.name) < p.settings.target(k.name)
 }
 
 // anyTargetLocked reports whether some key has a target above 0. Caller
@@ -907,9 +955,9 @@ func (p *readyRooms) anyTargetLocked() bool {
 }
 
 // poolKeysByNeedLocked is the keys, the one furthest below its target (as a
-// share of it) first: a key below a quarter is the one the full rate during
-// claims is for. Caller holds b.mu.
-func (b *broker) poolKeysByNeedLocked(ph *poolHotel) []*poolKey {
+// share of it) on h first: a key below a quarter is the one the full rate
+// during claims is for. Caller holds b.mu.
+func (b *broker) poolKeysByNeedLocked(h *hotel, ph *poolHotel) []*poolKey {
 	p := b.pool
 	out := make([]*poolKey, 0, len(p.keys))
 	share := map[string]float64{}
@@ -917,7 +965,7 @@ func (b *broker) poolKeysByNeedLocked(ph *poolHotel) []*poolKey {
 		k := &p.keys[i]
 		out = append(out, k)
 		if t := p.settings.target(k.name); t > 0 {
-			share[k.name] = float64(p.readyOfLocked(ph, k.name)+ph.creating[k.name]) / float64(t)
+			share[k.name] = float64(p.readyOfLocked(h, ph, k.name)+ph.creating[k.name]) / float64(t)
 		} else {
 			share[k.name] = math.Inf(1)
 		}
@@ -1068,8 +1116,8 @@ func (b *broker) poolRead(ctx context.Context, h *hotel, hid string, att poolAtt
 		}
 		return
 	}
-	sha, image, verr := verifyPoolReceiptsPage(out, att, hid)
-	k := b.pool.keyByImage(image)
+	rc, verr := verifyPoolReceiptsPage(out, att, hid)
+	k := b.pool.keyByRequest(rc.request)
 	switch {
 	case errors.Is(verr, errPoolReceiptBinding):
 		// The front's chain is another than the attested one: attest again,
@@ -1084,10 +1132,12 @@ func (b *broker) poolRead(ctx context.Context, h *hotel, hid string, att poolAtt
 		pr.state, pr.why = poolQuarantined, "receipts read: "+verr.Error()
 	case k == nil:
 		// Proven never claimed, but of no key: deleted, as an over-target room.
-		pr.state, pr.why, pr.proven, pr.att, pr.since = poolStale, "receipts read: its image is not a ready_rooms key", true, att, now
+		// Its key is the one whose create body its receipt 1 hashed, never the
+		// first key of its image: keys may share an image (spec 2a, bug 1).
+		pr.state, pr.why, pr.proven, pr.att, pr.since = poolStale, "receipts read: its create body is no ready_rooms key's", true, att, now
 		return
 	default:
-		pr.state, pr.why, pr.proven, pr.key, pr.att, pr.receipt1, pr.since = poolReady, "", true, k.name, att, sha, now
+		pr.state, pr.why, pr.proven, pr.key, pr.att, pr.receipt1, pr.since = poolReady, "", true, k.name, att, rc.sha, now
 		var pg poolReceiptsPage
 		if json.Unmarshal(out, &pg) == nil && len(pg.Receipts) == 1 {
 			pr.rc1 = pg.Receipts[0]
@@ -1240,16 +1290,18 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 		}
 	}
 	raw, derr := decodeReceiptHeader(hdr.Get("X-Room-Receipt"))
-	sha, image := "", ""
+	var rc poolReceipt1
 	if derr == nil {
-		sha, image, derr = verifyPoolReceipt1(raw, att, hid)
+		rc, derr = verifyPoolReceipt1(raw, att, hid)
 	}
 	switch {
-	case derr == nil && image == k.image:
-		pr.state, pr.receipt1, pr.rc1 = poolReady, sha, raw
+	case derr == nil && rc.request == k.bodySHA:
+		pr.state, pr.receipt1, pr.rc1 = poolReady, rc.sha, raw
 		ph.proofFails = 0
 	case derr == nil:
-		pr.state, pr.why = poolStale, "its receipt 1 names image "+strconv.Quote(image)
+		// The front signed another body than the one sent: the room is no
+		// room of this key, whatever image it names (spec 2a, bug 1).
+		pr.state, pr.why = poolStale, "its receipt 1 is not for this key's create body (customer_request_sha256 "+strconv.Quote(rc.request)+")"
 	default:
 		pr.state, pr.why = poolStale, "no verified pool receipt: "+derr.Error()
 		if errors.Is(derr, errPoolReceiptBinding) {
