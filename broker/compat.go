@@ -589,11 +589,12 @@ func (b *broker) endEntryOnPanic(k string, e *idemEntry) {
 
 // replayHeaders is the part of a native create answer's headers a replay
 // carries (spec 2c section 2): the receipt headers (X-Room-*), the hotel and
-// the placement tier. Per-request timings and anything else are not kept.
+// the placement tier, and Retry-After for the waiters of an answer that is
+// not kept. Per-request timings and anything else are not kept.
 func replayHeaders(src http.Header) http.Header {
 	out := http.Header{}
 	copyRoomHeaders(out, src)
-	for _, k := range []string{"X-Broker-Hotel", "X-Broker-Placement-Tier"} {
+	for _, k := range []string{"X-Broker-Hotel", "X-Broker-Placement-Tier", "Retry-After"} {
 		if v := src.Values(k); len(v) > 0 {
 			out[k] = append([]string(nil), v...)
 		}

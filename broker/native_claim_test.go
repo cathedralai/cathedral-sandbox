@@ -1,0 +1,961 @@
+package main
+
+// Tests of spec 2c step 1 (AB#1090; native_claim.go): native creates claim
+// ready rooms, native replay, the door and fingerprint in the replay cache,
+// the #898 P1 recheck after the claim slot wait, and the would-claim
+// counter. The rig is the claim path's (ready_rooms_test.go): fake sealed
+// hotels behind claimFronts, g1 with ready_rooms on, g2 with it off.
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+// nativeBody is a native create of node-22's shape with label job: the
+// template expands to node-22's image and resources and sealed, and no
+// network becomes deny_all with no allow list.
+func nativeBody(job string) []byte {
+	return mustMarshal(map[string]any{"template": "node-22", "ttl_seconds": 600, "labels": map[string]string{"job": job}})
+}
+
+// nativeBodyWith is nativeBody("a") with extra fields set (nil deletes).
+func nativeBodyWith(extra map[string]any) []byte {
+	m := map[string]any{"template": "node-22", "ttl_seconds": 600, "labels": map[string]string{"job": "a"}}
+	for k, v := range extra {
+		if v == nil {
+			delete(m, k)
+			continue
+		}
+		m[k] = v
+	}
+	return mustMarshal(m)
+}
+
+// native sends a native create (no compat User-Agent) as guest key, with
+// Idempotency-Key idem ("": none) and extra headers as name, value pairs.
+// Safe from any goroutine.
+func (cc *claimChain) native(ctx context.Context, key, idem string, body []byte, extra ...string) claimReply {
+	req, _ := http.NewRequestWithContext(ctx, "POST", cc.srv.URL+"/v1/sandboxes", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	if idem != "" {
+		req.Header.Set("Idempotency-Key", idem)
+	}
+	for i := 0; i+1 < len(extra); i += 2 {
+		req.Header.Set(extra[i], extra[i+1])
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		if ctx.Err() == nil {
+			cc.t.Errorf("native create: %v", err)
+		}
+		return claimReply{}
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return claimReply{resp.StatusCode, resp.Header, raw}
+}
+
+func docOf(r claimReply) map[string]any {
+	var doc map[string]any
+	_ = json.Unmarshal(r.body, &doc)
+	return doc
+}
+
+// nativeCodeOf is the code of a native error envelope, "" for any other body.
+func nativeCodeOf(r claimReply) string {
+	doc := docOf(r)
+	if _, compat := doc["detail"]; compat {
+		return ""
+	}
+	return errCode(doc)
+}
+
+// compatCodeOf is the code of a compat error envelope, "" for any other body.
+func compatCodeOf(r claimReply) string {
+	d, _ := docOf(r)["detail"].(map[string]any)
+	c, _ := d["error"].(string)
+	return c
+}
+
+// wons is the number of won records in the claim journal.
+func (cc *claimChain) wons() int {
+	n := 0
+	segs, _ := globSegments(cc.stateDir)
+	for _, s := range segs {
+		raw, _ := os.ReadFile(s)
+		n += bytes.Count(raw, []byte(`"kind":"won"`))
+	}
+	return n
+}
+
+// frontClaimOf is the claim hotel id's front stored for room hid.
+func (cc *claimChain) frontClaimOf(id, hid string) frontClaim {
+	fr := cc.fronts[id]
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	return fr.claimed[hid]
+}
+
+// readyHids is hotel id's ready pool rooms, oldest first.
+func (cc *claimChain) readyHids(id string) []string {
+	cc.b.mu.Lock()
+	defer cc.b.mu.Unlock()
+	var rs []*poolRoom
+	for _, pr := range cc.b.pool.hotel(id).rooms {
+		if pr.state == poolReady {
+			rs = append(rs, pr)
+		}
+	}
+	sort.Slice(rs, func(i, j int) bool { return rs[i].since.Before(rs[j].since) })
+	out := []string{}
+	for _, pr := range rs {
+		out = append(out, pr.hid)
+	}
+	return out
+}
+
+// holdClaim holds the front's next claim of hotel id's room hid until the
+// returned func runs (or the test ends).
+func (cc *claimChain) holdClaim(id, hid string) func() {
+	ch := make(chan struct{})
+	fr := cc.fronts[id]
+	fr.mu.Lock()
+	fr.hold[hid] = ch
+	fr.mu.Unlock()
+	return closeOnCleanup(cc.t, ch)
+}
+
+// idemEntryOf is the replay cache entry of guest's key, or nil.
+func (cc *claimChain) idemEntryOf(guest, key string) *idemEntry {
+	cc.b.compat.mu.Lock()
+	defer cc.b.compat.mu.Unlock()
+	return cc.b.compat.idem[replayKey(guest, key)]
+}
+
+// waitingHook signals each time a request starts waiting on another
+// request's replay entry.
+func waitingHook(t *testing.T) chan struct{} {
+	ch := make(chan struct{}, 8)
+	old := beforeIdemWait
+	beforeIdemWait = func() {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	t.Cleanup(func() { beforeIdemWait = old })
+	return ch
+}
+
+// Test 1. A native create of a key's shape from a guest with ready_rooms on
+// claims: 202 in the cold shape with id <hotel>.<room>, run_id the claim's
+// attempt id (the front's cathedral_sandbox_id and the meter's run), the
+// claim receipt in X-Room-Receipt, one won, and no hotel create.
+func TestNativeCreateClaims(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	hid := cc.readyHids("a")[0]
+	creates := cc.hotelCreates("a")
+	r := cc.native(context.Background(), "key1", "K1", nativeBody("a"))
+	doc := docOf(r)
+	run, _ := doc["run_id"].(string)
+	fc := cc.frontClaimOf("a", hid)
+	if r.status != 202 || doc["id"] != "a."+hid || run == "" || fc.cid != run || cc.claimsOn("a") != 1 {
+		t.Fatalf("native create: %d %s; front claimed %q; want 202 with id a.%s and run_id the claim's attempt", r.status, r.body, fc.cid, hid)
+	}
+	if r.hdr.Get("X-Room-Receipt") != base64.URLEncoding.EncodeToString(fc.receipt) || r.hdr.Get("X-Broker-Hotel") != "a" {
+		t.Fatalf("headers %v: want the claim receipt and X-Broker-Hotel a", r.hdr)
+	}
+	if doc["state"] != "running" || doc["hotel"] != "a" || doc["image"] != nodeImage() {
+		t.Fatalf("claim answer %s: want the cold shape of a running node-22 room on a", r.body)
+	}
+	if cc.ownerOf("a", hid) != "g1" || cc.runOf(run) != run || len(readingsOf(cc.readingsNow(), run)) == 0 {
+		t.Fatalf("room %s owned by %q, run %q: want g1's, metered under run_id %s", hid, cc.ownerOf("a", hid), cc.runOf(run), run)
+	}
+	if n := cc.hotelCreates("a") - creates; n != 0 || cc.wons() != 1 {
+		t.Fatalf("%d hotel creates and %d wons, want 0 and 1", n, cc.wons())
+	}
+}
+
+// Test 2. A keyed native create of a flagged guest that goes cold is kept:
+// the same key and body get the same 202 bytes, X-Room-* headers and
+// X-Broker-Hotel, live and after a restart, and no second room. The first
+// answer's timings are not replayed.
+func TestNativeColdKeyedReplay(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 0, nil) // no ready room: the hand-off makes it cold
+	first := cc.native(context.Background(), "key1", "K", nativeBody("a"))
+	if first.status != 202 || first.hdr.Get("X-Room-Receipt") == "" || docOf(first)["run_id"] != nil {
+		t.Fatalf("cold create: %d %v %s", first.status, first.hdr, first.body)
+	}
+	creates := cc.hotelCreates("a")
+	check := func(when string) {
+		t.Helper()
+		again := cc.native(context.Background(), "key1", "K", nativeBody("a"))
+		if again.status != 202 || !bytes.Equal(again.body, first.body) || !sameRoomHeaders(first.hdr, again.hdr) || again.hdr.Get("X-Broker-Hotel") != "a" {
+			t.Fatalf("%s: replay %d %v %s, want %v %s", when, again.status, again.hdr, again.body, first.hdr, first.body)
+		}
+		if again.hdr.Get("X-Broker-Queue-Ms") != "" || again.hdr.Get("X-Broker-Overhead-Ms") != "" {
+			t.Fatalf("%s: the replay carries the first create's timings: %v", when, again.hdr)
+		}
+		if n := cc.hotelCreates("a") - creates; n != 0 {
+			t.Fatalf("%s: the replay made %d hotel creates", when, n)
+		}
+	}
+	check("live")
+	if err := cc.b.saveCompat(); err != nil {
+		t.Fatal(err)
+	}
+	cc.restartUp()
+	check("after a restart")
+}
+
+// Test 3. A request with the key of a native create in flight waits for it
+// and gets its answer, whether the owner went cold, claimed, or ended 503;
+// the waiter makes no create and no claim of its own.
+func TestNativeWaiterGetsOwnerAnswer(t *testing.T) {
+	t.Run("cold", func(t *testing.T) {
+		cc := newClaimChain(t, []string{"a"}, 0, nil)
+		gate := make(chan struct{})
+		release := closeOnCleanup(t, gate)
+		cc.hotels["a"].set(func(f *fakePoolHotel) { f.createGate = gate })
+		creates := cc.hotelCreates("a")
+		owner := make(chan claimReply, 1)
+		go func() { owner <- cc.native(context.Background(), "key1", "K", nativeBody("a")) }()
+		waitFor(t, "the owner's hotel create", func() bool { return cc.hotelCreates("a") == creates+1 })
+		waiting := waitingHook(t)
+		waiter := make(chan claimReply, 1)
+		go func() { waiter <- cc.native(context.Background(), "key1", "K", nativeBody("a")) }()
+		within(t, "the waiter", waiting)
+		release()
+		o, w := <-owner, <-waiter
+		if o.status != 202 || w.status != 202 || !bytes.Equal(o.body, w.body) || !sameRoomHeaders(o.hdr, w.hdr) {
+			t.Fatalf("owner %d %s, waiter %d %v %s: want the owner's 202 twice", o.status, o.body, w.status, w.hdr, w.body)
+		}
+		if n := cc.hotelCreates("a") - creates; n != 1 {
+			t.Fatalf("%d hotel creates, want the owner's one", n)
+		}
+	})
+	t.Run("claimed", func(t *testing.T) {
+		cc := newClaimChain(t, []string{"a"}, 1, nil)
+		release := cc.holdClaim("a", cc.readyHids("a")[0])
+		creates := cc.hotelCreates("a")
+		owner := make(chan claimReply, 1)
+		go func() { owner <- cc.native(context.Background(), "key1", "K", nativeBody("a")) }()
+		waitFor(t, "the owner's claim at the front", func() bool { return cc.claimsOn("a") == 1 })
+		waiting := waitingHook(t)
+		waiter := make(chan claimReply, 1)
+		go func() { waiter <- cc.native(context.Background(), "key1", "K", nativeBody("a")) }()
+		within(t, "the waiter", waiting)
+		release()
+		o, w := <-owner, <-waiter
+		if o.status != 202 || docOf(o)["run_id"] == nil || w.status != 202 || !bytes.Equal(o.body, w.body) || !sameRoomHeaders(o.hdr, w.hdr) {
+			t.Fatalf("owner %d %s, waiter %d %v %s: want the owner's claim twice", o.status, o.body, w.status, w.hdr, w.body)
+		}
+		if cc.claimsOn("a") != 1 || cc.hotelCreates("a") != creates {
+			t.Fatalf("%d claims and %d hotel creates, want the owner's one claim", cc.claimsOn("a"), cc.hotelCreates("a")-creates)
+		}
+	})
+	t.Run("503", func(t *testing.T) {
+		cc := newClaimChain(t, []string{"a"}, 1, nil)
+		gate := &wonGate{}
+		gate.fail.Store(true)
+		cc.withJournalDisk(gate.disk())
+		release := cc.holdClaim("a", cc.readyHids("a")[0])
+		creates := cc.hotelCreates("a")
+		owner := make(chan claimReply, 1)
+		go func() { owner <- cc.native(context.Background(), "key1", "K", nativeBody("a")) }()
+		waitFor(t, "the owner's claim at the front", func() bool { return cc.claimsOn("a") == 1 })
+		waiting := waitingHook(t)
+		waiter := make(chan claimReply, 1)
+		go func() { waiter <- cc.native(context.Background(), "key1", "K", nativeBody("a")) }()
+		within(t, "the waiter", waiting)
+		release()
+		o, w := <-owner, <-waiter
+		for name, r := range map[string]claimReply{"owner": o, "waiter": w} {
+			if r.status != 503 || nativeCodeOf(r) != "sold_out" || r.hdr.Get("Retry-After") != "1" {
+				t.Fatalf("%s: %d %v %s, want the owner's 503 sold_out with Retry-After: 1", name, r.status, r.hdr, r.body)
+			}
+		}
+		if cc.claimsOn("a") != 1 || cc.hotelCreates("a") != creates || cc.idemEntryOf("g1", "K") != nil {
+			t.Fatalf("%d claims, %d hotel creates, entry kept %v: want the owner's one claim and the 503 not kept",
+				cc.claimsOn("a"), cc.hotelCreates("a")-creates, cc.idemEntryOf("g1", "K") != nil)
+		}
+	})
+}
+
+// Test 4. A keyed native create runs to its end after its caller leaves
+// (WithoutCancel): the room is made and kept, never reaped, and the retry
+// gets it, cold or claimed. Without WithoutCancel the room is reaped as the
+// client's, the 499 is not kept, and the retry makes another room.
+func TestNativeKeyedCreateOutlivesCaller(t *testing.T) {
+	leave := func(t *testing.T, cc *claimChain, started func() bool, release func()) {
+		ctx, cancel := context.WithCancel(context.Background())
+		gone := make(chan claimReply, 1)
+		go func() { gone <- cc.native(ctx, "key1", "K", nativeBody("a")) }()
+		waitFor(t, "the create under way", started)
+		cancel()
+		<-gone
+		time.Sleep(300 * time.Millisecond) // the server sees the closed connection
+		release()
+	}
+	t.Run("cold", func(t *testing.T) {
+		cc := newClaimChain(t, []string{"a"}, 0, nil)
+		gate := make(chan struct{})
+		release := closeOnCleanup(t, gate)
+		cc.hotels["a"].set(func(f *fakePoolHotel) { f.createGate = gate })
+		creates := cc.hotelCreates("a")
+		leave(t, cc, func() bool { return cc.hotelCreates("a") == creates+1 }, release)
+		again := cc.native(context.Background(), "key1", "K", nativeBody("a"))
+		hid := strings.TrimPrefix(fmt.Sprint(docOf(again)["id"]), "a.")
+		if again.status != 202 || !cc.onHotel("a", hid) || cc.hotelCreates("a") != creates+1 || len(cc.hotels["a"].roomDeletes()) != 0 {
+			t.Fatalf("retry: %d %s; room %s on the hotel %v; %d creates, %d deletes; want the first create's room, kept",
+				again.status, again.body, hid, cc.onHotel("a", hid), cc.hotelCreates("a")-creates, len(cc.hotels["a"].roomDeletes()))
+		}
+	})
+	t.Run("claimed", func(t *testing.T) {
+		cc := newClaimChain(t, []string{"a"}, 1, nil)
+		hid := cc.readyHids("a")[0]
+		release := cc.holdClaim("a", hid)
+		creates := cc.hotelCreates("a")
+		leave(t, cc, func() bool { return cc.claimsOn("a") == 1 }, release)
+		again := cc.native(context.Background(), "key1", "K", nativeBody("a"))
+		doc := docOf(again)
+		if again.status != 202 || doc["id"] != "a."+hid || doc["run_id"] != cc.frontClaimOf("a", hid).cid || cc.claimsOn("a") != 1 || cc.hotelCreates("a") != creates {
+			t.Fatalf("retry: %d %s; %d claims, %d creates; want the claimed room a.%s", again.status, again.body, cc.claimsOn("a"), cc.hotelCreates("a")-creates, hid)
+		}
+		if cc.ownerOf("a", hid) != "g1" {
+			t.Fatalf("claimed room owned by %q, want g1", cc.ownerOf("a", hid))
+		}
+	})
+}
+
+// Test 5. One key per guest at both doors: a key first used by one door
+// answers the other 422 idempotency_key_reused in the requester's envelope,
+// from today's replay cache (cold answers) and from the claim map (claims),
+// live and after a restart. The same door still replays. Dropping the door
+// from the saved entry fails the cold cases after the restart; dropping the
+// salt fails the claim cases.
+func TestCrossDoorGets422(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 2, nil)
+	ctx := context.Background()
+	nativeCold := mustMarshal(map[string]any{"image": "alpine:3.20", "ttl_seconds": 600})
+	compatCold := mustMarshal(map[string]any{"image": "alpine:3.20", "lifetime_seconds": 600})
+	firsts := map[string]claimReply{
+		"K1": cc.native(ctx, "key1", "K1", nativeCold),
+		"K2": cc.create(ctx, "key1", "K2", compatCold),
+		"K3": cc.native(ctx, "key1", "K3", nativeBody("a")),
+		"K4": cc.create(ctx, "key1", "K4", claimCreateBody("a")),
+	}
+	if firsts["K1"].status != 202 || firsts["K2"].status != 201 || docOf(firsts["K3"])["run_id"] == nil || firsts["K4"].status != 201 || cc.claimsOn("a") != 2 {
+		t.Fatalf("firsts: K1 %d, K2 %d, K3 %s, K4 %d; %d claims", firsts["K1"].status, firsts["K2"].status, firsts["K3"].body, firsts["K4"].status, cc.claimsOn("a"))
+	}
+	check := func(when string) {
+		t.Helper()
+		creates := cc.hotelCreates("a")
+		for key, nativeFirst := range map[string]bool{"K1": true, "K2": false, "K3": true, "K4": false} {
+			var other, same claimReply
+			switch key {
+			case "K1":
+				other, same = cc.create(ctx, "key1", key, compatCold), cc.native(ctx, "key1", key, nativeCold)
+			case "K2":
+				other, same = cc.native(ctx, "key1", key, nativeCold), cc.create(ctx, "key1", key, compatCold)
+			case "K3":
+				other, same = cc.create(ctx, "key1", key, claimCreateBody("a")), cc.native(ctx, "key1", key, nativeBody("a"))
+			case "K4":
+				other, same = cc.native(ctx, "key1", key, nativeBody("a")), cc.create(ctx, "key1", key, claimCreateBody("a"))
+			}
+			code := compatCodeOf(other)
+			if !nativeFirst {
+				code = nativeCodeOf(other)
+			}
+			if other.status != 422 || code != "idempotency_key_reused" {
+				t.Fatalf("%s: %s from the other door: %d %s, want 422 idempotency_key_reused in its own envelope", when, key, other.status, other.body)
+			}
+			if !bytes.Equal(same.body, firsts[key].body) || same.status != firsts[key].status {
+				t.Fatalf("%s: %s from its own door: %d %s, want %s", when, key, same.status, same.body, firsts[key].body)
+			}
+		}
+		if n := cc.hotelCreates("a") - creates; n != 0 || cc.claimsOn("a") != 2 {
+			t.Fatalf("%s: %d hotel creates and %d claims, want nothing new", when, n, cc.claimsOn("a"))
+		}
+	}
+	check("live")
+	if err := cc.b.saveCompat(); err != nil {
+		t.Fatal(err)
+	}
+	cc.restartUp()
+	check("after a restart")
+}
+
+// Test 6a. A native key names one body: another body under it answers 422
+// in the native envelope, whether the first create claimed or went cold, and
+// the first answer stays.
+func TestNativeOtherBody422(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	ctx := context.Background()
+	for _, key := range []string{"K1", "K2"} { // K1 claims the one ready room; K2 goes cold
+		first := cc.native(ctx, "key1", key, nativeBody("a"))
+		if first.status != 202 || (key == "K1") != (docOf(first)["run_id"] != nil) {
+			t.Fatalf("%s first: %d %s", key, first.status, first.body)
+		}
+		other := cc.native(ctx, "key1", key, nativeBody("b"))
+		if other.status != 422 || nativeCodeOf(other) != "idempotency_key_reused" {
+			t.Fatalf("%s other body: %d %s, want 422 idempotency_key_reused in the native envelope", key, other.status, other.body)
+		}
+		if again := cc.native(ctx, "key1", key, nativeBody("a")); again.status != 202 || !bytes.Equal(again.body, first.body) {
+			t.Fatalf("%s after the 422: %d %s, want the first answer", key, again.status, again.body)
+		}
+	}
+}
+
+// Test 6b. Compat on compat is unchanged: a cold compat answer replays to
+// any body under its key with status and body only, and its saved entry has
+// exactly today's members.
+func TestCompatColdReplayUnchanged(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 0, nil)
+	ctx := context.Background()
+	first := cc.create(ctx, "key1", "K", claimCreateBody("a"))
+	if first.status != 201 || first.hdr.Get("X-Room-Receipt") == "" {
+		t.Fatalf("cold compat create: %d %v %s", first.status, first.hdr, first.body)
+	}
+	for _, body := range [][]byte{claimCreateBody("a"), claimCreateBody("b")} {
+		again := cc.create(ctx, "key1", "K", body)
+		if again.status != 201 || !bytes.Equal(again.body, first.body) {
+			t.Fatalf("compat replay: %d %s, want %s", again.status, again.body, first.body)
+		}
+		for k := range again.hdr {
+			if strings.HasPrefix(k, "X-Room-") || k == "X-Broker-Hotel" || k == "X-Broker-Placement-Tier" {
+				t.Fatalf("compat replay carries %s: today's cache keeps status and body only", k)
+			}
+		}
+	}
+	if err := cc.b.saveCompat(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(cc.stateDir, stateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Idem map[string]map[string]json.RawMessage `json:"idempotency"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	var members []string
+	for m := range st.Idem[replayKey("g1", "K")] {
+		members = append(members, m)
+	}
+	sort.Strings(members)
+	if strings.Join(members, ",") != "at,body,status" {
+		t.Fatalf("saved compat entry has %v, want at, body and status only", members)
+	}
+}
+
+// Test 7. Binary rollback: the new state file loads into the old savedIdem
+// shape (an older broker reads each section with plain json.Unmarshal and
+// ignores the new members), and an entry with no door, as an older broker
+// saves it, is read as compat: a native retry on it gets 422, a compat
+// retry its answer.
+func TestOldStateShapeLoadsNewFile(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 0, nil)
+	ctx := context.Background()
+	first := cc.native(ctx, "key1", "K", nativeBody("a"))
+	if first.status != 202 {
+		t.Fatalf("cold create: %d %s", first.status, first.body)
+	}
+	if err := cc.b.saveCompat(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cc.stateDir, stateFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sections map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &sections); err != nil {
+		t.Fatal(err)
+	}
+	type oldSavedIdem struct { // savedIdem before spec 2c (state.go at 1b3f2c03)
+		Status int       `json:"status"`
+		Body   []byte    `json:"body"`
+		At     time.Time `json:"at"`
+	}
+	var old map[string]oldSavedIdem
+	if err := json.Unmarshal(sections["idempotency"], &old); err != nil {
+		t.Fatalf("the old shape does not load the new file: %v", err)
+	}
+	if e := old[replayKey("g1", "K")]; e.Status != 202 || !bytes.Equal(e.Body, first.body) {
+		t.Fatalf("old shape read %d %s, want 202 %s", e.Status, e.Body, first.body)
+	}
+	var cur map[string]savedIdem
+	if err := json.Unmarshal(sections["idempotency"], &cur); err != nil {
+		t.Fatal(err)
+	}
+	if e := cur[replayKey("g1", "K")]; e.Door != idemDoorNative || e.Fingerprint != nativeFingerprintOf(nativeBody("a")) || e.Header.Get("X-Room-Receipt") == "" {
+		t.Fatalf("saved native entry %+v: want its door, fingerprint and receipt header", e)
+	}
+	compatAnswer := []byte(`{"id":"0b6a3b2e-0000-4000-8000-000000000001","state":"running"}` + "\n")
+	cur[replayKey("g1", "OLD")] = savedIdem{Status: 201, Body: compatAnswer, At: time.Now()} // as an older broker saves it
+	sections["idempotency"] = mustMarshal(cur)
+	if err := os.WriteFile(path, mustMarshal(sections), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cc.restartUp()
+	if r := cc.native(ctx, "key1", "OLD", nativeBody("a")); r.status != 422 || nativeCodeOf(r) != "idempotency_key_reused" {
+		t.Fatalf("native retry on a door-less entry: %d %s, want 422 in the native envelope", r.status, r.body)
+	}
+	if r := cc.create(ctx, "key1", "OLD", claimCreateBody("a")); r.status != 201 || !bytes.Equal(r.body, compatAnswer) {
+		t.Fatalf("compat retry on a door-less entry: %d %s, want its answer", r.status, r.body)
+	}
+	if r := cc.native(ctx, "key1", "K", nativeBody("a")); r.status != 202 || !bytes.Equal(r.body, first.body) {
+		t.Fatalf("native entry after the restart: %d %s, want %s", r.status, r.body, first.body)
+	}
+}
+
+// shapeOf is a create answer without the values that differ between two
+// creates: room ids, times, the create bytes and the broker's labels.
+func shapeOf(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := map[string]any{}
+		for k, y := range x {
+			switch k {
+			case "id", "expires_at", "created_at", "create_request_b64", guestLabel, batchLabel:
+				out[k] = "*"
+			default:
+				out[k] = shapeOf(y)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, y := range x {
+			out[i] = shapeOf(y)
+		}
+		return out
+	}
+	return v
+}
+
+// headerNames is the sorted header names of an answer, without the
+// transport's own.
+func headerNames(h http.Header) string {
+	var out []string
+	for k := range h {
+		if k != "Date" && k != "Content-Length" {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+// Test 8. A create that breaks one rule goes cold with today's answer, for a
+// guest with ready_rooms on as for one without (g2, the control): the same
+// status, document and header names, no claim, the ready room left ready,
+// and the counter names the rule.
+func TestNativeIneligibleColdByteForByte(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	ctx := context.Background()
+	cases := []struct {
+		name, rule, idem string
+		body             []byte
+		hdr              []string
+	}{
+		{"field env", "fields", "", nativeBodyWith(map[string]any{"env": map[string]string{"A": "b"}}), nil},
+		{"field entrypoint", "fields", "", nativeBodyWith(map[string]any{"entrypoint": []string{"sleep", "1"}}), nil},
+		{"header create bytes", "header", "", nativeBody("a"), []string{returnCreateHeader, "1"}},
+		{"header owner signature", "header", "", nativeBody("a"), []string{"X-Cathedral-Owner-Signature", "sig", "X-Cathedral-Owner-Timestamp", "1"}},
+		{"network internet", "network", "", nativeBodyWith(map[string]any{"network": "internet"}), nil},
+		{"network allowlist", "network", "", nativeBodyWith(map[string]any{"network": map[string]any{"mode": "allowlist", "allow": []string{"pypi.org"}}}), nil},
+		{"count 2", "count", "", nativeBodyWith(map[string]any{"count": 2}), nil},
+		{"auto: key", "key_prefix", "auto:mine", nativeBody("a"), nil},
+		{"no ttl", "ttl", "", nativeBodyWith(map[string]any{"ttl_seconds": nil}), nil},
+		{"label value", "labels", "", nativeBodyWith(map[string]any{"labels": map[string]string{"job": "a b"}}), nil},
+		{"start", "start", "", nativeBodyWith(map[string]any{"start": "image"}), nil},
+		{"resources", "resources", "", nativeBodyWith(map[string]any{"resources": map[string]any{"vcpu": 2, "memory_gib": 4, "disk_gib": 10}}), nil},
+		{"image", "image", "", mustMarshal(map[string]any{"image": "alpine:3.20", "ttl_seconds": 600}), nil},
+	}
+	ready := cc.counts("a").ready
+	want := map[string]int64{}
+	for _, c := range cases {
+		got := cc.native(ctx, "key1", c.idem, c.body, c.hdr...)
+		control := cc.native(ctx, "key2", c.idem, c.body, c.hdr...)
+		if got.status != control.status || got.status != 202 || !reflect.DeepEqual(shapeOf(docOf(got)), shapeOf(docOf(control))) || headerNames(got.hdr) != headerNames(control.hdr) {
+			t.Fatalf("%s: flagged %d %v %s; control %d %v %s; want the same cold answer", c.name, got.status, got.hdr, got.body, control.status, control.hdr, control.body)
+		}
+		if cc.claimsOn("a") != 0 || cc.counts("a").ready != ready || docOf(got)["run_id"] != nil {
+			t.Fatalf("%s: %d claims, %d ready (want %d): a create that breaks a rule claimed", c.name, cc.claimsOn("a"), cc.counts("a").ready, ready)
+		}
+		want[c.rule]++
+	}
+	cold := cc.wouldOf("g1")["cold"].(map[string]any)
+	for rule, n := range want {
+		var got int64
+		for _, v := range cold[rule].(map[string]int64) {
+			got += v
+		}
+		if got != n {
+			t.Fatalf("counter: rule %s counted %d, want %d (%v)", rule, got, n, cold)
+		}
+	}
+}
+
+// wouldOf is guest's entry in the would-claim counter, read on GET
+// /v1/broker/ready-rooms's own view.
+func (cc *claimChain) wouldOf(guest string) map[string]any {
+	v := cc.b.pool.would.view()["guests"].(map[string]any)
+	g, _ := v[guest].(map[string]any)
+	return g
+}
+
+// Test 9a. A guest without ready_rooms keeps today's native create, golden:
+// the cold shape, today's headers and timings, no run_id, nothing kept, no
+// claim, even for a create of a key's shape with ready rooms there.
+func TestNativeFlagOffUnchanged(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	r := cc.native(context.Background(), "key2", "K", nativeBody("a"))
+	doc := docOf(r)
+	var keys []string
+	for k := range doc {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if r.status != 202 || strings.Join(keys, ",") != "expires_at,hotel,id,isolation,labels,resources,state" {
+		t.Fatalf("flag off: %d %s, want today's cold document", r.status, r.body)
+	}
+	for _, h := range []string{"X-Room-Receipt", "X-Broker-Hotel", "X-Broker-Queue-Ms", "X-Broker-Hotel-Ms", "X-Broker-Overhead-Ms"} {
+		if r.hdr.Get(h) == "" {
+			t.Fatalf("flag off: no %s in %v", h, r.hdr)
+		}
+	}
+	if cc.claimsOn("a") != 0 || cc.idemEntryOf("g2", "K") != nil {
+		t.Fatalf("flag off: %d claims, entry kept %v; want neither", cc.claimsOn("a"), cc.idemEntryOf("g2", "K") != nil)
+	}
+}
+
+// Test 9b. A guest without ready_rooms has its native Idempotency-Key
+// ignored, as today: the same key and body make two rooms.
+func TestNativeKeyIgnoredWithoutFlag(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	creates := cc.hotelCreates("a")
+	one := cc.native(context.Background(), "key2", "K", nativeBody("a"))
+	two := cc.native(context.Background(), "key2", "K", nativeBody("a"))
+	if one.status != 202 || two.status != 202 || docOf(one)["id"] == docOf(two)["id"] || cc.hotelCreates("a")-creates != 2 {
+		t.Fatalf("same key twice without the flag: %s and %s, %d creates; want two rooms", one.body, two.body, cc.hotelCreates("a")-creates)
+	}
+}
+
+// The rollback by PATCH: a key that claimed (or was kept cold) stays on the
+// runner once the guest's flag is off, so its retry replays rather than
+// making a second room; a new key takes today's path.
+func TestNativeKeyStaysAfterFlagOff(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	ctx := context.Background()
+	claimed := cc.native(ctx, "key1", "K1", nativeBody("a"))
+	cold := cc.native(ctx, "key1", "K2", nativeBody("a")) // the one ready room is taken
+	if docOf(claimed)["run_id"] == nil || cold.status != 202 || docOf(cold)["run_id"] != nil {
+		t.Fatalf("claimed %s, cold %s", claimed.body, cold.body)
+	}
+	if status, doc := cc.operator("PATCH", "/v1/broker/guests/g1", map[string]any{"ready_rooms": false}); status != 200 {
+		t.Fatalf("PATCH ready_rooms false: %d %v", status, doc)
+	}
+	creates := cc.hotelCreates("a")
+	for key, first := range map[string]claimReply{"K1": claimed, "K2": cold} {
+		if again := cc.native(ctx, "key1", key, nativeBody("a")); again.status != 202 || !bytes.Equal(again.body, first.body) {
+			t.Fatalf("%s with the flag off: %d %s, want %s", key, again.status, again.body, first.body)
+		}
+		if other := cc.native(ctx, "key1", key, nativeBody("b")); other.status != 422 || nativeCodeOf(other) != "idempotency_key_reused" {
+			t.Fatalf("%s another body with the flag off: %d %s, want 422", key, other.status, other.body)
+		}
+	}
+	if n := cc.hotelCreates("a") - creates; n != 0 {
+		t.Fatalf("kept keys made %d hotel creates with the flag off", n)
+	}
+	cc.native(ctx, "key1", "K3", nativeBody("a"))
+	cc.native(ctx, "key1", "K3", nativeBody("a"))
+	if n := cc.hotelCreates("a") - creates; n != 2 {
+		t.Fatalf("a new key twice with the flag off: %d hotel creates, want 2 (today's path)", n)
+	}
+}
+
+// Test 10. An absent resource field matches a key at the hotel's default,
+// and the defaults are the hotel's own (cathedral/sandbox_api.py,
+// Resources). A field the hotel has no default for, or another value, does
+// not match.
+func TestAbsentResourcesMatchHotelDefault(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "cathedral", "sandbox_api.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cls := regexp.MustCompile(`(?s)\nclass Resources:.*?\n    def `).Find(src)
+	if cls == nil {
+		t.Fatal("class Resources not found in sandbox_api.py")
+	}
+	for name, want := range hotelDefaultResources {
+		m := regexp.MustCompile(`\n    ` + name + `: int = (\d+)\n`).FindSubmatch(cls)
+		if m == nil || string(m[1]) != fmt.Sprint(want) {
+			t.Fatalf("hotel default of %s: %q, broker uses %v", name, m, want)
+		}
+	}
+	cc := newClaimChain(t, []string{"a"}, 3, nil)
+	key, _ := cc.b.nativeReadyKeyOf(nativeClaimInput{view: map[string]any{}, payload: map[string]any{"image": nodeImage(),
+		"network": "deny_all", "ttl_seconds": 600}, count: 1})
+	if key == nil || key.name != "node-22" {
+		t.Fatalf("no resources: key %v, want node-22", key)
+	}
+	for _, c := range []struct {
+		res  map[string]any
+		want string
+	}{
+		{nil, "node-22"},
+		{map[string]any{"vcpu": 1}, "node-22"},
+		{map[string]any{"memory_gib": 4, "disk_gib": 10}, "node-22"},
+		{map[string]any{"vcpu": 1, "memory_gib": 4, "disk_gib": 10, "gpu": 1}, "resources"},
+		{map[string]any{"disk_gib": 50}, "resources"},
+	} {
+		body := map[string]any{"image": nodeImage(), "ttl_seconds": 600, "labels": map[string]string{"job": "a"}}
+		if c.res != nil {
+			body["resources"] = c.res
+		}
+		r := cc.native(context.Background(), "key1", "", mustMarshal(body))
+		got := "resources"
+		if docOf(r)["run_id"] != nil {
+			got = "node-22"
+		}
+		if r.status != 202 || got != c.want {
+			t.Fatalf("resources %v: %d %s, want %s", c.res, r.status, r.body, c.want)
+		}
+	}
+}
+
+// Test 11. The would-claim counter counts every native create that reaches
+// admission, flag on or off, by key or first failing rule and by what it
+// named, on GET /v1/broker/ready-rooms; it changes no answer (g2's
+// node-22 create stays cold, the ready room stays for g1).
+func TestWouldClaimCounter(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	ctx := context.Background()
+	r1 := cc.native(ctx, "key2", "", nativeBody("a"))
+	cc.native(ctx, "key2", "", nativeBodyWith(map[string]any{"env": map[string]string{"A": "b"}}))
+	cc.native(ctx, "key2", "", mustMarshal(map[string]any{"image": "alpine:3.20", "ttl_seconds": 600}))
+	if docOf(r1)["run_id"] != nil || cc.claimsOn("a") != 0 || cc.counts("a").ready != 1 {
+		t.Fatalf("g2 (flag off): %s, %d claims: the counter changed an answer", r1.body, cc.claimsOn("a"))
+	}
+	if r := cc.native(ctx, "key1", "", nativeBody("a")); docOf(r)["run_id"] == nil {
+		t.Fatalf("g1 (flag on): %s, want a claim", r.body)
+	}
+	st, doc := cc.operator("GET", "/v1/broker/ready-rooms", nil)
+	wc, _ := doc["would_claim"].(map[string]any)
+	guests, _ := wc["guests"].(map[string]any)
+	g1, _ := guests["g1"].(map[string]any)
+	g2, _ := guests["g2"].(map[string]any)
+	if st != 200 || wc["since"] == nil || g1 == nil || g2 == nil {
+		t.Fatalf("GET ready-rooms: %d %v", st, doc["would_claim"])
+	}
+	at := func(g map[string]any, side, result, named string) float64 {
+		m, _ := g[side].(map[string]any)
+		n, _ := m[result].(map[string]any)
+		v, _ := n[named].(float64)
+		return v
+	}
+	if g2["creates"] != 3.0 || g2["would_claim"] != 1.0 || at(g2, "claim", "node-22", "template:node-22") != 1 ||
+		at(g2, "cold", "fields", "template:node-22") != 1 || at(g2, "cold", "image", "image:alpine:3.20") != 1 {
+		t.Fatalf("g2 counted %v", g2)
+	}
+	if g1["creates"] != 1.0 || g1["would_claim"] != 1.0 || at(g1, "claim", "node-22", "template:node-22") != 1 {
+		t.Fatalf("g1 counted %v", g1)
+	}
+}
+
+// The counter keeps at most wouldNamedMax names per guest, cut to
+// wouldNamedLen bytes; later names count as "other".
+func TestWouldClaimCounterBounds(t *testing.T) {
+	var c wouldClaims
+	for i := 0; i < wouldNamedMax+5; i++ {
+		c.record("g", nil, "image", fmt.Sprintf("image:%d", i))
+	}
+	c.record("g", nil, "image", "image:"+strings.Repeat("x", 4*wouldNamedLen))
+	g := c.view()["guests"].(map[string]any)["g"].(map[string]any)
+	names := g["cold"].(map[string]any)["image"].(map[string]int64)
+	if len(names) != wouldNamedMax+1 || names["other"] != 6 || g["creates"] != int64(wouldNamedMax+6) {
+		t.Fatalf("%d names, other %d, creates %v; want %d names and 6 others", len(names), names["other"], g["creates"], wouldNamedMax+1)
+	}
+	for n := range names {
+		if len(n) > wouldNamedLen {
+			t.Fatalf("a name of %d bytes kept", len(n))
+		}
+	}
+}
+
+// Test 12 (#898 P1). A claim queued behind 40 in flight on a hotel waits for
+// a slot; if the hotel's attestation lapses, or its admissible free drops to
+// 0, while it waits, the claim is never sent there: the slot goes back, the
+// room is ready again, and the create goes to the next hotel or cold.
+// Removing the recheck after the slot wait fails both cases.
+func TestClaimRechecksAfterSlotWait(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		lapse func(h *hotel)
+	}{
+		{"attestation lapses", func(h *hotel) { h.adm.amdBinding = "lapsed" }},
+		{"admissible free drops to 0", func(h *hotel) { h.backoffUntil = time.Now().Add(time.Minute) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cc := newClaimChain(t, []string{"a", "b"}, 1, nil)
+			cc.setAside("b", cc.readyHids("b")...) // a holds the only ready room
+			b, h := cc.b, cc.b.hotelByID("a")
+			b.mu.Lock()
+			ph := b.pool.hotel("a")
+			ph.claims = claimInFlightMax
+			b.mu.Unlock()
+			creates := cc.hotelCreates("a", "b")
+			got := make(chan claimReply, 1)
+			go func() { got <- cc.create(context.Background(), "key1", "K", claimCreateBody("a")) }()
+			waitFor(t, "the claim queued for a slot on a", func() bool {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				return len(ph.claimQueue) == 1
+			})
+			b.mu.Lock()
+			c.lapse(h)
+			b.mu.Unlock()
+			b.poolClaimEnd(h) // one slot frees: the queued claim gets it
+			r := <-got
+			b.mu.Lock()
+			inFlight, queued := ph.claims, len(ph.claimQueue)
+			b.mu.Unlock()
+			if cc.claimsOn("a") != 0 {
+				t.Fatalf("a claim was sent to a after the slot wait: %d", cc.claimsOn("a"))
+			}
+			if cc.counts("a").ready != 1 || inFlight != claimInFlightMax-1 || queued != 0 {
+				t.Fatalf("a: %d ready, %d claims in flight, %d queued; want the room ready again and the slot back (%d)", cc.counts("a").ready, inFlight, queued, claimInFlightMax-1)
+			}
+			if r.status != 201 || cc.claimsOn("b") != 0 || cc.hotelCreates("a", "b") != creates+1 {
+				t.Fatalf("create: %d %s, %d cold creates; want it cold", r.status, r.body, cc.hotelCreates("a", "b")-creates)
+			}
+			b.mu.Lock()
+			ph.claims = 0
+			b.mu.Unlock()
+		})
+	}
+}
+
+// Test 13a. On the native door the claim path's errors use the native
+// envelope ({"error": {"code", "message"}}, Retry-After as a header): the
+// journal gate, a won not recorded, a delete by label during the claim, the
+// 422, and the fixed 409 request_outcome_unknown.
+func TestNativeErrorsUseNativeEnvelope(t *testing.T) {
+	ctx := context.Background()
+	t.Run("journal gate", func(t *testing.T) {
+		cc := newClaimChain(t, []string{"a"}, 1, nil)
+		old := poolOpenJournal
+		poolOpenJournal = func(string) (*claimJournal, claimJournalHeads, error) {
+			return nil, claimJournalHeads{}, errors.New("claim journal: a head file cannot be read: input/output error")
+		}
+		t.Cleanup(func() { poolOpenJournal = old })
+		cc.restartUp()
+		r := cc.native(ctx, "key1", "K", nativeBody("a"))
+		if r.status != 503 || nativeCodeOf(r) != "sold_out" || r.hdr.Get("Retry-After") != "1" {
+			t.Fatalf("keyed create before the journal is read: %d %v %s", r.status, r.hdr, r.body)
+		}
+	})
+	t.Run("won not recorded", func(t *testing.T) {
+		cc := newClaimChain(t, []string{"a"}, 1, nil)
+		gate := &wonGate{}
+		gate.fail.Store(true)
+		cc.withJournalDisk(gate.disk())
+		r := cc.native(ctx, "key1", "", nativeBody("a"))
+		if r.status != 503 || nativeCodeOf(r) != "sold_out" || r.hdr.Get("Retry-After") != "1" {
+			t.Fatalf("won not recorded: %d %v %s", r.status, r.hdr, r.body)
+		}
+	})
+	t.Run("deleted during create", func(t *testing.T) {
+		cc := newClaimChain(t, []string{"a"}, 1, nil)
+		hook(t, &claimBeforeWon, once(cc.tombstone))
+		r := cc.native(ctx, "key1", "K", nativeBody("a"))
+		if r.status != 409 || nativeCodeOf(r) != "deleted_during_create" {
+			t.Fatalf("a delete by label during the claim: %d %s", r.status, r.body)
+		}
+		if again := cc.native(ctx, "key1", "K", nativeBody("a")); again.status != 409 || !bytes.Equal(again.body, r.body) {
+			t.Fatalf("its retry: %d %s, want the same 409", again.status, again.body)
+		}
+	})
+	t.Run("key reused", func(t *testing.T) {
+		cc := newClaimChain(t, []string{"a"}, 1, nil)
+		cc.native(ctx, "key1", "K", nativeBody("a"))
+		if r := cc.native(ctx, "key1", "K", nativeBody("b")); r.status != 422 || nativeCodeOf(r) != "idempotency_key_reused" {
+			t.Fatalf("another body: %d %s", r.status, r.body)
+		}
+	})
+	t.Run("request outcome unknown", func(t *testing.T) {
+		c := &capture{hdr: http.Header{}, status: 200}
+		compatErr(c, 409, "request_outcome_unknown", claimUnknownMessage, 0)
+		a := &claimAnswer{status: 409, body: c.buf.Bytes(), fingerprint: "f", unknown: true}
+		nw := httptest.NewRecorder()
+		writeClaimReplayDoor(nw, a, "f", true)
+		if r := (claimReply{nw.Code, nw.Header(), nw.Body.Bytes()}); r.status != 409 || nativeCodeOf(r) != "request_outcome_unknown" {
+			t.Fatalf("native: %d %s", r.status, r.body)
+		}
+		cw := httptest.NewRecorder()
+		writeClaimReplayDoor(cw, a, "f", false)
+		if cw.Code != 409 || !bytes.Equal(cw.Body.Bytes(), a.body) {
+			t.Fatalf("compat: %d %s, want the recorded answer", cw.Code, cw.Body.Bytes())
+		}
+	})
+}
+
+// Test 13b. A room a native create claimed answers the native routes as
+// the guest's room: GET, list and exec; another guest gets 404; network
+// changes 409 ready_room_network_fixed; delete ends it.
+func TestNativeClaimedRoomRoutes(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	r := cc.native(context.Background(), "key1", "K", nativeBody("a"))
+	bid, _ := docOf(r)["id"].(string)
+	if r.status != 202 || docOf(r)["run_id"] == nil {
+		t.Fatalf("claim: %d %s", r.status, r.body)
+	}
+	cc.sync("a")
+	hid := strings.TrimPrefix(bid, "a.")
+	gets := func() int { return cc.fronts["a"].seen("GET /v1/sandboxes/" + hid) }
+	before := gets()
+	if st, _ := cc.as("key2", "GET", "/v1/sandboxes/"+bid, false); st != 404 || gets() != before {
+		t.Fatalf("g2 GET %s: %d, %d hotel calls; want 404 from the broker", bid, st, gets()-before)
+	}
+	// The rig's front has no room GET (the mapped-room tests cover the
+	// document): the owner's GET reaching the room on its hotel is the
+	// routing under test.
+	if cc.as("key1", "GET", "/v1/sandboxes/"+bid, false); gets() != before+1 {
+		t.Fatalf("g1 GET %s: %d hotel calls, want the room's hotel asked once", bid, gets()-before)
+	}
+	_, doc := cc.as("key1", "GET", "/v1/sandboxes", false)
+	if s := listIDs(doc)[bid]; s == nil || !sameLabels(labelsOf(s), map[string]string{"job": "a"}) {
+		t.Fatalf("list of g1: %v, want %s with label job=a", doc, bid)
+	}
+	if st, doc := cc.as("key1", "POST", "/v1/sandboxes/"+bid+"/exec", false); st != 200 {
+		t.Fatalf("exec on %s: %d %v", bid, st, doc)
+	}
+	allow := map[string]any{"mode": "allowlist", "allow": []string{"pypi.org"}}
+	if n := cc.call("key1", "PUT", "/v1/sandboxes/"+bid+"/network", false, allow); n.status != 409 || n.code() != "ready_room_network_fixed" {
+		t.Fatalf("network change: %d %s", n.status, n.body)
+	}
+	if st, doc := cc.as("key1", "DELETE", "/v1/sandboxes/"+bid, false); st != 204 && st != 202 {
+		t.Fatalf("DELETE %s: %d %v", bid, st, doc)
+	}
+}
