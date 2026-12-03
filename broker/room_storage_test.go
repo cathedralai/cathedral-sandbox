@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,13 +27,33 @@ type roomStorageTest struct {
 	api    *fakeHippiusAPI
 	s      *vmStore
 	rclone *fakeRcloneRelease
+	s3     *fakeHippiusS3
+}
+
+// egressHotel sets hotel id's egress_ip label ("" removes it), keeping its other labels.
+func egressHotel(tc *testChain, id, ip string) {
+	setHotel(tc, id, func(h *hotel) {
+		h.cfgMu.Lock()
+		l := map[string]string{}
+		for k, v := range h.cfg.Labels {
+			l[k] = v
+		}
+		if ip == "" {
+			delete(l, "egress_ip")
+		} else {
+			l["egress_ip"] = ip
+		}
+		h.cfg.Labels = l
+		h.cfgMu.Unlock()
+	})
 }
 
 func newRoomStorageTest(t *testing.T, guests ...string) *roomStorageTest {
 	t.Helper()
 	tc := newChain(t)
-	for _, id := range []string{"a", "b", "c"} {
+	for i, id := range []string{"a", "b", "c"} {
 		setDiskBudget(tc, id, intp(0))
+		egressHotel(tc, id, fmt.Sprintf("203.0.113.%d", 10+i))
 	}
 	s := &vmStore{dir: t.TempDir(), recs: map[string]*vmRecord{}, busy: map[string]bool{}, now: time.Now}
 	s.loadStorageAtStart(&hippiusConfig{HotkeySS58: hippiusTestHotkey, SignerSocket: "/run/hippius-signer/sign.sock"}, nil)
@@ -40,7 +61,7 @@ func newRoomStorageTest(t *testing.T, guests ...string) *roomStorageTest {
 	api := &fakeHippiusAPI{t: t, balance: "5.000000000"}
 	apiSrv := httptest.NewServer(api)
 	t.Cleanup(apiSrv.Close)
-	_, s3Srv := newFakeHippiusS3(t)
+	s3, s3Srv := newFakeHippiusS3(t)
 	c := newHippiusClientWith(apiSrv.URL, s3Srv.URL, hippiusRegion, hippiusTestHotkey, &fakeHippiusSigner{}, hippiusTestCred())
 	c.backoffBase, c.backoffCap = time.Millisecond, 2*time.Millisecond
 	s.mu.Lock()
@@ -54,7 +75,7 @@ func newRoomStorageTest(t *testing.T, guests ...string) *roomStorageTest {
 	st.roomGuests = guests
 	s.mu.Unlock()
 	tc.b.vms = s
-	rt := &roomStorageTest{testChain: tc, api: api, s: s, rclone: rel}
+	rt := &roomStorageTest{testChain: tc, api: api, s: s, rclone: rel, s3: s3}
 	// Before the state dir goes: no rclone write still running into it.
 	t.Cleanup(func() { rt.settled(t) })
 	return rt
@@ -691,5 +712,109 @@ func TestRoomStorageClientWrittenOnceAndOnlyChecked(t *testing.T) {
 	rt.idle(t)
 	if clientPuts() != 2 || rt.rclone.count() != gets {
 		t.Fatalf("written again: puts %d, downloads %d then %d", clientPuts(), gets, rt.rclone.count())
+	}
+}
+
+// A sandbox key names its hotel's public egress_ip and nothing wider. A
+// hotel without one never gets a sandbox room from the fallback (429 as
+// before) and never gets a key minted (fail closed, logged).
+func TestRoomStorageKeyNeverOpenToEveryAddress(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	// Only b has a public egress_ip: a has none, c a private one.
+	egressHotel(rt.testChain, "a", "")
+	egressHotel(rt.testChain, "c", "10.0.0.7")
+	_, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	id, _ := doc["id"].(string)
+	if !strings.HasPrefix(id, "b.") {
+		t.Fatalf("the fallback placed %q, want hotel b (the one with a public egress_ip): %v", id, doc)
+	}
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+	rt.settled(t)
+	act := rt.api.active("csb-" + id + "-")
+	if len(act) != 1 {
+		t.Fatalf("keys %v", act)
+	}
+	if ips := rt.api.token(act[0]).IPs; len(ips) != 1 || ips[0] != "203.0.113.11" {
+		t.Fatalf("key ip_allowlist %v, want [203.0.113.11]", ips)
+	}
+
+	// b loses its label: the renewal mints nothing and says why.
+	egressHotel(rt.testChain, "b", "")
+	minted := rt.api.minted()
+	rt.s.mu.Lock()
+	rt.s.st.entries[id].ExpiresAt = time.Now().Unix() + 60 // due for renewal
+	rt.s.mu.Unlock()
+	if err := rt.b.roomStorageEnsure(context.Background(), id); !errors.Is(err, errRoomStorageNoEgress) {
+		t.Fatalf("ensure on a hotel with no egress_ip: %v", err)
+	}
+	if rt.api.minted() != minted {
+		t.Fatalf("a key was minted for a hotel with no egress_ip")
+	}
+
+	// No hotel with a public egress_ip: no fallback, 429 disk_sold_out as before.
+	status, doc2 := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	if status != 429 || !strings.Contains(fmt.Sprint(doc2), "disk_sold_out") {
+		t.Fatalf("no egress hotel: %d %v", status, doc2)
+	}
+	if rt.api.minted() != minted {
+		t.Fatalf("a key was minted with no egress hotel")
+	}
+	for _, tok := range rt.api.active("") {
+		for _, ip := range rt.api.token(tok).IPs {
+			if ip == "0.0.0.0/0" || ip == "::/0" {
+				t.Fatalf("key %s is open to every address", tok)
+			}
+		}
+	}
+
+	// And the client itself refuses an open entry, for any caller.
+	for _, open := range []string{"0.0.0.0/0", "::/0"} {
+		_, _, _, err := rt.s.st.client.createSubToken(context.Background(), "csb-x-1", hippiusTestBucket, "sbx/a.sbx_1/", []string{open}, time.Now().Add(time.Hour))
+		if err == nil || !strings.Contains(err.Error(), "open to every address") {
+			t.Fatalf("createSubToken(%s): %v", open, err)
+		}
+	}
+	if rt.api.minted() != minted {
+		t.Fatalf("an open key reached the API")
+	}
+}
+
+// The daily size pass measures sandbox folders too, so a sandbox over 110%
+// of its ordered disk raises the same OPS-ALERT as a VM.
+func TestRoomStorageFolderSizeIsMeasured(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	_, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	id, _ := doc["id"].(string)
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+	rt.settled(t)
+	const gib = int64(1) << 30
+	rt.s3.put(hippiusTestBucket, "sbx/"+id+"/a", 30*gib)
+	rt.s3.put(hippiusTestBucket, "sbx/"+id+"/deep/b", 26*gib)
+	rt.s3.put(hippiusTestBucket, "vm/vm-0123456789ab/c", 5)
+	rt.s3.put(hippiusTestBucket, "sbx/not a room/d", 7)
+	rt.s3.put(hippiusTestBucket, "loose", 3)
+	sizes, err := rt.s.st.client.bucketFolderBytes(context.Background(), hippiusTestBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{"sbx/" + id + "/": 56 * gib, "vm/vm-0123456789ab/": 5, "": 10}
+	if len(sizes) != len(want) {
+		t.Fatalf("sizes %v, want %v", sizes, want)
+	}
+	for k, v := range want {
+		if sizes[k] != v {
+			t.Fatalf("sizes %v, want %v", sizes, want)
+		}
+	}
+	var alerts []string
+	rt.s.mu.Lock()
+	rt.s.alert = func(msg string) { alerts = append(alerts, msg) } // called under s.mu
+	rt.s.mu.Unlock()
+	rt.s.storageSizes(context.Background(), true)
+	rt.s.mu.Lock()
+	got := append([]string(nil), alerts...)
+	rt.s.mu.Unlock()
+	if len(got) != 1 || !strings.Contains(got[0], id) || !strings.Contains(got[0], "56.0 GiB, over 110% of its 50 GiB") {
+		t.Fatalf("alerts %q", got)
 	}
 }

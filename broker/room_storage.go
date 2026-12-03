@@ -79,6 +79,8 @@ var (
 	roomStorageIDRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.sbx_[A-Za-z0-9]{1,32}$`)
 	roomStorageGuestRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	errRoomStorageOff  = errors.New("sandbox storage: off or not loaded")
+	// errRoomStorageNoEgress: the room's hotel has no public egress_ip label.
+	errRoomStorageNoEgress = errors.New("sandbox storage: the hotel has no public egress_ip label")
 )
 
 // roomStorageLine is one folder in sandbox-storage.json: a vmStorage entry
@@ -288,6 +290,19 @@ func (b *broker) roomStorageFallback(g *guestState, pl placement, body []byte) *
 		log.Printf("sandboxes: Hippius fallback not taken for guest %s: the room's network does not reach %s", g.cfg.ID, endpoint)
 		return nil
 	}
+	// Only a hotel with a public egress_ip: the room's key names that address.
+	ids := b.roomStorageEgressHotels()
+	if len(pl.ids) > 0 {
+		for id := range ids {
+			if !pl.ids[id] {
+				delete(ids, id)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		log.Printf("sandboxes: Hippius fallback not taken for guest %s: no hotel it may use has a public egress_ip label", g.cfg.ID)
+		return nil
+	}
 	res["disk_gib"] = roomStorageLocalGiB
 	local, err := json.Marshal(payload)
 	if err != nil {
@@ -295,6 +310,7 @@ func (b *broker) roomStorageFallback(g *guestState, pl placement, body []byte) *
 	}
 	lpl := pl
 	lpl.diskGiB = roomStorageLocalGiB
+	lpl.ids, lpl.prefer = ids, false // no "prefer" move to a hotel outside them
 	return &roomFallback{ordered: pl.diskGiB, local: roomStorageLocalGiB, pl: lpl, body: local}
 }
 
@@ -452,36 +468,30 @@ func (b *broker) roomStorageDeleted(id string) {
 	}
 }
 
-// roomStorageIP is the ip_allowlist of a room's key: the public IP of the
-// hotel's host, where room egress leaves, as a VM key names its host's IP.
-// Hippius stores it and does not enforce it (spec row 6); createSubToken
-// refuses an empty list. In order: the hotel's "egress_ip" label, its API
-// host when that is a public IP or a name that resolves to one, else any
-// address (a hotel reached over a private path names none).
-func roomStorageIP(ctx context.Context, h *hotel) string {
-	public := func(ip net.IP) bool { return ip != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() }
-	if ip := net.ParseIP(strings.TrimSpace(h.labels()["egress_ip"])); public(ip) {
-		return ip.String()
+// roomStorageEgressIP is the ip_allowlist of a room's key: the hotel's
+// public egress address, from its "egress_ip" label. "" when the hotel has
+// no public egress_ip: then no sandbox key is minted there and the fallback
+// never places a room there. A key open to every address is never minted.
+func roomStorageEgressIP(h *hotel) string {
+	if h == nil {
+		return ""
 	}
-	u, err := url.Parse(h.cfg.API)
-	if err != nil || u.Hostname() == "" {
-		return "0.0.0.0/0"
+	ip := net.ParseIP(strings.TrimSpace(h.labels()["egress_ip"]))
+	if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return ""
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil {
-		if public(ip) {
-			return ip.String()
-		}
-		return "0.0.0.0/0"
-	}
-	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	ips, _ := net.DefaultResolver.LookupIP(lctx, "ip4", u.Hostname())
-	for _, ip := range ips {
-		if public(ip) {
-			return ip.String()
+	return ip.String()
+}
+
+// roomStorageEgressHotels: the ids of the hotels with a public egress_ip.
+func (b *broker) roomStorageEgressHotels() map[string]bool {
+	out := map[string]bool{}
+	for _, h := range b.hotelList() {
+		if roomStorageEgressIP(h) != "" {
+			out[h.cfg.ID] = true
 		}
 	}
-	return "0.0.0.0/0"
+	return out
 }
 
 // roomStorageTarget is the room as the broker holds it now: its hotel, hotel
@@ -702,7 +712,14 @@ func (b *broker) roomStorageEnsure(ctx context.Context, id string) error {
 		s.mu.Unlock()
 	}
 
-	// 2. Mint.
+	// 2. Mint, only for a hotel with a public egress_ip: never a key open to
+	// every address.
+	ip := roomStorageEgressIP(h)
+	if ip == "" {
+		log.Printf("sandboxes: no Hippius key for %s: hotel %s has no public egress_ip label, and a key open to every address is never minted", id, h.cfg.ID)
+		s.storageRetryLater(id, "")
+		return errRoomStorageNoEgress
+	}
 	s.mu.Lock()
 	e = st.entries[id]
 	if e == nil || e.State == vmStorageDeleting {
@@ -714,7 +731,7 @@ func (b *broker) roomStorageEnsure(ctx context.Context, id string) error {
 	name := fmt.Sprintf("csb-%s-%d", id, now)
 	bucket, prefix := e.Bucket, e.Prefix
 	s.mu.Unlock()
-	tokID, akid, secret, err := st.client.createSubToken(ctx, name, bucket, prefix, []string{roomStorageIP(ctx, h)}, time.Unix(exp, 0))
+	tokID, akid, secret, err := st.client.createSubToken(ctx, name, bucket, prefix, []string{ip}, time.Unix(exp, 0))
 	if err != nil {
 		s.noteHippiusErr(err)
 		if serr := s.storageSweep(ctx, id, false); serr != nil {
