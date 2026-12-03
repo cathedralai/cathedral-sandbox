@@ -317,6 +317,9 @@ func (s *nativeIdemStore) loadOnce(now time.Time) bool {
 				put()
 			}
 			if err != nil {
+				if err != io.EOF {
+					rerr = err // a read error after some bytes: the rest of the segment is unread
+				}
 				break
 			}
 		}
