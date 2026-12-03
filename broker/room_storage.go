@@ -764,11 +764,11 @@ func (b *broker) roomStorageEnsure(ctx context.Context, id string) error {
 }
 
 // handleRoomStorage is GET /v1/sandboxes/{id}/storage, for the room's own
-// guest (handleRoom checked ownership): the storage block and the rclone
-// config the room holds now, read back from the room, so the broker keeps no
-// secret to serve it. rclone_config is null before the first key is in the
-// room or when the read fails. 404 storage_not_found: no Hippius storage.
-func (b *broker) handleRoomStorage(w http.ResponseWriter, r *http.Request, h *hotel, hid, bid string) {
+// guest (handleRoom checked ownership): the storage block only. It never
+// carries the scoped key, the bucket or the prefix: the key goes to the
+// room alone, through the files the broker writes there. No hotel call.
+// 404 storage_not_found: the room has no Hippius storage.
+func (b *broker) handleRoomStorage(w http.ResponseWriter, bid string) {
 	if !b.roomStorageAny() {
 		writeErr(w, 404, "storage_not_found", "sandbox "+bid+" has no Hippius storage")
 		return
@@ -800,16 +800,8 @@ func (b *broker) handleRoomStorage(w http.ResponseWriter, r *http.Request, h *ho
 	block["endpoint"] = endpoint
 	block["egress_host"] = egress
 	block["key_expires_at"] = keyExpires
-	var conf any
-	if e.TokenID != "" {
-		status, _, out, err := h.do(r.Context(), http.MethodGet, "/v1/sandboxes/"+url.PathEscape(hid)+"/files",
-			url.Values{"path": {roomStoragePath}}, nil, 30*time.Second)
-		if err == nil && status == 200 {
-			conf = string(out)
-		}
-	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, map[string]any{"id": bid, "storage": block, "rclone_config": conf})
+	writeJSON(w, 200, map[string]any{"id": bid, "storage": block})
 }
 
 // roomStorageLoop renews keys and ends the folders of gone rooms. The

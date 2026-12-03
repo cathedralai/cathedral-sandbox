@@ -256,15 +256,19 @@ func TestRoomStorageOwnerReadsStorage(t *testing.T) {
 	id, _ := doc["id"].(string)
 	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
 	rt.idle(t)
-	// The fake hotel serves no file GET: the block comes, the config is null.
+	// The block only: never the scoped key, the bucket or the prefix.
+	before := len(roomHotel(rt.testChain, id).calls)
 	status, got := rt.call(t, "key1", "GET", "/v1/sandboxes/"+id+"/storage", nil)
 	sv, _ := got["storage"].(map[string]any)
 	if status != 200 || got["id"] != id || sv["kind"] != "hippius" || sv["ordered_disk_gib"] != 50.0 || sv["local_gib"] != 10.0 ||
-		sv["remote"] != "storage" || sv["egress_host"] != "s3.hippius.com" || sv["key_expires_at"] == nil || got["rclone_config"] != nil {
+		sv["remote"] != "storage" || sv["egress_host"] != "s3.hippius.com" || sv["key_expires_at"] == nil || len(got) != 2 {
 		t.Fatalf("owner GET: %d %v", status, got)
 	}
-	if strings.Contains(storageJSONText(got), hippiusTestBucket) {
-		t.Fatalf("the block names the bucket: %v", got)
+	if text := storageJSONText(got); strings.Contains(text, hippiusTestBucket) || strings.Contains(text, "sbx/") || strings.Contains(text, "secret") {
+		t.Fatalf("the block names the folder or a secret: %v", got)
+	}
+	if after := len(roomHotel(rt.testChain, id).calls); after != before {
+		t.Fatalf("the storage read called the hotel %d times", after-before)
 	}
 	// Another guest: 404, as for any room it does not own.
 	if status, _ := rt.call(t, "key2", "GET", "/v1/sandboxes/"+id+"/storage", nil); status != 404 {
