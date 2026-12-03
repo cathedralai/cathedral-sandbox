@@ -1834,7 +1834,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			if err != nil {
 				last = createResult{status: 502, doc: map[string]any{"error": map[string]string{"code": "hotel_unreachable", "message": "hotel " + h.cfg.ID + " did not answer"}}, from: h}
 			} else {
-				last = createResult{status: status, body: out, header: http.Header{"X-Broker-Hotel": {h.cfg.ID}}, from: h}
+				last = createResult{status: status, body: out, header: passedHeader(h, status, hdr), from: h}
 			}
 			if (status >= 400 && status < 500) || guestImage { // the request itself is wrong: no retry
 				g.failed++

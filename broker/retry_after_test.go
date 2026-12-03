@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -15,11 +16,18 @@ import (
 // drops the connection: hotel_unreachable), and every call at all to a hotel
 // marked down with 500, so its health and room list fail too.
 type failingHotels struct {
-	mu     sync.Mutex
-	status int
-	body   any
-	drop   bool
-	down   map[string]bool
+	mu         sync.Mutex
+	status     int
+	body       any
+	drop       bool
+	retryAfter string // the hotel's own Retry-After header on its create answer
+	down       map[string]bool
+}
+
+func (fh *failingHotels) setRetryAfter(v string) {
+	fh.mu.Lock()
+	fh.retryAfter = v
+	fh.mu.Unlock()
 }
 
 func (fh *failingHotels) set(status int, body any, drop bool) {
@@ -40,7 +48,7 @@ func (fh *failingHotels) setDown(id string, down bool) {
 func (fh *failingHotels) wrap(id string, f *fakeHotel, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fh.mu.Lock()
-		status, body, drop, down := fh.status, fh.body, fh.drop, fh.down[id]
+		status, body, drop, ra, down := fh.status, fh.body, fh.drop, fh.retryAfter, fh.down[id]
 		fh.mu.Unlock()
 		if down {
 			http.Error(w, "down", 500)
@@ -55,6 +63,9 @@ func (fh *failingHotels) wrap(id string, f *fakeHotel, next http.Handler) http.H
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
+			if ra != "" {
+				w.Header().Set("Retry-After", ra)
+			}
 			w.WriteHeader(status)
 			_ = json.NewEncoder(w).Encode(body)
 			return
@@ -281,5 +292,110 @@ func TestCapacityShowsHotelState(t *testing.T) {
 		if row := capacityRow(t, tc, v.key, v.path, "b"); row["state"] != "down" || row["resting_until"] != nil || row["up"] != false || row["down_since"] == nil {
 			t.Fatalf("%s %s: down row %v", v.key, v.path, row)
 		}
+	}
+}
+
+// clientRaw is clientCall with the answer's headers.
+func (tc *testChain) clientRaw(t *testing.T, body []byte) (int, http.Header, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest("POST", tc.srv.URL+"/v1/sandboxes", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer key1")
+	req.Header.Set("User-Agent", "cathedral-harbor/0.1.5")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var doc map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&doc)
+	return resp.StatusCode, resp.Header, doc
+}
+
+// The hotel's own value wins: a usable retry_after in its body (the header
+// then says the same), else its own Retry-After header. A value the broker
+// cannot use (not whole seconds, or over maxHotelRetryAfter) is replaced by
+// the rest left, in the header and the body alike.
+func TestHotelsOwnRetryAfterIsKept(t *testing.T) {
+	fh := &failingHotels{}
+	tc := r6Chain(t, "", fh.wrap)
+	rest := int(hotelFailBackoff / time.Second)
+	errBody := func(extra any) map[string]any {
+		d := map[string]any{"error": map[string]any{"code": "docker_timeout", "message": "slow"}}
+		if extra != nil {
+			d["retry_after"] = extra
+		}
+		return d
+	}
+	for _, c := range []struct {
+		name      string
+		body      map[string]any
+		header    string
+		want      int
+		wantField any // the body's retry_after as the guest reads it
+	}{
+		{"body value", errBody(42), "", 42, float64(42)},
+		{"body value over the header", errBody(42), "30", 42, float64(42)},
+		{"header only", errBody(nil), "30", 30, float64(30)},
+		{"body value not whole seconds", errBody(2.5), "", rest, float64(rest)},
+		{"body value a string", errBody("soon"), "", rest, float64(rest)},
+		{"body value too large", errBody(maxHotelRetryAfter + 1), "", rest, float64(rest)},
+		{"header too large", errBody(nil), strconv.Itoa(maxHotelRetryAfter + 1), rest, float64(rest)},
+	} {
+		for _, id := range []string{"a", "b", "c"} {
+			setHotel(tc, id, func(h *hotel) { h.backoffUntil, h.failed = time.Time{}, 0 })
+		}
+		fh.set(504, c.body, false)
+		fh.setRetryAfter(c.header)
+		status, hdr, doc := tc.rawCall(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20", "hotels": []string{"b"}})
+		ra := retryAfterOf(t, hdr)
+		ok := ra == c.want || (c.want == rest && ra == rest-1) // the rest left, read a moment later
+		if status != 504 || !ok || doc["retry_after"] != float64(ra) || errCode(doc) != "docker_timeout" {
+			t.Fatalf("%s: %d Retry-After %d, body %v; want %d in both", c.name, status, ra, doc, c.want)
+		}
+		if c.want != rest && doc["retry_after"] != c.wantField {
+			t.Fatalf("%s: body retry_after %v, want the hotel's %v", c.name, doc["retry_after"], c.wantField)
+		}
+		// Compat reads the header: the same value.
+		for _, id := range []string{"a", "b", "c"} {
+			setHotel(tc, id, func(h *hotel) { h.backoffUntil, h.failed = time.Time{}, 0 })
+		}
+		cstatus, chdr, cdoc := tc.clientRaw(t, mustMarshal(map[string]any{"template": "room-1x4"}))
+		d, _ := cdoc["detail"].(map[string]any)
+		if cra := retryAfterOf(t, chdr); cstatus != 504 || d["retry_after_s"] != float64(cra) || (c.want != rest && cra != c.want) {
+			t.Fatalf("%s: compat %d Retry-After %d, %v", c.name, cstatus, cra, cdoc)
+		}
+	}
+}
+
+// A 2xx gets neither Retry-After nor retry_after (native 202, compat 201),
+// and neither does a 4xx that had no Retry-After before (a hotel's 400 passed
+// through, even when the hotel sent a Retry-After header with it).
+func TestNoRetryAfterOnSuccessOrPlain4xx(t *testing.T) {
+	fh := &failingHotels{}
+	tc := r6Chain(t, "", fh.wrap)
+	status, hdr, doc := tc.rawCall(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20"})
+	if _, has := doc["retry_after"]; status != 202 || hdr.Get("Retry-After") != "" || has {
+		t.Fatalf("native 202: %d %q %v", status, hdr.Get("Retry-After"), doc)
+	}
+	status, hdr, doc = tc.rawCall(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20", "count": 2})
+	if _, has := doc["retry_after"]; status != 202 || hdr.Get("Retry-After") != "" || has {
+		t.Fatalf("native batch 202: %d %q %v", status, hdr.Get("Retry-After"), doc)
+	}
+	status, hdr, doc = tc.clientRaw(t, mustMarshal(map[string]any{"template": "room-1x4"}))
+	if _, has := doc["retry_after"]; status != 201 || hdr.Get("Retry-After") != "" || has || doc["retry_after_s"] != nil {
+		t.Fatalf("compat 201: %d %q %v", status, hdr.Get("Retry-After"), doc)
+	}
+
+	fh.set(400, map[string]any{"error": map[string]any{"code": "invalid_resources", "message": "no"}}, false)
+	fh.setRetryAfter("7")
+	status, hdr, doc = tc.rawCall(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20", "hotels": []string{"b"}})
+	if _, has := doc["retry_after"]; status != 400 || errCode(doc) != "invalid_resources" || hdr.Get("Retry-After") != "" || has {
+		t.Fatalf("hotel 400: %d %q %v", status, hdr.Get("Retry-After"), doc)
+	}
+	status, hdr, cdoc := tc.clientRaw(t, mustMarshal(map[string]any{"template": "room-1x4", "hotels": []string{"b"}}))
+	d, _ := cdoc["detail"].(map[string]any)
+	if status != 400 || d["error"] != "invalid_resources" || hdr.Get("Retry-After") != "" || d["retry_after_s"] != nil {
+		t.Fatalf("compat hotel 400: %d %q %v", status, hdr.Get("Retry-After"), cdoc)
 	}
 }

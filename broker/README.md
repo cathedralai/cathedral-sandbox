@@ -115,12 +115,15 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
 - A create a hotel fails (502 `hotel_unreachable`, or the hotel's own 5xx
   passed through, such as 504 `docker_timeout`) rests that hotel for 10 s,
   and a create in that window gets 503 `hotels_unavailable`. The 5xx carries
-  `Retry-After`: the rest left on the hotel that answered, rounded up, at
-  least 1 s. When that hotel is not resting (a 502 `image_pull_failed` for
-  the guest's own image does not rest it) it is 5 s, the value of the
-  broker's own 503s. A native create error with `Retry-After` also carries
-  it in the body as `retry_after` (seconds), a batch with no room started
-  included; the compat path keeps `retry_after_s` (`retry_after.go`).
+  `Retry-After`. It is the hotel's own value when it sent one (`retry_after`
+  in its JSON body, else its `Retry-After` header; whole seconds, 1 to 300).
+  Else it is the rest left on the hotel that answered, rounded up, at least
+  1 s. When that hotel is not resting (a 502 `image_pull_failed` for the
+  guest's own image does not rest it) it is 5 s, the value of the broker's
+  own 503s. A native create error with `Retry-After` also carries it in the
+  body as `retry_after` (seconds), a batch with no room started included;
+  the compat path keeps `retry_after_s` (`retry_after.go`). A 2xx, and a 4xx
+  that had no `Retry-After` before, get neither.
 
 ## Hotel choice
 
