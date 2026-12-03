@@ -12,8 +12,8 @@ import (
 
 // AB#1116: `ctcli desktop` opens the guest port socket as a compat caller.
 // The compat answer goes through a capture writer that cannot hijack, so the
-// socket takes handleRoom's native path with the real writer; refusals keep
-// the client envelope.
+// socket takes handleRoom's native path with the real writer, and its
+// refusals come in the native error format (spec 2b r2, P1).
 
 const ctcliAgent = "ctcli/0.7.0"
 
@@ -32,8 +32,19 @@ func uuidOfRoom(t *testing.T, tc *testChain, bid string) string {
 	return rm.uuid
 }
 
-// compatRefusal is the code of a compat (client envelope) error answer, or
-// "" when the body is not one.
+// nativeRefusal is the code of a native error answer ({"error": {"code"}}),
+// or "" when the body is not one.
+func nativeRefusal(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer resp.Body.Close()
+	var doc map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatalf("refusal body: %v", err)
+	}
+	return errCode(doc)
+}
+
+// compatRefusal is the code of a compat (client envelope) error answer.
 func compatRefusal(t *testing.T, resp *http.Response) string {
 	t.Helper()
 	defer resp.Body.Close()
@@ -115,7 +126,7 @@ func TestCompatPortPathWithoutUpgradeKeepsTheCapture(t *testing.T) {
 	}
 }
 
-func TestCompatPortSocketRefusalsUseTheClientEnvelope(t *testing.T) {
+func TestCompatPortSocketRefusalsUseTheNativeFormat(t *testing.T) {
 	t.Run("hotel without the capability", func(t *testing.T) {
 		hotel := &portWSHotel{}
 		tc, room, srv := portWSChain(t, hotel)
@@ -124,7 +135,7 @@ func TestCompatPortSocketRefusalsUseTheClientEnvelope(t *testing.T) {
 		if resp.StatusCode != 501 {
 			t.Fatalf("status %d, want 501", resp.StatusCode)
 		}
-		if code := compatRefusal(t, resp); code != "guest_port_ws_unsupported" {
+		if code := nativeRefusal(t, resp); code != "guest_port_ws_unsupported" {
 			t.Fatalf("code %q", code)
 		}
 		hotel.mu.Lock()
@@ -142,7 +153,7 @@ func TestCompatPortSocketRefusalsUseTheClientEnvelope(t *testing.T) {
 		if resp.StatusCode != 400 {
 			t.Fatalf("status %d, want 400", resp.StatusCode)
 		}
-		if code := compatRefusal(t, resp); code != "invalid_websocket" {
+		if code := nativeRefusal(t, resp); code != "invalid_websocket" {
 			t.Fatalf("code %q", code)
 		}
 	})
@@ -158,10 +169,12 @@ func TestCompatPortSocketRefusalsUseTheClientEnvelope(t *testing.T) {
 		if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "7" {
 			t.Fatalf("status %d Retry-After %q, want 429 and 7", resp.StatusCode, resp.Header.Get("Retry-After"))
 		}
-		if code := compatRefusal(t, resp); code != "port_sockets_hotel_limit" {
+		if code := nativeRefusal(t, resp); code != "port_sockets_hotel_limit" {
 			t.Fatalf("code %q", code)
 		}
 	})
+	// The UUID lookup is compatRoom's own: an unknown or another guest's UUID
+	// keeps the client envelope's 404, before any native gate.
 	t.Run("another guest's room", func(t *testing.T) {
 		tc, room, srv := portWSChain(t, &portWSHotel{})
 		_, _, resp := portWSDial(t, srv, "/v1/sandboxes/"+uuidOfRoom(t, tc, room)+"/ports/6080/ws",
@@ -175,8 +188,8 @@ func TestCompatPortSocketRefusalsUseTheClientEnvelope(t *testing.T) {
 	})
 }
 
-// An ended room answers 410, as on the native route, so ctcli says the
-// sandbox ended instead of "not found".
+// An ended room answers the native 410, as on the native route, so ctcli
+// says the sandbox ended instead of "not found".
 func TestCompatPortSocketOnAnEndedRoomIs410(t *testing.T) {
 	tc, room, srv := portWSChain(t, &portWSHotel{})
 	uuid := uuidOfRoom(t, tc, room)
@@ -186,7 +199,7 @@ func TestCompatPortSocketOnAnEndedRoomIs410(t *testing.T) {
 	if resp.StatusCode != 410 {
 		t.Fatalf("status %d, want 410", resp.StatusCode)
 	}
-	if code := compatRefusal(t, resp); code != "sandbox_gone" {
+	if code := nativeRefusal(t, resp); code != "sandbox_gone" {
 		t.Fatalf("code %q", code)
 	}
 	// Another compat route on the same ended room keeps today's 404.

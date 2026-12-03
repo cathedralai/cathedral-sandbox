@@ -765,9 +765,9 @@ One policy for every hotel in the pool, sealed or shared, operator or miner:
   room; raw byte pump after the hotel's 101, `guest_port_ws.go`). A compat
   caller (`ctcli/`, `cathedral-harbor/`, `computesdk-cathedral/`) opens the
   same socket on its UUID, `/v1/sandboxes/<uuid>/ports/<port>/ws`: the
-  upgrade takes the native path and gates with the real writer, and its
-  refusals come in the client envelope (`{"detail": {"error": ...}}`). An
-  ended room is 410 `sandbox_gone` on that route, as on the native one.
+  upgrade takes the native path and gates with the real writer, so its
+  refusals come in the native error format (`{"error": {"code", "message"}}`),
+  not the client envelope. An ended room is the native 410 `sandbox_gone`.
   `ctcli desktop` uses it for `ports/6080/ws`. The bytes pass through
   Cathedral's broker host, which can read them: this is not a sealed stream.
   Any other
