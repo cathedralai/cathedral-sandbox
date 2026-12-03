@@ -1173,7 +1173,7 @@ type answerRead struct {
 func (h *hotel) doHeadersMax(ctx context.Context, base, method, path string, query url.Values, body []byte, timeout time.Duration, extra http.Header, lim answerRead) (int, http.Header, []byte, func(), error) {
 	sent := time.Now()
 	status, hdr, out, release, err := h.doHeadersMaxSend(ctx, base, method, path, query, body, timeout, extra, lim)
-	if method == "POST" && path == "/v1/sandboxes" && (err != nil || status < 200 || status >= 500) {
+	if method == "POST" && path == "/v1/sandboxes" && (err != nil || status < 200 || status >= 500 || (status < 300 && !hasRoomID(out))) {
 		// The one choke point of every room start (a create, a pool create,
 		// a probe): a create with no usable answer may still start its room,
 		// whoever sent it and whatever forgets it (lend.go noteLostCreate).
@@ -4340,4 +4340,13 @@ func guestImageFault(body []byte) bool {
 		}
 	}
 	return false
+}
+
+// hasRoomID reports whether a create answer names the room it started: the
+// only 2xx answer that leaves no create uncertain (lend.go).
+func hasRoomID(out []byte) bool {
+	var doc struct {
+		ID string `json:"id"`
+	}
+	return json.Unmarshal(out, &doc) == nil && doc.ID != ""
 }

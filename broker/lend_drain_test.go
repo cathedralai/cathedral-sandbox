@@ -509,3 +509,29 @@ func TestAnchorOnAFileDrainedHotelSurvivesARestart(t *testing.T) {
 		t.Fatalf("after the restart: drain %v id %q", h.cfgDrain(), h.drainLaunchID())
 	}
 }
+
+// A 2xx create answer with no room id is no confirmation: the room may have
+// started. The drain inside the window gives no anchor (Codex P1 on e572e423).
+func TestCreateAnswerWithNoRoomIDKeepsTheDrainAnchorUnknown(t *testing.T) {
+	tc := lendChain(t)
+	lend(t, tc, "nc")
+	hn := tc.b.hotelByID("nc")
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && r.URL.Path == "/v1/sandboxes" {
+			writeJSON(w, 202, map[string]any{}) // accepted, no room id
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		status, hdr, out := forwardTo(hn.cfg.API, r, body)
+		passThrough(w, status, hdr, out)
+	}))
+	t.Cleanup(proxy.Close)
+	hn.cfg.API = proxy.URL
+	g := tc.b.guestFromKey(keyedRequest("key1"))
+	if _, err := tc.b.probeCreate(context.Background(), hn, g, "alpine:3.20"); err == nil {
+		t.Fatal("a 202 with no room id was taken for a room")
+	}
+	if doc := setDrain(t, tc, "nc", true); doc["drain_launch_id"] != drainLaunchUnknown {
+		t.Fatalf("drain after a 202 with no room id: %v", doc)
+	}
+}
