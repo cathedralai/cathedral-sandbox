@@ -137,6 +137,10 @@ type hotelConfig struct {
 	// value and none at or above it; disk_extra_gib is not counted. Nil: the
 	// disk_extra_gib rule above.
 	DiskAdmitUsedPct *float64 `json:"disk_admit_used_pct,omitempty"`
+	// PullOutsideSlot: a create's image is pulled on this hotel before the
+	// create takes a create slot (create_pull.go). Off by default: the hotel
+	// create pulls it inside the slot, as before. A config reload changes it.
+	PullOutsideSlot bool `json:"pull_outside_slot,omitempty"`
 	// MemFullPct: this hotel's memory limit for new rooms, in place of the
 	// broker-wide mem_full_pct (placement.go memFull, AB#855). A sealed hotel
 	// that holds many rooms needs a lower mark than a plain one. Nil: the
@@ -605,6 +609,8 @@ type hotel struct {
 	// guestPinned: per guest, the refs this hotel pinned for it, so the replay
 	// after a reboot pins them again (AB#860). Guarded by broker.mu.
 	guestPinned map[string]map[string]bool
+	// createPulls: image pulls of creates, outside the create slots (create_pull.go).
+	createPulls createPulls
 	// fileDrain: this config file hotel's drain in the last file applied
 	// (drains.go). Guarded by broker.mu.
 	fileDrain bool
@@ -1539,7 +1545,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 
 		// Wait for a create slot. A create that waits too long moves to
 		// another eligible hotel (placement.go).
-		h = b.waitSlot(ctx, g, h, pl, tried)
+		h = b.waitPullThenSlot(ctx, g, h, pl, tried)
 		if h == nil {
 			if ctx.Err() == nil && createDeadlinePassed(pl) {
 				return finish(createTimedOut())
