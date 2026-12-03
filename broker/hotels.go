@@ -423,6 +423,7 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 	if enroller {
 		if hc.MinerHotkey == "" || !hc.Sealed || (req.Verify != nil && !*req.Verify) ||
 			hc.ReservedFor != "" || hc.PinOnly || hc.Labels != nil || hc.DataConns != 0 || hc.DataConnWaitSeconds != 0 || hc.MemFullPct != nil || hc.PullOutsideSlot ||
+			hc.RefillImages != 0 || hc.RefillStopUsedPct != nil ||
 			!strings.HasPrefix(hc.API, "https://") || (hc.Health != "" && !strings.HasPrefix(hc.Health, "https://")) {
 			writeErr(w, 403, "enroller_scope", "miner enrollment requires a verified HTTPS sealed miner hotel without custom labels or reservation")
 			return
@@ -480,6 +481,10 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 		return
 	case hc.DrainNotice != nil:
 		writeErr(w, 400, "invalid_hotel", `drain_notice is set by PATCH {"drain": true, "drain_notice": ...}, not at join`)
+		return
+	case hc.RefillImages != 0 || hc.RefillStopUsedPct != nil:
+		// Its saved lists are read at start, before joined hotels (refill.go).
+		writeErr(w, 400, "invalid_hotel", "refill_images and refill_stop_used_pct are set in the config file, not at join")
 		return
 	}
 	if err := b.checkJoinCommitment(hc); err != nil {
