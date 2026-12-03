@@ -1106,3 +1106,21 @@ func TestNativeIdemStartRemovesExpiredSegments(t *testing.T) {
 	<-done
 	// 5h and 3h go (their successors started over 1h ago); 90m stays (its successor is 10m old), so does 10m.
 }
+
+// A guest with both flags: while the store loads, a keyed create answers 503
+// loading instead of reaching the ready-room runner, which could make a
+// second room for a key the store kept before.
+func TestNativeIdemLoadingBeatsReadyRooms(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 1, func(c *config) { c.Guests[0].NativeIdempotency = true })
+	loading := newNativeIdemStore(nativeIdemConfig{}, "")
+	loading.loaded = make(chan struct{}) // a load still running
+	cc.b.nidem = loading
+	r := cc.native(context.Background(), "key1", "K", nativeBody("a"))
+	if r.status != 503 || nativeCodeOf(r) != "idempotency_store_loading" {
+		t.Fatalf("both flags while loading: %d %s; want 503 idempotency_store_loading", r.status, r.body)
+	}
+	close(loading.loaded)
+	if r := cc.native(context.Background(), "key1", "K", nativeBody("a")); r.status != 202 {
+		t.Fatalf("after the load: %d %s", r.status, r.body)
+	}
+}

@@ -688,7 +688,16 @@ func nativeIdemKeyOf(g *guestState, r *http.Request) string {
 // takes the create whatever the guest's flags are now.
 func (b *broker) nativeIdemFirst(g *guestState, r *http.Request) bool {
 	k := nativeIdemKeyOf(g, r)
-	return k != "" && b.nidem.has(k, time.Now())
+	if k == "" {
+		return false
+	}
+	// While the store loads it cannot tell a held key from a new one: a guest
+	// with the switch on (ready_rooms too) answers 503 loading rather than
+	// let the ready-room path make a second room for a key kept before.
+	if b.nidem != nil && !b.nidem.isLoaded() && b.nativeIdemOn(g, r) {
+		return true
+	}
+	return b.nidem.has(k, time.Now())
 }
 
 // nativeIdemOn reports whether keyed create r goes to the store: the guest
