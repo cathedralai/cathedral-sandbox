@@ -459,6 +459,11 @@ type room struct {
 	hotelDeath     string
 	hotelEnd       string
 	hotelRestarted bool
+	// listedState is the room's state in the hotel's last room list
+	// ("running", "failed", ...); "" until listed, or from a hotel that sends
+	// none. A ready pool room listed as anything but running is not handed
+	// out (pool.go liveReadyLocked, spec 2a bug 2).
+	listedState string
 	// mapping: a claimed ready room's customer run (claims_state.go); nil
 	// for every other room, which then takes exactly the paths it always did.
 	mapping *roomMapping
@@ -3416,7 +3421,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 			if d := diskGiBOf(s.Resources); d > 0 {
 				rm.diskGiB = d
 			}
-			rm.noteListed(s.Labels, s.ExpiresAt, s.EndReason)
+			rm.noteListed(s.Labels, s.ExpiresAt, s.State, s.EndReason)
 			b.noteListedExpiryLocked(rm, s.ExpiresAt, listAsked) // a claimed room's billing deadline (claims_deadline.go)
 			if rm.state == stDeleting && !rm.deleteSent {
 				// A list that missed the room (built before its create landed)
@@ -3429,7 +3434,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 			continue
 		}
 		rm := &room{hid: s.ID, id: h.cfg.ID + "." + s.ID, h: h, guest: s.Labels[guestLabel], state: stRunning, since: now, born: now, diskGiB: diskGiBOf(s.Resources)}
-		rm.noteListed(s.Labels, s.ExpiresAt, s.EndReason)
+		rm.noteListed(s.Labels, s.ExpiresAt, s.State, s.EndReason)
 		h.rooms[s.ID] = rm
 		if b.adoptMappedLocked(h, rm) { // a claimed room after a restart: the journal's customer (claims_state.go)
 			b.noteListedExpiryLocked(rm, s.ExpiresAt, listAsked)
