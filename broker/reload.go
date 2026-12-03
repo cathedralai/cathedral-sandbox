@@ -210,7 +210,7 @@ func parseConfigFile(raw []byte) (config, []*hotel, map[string]*guestState, map[
 		if rf := h.cfg.ReservedFor; rf != "" && guests[rf] == nil {
 			return c, nil, nil, nil, fmt.Errorf("config: hotel %q is reserved_for unknown guest %q", h.cfg.ID, rf)
 		}
-		if h.cfg.LentFrom != "" || h.cfg.LentReportID != "" {
+		if h.cfg.LentFrom != "" || h.cfg.LentReportID != "" || h.cfg.DrainLaunchID != "" {
 			return c, nil, nil, nil, fmt.Errorf("config: hotel %q: lent_from and lent_report_id are set by PATCH {\"lend\": true} and kept in state_dir, not in the config file", h.cfg.ID)
 		}
 		if h.cfg.ReservationGeneration != 0 || h.cfg.ReservationRef != "" {
@@ -433,6 +433,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		b.admissionListsChangedLocked(sum.MeasurementsGone > 0)
 	}
 
+	var anchorsDropped []*hotel
 	for _, hc := range nc.Hotels {
 		o, ok := oldHotels[hc.ID]
 		if !ok || o.Drain == hc.Drain {
@@ -444,7 +445,12 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		}
 		h.cfgMu.Lock()
 		h.cfg.Drain = hc.Drain
+		dropAnchor := h.cfg.DrainLaunchID != ""
+		h.cfg.DrainLaunchID = "" // a drain the file changed anchors no reclaim (lend.go)
 		h.cfgMu.Unlock()
+		if dropAnchor {
+			anchorsDropped = append(anchorsDropped, h)
+		}
 		h.fileDrain = hc.Drain
 		delete(b.drains, hc.ID) // the file wins over a saved PATCH
 		sum.HotelsDrainChanged = append(sum.HotelsDrainChanged, hc.ID)
@@ -452,6 +458,11 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	if len(sum.HotelsDrainChanged) > 0 {
 		if err := b.saveConfigDrainsLocked(); err != nil {
 			log.Printf("config reload: drains not saved: %v; a restart reads the file's drain", err)
+		}
+	}
+	if len(anchorsDropped) > 0 {
+		if err := b.saveConfigLendsLocked(); err != nil {
+			log.Printf("config reload: lend state not saved: %v; a restart still has the old drain_launch_id", err)
 		}
 	}
 
@@ -500,7 +511,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		}
 		if e, ok := b.lendsOnDisk[h.cfg.ID]; ok { // a lent hotel back in the file keeps its lend
 			h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = e.LentFrom, e.LentReportID, "", false
-			h.cfg.LentRoomsPending = e.RoomsPending
+			h.cfg.DrainLaunchID = "" // the hotel left the file: its drain is not known to have held
 			delete(b.lendsOnDisk, h.cfg.ID)
 		}
 	}

@@ -475,7 +475,7 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 	case !validAlertChat(hc.AlertChatID):
 		writeErr(w, 400, "invalid_hotel", "alert_chat_id must be a Telegram chat id (digits) or @channel")
 		return
-	case hc.LentFrom != "" || hc.LentReportID != "":
+	case hc.LentFrom != "" || hc.LentReportID != "" || hc.DrainLaunchID != "":
 		writeErr(w, 400, "invalid_hotel", `lent_from and lent_report_id are set by PATCH {"lend": true}, not at join`)
 		return
 	case hc.DrainNotice != nil:
@@ -970,6 +970,7 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 			h.cfg.DrainNotice = nil // the operator ended the maintenance
 		}
 	}
+	anchorFetch := h.setDrainAnchorLocked(oldCfg, req.Drain)
 	if newNotice != nil {
 		h.cfg.DrainNotice = newNotice
 	}
@@ -1041,7 +1042,7 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 	}
 	switch {
 	case err != nil:
-	case lc.lend || lc.reclaim:
+	case lc.lend || lc.reclaim || h.cfg.DrainLaunchID != oldCfg.DrainLaunchID:
 		err = b.saveLendStateLocked(h) // the lend state must survive a restart (lend.go)
 	case h.runtime:
 		err = b.saveRuntimeHotelsLocked()
@@ -1072,7 +1073,7 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 		h.cfg.CustomGuestHold = oldCfg.CustomGuestHold
 		h.cfg.LentFrom = oldCfg.LentFrom
 		h.cfg.LentReportID = oldCfg.LentReportID
-		h.cfg.LentRoomsPending = oldCfg.LentRoomsPending
+		h.cfg.DrainLaunchID = oldCfg.DrainLaunchID
 		h.cfg.AlertChatID = oldCfg.AlertChatID
 		h.cfg.MemFullPct = oldCfg.MemFullPct
 		h.cfgMu.Unlock()
@@ -1087,6 +1088,16 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 	}
 	afterHoldPatchApplied(h)
 	b.mu.Unlock()
+	if anchorFetch {
+		// After the drain is applied and saved, so a launch seen now began
+		// before or while no new room could start (lend.go). Answered after
+		// the id is on disk.
+		if err := b.anchorDrain(r.Context(), h); err != nil {
+			log.Printf("hotel %s: drain_launch_id not saved: %v", h.cfg.ID, err)
+			writeErr(w, 500, "state_write_failed", "the drain is set but its launch could not be saved; the reclaim refuses until drain is set again")
+			return
+		}
+	}
 	writeJSON(w, 200, b.hotelDoc(h))
 }
 
@@ -1179,12 +1190,15 @@ func (b *broker) hotelDoc(h *hotel) map[string]any {
 		labels = map[string]string{}
 	}
 	v := h.reservationView()
-	var reserved, lent, lentReport any
+	var reserved, lent, lentReport, drainLaunch any
 	if v.reservedFor != "" {
 		reserved = v.reservedFor
 	}
 	if v.lentFrom != "" {
 		lent, lentReport = v.lentFrom, v.lentReportID
+		if v.drainLaunchID != "" {
+			drainLaunch = v.drainLaunchID
+		}
 	}
 	var resRef any // null when none, like reserved_for
 	if v.ref != "" {
@@ -1193,7 +1207,7 @@ func (b *broker) hotelDoc(h *hotel) map[string]any {
 	now := time.Now()
 	d := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "drain": v.drain, "runtime": h.runtime,
 		"reserved_for": reserved, "reservation_generation": v.gen, "reservation_ref": resRef, "pin_only": v.pinOnly, // AB#982
-		"lent_from": lent, "lent_report_id": lentReport, "class": hotelClass(h), "up": h.ok, "slots": h.slots, "max_slots": h.cfg.MaxSlots,
+		"lent_from": lent, "lent_report_id": lentReport, "drain_launch_id": drainLaunch, "class": hotelClass(h), "up": h.ok, "slots": h.slots, "max_slots": h.cfg.MaxSlots,
 		"free_rooms": b.reportedFree(h, now), "miner_hotkey": h.cfg.MinerHotkey, "admission": b.admissionDoc(h, now),
 		"commitment": b.commitmentDoc(h), "drain_notice": h.drainNotice(),
 		// rooms_in_use: rooms the broker holds on the hotel, plus creates queued or in flight. A

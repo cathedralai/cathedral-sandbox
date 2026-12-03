@@ -243,6 +243,7 @@ func TestLendAndReclaimBumpTheGeneration(t *testing.T) {
 		t.Fatalf("lent hotel after restart: %v", doc)
 	}
 	wantReservation(t, getHotelDoc(t, tc, "a"), nil, nil, 1)
+	setDrain(t, tc, "a", true)
 	setLaunch(t, tc, "a", 0x22)
 	status, doc := patchHotelDoc(t, tc, "a", map[string]any{"reserved_for": "g2", "reservation_ref": "order-5", "expect_generation": 1})
 	if status != 200 || doc["lent_from"] != nil {

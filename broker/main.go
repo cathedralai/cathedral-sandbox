@@ -75,9 +75,11 @@ type hotelConfig struct {
 	// needs a different one (a new launch). Set by PATCH {"lend": true}.
 	LentFrom     string `json:"lent_from,omitempty"`
 	LentReportID string `json:"lent_report_id,omitempty"`
-	// LentRoomsPending: a room started on the lent hotel after the broker
-	// last saw its launch (lend.go, #952); kept so a restart still checks it.
-	LentRoomsPending bool `json:"lent_rooms_pending,omitempty"`
+	// DrainLaunchID: the REPORT_ID a fresh attestation showed right after the
+	// drain was applied on this lent hotel, or "unknown" (lend.go). The
+	// reclaim needs the drain set since, and another REPORT_ID. Set by
+	// PATCH {"drain": true} on a lent hotel; cleared by un-drain.
+	DrainLaunchID string `json:"drain_launch_id,omitempty"`
 	// ReservationGeneration: bumped by every change of ReservedFor or
 	// ReservationRef; a PATCH with expect_generation is fenced by it.
 	// ReservationRef: the caller's name for the reservation (an order id).
@@ -583,15 +585,6 @@ type hotel struct {
 	stop           context.CancelFunc // stops the sync loop when the hotel leaves
 	syncDone       chan struct{}      // closed when the sync loop has returned: its last step is stored
 	alerts         hotelAlerts        // missed heartbeat and drop alerts sent (alerts.go)
-	// The SNP launch rooms run in while the hotel is lent (lend.go, #952).
-	// downs counts the times the sync loop saw the hotel go down; launchObs
-	// is the last launch an attestation fetch saw; lentPlacedAt is the last
-	// room start while lent; lendSaveDue: the reclaim baseline changed and
-	// is not on disk yet.
-	downs        uint64
-	launchObs    launchObs
-	lentPlacedAt time.Time
-	lendSaveDue  atomic.Bool
 	// unreaped: create requests (by batch id) whose rooms on this hotel were
 	// not confirmed removed after the hotel failed the create. The sync loop
 	// keeps those rooms out of the guest's rooms and retries their removal
@@ -886,7 +879,7 @@ func loadBroker(path string) (*broker, error) {
 		if r := h.cfg.ReservedFor; r != "" && b.guests[r] == nil {
 			return nil, fmt.Errorf("config: hotel %q is reserved_for unknown guest %q", h.cfg.ID, r)
 		}
-		if h.cfg.LentFrom != "" || h.cfg.LentReportID != "" {
+		if h.cfg.LentFrom != "" || h.cfg.LentReportID != "" || h.cfg.DrainLaunchID != "" {
 			return nil, fmt.Errorf("config: hotel %q: lent_from and lent_report_id are set by PATCH {\"lend\": true} and kept in state_dir, not in the config file", h.cfg.ID)
 		}
 		if h.cfg.ReservationGeneration != 0 || h.cfg.ReservationRef != "" {
@@ -1305,7 +1298,6 @@ func (h *hotel) resize(slots int) {
 }
 
 func (h *hotel) place(r *room) {
-	h.noteLentRoomLocked() // a room on a lent hotel moves the reclaim baseline (lend.go)
 	r.slot = -1
 	for i, x := range h.grid {
 		if x == nil {
@@ -1622,6 +1614,20 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		tDispatch := time.Now()
 		rm := &room{h: h, guest: g.cfg.ID, state: stCreating, since: tDispatch, diskGiB: pl.diskGiB}
 		b.mu.Lock()
+		if h.drain() && h.lentFrom() != "" {
+			// Drained while this create waited for its slot. A lent hotel's
+			// reclaim counts on a drain that starts no room (lend.go): place
+			// the create again.
+			h.queued--
+			g.queued--
+			h.holdDisk(pl, -1)
+			b.mu.Unlock()
+			<-h.sem
+			if pl.fresh != nil {
+				return finish(freshUnavailable(pl.fresh))
+			}
+			continue
+		}
 		h.queued--
 		g.queued--
 		h.creating++
@@ -1630,19 +1636,6 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		guarded := h.pinGuardedLocked()
 		h.place(rm)
 		b.mu.Unlock()
-		if b.saveLendIfDue(h) != nil {
-			// A lent hotel's new reclaim baseline is not on disk: a room
-			// there could outlive it (lend.go). Not sent; try another hotel.
-			<-h.sem
-			b.mu.Lock()
-			h.creating--
-			h.holdDisk(pl, -1)
-			h.release(rm)
-			b.mu.Unlock()
-			last = createResult{status: 503, header: http.Header{"Retry-After": {strconv.Itoa(failRetryAfter)}},
-				doc: errDoc("state_write_failed", "hotel "+h.cfg.ID+" is lent and its reclaim baseline could not be saved")}
-			continue
-		}
 
 		// The hotel does not stop a create when the guest goes away. Keep the
 		// call open, so the broker learns the room id and can delete the room.
@@ -3489,7 +3482,6 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.downSince = time.Time{}
 	case h.downSince.IsZero():
 		h.downSince = now
-		h.downs++ // a relaunch normally goes down: a launch seen before may not be the running one (lend.go)
 		b.hotelWentDown(h)
 		b.noteMinerDown(h, now)
 		// A hotel that comes back must pass attestation again: it may have

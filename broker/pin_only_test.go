@@ -660,10 +660,11 @@ func TestPinOnlyFailClosedAuditAndLendClearIt(t *testing.T) {
 	}
 	a2.cfgMu.Lock()
 	a2.cfg.PinOnly = true // a bad state a reclaim must still clear
+	a2.cfg.Drain, a2.cfg.DrainLaunchID = true, "r1"
 	a2.cfgMu.Unlock()
 	tc2.b.mu.Lock()
 	a2.cfgMu.Lock()
-	e = lendChange{reclaim: true, owner: "g2", lentID: "r1", reportID: "r2"}.applyLend(a2)
+	e = lendChange{reclaim: true, owner: "g2", lentID: "r1", anchor: "r1", reportID: "r2"}.applyLend(a2)
 	a2.cfgMu.Unlock()
 	tc2.b.mu.Unlock()
 	if e != nil || a2.pinOnly() || a2.reservedFor() != "g2" {

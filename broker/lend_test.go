@@ -339,6 +339,7 @@ func TestLendStateOfAJoinedHotelSurvivesARestart(t *testing.T) {
 	m := joinMiner(t, tc, "m1", 10, map[string]any{"reserved_for": "g2"})
 	m.setAttestation(snpAttestation(t, attestOpts{chip: chipOf("m1"), reportID: 0x11}))
 	lend(t, tc, "m1")
+	setDrain(t, tc, "m1", true) // the reclaim is anchored on the drain (lend.go)
 	raw, _ := os.ReadFile(filepath.Join(dir, runtimeHotelsFile))
 	if !strings.Contains(string(raw), `"lent_from": "g2"`) || !strings.Contains(string(raw), launchID(0x11)) {
 		t.Fatalf("hotels.json: %s", raw)
@@ -623,6 +624,7 @@ func TestLendThatCannotBeSavedChangesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	lend(t, tc, "a")
+	setDrain(t, tc, "a", true)
 	setLaunch(t, tc, "a", 0x22)
 	if err := os.Mkdir(block, 0o700); err != nil {
 		t.Fatal(err)

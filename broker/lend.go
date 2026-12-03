@@ -25,35 +25,34 @@
 // and a fresh attestation shows a REPORT_ID other than lent_report_id (else
 // 409 reseal_required): the firmware sets REPORT_ID at SNP launch, so a new
 // one means the old guest VM, with everything pool guests left in it, is
-// gone.
-//
-// lent_report_id is the last launch pool rooms may have run in, not only the
-// launch at lend time (#952). A lent hotel can be relaunched while lent (a
-// roll, a reboot); the rooms placed after that run in the new launch, and a
-// reclaim on that launch would hand the owner a machine pool guests used.
-// So every room start on a lent hotel (hotel.place: a create, a pool create,
-// a room the hotel lists) records the running launch: the last launch an
-// attestation fetch saw, while the hotel was not seen down since, else
-// "unknown" (fail closed: the next attestation fills it). createOne and the
-// pool keeper write it to disk before the hotel call, and start no room
-// there when it cannot be written. Every attestation fetch (the sync loop's,
-// the lend's, the reclaim's own) also checks the launch it sees: a launch
-// other than lent_report_id began after the broker last saw the launch
-// before it, so a room started since then may run in it, and it becomes
-// lent_report_id (observeLaunchLocked). That catches a relaunch the sync
-// loop never saw as a down, even when the reclaim comes before any periodic
-// pass. The first room start after each sighting also sets
-// lent_rooms_pending (on disk before the hotel call; the next sighting
-// clears it): after a restart it makes the first launch seen other than
-// lent_report_id the new one. A relaunch with no room start (after drain,
-// for the reclaim) does not move it, so the reclaim then passes.
-//
-// A reclaim sets reserved_for and clears lent_from and lent_report_id. Any
+// gone. reserved_for is set, lent_from and lent_report_id are cleared. Any
 // guest may be named; the re-seal is what makes it safe. "reserved_for": null
 // on a lent hotel is refused (409 hotel_lent): reclaim is the only way out.
 //
-// The lend state lives in the hotel fields lent_from and lent_report_id and
-// survives a restart. A joined hotel keeps them in state_dir/hotels.json with
+// A lent hotel can be relaunched while lent (a roll, a reboot), and pool rooms
+// then run in the new launch, so lent_report_id alone is not the launch to
+// compare with (#952). The reclaim is anchored on the drain instead:
+//
+//   - PATCH {"drain": true} on a lent hotel applies the drain, then fetches a
+//     fresh attestation and records its REPORT_ID as drain_launch_id. It is
+//     on disk before the PATCH answers. If the fetch fails, or a create is in
+//     flight when the drain is applied, the drain still applies and
+//     drain_launch_id is "unknown": the reclaim refuses until drain=true is
+//     sent again with no create in flight and a fetch that works.
+//   - Un-drain, a reclaim, a lend and a change of the config file's drain
+//     clear drain_launch_id. Any un-drain and re-drain starts again.
+//   - The reclaim passes only while the drain has been set since
+//     drain_launch_id was recorded, with no rooms, creates or calls, and its
+//     own fresh attestation shows a REPORT_ID other than drain_launch_id.
+//
+// Why it holds: a drained lent hotel starts no room (createOne and the pool
+// keeper check the drain when they dispatch), so a launch that began after
+// drain_launch_id never held a pool room, and the rooms of every earlier
+// launch died with it. Restarts, relaunches the broker never saw and the
+// order of attestation fetches do not matter.
+//
+// The lend state lives in the hotel fields lent_from, lent_report_id and
+// drain_launch_id and survives a restart. A joined hotel keeps them in state_dir/hotels.json with
 // the rest of its PATCH state. A hotel from the config file keeps them in
 // state_dir/hotel-lends.json, and that state wins over the config file's
 // reserved_for at load: a restart never gives a lent machine back to its
@@ -77,9 +76,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 )
+
+// drainLaunchUnknown is drain_launch_id of a drain whose launch is not known:
+// the fetch failed, or a create was in flight when the drain was applied.
+const drainLaunchUnknown = "unknown"
 
 // lentReportUnknown is lent_report_id of a hotel the fail-closed check made
 // lent: no REPORT_ID was recorded yet. Reclaim waits for a real one.
@@ -91,7 +93,9 @@ const lendsFile = "hotel-lends.json"
 type lendEntry struct {
 	LentFrom     string `json:"lent_from"`
 	LentReportID string `json:"lent_report_id"`
-	RoomsPending bool   `json:"lent_rooms_pending,omitempty"` // hotelConfig.LentRoomsPending
+	// DrainLaunchID: hotelConfig.DrainLaunchID. A file written by the earlier
+	// per-room tracking may also have lent_rooms_pending; it is ignored.
+	DrainLaunchID string `json:"drain_launch_id,omitempty"`
 }
 
 // lentFrom is the guest the hotel is lent from, or "" when it is not lent.
@@ -105,6 +109,14 @@ func (h *hotel) lentReportID() string {
 	h.cfgMu.RLock()
 	defer h.cfgMu.RUnlock()
 	return h.cfg.LentReportID
+}
+
+// drainLaunchID is the REPORT_ID the reclaim compares with (see the top of
+// this file): "" when no drain has been set on the lent hotel.
+func (h *hotel) drainLaunchID() string {
+	h.cfgMu.RLock()
+	defer h.cfgMu.RUnlock()
+	return h.cfg.DrainLaunchID
 }
 
 // lendConfigError checks the lend fields of a hotel config: both or neither,
@@ -134,23 +146,10 @@ func ownerBusy(h *hotel, owner string) int {
 
 // launchReportID fetches h's attestation now and checks it as admission does
 // (checkAttestation). It returns the REPORT_ID of the current SNP launch.
-// The launch it sees is recorded (observeLaunchLocked), which may move a lent
-// hotel's lent_report_id to it.
 func (b *broker) launchReportID(ctx context.Context, h *hotel) (string, *apiErr) {
-	b.mu.Lock()
-	start, downs := time.Now(), h.downs // read before the fetch: the launch seen was running then
-	b.mu.Unlock()
 	res, err := b.checkAttestation(ctx, h)
-	current := true
-	if err == nil {
-		b.mu.Lock()
-		current = b.observeLaunchLocked(h, res.reportID, start, downs)
-		b.mu.Unlock()
-	}
 	var fe attestFetchErr
 	switch {
-	case !current:
-		return "", &apiErr{409, "hotel_changed", "hotel " + h.cfg.ID + "'s SNP launch changed during the attestation check; try again"}
 	case errors.As(err, &fe):
 		return "", &apiErr{502, "hotel_unreachable", "the hotel did not answer GET /room/attestation"}
 	case err != nil:
@@ -169,6 +168,7 @@ type lendChange struct {
 	owner    string // lend: the guest it is reserved for; reclaim: the new owner
 	reportID string // the REPORT_ID fetched for this change
 	lentID   string // reclaim: the lent_report_id the check compared against
+	anchor   string // reclaim: the drain_launch_id the check compared against
 	reserve  bool   // the PATCH sets reserved_for (a reclaim, or a plain change of a hotel that is not lent)
 }
 
@@ -201,6 +201,7 @@ func (b *broker) prepareLend(ctx context.Context, h *hotel, lend bool, reserve *
 			return c, &apiErr{409, "reseal_required", "hotel " + h.cfg.ID + " was made lent by the fail-closed room check and has no REPORT_ID " +
 				"yet; the broker records the running launch at its next attestation. Then drain, re-seal and reclaim"}
 		}
+		c.anchor = h.drainLaunchID()
 	default:
 		return c, nil
 	}
@@ -211,29 +212,18 @@ func (b *broker) prepareLend(ctx context.Context, h *hotel, lend bool, reserve *
 	if e != nil {
 		return c, e
 	}
+	if c.reclaim {
+		if e := c.anchorErr(h, h.cfgDrain()); e != nil {
+			return c, e
+		}
+	}
 	id, e := b.launchReportID(ctx, h)
 	if e != nil {
 		return c, e
 	}
-	if c.reclaim {
-		// The fetch may have moved the baseline to this launch: rooms started
-		// after the broker last saw another launch (observeLaunchLocked).
-		// patchHotel holds hotelsMutationMu, so the move is written here,
-		// before the answer.
-		b.mu.Lock()
-		if h.lendSaveDue.Load() {
-			if err := b.saveLendStateLocked(h); err != nil {
-				log.Printf("LEND STATE NOT SAVED: hotel %s: %v; the sync loop tries again", h.cfg.ID, err)
-			} else {
-				h.lendSaveDue.Store(false)
-			}
-		}
-		moved := h.lentReportID()
-		b.mu.Unlock()
-		if moved != c.lentID && moved == id {
-			return c, &apiErr{409, "reseal_required", "hotel " + h.cfg.ID + " runs SNP launch " + short(id) + ", and rooms started after the broker last " +
-				"saw another launch, so pool rooms may have run in it; drain, destroy and relaunch the sealed machine, then reclaim"}
-		}
+	if c.reclaim && id == c.anchor {
+		return c, &apiErr{409, "reseal_required", "hotel " + h.cfg.ID + " runs the SNP launch it was drained in (REPORT_ID " + short(id) +
+			"); destroy and relaunch the sealed machine, then reclaim"}
 	}
 	if c.reclaim && id == c.lentID {
 		return c, &apiErr{409, "reseal_required", "hotel " + h.cfg.ID + " runs the SNP launch it was lent with (REPORT_ID " + short(id) +
@@ -241,6 +231,21 @@ func (b *broker) prepareLend(ctx context.Context, h *hotel, lend bool, reserve *
 	}
 	c.reportID = id
 	return c, nil
+}
+
+// anchorErr refuses a reclaim whose drain is not anchored: the hotel is not
+// drained, or no launch was recorded when it was (anchor is the
+// drain_launch_id read, drained the hotel's own drain).
+func (c lendChange) anchorErr(h *hotel, drained bool) *apiErr {
+	switch {
+	case !drained:
+		return &apiErr{409, "drain_required", "hotel " + h.cfg.ID + " is not drained: PATCH drain=true, wait until its rooms are gone, " +
+			"destroy and relaunch the sealed machine, then reclaim"}
+	case c.anchor == "" || c.anchor == drainLaunchUnknown:
+		return &apiErr{409, "drain_required", "hotel " + h.cfg.ID + " has no recorded launch for its drain (it was set before this check, " +
+			"or the attestation fetch failed, or a create was in flight); PATCH drain=true again with no create in flight, then relaunch and reclaim"}
+	}
+	return nil
 }
 
 // busyErr is the refusal for rooms on h. Caller holds b.mu.
@@ -271,7 +276,7 @@ func (c lendChange) applyLend(h *hotel) *apiErr {
 			return &apiErr{409, "hotel_changed", "hotel " + h.cfg.ID + " changed during the lend; try again"}
 		}
 	case c.reclaim:
-		if h.cfg.LentFrom == "" || h.cfg.LentReportID != c.lentID {
+		if h.cfg.LentFrom == "" || h.cfg.LentReportID != c.lentID || h.cfg.DrainLaunchID != c.anchor || !h.cfg.Drain {
 			return &apiErr{409, "hotel_changed", "hotel " + h.cfg.ID + " changed during the reclaim; try again"}
 		}
 	case c.reserve && h.cfg.LentFrom != "":
@@ -285,14 +290,14 @@ func (c lendChange) applyLend(h *hotel) *apiErr {
 	}
 	if c.lend {
 		h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = c.owner, c.reportID, "", false
-		h.cfg.LentRoomsPending = false
+		h.cfg.DrainLaunchID = ""      // a drain before the lend anchors nothing: rooms before it were the owner's
 		h.cfg.ReservationGeneration++ // reserved_for changed (reservations.go, AB#982); the ref stays the owner's
 		log.Printf("hotel %s lent from %s (REPORT_ID %s)", h.cfg.ID, c.owner, short(c.reportID))
 		return nil
 	}
 	log.Printf("hotel %s reclaimed for %s (REPORT_ID %s, lent with %s)", h.cfg.ID, c.owner, short(c.reportID), short(c.lentID))
 	h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = "", "", c.owner, false
-	h.cfg.LentRoomsPending = false
+	h.cfg.DrainLaunchID = ""
 	h.cfg.ReservationGeneration++ // patchHotel sets the reclaim's reservation_ref (reservations.go, AB#982)
 	return nil
 }
@@ -394,7 +399,7 @@ func (b *broker) checkReservedRooms(h *hotel) bool {
 	changed := h.cfg.ReservedFor == owner && h.cfg.LentFrom == ""
 	if changed {
 		h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = owner, lentReportUnknown, "", false
-		h.cfg.LentRoomsPending = false
+		h.cfg.DrainLaunchID = ""
 		h.cfg.ReservationGeneration++ // reserved_for changed (reservations.go, AB#982)
 	}
 	h.cfgMu.Unlock()
@@ -405,163 +410,10 @@ func (b *broker) checkReservedRooms(h *hotel) bool {
 	return changed
 }
 
-// launchObs is what the broker last saw of a hotel's SNP launch: every
-// attestation fetch of the sync loop, a lend or a reclaim records it.
-// Guarded by b.mu.
-type launchObs struct {
-	id     string    // REPORT_ID last seen
-	at     time.Time // when id was last seen: the start of that fetch
-	downs  uint64    // h.downs at the start of that fetch
-	prevAt time.Time // when the launch before id was last seen; zero: none since the broker started, so rooms count from the start
-	gone   []string  // launches seen before id, oldest first (at most maxGoneLaunches)
-}
-
-// maxGoneLaunches bounds launchObs.gone; a hotel relaunches a few times a day.
-const maxGoneLaunches = 8
-
-// runningLaunchLocked is the REPORT_ID of the SNP launch h runs now, as far
-// as the broker can tell, or "" when it cannot: the last launch seen, while
-// the sync loop has not seen the hotel go down since (a relaunch normally
-// does). A relaunch it did not see is caught by observeLaunchLocked. Caller
-// holds b.mu.
-func (h *hotel) runningLaunchLocked() string {
-	if o := h.launchObs; o.id != "" && o.downs == h.downs {
-		return o.id
-	}
-	return ""
-}
-
-// observeLaunchLocked records that an attestation fetch that started at at,
-// with h.downs then downs, saw launch id. On a lent hotel it first applies
-// the #952 rule: a launch other than lent_report_id began after the broker
-// last saw the launch before it, so a room that started after that sighting
-// may run in it, and it becomes lent_report_id. With no earlier launch seen
-// since the broker started, only rooms started since the start count: the
-// rooms before it wrote their launch at their start (noteLentRoomLocked).
-// After a restart, lent_rooms_pending stands for the rooms before it: set,
-// the first launch seen other than the baseline moves it. An unknown
-// baseline takes id (fillLentBaseline). A sighting that started after the
-// last room start clears lent_rooms_pending: the rule has run for those
-// rooms.
-//
-// A REPORT_ID never comes back, and a fetch can answer late: a sighting of a
-// launch already replaced, or of a new launch by a fetch that started
-// before the sighting on record, is stale. It is dropped and the result is
-// false, so the baseline never moves back to an older launch (the caller
-// asks again). Caller holds b.mu.
-func (b *broker) observeLaunchLocked(h *hotel, id string, at time.Time, downs uint64) bool {
-	o := &h.launchObs
-	if slices.Contains(o.gone, id) || (o.id != "" && id != o.id && at.Before(o.at)) {
-		return false
-	}
-	if id == "" {
-		return true
-	}
-	began := o.at // id began after the launch before it was last seen
-	if id == o.id {
-		began = o.prevAt
-	}
-	h.cfgMu.Lock()
-	if base := h.cfg.LentReportID; h.cfg.LentFrom != "" && base != id {
-		move := base == lentReportUnknown
-		if move {
-			log.Printf("hotel %s: lent baseline REPORT_ID %s recorded", h.cfg.ID, short(id))
-		} else if h.lentPlacedAt.After(began) || (began.IsZero() && h.cfg.LentRoomsPending) {
-			move = true
-			log.Printf("hotel %s (lent from %s): pool rooms may have run in launch %s (a room started after the broker last saw the launch before it); "+
-				"reclaim needs a newer launch than this one (was %s)", h.cfg.ID, h.cfg.LentFrom, short(id), short(base))
-		}
-		if move {
-			h.cfg.LentReportID = id
-			h.lendSaveDue.Store(true)
-		}
-	}
-	if h.cfg.LentRoomsPending && at.After(h.lentPlacedAt) {
-		h.cfg.LentRoomsPending = false
-		h.lendSaveDue.Store(true)
-	}
-	h.cfgMu.Unlock()
-	switch {
-	case id != o.id:
-		if o.id != "" {
-			o.gone = append(o.gone, o.id)
-			if len(o.gone) > maxGoneLaunches {
-				o.gone = o.gone[1:]
-			}
-			o.prevAt = o.at
-		}
-		o.id, o.at, o.downs = id, at, downs
-	case at.After(o.at):
-		o.at, o.downs = at, downs
-	}
-	return true
-}
-
-// noteLentRoomLocked runs for every room that takes a slot on h (place). On
-// a lent hotel that room runs in the running launch, which becomes
-// lent_report_id; "unknown" when the launch is not known (fail closed:
-// fillLentBaseline and the next attestation fill it, and reclaim waits).
-// The broker has not seen the launch since the room started, so it sets
-// lent_rooms_pending: a restart before the next sighting still checks that
-// launch (observeLaunchLocked). lendSaveDue asks saveLendIfDue to write
-// either change. Caller holds b.mu.
-func (h *hotel) noteLentRoomLocked() {
-	h.cfgMu.Lock()
-	defer h.cfgMu.Unlock()
-	if h.cfg.LentFrom == "" {
-		return
-	}
-	h.lentPlacedAt = time.Now()
-	if !h.cfg.LentRoomsPending {
-		h.cfg.LentRoomsPending = true // the first room start since the last sighting: one write
-		h.lendSaveDue.Store(true)
-	}
-	want := h.runningLaunchLocked()
-	if want == "" {
-		want = lentReportUnknown
-	}
-	if h.cfg.LentReportID == want {
-		return
-	}
-	log.Printf("hotel %s (lent from %s): a room starts in launch %s; reclaim now needs a newer launch than this one (was %s)",
-		h.cfg.ID, h.cfg.LentFrom, short(want), short(h.cfg.LentReportID))
-	h.cfg.LentReportID = want
-	h.lendSaveDue.Store(true)
-}
-
-// saveLendIfDue writes h's lend state when a room start or an attestation
-// moved its reclaim baseline (lendSaveDue). createOne and the pool keeper
-// call it after place and before the hotel call, and send no create when it
-// fails: the baseline is on disk before a room can run in that launch. The
-// flag clears only after a write that worked (under b.mu, as every change
-// that sets it), so a caller that finds it clear knows the baseline it saw
-// is on disk; the sync loop tries a failed write again. Call with neither
-// hotelsMutationMu nor b.mu held.
-func (b *broker) saveLendIfDue(h *hotel) error {
-	if !h.lendSaveDue.Load() {
-		return nil
-	}
-	b.hotelsMutationMu.Lock()
-	defer b.hotelsMutationMu.Unlock()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !h.lendSaveDue.Load() {
-		return nil // another caller wrote it
-	}
-	if err := b.saveLendStateLocked(h); err != nil {
-		log.Printf("LEND STATE NOT SAVED: hotel %s: %v; no room starts there until it is", h.cfg.ID, err)
-		return err
-	}
-	h.lendSaveDue.Store(false)
-	return nil
-}
-
 // fillLentBaseline records the running launch's REPORT_ID for a hotel the
-// fail-closed check made lent, or one whose room started in a launch the
-// broker did not know (noteLentRoomLocked). A launch seen after that is the
-// one pool rooms ran in, or a later one; either way reclaim needs a newer one.
+// fail-closed check made lent. A launch seen after that check is the one
+// pool rooms ran in, or a later one; either way reclaim needs a newer one.
 func (b *broker) fillLentBaseline(ctx context.Context, h *hotel, healthOK bool) {
-	_ = b.saveLendIfDue(h) // a baseline this sync step moved (a listed room, an attestation); logged, tried again next step
 	if !healthOK || h.lentReportID() != lentReportUnknown {
 		return
 	}
@@ -579,12 +431,78 @@ func (b *broker) fillLentBaseline(ctx context.Context, h *hotel, healthOK bool) 
 	if e != nil {
 		return // tried again at attestRetry; reclaim stays refused meanwhile
 	}
-	// The fetch filled the unknown baseline (observeLaunchLocked). This write
-	// also keeps the fail-closed generation bump; lendSaveDue stays for the
-	// next step's saveLendIfDue.
-	if h.lentReportID() == id {
+	b.mu.Lock()
+	h.cfgMu.Lock()
+	set := h.cfg.LentReportID == lentReportUnknown
+	if set {
+		h.cfg.LentReportID = id
+	}
+	h.cfgMu.Unlock()
+	b.mu.Unlock()
+	if set {
+		log.Printf("hotel %s: lent baseline REPORT_ID %s recorded", h.cfg.ID, short(id))
 		b.saveLendStateLogged(h)
 	}
+}
+
+// setDrainAnchorLocked moves h's drain_launch_id after a PATCH set its fields.
+// old is the config before the PATCH. It reports whether the caller must now
+// fetch the launch (anchorDrain). Caller holds b.mu and h.cfgMu (write).
+//
+//   - not lent, or the PATCH un-drains: no anchor.
+//   - drain=true on a lent hotel already drained with a known anchor: the
+//     drain has held since, the anchor stays.
+//   - else the anchor is "unknown" until anchorDrain records the launch, and
+//     stays so when a create is in flight now: it was admitted before the
+//     drain and may still start its room after the fetch.
+func (h *hotel) setDrainAnchorLocked(old hotelConfig, drain *bool) (fetch bool) {
+	switch {
+	case h.cfg.LentFrom == "" || !h.cfg.Drain:
+		h.cfg.DrainLaunchID = ""
+		return false
+	case drain == nil:
+		return false
+	case old.Drain && old.LentFrom != "" && old.DrainLaunchID != "" && old.DrainLaunchID != drainLaunchUnknown:
+		return false
+	}
+	h.cfg.DrainLaunchID = drainLaunchUnknown
+	if n := h.creating + h.queued; n > 0 {
+		log.Printf("hotel %s: drain set with %d creates in flight; its launch is not recorded: set drain again when they have ended", h.cfg.ID, n)
+		return false
+	}
+	return true
+}
+
+// anchorDrain fetches h's attestation now, after the drain was applied, and
+// records its REPORT_ID as drain_launch_id on disk. No room can start on the
+// hotel since the drain, so no launch after this one ever holds a pool room.
+// A fetch that fails leaves "unknown" and no error: the drain stands and the
+// reclaim refuses until drain is set again. An error means the id could not be
+// saved; it is then "unknown" in memory too. Caller holds hotelsMutationMu
+// and no other lock.
+func (b *broker) anchorDrain(ctx context.Context, h *hotel) error {
+	id, e := b.launchReportID(ctx, h)
+	if e != nil {
+		log.Printf("hotel %s: drain_launch_id not recorded: %s (%s); set drain again", h.cfg.ID, e.code, e.msg)
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h.cfgMu.Lock()
+	if h.cfg.LentFrom == "" || !h.cfg.Drain || h.cfg.DrainLaunchID != drainLaunchUnknown || h.creating+h.queued > 0 {
+		h.cfgMu.Unlock()
+		return nil // changed meanwhile: the anchor stays unknown
+	}
+	h.cfg.DrainLaunchID = id
+	h.cfgMu.Unlock()
+	if err := b.saveLendStateLocked(h); err != nil {
+		h.cfgMu.Lock()
+		h.cfg.DrainLaunchID = drainLaunchUnknown
+		h.cfgMu.Unlock()
+		return err
+	}
+	log.Printf("hotel %s (lent from %s): drained in launch %s; reclaim needs another one", h.cfg.ID, h.lentFrom(), short(id))
+	return nil
 }
 
 // saveLendStateLocked writes the lend state of h where it survives a
@@ -635,11 +553,8 @@ func (b *broker) saveConfigLendsLocked() error {
 		if h.runtime {
 			continue
 		}
-		h.cfgMu.RLock()
-		e := lendEntry{LentFrom: h.cfg.LentFrom, LentReportID: h.cfg.LentReportID, RoomsPending: h.cfg.LentRoomsPending}
-		h.cfgMu.RUnlock()
-		if e.LentFrom != "" {
-			out[h.cfg.ID] = e
+		if l := h.lentFrom(); l != "" {
+			out[h.cfg.ID] = lendEntry{LentFrom: l, LentReportID: h.lentReportID(), DrainLaunchID: h.drainLaunchID()}
 		}
 	}
 	raw, err := json.MarshalIndent(out, "", "  ")
@@ -677,6 +592,7 @@ func (b *broker) loadConfigLends() error {
 		return fmt.Errorf("%s does not parse (%v); fix or remove it only after the lent machines are re-sealed", path, err)
 	}
 	b.lendsOnDisk = map[string]lendEntry{}
+	cleared := false
 	for id, e := range entries {
 		if err := lendConfigError(hotelConfig{LentFrom: e.LentFrom, LentReportID: e.LentReportID}); err != nil || e.LentFrom == "" {
 			return fmt.Errorf("%s: hotel %q: lent_from and lent_report_id must both be set", path, id)
@@ -691,7 +607,19 @@ func (b *broker) loadConfigLends() error {
 			log.Printf("hotel %s is lent from %s (state_dir); config reserved_for %s waits for a reclaim", id, e.LentFrom, r)
 		}
 		h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = e.LentFrom, e.LentReportID, "", false
-		h.cfg.LentRoomsPending = e.RoomsPending
+		h.cfg.DrainLaunchID = e.DrainLaunchID
+		if e.DrainLaunchID != "" && !h.cfg.Drain {
+			// The drain it anchored is gone (hotel-drains.json lost, or the
+			// file's drain changed): rooms may have started since.
+			log.Printf("hotel %s: drain_launch_id dropped: the hotel is not drained; drain it again before the reclaim", id)
+			h.cfg.DrainLaunchID = ""
+			cleared = true
+		}
+	}
+	if cleared {
+		if err := b.saveConfigLendsLocked(); err != nil {
+			log.Printf("%s not rewritten: %v", lendsFile, err)
+		}
 	}
 	return nil
 }

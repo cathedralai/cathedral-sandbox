@@ -612,14 +612,8 @@ func (b *broker) syncAdmission(ctx context.Context, h *hotel, healthOK bool) {
 		return
 	}
 	gen := b.admGen.Load()
-	b.mu.Lock()
-	start, downs := time.Now(), h.downs // the launch seen was running at the fetch's start (lend.go)
-	b.mu.Unlock()
 	res, err := b.checkAttestation(ctx, h)
 	b.mu.Lock()
-	if err == nil {
-		b.observeLaunchLocked(h, res.reportID, start, downs) // a lent hotel's reclaim baseline (lend.go, #952)
-	}
 	// A reload changed the admission lists while this check ran with the
 	// old ones: drop it; checkedAt was cleared, so the next tick checks again.
 	if b.admGen.Load() == gen {

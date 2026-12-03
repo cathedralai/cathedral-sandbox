@@ -482,29 +482,22 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   never go there: naming it, or a selection only it matches, gets 403
   `hotel_lent`; X's other hotels work as before. Workspace creates skip a
   lent hotel.
+- Drain anchor (#952): `PATCH {"drain": true}` on a lent hotel applies the
+  drain, then fetches a fresh attestation and records its REPORT_ID as
+  `drain_launch_id` (shown in the hotel document, on disk before the PATCH
+  answers). A drained lent hotel starts no room, so a launch after that one
+  never held a pool room. If the fetch fails, or a create is in flight when
+  the drain is set, the drain still applies and `drain_launch_id` is
+  `unknown`: send `drain: true` again. Un-drain, a lend, a reclaim and a
+  change of the config file's drain clear it.
 - Reclaim: `PATCH {"reserved_for": "X", "drain": false}` on the lent hotel.
-  It needs no rooms or creates on the hotel (else 409 `rooms_active`: set
-  `drain` first) and a fresh attestation with a REPORT_ID other than
-  `lent_report_id` (else 409 `reseal_required`: destroy and relaunch the
-  sealed machine first). `reserved_for: null` on a lent hotel is 409
-  `hotel_lent`: reclaim is the only way back.
-- Relaunch while lent (#952): `lent_report_id` is the last launch a pool
-  room may have run in, not only the launch at lend. Every room start on a
-  lent hotel (a create, a pool create, a room the hotel lists) records the
-  running launch: the last one an attestation fetch saw, while the hotel was
-  not seen down since, else `unknown` (the next attestation fills it;
-  reclaim waits). Creates and pool creates write it to `state_dir` before
-  the hotel call; when that write fails, no room starts there (`503
-  state_write_failed`, another hotel is tried). Every attestation fetch (the
-  sync loop's, a lend's, the reclaim's own) that finds a launch other than
-  `lent_report_id`, with a room started after the launch before it was last
-  seen, records it too, so a reclaim right after a relaunch the broker never
-  saw is refused. The first room start after each attestation also sets
-  `lent_rooms_pending` in the lend state (written before the hotel call;
-  the next attestation clears it), so after a broker restart the first
-  launch seen other than `lent_report_id` becomes it. So a hotel rolled
-  while lent and used by pool rooms needs one more relaunch, after drain and
-  with no room start, before the reclaim passes.
+  It needs the drain set since `drain_launch_id` was recorded (else 409
+  `drain_required`), no rooms or creates on the hotel (else 409
+  `rooms_active`), and a fresh attestation with a REPORT_ID other than
+  `drain_launch_id` and `lent_report_id` (else 409 `reseal_required`:
+  destroy and relaunch the sealed machine first). `reserved_for: null` on a
+  lent hotel is 409 `hotel_lent`: reclaim is the only way back. A hotel
+  lent before this rule has no `drain_launch_id`: send `drain: true` again.
 - Other refusals: 409 `hotel_not_reserved`, 409 `hotel_not_sealed`, 422
   `attestation_failed` (also for a report with no REPORT_ID), 502
   `hotel_unreachable`, 400 `invalid_lend` (`lend: false`, or `lend` with
@@ -512,8 +505,8 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   lend or reclaim that `state_dir` cannot keep answers 500
   `state_write_failed` and changes nothing.
 - Restart: the lend survives it. A joined hotel keeps `lent_from`,
-  `lent_report_id` and `lent_rooms_pending` in `state_dir/hotels.json`; a
-  hotel from the config file keeps them in `state_dir/hotel-lends.json`, and that state wins over the
+  `lent_report_id` and `drain_launch_id` in `state_dir/hotels.json`; a hotel from the config file
+  keeps them in `state_dir/hotel-lends.json`, and that state wins over the
   config file's `reserved_for` at load. Lending a config hotel needs
   `state_dir` (409 `no_state_dir`). The config file cannot set the lend
   fields, and a `hotel-lends.json` that does not parse stops the broker. A
