@@ -83,22 +83,29 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   is started. A create already sent to a hotel is not cut: it runs to the
   hotel's answer. In a batch, rooms not sent by then count as
   `503 create_timeout` in `errors`. Without the field a create waits as before.
-  The wait for the image pull below counts too: nothing is sent to the hotel
-  until the pull ends.
-- A create's image is pulled before the create takes a create slot
-  (`create_pull.go`): the broker asks the hotel to pull it through
-  `POST /v1/images/prefetch`, as the create's guest, then waits for the slot.
-  Cold pulls no longer hold the slots that warm creates need. Pulls have their
-  own bound per hotel (its create concurrency); creates of one image on one
-  hotel for one guest share one pull. A pulled image is warm for 10 minutes
-  (until the hotel goes down), and those creates send no pull. A caller that
-  leaves during the pull starts no room; a pull that has started goes on, and
-  one not started yet is dropped when no create waits for it. A pull that fails
-  leaves the create to pull in its slot as before, with the same answers. Not
-  for a create with `registry_auth`, a fork, a fresh create, an owner-signed
-  create, or a hotel that is pin_only, held or at its disk line. Config
-  `"pull_outside_slot": false` turns it off. The pull wait is in
-  `X-Broker-Queue-Ms`.
+  On a hotel with `pull_outside_slot` on (below), the deadline also ends a
+  create that is still waiting for its image to pull: it answers 503
+  `create_timeout` while the image is still pulling, and the pull goes on.
+  The retry finds the image warm. Before, a cold create that found a free
+  slot was sent at once and its pull was never cut by the deadline.
+- `pull_outside_slot` (hotel config, off by default; a config reload or an
+  operator join sets it, a miner join cannot): a create's image is pulled before the create takes a
+  create slot (`create_pull.go`), so cold pulls no longer hold the slots that
+  warm creates need. The broker asks the hotel to pull through
+  `POST /v1/images/prefetch`, as the create's guest; the hotel answers only
+  when the image is local. Pulls have their own bound per hotel (its
+  `concurrency`), and the creates of one image on one hotel for one guest
+  share one pull. A pulled image is warm for 10 minutes, or until the hotel
+  goes down, and those creates send no pull. After a broker restart the
+  first create of each image waits for one prefetch call (the hotel holds
+  the image: no pull). A caller that leaves during the pull starts no room; a
+  pull that has started goes on, and one not started yet is dropped when no
+  create waits for it. A pull that fails leaves the create to pull in its
+  slot as before, with the same answers. Not used for a create with
+  `registry_auth`, a fork, a fresh create, an owner-signed create, or a hotel
+  that is pin_only, held or at its disk line. A ready-room claim never waits
+  for a pull. With it on, a cold create's pull time is in
+  `X-Broker-Queue-Ms`, not `X-Broker-Hotel-Ms`.
 - A compat exec (`/exec`, `/execs`) without `timeout_seconds` runs under 600 s
   (`default_exec_seconds` in the catalog), not `max_exec_seconds`.
 - A hotel whose host memory use is at or above `mem_full_pct` (config,

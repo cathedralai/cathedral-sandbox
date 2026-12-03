@@ -7,12 +7,16 @@
 // slots, every warm create (0.7 s) queued behind them, and const's live
 // rooms stopped at about 126.
 //
-// Now a create first asks the hotel it was placed on to pull its image
-// through the prefetch route (POST /v1/images/prefetch), as the create's
-// guest. The hotel grants the image to that guest, the owner the create gets
-// from its broker_guest label, so the hotel create then finds the image
-// local and owned and does not pull. Only then does the create wait for its
-// slot.
+// On a hotel with pull_outside_slot set (hotel config, off by default), a
+// create first asks the hotel it was placed on to pull its image through the
+// prefetch route (POST /v1/images/prefetch), as the create's guest. The hotel
+// answers only once the image is local: its handler runs the pull before it
+// answers (cathedral/sandbox_server.py prefetch, DockerGuestProvider.prefetch
+// in cathedral/sandbox_guest.py), and the broker marks the image warm only
+// on that answer's "status": "done". The hotel grants the image to that
+// guest, the owner the create gets from its broker_guest label, so the hotel
+// create then finds the image local and owned and does not pull. Only then
+// does the create wait for its slot.
 //
 //   - Pulls have their own bound per hotel, as many as its create slots: cold
 //     creates pull as many images at once as they did inside the slots.
@@ -39,8 +43,14 @@
 // with its own registry login (the login travels only in the create bytes,
 // AB#817), a snapshot fork, a fresh create (AB#683), an owner-signed create,
 // trial mode, and a hotel claimForImport refuses (the guest lost it, pin_only,
-// quarantined, held, or at its disk line). Config "pull_outside_slot": false
-// turns all of it off.
+// quarantined, held, or at its disk line). A ready-room claim never comes
+// here: it takes a running room before any create (native_claim.go).
+//
+// After a broker restart there are no marks: the broker keeps no image
+// inventory (GET /v1/images asks the hotels, guest_images.go), so the first
+// create of each image on each hotel for each guest waits for one prefetch
+// call. For an image the hotel holds, that call pulls nothing: the hotel
+// inspects the image and answers. The 10 minute refresh costs the same call.
 package main
 
 import (
@@ -71,10 +81,11 @@ type createPullFlight struct {
 
 // createPulls is a hotel's pull state. mu is taken after b.mu, never before.
 type createPulls struct {
-	mu      sync.Mutex
-	sem     chan struct{} // pulls in flight on the hotel; made at first use
-	flights map[createPullKey]*createPullFlight
-	warm    map[createPullKey]time.Time
+	mu         sync.Mutex
+	sem        chan struct{} // pulls in flight on the hotel; made at first use
+	flights    map[createPullKey]*createPullFlight
+	warm       map[createPullKey]time.Time
+	notedEarly bool // the not-done answer below was logged for this hotel
 }
 
 // forget drops every warm mark: the hotel went down (hotelWentDown, b.mu held).
@@ -84,9 +95,11 @@ func (p *createPulls) forget() {
 	p.mu.Unlock()
 }
 
-// pullsOutsideSlot: config pull_outside_slot, default on.
-func (b *broker) pullsOutsideSlot() bool {
-	return b.cfg.PullOutsideSlot == nil || *b.cfg.PullOutsideSlot
+// pullsOutsideSlot: hotel config pull_outside_slot (reload changes it).
+func (h *hotel) pullsOutsideSlot() bool {
+	h.cfgMu.RLock()
+	defer h.cfgMu.RUnlock()
+	return h.cfg.PullOutsideSlot
 }
 
 // waitPullThenSlot is waitSlot for a create whose image h may not hold yet:
@@ -103,7 +116,7 @@ func (b *broker) waitPullThenSlot(ctx context.Context, g *guestState, h *hotel, 
 // createPullFor returns the pull this create waits for on h, starting it
 // when none runs, or nil when the create does not pull outside its slot.
 func (b *broker) createPullFor(ctx context.Context, g *guestState, h *hotel, pl placement) *createPullFlight {
-	if !b.pullsOutsideSlot() || trialMode.Load() || pl.image == "" || pl.registryAuth ||
+	if !h.pullsOutsideSlot() || trialMode.Load() || pl.image == "" || pl.registryAuth ||
 		pl.snapshotRef != "" || pl.fresh != nil || ownerHeadersFrom(ctx) != nil {
 		return nil
 	}
@@ -171,6 +184,21 @@ func (b *broker) runCreatePull(g *guestState, h *hotel, k createPullKey, f *crea
 		// the create's answer; only a hotel-side failure is logged.
 		if err != nil || (status >= 500 && why != "image_pull_failed") {
 			log.Printf("hotel %s: pull outside the create slot for guest %s failed (%d %s); its creates pull in the slot", h.cfg.ID, g.cfg.ID, status, why)
+		}
+		return
+	}
+	var doc struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(out, &doc) != nil || doc.Status != "done" {
+		// A kit whose prefetch answered before the pull ended: no mark, so the
+		// next create asks again and the hotel create still pulls if it must.
+		p.mu.Lock()
+		first := !p.notedEarly
+		p.notedEarly = true
+		p.mu.Unlock()
+		if first {
+			log.Printf("hotel %s: prefetch answered %d with status %q, not done; no warm marks on this hotel", h.cfg.ID, status, doc.Status)
 		}
 		return
 	}

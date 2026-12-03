@@ -137,6 +137,10 @@ type hotelConfig struct {
 	// value and none at or above it; disk_extra_gib is not counted. Nil: the
 	// disk_extra_gib rule above.
 	DiskAdmitUsedPct *float64 `json:"disk_admit_used_pct,omitempty"`
+	// PullOutsideSlot: a create's image is pulled on this hotel before the
+	// create takes a create slot (create_pull.go). Off by default: the hotel
+	// create pulls it inside the slot, as before. A config reload changes it.
+	PullOutsideSlot bool `json:"pull_outside_slot,omitempty"`
 	// MemFullPct: this hotel's memory limit for new rooms, in place of the
 	// broker-wide mem_full_pct (placement.go memFull, AB#855). A sealed hotel
 	// that holds many rooms needs a lower mark than a plain one. Nil: the
@@ -201,10 +205,6 @@ type config struct {
 	// import) since the hotel last came up. false: guest prefetches pull
 	// but never steer creates (AB#859).
 	PreferGuestWarm *bool `json:"prefer_guest_warm,omitempty"`
-	// PullOutsideSlot (default on): a create's image is pulled before the
-	// create takes a hotel create slot (create_pull.go). false: the hotel
-	// create pulls it inside the slot, as before.
-	PullOutsideSlot *bool `json:"pull_outside_slot,omitempty"`
 	// OperatorKeySHA256 is the SHA-256 of the operator key. It allows hotel
 	// join, change and leave at runtime (hotels.go). Empty: no operator routes.
 	OperatorKeySHA256 string `json:"operator_key_sha256"`

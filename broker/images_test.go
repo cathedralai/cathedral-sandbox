@@ -41,6 +41,7 @@ type fakeHotel struct {
 	pullOnCreate  time.Duration   // a create of an image not pulled here first waits this long, as the hotel's own pull (create_pull_test.go)
 	pulled        map[string]bool // images a prefetch or a create pulled here (with pullOnCreate)
 	createPulls   int             // creates that had to pull their image (with pullOnCreate)
+	prefetchState string          // "status" of a prefetch answer; "": done
 	n             int
 	execs         []map[string]any
 	builds        []map[string]any
@@ -523,7 +524,11 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s, _ := ref.(string)
 			f.markPulled(s)
 		}
-		writeJSON(w, 202, map[string]any{"operation_id": "op_2", "status": "done", "result": map[string]any{"images": images}})
+		state := "done"
+		if f.prefetchState != "" {
+			state = f.prefetchState
+		}
+		writeJSON(w, 202, map[string]any{"operation_id": "op_2", "status": state, "result": map[string]any{"images": images}})
 	case strings.HasPrefix(p, "/v1/sandboxes/") && strings.HasSuffix(p, "/files") && r.Method == "PUT":
 		id := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/sandboxes/"), "/files")
 		f.filePuts = append(f.filePuts, fakeFilePut{room: id, path: r.URL.Query().Get("path"), mode: r.URL.Query().Get("mode"), body: body})

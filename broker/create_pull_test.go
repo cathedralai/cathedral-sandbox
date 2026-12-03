@@ -12,15 +12,22 @@ import (
 
 // Image pulls of creates run outside the create slots (create_pull.go).
 
-// onlyHotelB leaves hotel b the one hotel up, with slots create slots and no
-// queue moves, and returns its fake.
+// onlyHotelB leaves hotel b the one hotel up, with slots create slots, no
+// queue moves and pull_outside_slot on, and returns its fake.
 func onlyHotelB(t *testing.T, tc *testChain, slots int) *fakeHotel {
 	t.Helper()
 	setHotel(tc, "a", func(h *hotel) { h.ok = false })
 	setHotel(tc, "c", func(h *hotel) { h.ok = false })
 	tc.b.cfg.MaxQueueWaitSeconds = -1
 	setHotel(tc, "b", func(h *hotel) { h.sem = make(chan struct{}, slots) })
+	setPullOutsideSlot(tc.b.hotelByID("b"), true)
 	return tc.hotels["b"]
+}
+
+func setPullOutsideSlot(h *hotel, on bool) {
+	h.cfgMu.Lock()
+	h.cfg.PullOutsideSlot = on
+	h.cfgMu.Unlock()
 }
 
 func setFake(f *fakeHotel, fn func(f *fakeHotel)) {
@@ -251,15 +258,16 @@ func TestWarmMarkEndsWhenTheHotelGoesDownOrItExpires(t *testing.T) {
 	}
 }
 
-func TestPullOutsideSlotOffPullsInTheSlot(t *testing.T) {
+// A broker roll changes nothing: without pull_outside_slot on the hotel, the
+// create pulls inside its slot as before.
+func TestPullOutsideSlotIsOffByDefault(t *testing.T) {
 	tc := newChain(t)
 	f := onlyHotelB(t, tc, 4)
-	off := false
-	tc.b.cfg.PullOutsideSlot = &off
+	setPullOutsideSlot(tc.b.hotelByID("b"), false)
 	setFake(f, func(f *fakeHotel) { f.pullOnCreate = 50 * time.Millisecond })
 	tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
 	if n := readFake(f, func(f *fakeHotel) int { return len(f.prefetch) }); n != 0 {
-		t.Fatalf("%d pulls with pull_outside_slot false", n)
+		t.Fatalf("%d pulls on a hotel without pull_outside_slot", n)
 	}
 	if n := readFake(f, func(f *fakeHotel) int { return f.createPulls }); n != 1 {
 		t.Fatalf("%d creates pulled in the slot, want 1", n)
@@ -269,6 +277,7 @@ func TestPullOutsideSlotOffPullsInTheSlot(t *testing.T) {
 func TestRegistryAuthCreateSendsNoPullOutsideTheSlot(t *testing.T) {
 	tc := r6Chain(t, "", nil)
 	serveGuestTLS(t, tc, "c")
+	setPullOutsideSlot(tc.b.hotelByID("c"), true)
 	status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": authImage("acme/private:1")})
 	if status != 202 || doc["hotel"] != "c" {
 		t.Fatalf("create with registry_auth: %d %v", status, doc)
@@ -325,4 +334,86 @@ func TestPullNoCreateWaitsForAnyMoreIsDroppedBeforeItStarts(t *testing.T) {
 		t.Fatalf("%d pulls, want 1: the second image had no create left when its turn came", n)
 	}
 	createCountsZero(t, tc)
+}
+
+// A prefetch answer that is not "done" (a kit that answers before the pull
+// ends) leaves no mark: the create still goes on, and the next one asks again.
+func TestPrefetchNotDoneLeavesNoWarmMark(t *testing.T) {
+	tc := newChain(t)
+	f := onlyHotelB(t, tc, 4)
+	setFake(f, func(f *fakeHotel) { f.prefetchState = "running" })
+	tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
+	tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
+	if n := readFake(f, func(f *fakeHotel) int { return len(f.prefetch) }); n != 2 {
+		t.Fatalf("%d pulls, want 2: a not-done answer must not mark the image warm", n)
+	}
+}
+
+// pull_outside_slot of a config file hotel changes with a reload, no restart.
+func TestReloadTurnsPullOutsideSlotOnAndOff(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	rg := newReloadRig(t, c)
+	h := rg.b.hotelByID("h1")
+	if h.pullsOutsideSlot() {
+		t.Fatal("pull_outside_slot on before any config set it")
+	}
+	c.Hotels[0].PullOutsideSlot = true
+	code, doc := rg.reload(c, "operator-key")
+	if code != 200 {
+		t.Fatalf("reload: %d %v", code, doc)
+	}
+	if got, _ := doc["hotels_pull_outside_slot_changed"].([]any); len(got) != 1 || got[0] != "h1" || !h.pullsOutsideSlot() {
+		t.Fatalf("after reload on: changed %v, on %v", doc["hotels_pull_outside_slot_changed"], h.pullsOutsideSlot())
+	}
+	c.Hotels[0].PullOutsideSlot = false
+	if code, doc := rg.reload(c, "operator-key"); code != 200 || h.pullsOutsideSlot() {
+		t.Fatalf("reload off: %d %v, on %v", code, doc, h.pullsOutsideSlot())
+	}
+}
+
+// A ready-room claim takes a running room and never waits on a pull, native
+// or compat, even while a pull of that same image never ends on the hotel.
+// A create of the image there, with no ready room left, does wait on it.
+func TestReadyRoomClaimNeverWaitsOnAPull(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 2, func(c *config) { c.Hotels[0].PullOutsideSlot = true })
+	h := cc.b.hotelByID("a")
+	stuck := &createPullFlight{done: make(chan struct{}), waiters: 1}
+	p := &h.createPulls
+	p.mu.Lock()
+	p.flights = map[createPullKey]*createPullFlight{{"g1", nodeImage()}: stuck}
+	p.mu.Unlock()
+	t.Cleanup(func() { close(stuck.done) })
+	creates := cc.hotelCreates("a")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	native := cc.native(ctx, "key1", "N1", nativeBody("a"))
+	compat := cc.create(ctx, "key1", "C1", claimCreateBody("a"))
+	took := time.Since(t0)
+	if native.status != 202 || compat.status != 201 {
+		t.Fatalf("claims: native %d %s, compat %d %s", native.status, native.body, compat.status, compat.body)
+	}
+	if took > 2*time.Second || cc.claimsOn("a") != 2 || cc.hotelCreates("a") != creates {
+		t.Fatalf("claims took %v, %d claimed, %d hotel creates: want both claimed at once and no create", took, cc.claimsOn("a"), cc.hotelCreates("a")-creates)
+	}
+
+	r := cc.native(ctx, "key1", "N2", nativeBodyWith(map[string]any{"create_timeout_seconds": 1}))
+	if r.status != 503 || nativeCodeOf(r) != "create_timeout" {
+		t.Fatalf("a create of the pulling image with no ready room: %d %s, want 503 create_timeout", r.status, r.body)
+	}
+}
+
+// The operator turns pull_outside_slot on; a miner's own join cannot.
+func TestEnrollerCannotSetPullOutsideSlot(t *testing.T) {
+	tc := newChainState(t, t.TempDir())
+	body := map[string]any{"id": "m1", "api": "https://127.0.0.1:1", "health": "https://127.0.0.1:1", "key": joinKey, "sealed": true,
+		"miner_hotkey": minerHotkey, "pull_outside_slot": true}
+	if status, doc := tc.call(t, "enroller-key", "POST", "/v1/broker/hotels", body); status != 403 || errCode(doc) != "enroller_scope" {
+		t.Fatalf("enroller join with pull_outside_slot: %d %v", status, doc)
+	}
+	delete(body, "pull_outside_slot")
+	if _, doc := tc.call(t, "enroller-key", "POST", "/v1/broker/hotels", body); errCode(doc) == "enroller_scope" {
+		t.Fatalf("the same join without pull_outside_slot is out of scope too, so the test proves nothing: %v", doc)
+	}
 }
