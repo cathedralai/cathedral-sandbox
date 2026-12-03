@@ -175,6 +175,48 @@ func (c *capture) Header() http.Header         { return c.hdr }
 func (c *capture) WriteHeader(s int)           { c.status = s }
 func (c *capture) Write(p []byte) (int, error) { return c.buf.Write(p) }
 
+// compatPortSocket reports whether a compat room request is a WebSocket on
+// the guest port socket (ports/<p>/ws), which `ctcli desktop` opens.
+func compatPortSocket(r *http.Request, tail string) bool {
+	return isWebSocketUpgrade(r) && guestPortWSTail(tail)
+}
+
+// compatSocketWriter passes the port socket's hijack and 101 through to the
+// real writer, and holds a refusal (status 400 and up) so flushRefusal can
+// write it in the client envelope, as flushCompat does for captured answers.
+type compatSocketWriter struct {
+	http.ResponseWriter
+	status int
+	buf    bytes.Buffer
+}
+
+func (s *compatSocketWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+func (s *compatSocketWriter) WriteHeader(code int) {
+	if code >= 400 {
+		s.status = code
+		return
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *compatSocketWriter) Write(p []byte) (int, error) {
+	if s.status >= 400 {
+		return s.buf.Write(p)
+	}
+	return s.ResponseWriter.Write(p)
+}
+
+func (s *compatSocketWriter) flushRefusal() {
+	if s.status < 400 {
+		return
+	}
+	hdr := s.ResponseWriter.Header()
+	hdr.Del("Content-Length")
+	s.ResponseWriter.WriteHeader(s.status)
+	_, _ = s.ResponseWriter.Write(reEnvelope(s.status, hdr, s.buf.Bytes()))
+}
+
 func (b *broker) roomByUUID(g *guestState, id string) *room {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -905,6 +947,12 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 				"gone_at": rec.GoneAt.UTC().Format(time.RFC3339Nano)})
 			return
 		}
+		// A port socket on an ended room answers 410 as the native route does
+		// (handleRoom's writeGone), so a viewer stops instead of retrying.
+		if compatPortSocket(r, tail) && (dead || b.endedByUUID(g.cfg.ID, id) != nil) {
+			compatErr(w, 410, "sandbox_gone", "sandbox "+id+" is gone", 0)
+			return
+		}
 		compatErr(w, 404, "sandbox_not_found", "no sandbox "+id, 0)
 		return
 	}
@@ -1102,6 +1150,14 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 			return
 		}
 		b.writeHotelCompat(w, status, hdr, out, rm, id)
+	case compatPortSocket(r, tail):
+		// The capture below cannot hijack, so this socket goes to handleRoom
+		// with the real writer: native's gates, pump, 5 s recheck and revoke.
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = "/v1/sandboxes/" + bid + "/" + tail
+		sw := &compatSocketWriter{ResponseWriter: w}
+		b.handleRoom(sw, r2, g, bid+"/"+tail)
+		sw.flushRefusal()
 	default:
 		// Everything else passes through to the hotel (processes, heartbeat, wait, ...).
 		c := &capture{hdr: http.Header{}, status: 200}
