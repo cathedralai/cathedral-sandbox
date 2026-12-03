@@ -10,13 +10,12 @@ package main
 // 202 in the cold native shape with id <hotel>.<room>, plus run_id, the
 // attempt id the meter and the claim receipt name (nativeClaimAnswerOf).
 //
-// Replay (spec 2c section 2). A keyed native create of a guest with
-// ready_rooms on runs compat's idempotency runner (compat.go idemRun) on the
-// native door, under WithoutCancel, so a retry after a client timeout gets
-// the room. Every other native create takes today's path, which ignores the
-// key: the API's keys may be reused across rebooks (spec Q2b). A key that
-// already has a native answer or a claim outcome stays on the runner after
-// the guest's flag turns off, so its retries still replay (the rollback).
+// Replay (spec 2c section 2). Every keyed native create runs compat's
+// idempotency runner (compat.go idemRun) on the native door (native_idem.go,
+// Q2b); a guest with ready_rooms on runs it under WithoutCancel, so a retry
+// after a client timeout gets the room. A key that already has a native
+// answer or a claim outcome still replays after the guest's flag turns off
+// (the rollback).
 //
 // The would-claim counter (wouldClaims) counts every native create that
 // reaches admission while the pool is configured, whatever the guest's
@@ -251,31 +250,6 @@ func nativeNamed(payload map[string]any) string {
 		return "image:" + ref
 	}
 	return "none"
-}
-
-// nativeReplays reports whether native create r of guest g runs the
-// idempotency runner (spec 2c section 2): it carries an Idempotency-Key, it
-// is not an Escape fresh create (those keep their own replay and refuse the
-// key, escape_fresh_create.go), the broker has ready rooms, and the guest
-// has ready_rooms on or the key already has a native answer or a claim
-// outcome. A guest that never had the flag has neither, so its creates keep
-// today's path.
-func (b *broker) nativeReplays(g *guestState, r *http.Request) bool {
-	key := r.Header.Get("Idempotency-Key")
-	if key == "" || hasFreshHeader(r) || b.pool == nil {
-		return false
-	}
-	if b.readyRoomsOn(g) {
-		return true
-	}
-	k := g.cfg.ID + "|" + r.URL.Path + "|" + key
-	if b.pool.claimOutcome(k) != nil {
-		return true
-	}
-	b.compat.mu.Lock()
-	defer b.compat.mu.Unlock()
-	e := b.compat.idem[k]
-	return e != nil && e.door == idemDoorNative
 }
 
 // nativeUnkeyedRequest is the request record of a native create that runs

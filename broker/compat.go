@@ -402,8 +402,8 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 
 // idemRun is compatIdemRun over a body already read, for door ("" compat,
 // or idemDoorNative). The native door (spec 2c section 2) is a create only:
-// a keyed native create of a guest with ready_rooms on (handleCreate). It
-// differs from compat in five places, and compat is unchanged:
+// every keyed native create (handleCreate, native_idem.go). It differs from
+// compat in six places, and compat is unchanged:
 //   - its request record carries the native fingerprint, salted by door
 //     (nativeFingerprintOf), so a claim outcome of one door answers 422 to
 //     the other;
@@ -412,7 +412,8 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 //   - its entry carries its door, fingerprint and replayed headers, and a
 //     hit from the other door, or a native hit with another body, answers
 //     422 in the requester's envelope;
-//   - a 499 is not kept (its create runs under WithoutCancel anyway);
+//   - only the answer of a create that ran is kept (nativeKept);
+//   - a waiter whose owner ended 499 (its caller left) runs its own create;
 //   - its errors use the native envelope.
 func (b *broker) idemRun(w http.ResponseWriter, r *http.Request, g *guestState, body []byte, create bool, door string, fn func(http.ResponseWriter, []byte, *claimRequest)) {
 	native := door == idemDoorNative
@@ -515,9 +516,9 @@ func (b *broker) idemRun(w http.ResponseWriter, r *http.Request, g *guestState, 
 			if native {
 				e.header = replayHeaders(c.hdr)
 			}
-			// A retry may run it again. Native also drops a 499: its keyed
-			// create outlives the caller, so a 499 is never its outcome.
-			if c.status == 429 || c.status >= 500 || c.hdr.Get("Retry-After") != "" || (native && c.status == 499) {
+			// A retry may run it again. Native keeps only the answer of a
+			// create that ran (native_idem.go nativeKept).
+			if c.status == 429 || c.status >= 500 || c.hdr.Get("Retry-After") != "" || (native && !nativeKept(c.status, c.buf.Bytes())) {
 				b.compat.mu.Lock()
 				delete(b.compat.idem, k)
 				b.compat.mu.Unlock()
@@ -541,6 +542,13 @@ func (b *broker) idemRun(w http.ResponseWriter, r *http.Request, g *guestState, 
 		select {
 		case <-e.done:
 		case <-r.Context().Done():
+			return
+		}
+		if native && e.claim == nil && e.status == 499 {
+			// The owner's caller left and its room was reaped (a guest
+			// without ready_rooms, native_idem.go); its key is free again.
+			// This caller is still here, so its create runs now.
+			b.idemRun(w, r, g, body, create, door, fn)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

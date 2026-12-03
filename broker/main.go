@@ -2212,12 +2212,15 @@ func (b *broker) handleCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 		writeErr(w, 400, "bad_body", "cannot read body")
 		return
 	}
-	if b.nativeReplays(g, r) {
-		// A keyed create on the native door's replay (spec 2c section 2,
-		// native_claim.go): the runner owns the key, and its owner runs
-		// the create below past its caller.
+	if nativeReplays(r) {
+		// A keyed create on the native door's replay (native_idem.go): the
+		// runner owns the key; a guest with ready_rooms runs it past its caller.
+		if e := nativeKeyedCountRefusal(raw); e != nil {
+			writeAPIErr(w, e)
+			return
+		}
 		b.idemRun(w, r, g, raw, true, idemDoorNative, func(w http.ResponseWriter, body []byte, rq *claimRequest) {
-			b.createNative(w, r, g, body, rq, true, tRecv)
+			b.createNative(w, r, g, body, rq, b.nativeOutlivesCaller(g), tRecv)
 		})
 		return
 	}

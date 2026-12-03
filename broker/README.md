@@ -809,25 +809,37 @@ Every other create goes cold with today's answer, unchanged.
     create refused before admission (bad JSON, a hotel list the guest cannot
     use) is not counted.
 
-**Idempotency-Key on native creates.** For a guest with `ready_rooms` on, a
-native create runs on the same replay runner as compat creates:
+**Idempotency-Key on native creates.** Every native `POST /v1/sandboxes`
+with an `Idempotency-Key` runs on the same replay runner as compat creates,
+for every guest (native_idem.go). An Escape fresh create keeps its own
+replay.
 
 - Send one random key (a UUID) per create. A retry of that create sends the
-  same key and the same body. The key is kept 48 hours: within that time the
-  same key and body get the first answer (status, body and receipt headers),
-  live and after a restart, and never a second room. A fixed key reused for
-  new creates gets the old answer, not a new room.
-- Another body under the key, or the key first used by the other door
+  same key and the same body. The key is kept 48 hours per guest: within that
+  time the same key and body get the first answer (status, body and receipt
+  headers), live and after a restart, and never a second room. Another guest
+  with the same key is a different key. A fixed key reused for new creates
+  gets the old answer, not a new room.
+- Another body under a kept key, or the key first used by the other door
   (compat or native), answers 422 `idempotency_key_reused` in the
   requester's envelope.
 - A retry while the first create is in flight waits for it and gets its
-  answer. A keyed create runs to its end after its caller leaves.
-- 429, 5xx, an answer with `Retry-After`, and 499 are not kept: a retry runs
-  again.
-- A key that was kept stays on the runner after the guest's flag is turned
-  off, so its retry still replays. A guest that never had the flag keeps
-  today's native create: `Idempotency-Key` is ignored and a retry can make
-  a second room.
+  answer.
+- Only the answer of a create that ran is kept: a 2xx, or 409
+  `deleted_during_create` (your own delete by label removed the room). Every
+  other answer left no room, so the key is free and a retry runs again
+  (a 4xx, 429, 5xx, `Retry-After`, 499).
+- Caller gone. With `ready_rooms` on, a keyed create runs to its end after
+  its caller leaves, and the retry gets the room. Without it, a caller that
+  leaves gets its room deleted and not billed, as without a key; the key is
+  free, and the retry makes a new room. A retry that was waiting on that
+  create runs its own.
+- A keyed create may carry `count` up to 1000 (400 `invalid_count` above);
+  its 202 is kept whole, partial or not. Without a key the bound stays
+  10000.
+- Not covered: a broker restart while a keyed create is in flight forgets the
+  key, so a retry after it can make a second room. Label your rooms and use
+  `DELETE /v1/sandboxes?label=k=v` to find and remove one.
 
 ## Room terminals
 
@@ -1100,8 +1112,8 @@ Each create answer has `X-Broker-Hotel`, `X-Broker-Queue-Ms`,
 - With `state_dir` set, the broker keeps client room ids, Idempotency-Key
   answers (48 hours), deleted-room tombstones, room end records (24 hours),
   images, and guest→hotel→room mappings in `state_dir/client-state.json` (mode 0600). After a restart, a repeated create with
-  the same key returns the first answer (compat creates, and native creates
-  of a guest with `ready_rooms`; see "Ready rooms on native creates"), a
+  the same key returns the first answer (compat and native creates; see
+  "Idempotency-Key on native creates"), a
   room keeps its client id, and
   `GET /v1/hotels/<id>/receipts` still filters correctly for each guest
   (the room→guest mapping is persisted, so a reload does not expose another
