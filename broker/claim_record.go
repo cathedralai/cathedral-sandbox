@@ -213,11 +213,16 @@ func (rq *claimRequest) errOut(w http.ResponseWriter, status int, code, msg stri
 }
 
 // writeEnd answers a create the claim path ended (client gone, a delete by
-// label) as today's create path of the request's door would: compat as
-// compatCreate answers createMany's failure, native as finishCreate writes
-// the result's document.
+// label, the create deadline) as today's create path of the request's door
+// would: compat as compatCreate answers createMany's failure, native as
+// finishCreate writes the result's headers and document.
 func (rq *claimRequest) writeEnd(w http.ResponseWriter, out createResult) {
 	if rq != nil && rq.native {
+		// As today's native writer of a failed create (finishCreate): its
+		// headers (create_timeout's Retry-After) and its document.
+		for k, v := range out.header {
+			w.Header()[k] = v
+		}
 		writeJSON(w, out.status, out.doc)
 		return
 	}

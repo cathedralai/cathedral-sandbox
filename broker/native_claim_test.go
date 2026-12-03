@@ -986,3 +986,65 @@ func TestNativeClaimedRoomRoutes(t *testing.T) {
 		t.Fatalf("DELETE %s: %d %v", bid, st, doc)
 	}
 }
+
+// A claim path that used up the create's deadline (create_timeout_seconds)
+// sends no further claim and starts no cold room: a's claim queues behind
+// 40 in flight until the deadline, so the create ends 503 create_timeout
+// instead of claiming on b, whose claim slot is free (or, with no other
+// ready room, handing off to a cold create). As on the cold path, only the
+// first try may start past the deadline. Both doors.
+func TestClaimHonoursCreateDeadline(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		bReady bool
+		native bool
+	}{
+		{"next hotel, native", true, true},
+		{"next hotel, compat", true, false},
+		{"hand-off, native", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cc := newClaimChain(t, []string{"a", "b"}, 3, nil)
+			// a: 3 ready and every claim slot taken; b: 1 ready (or none)
+			// and one slot free. a ranks first (3-40 against 1-39).
+			if c.bReady {
+				cc.setAside("b", cc.readyHids("b")[:2]...)
+			} else {
+				cc.setAside("b", cc.readyHids("b")...)
+			}
+			b := cc.b
+			b.mu.Lock()
+			pa, pb := b.pool.hotel("a"), b.pool.hotel("b")
+			pa.claims, pb.claims = claimInFlightMax, claimInFlightMax-1
+			b.mu.Unlock()
+			t.Cleanup(func() {
+				b.mu.Lock()
+				pa.claims, pb.claims = 0, 0
+				b.mu.Unlock()
+			})
+			creates := cc.hotelCreates("a", "b")
+			var r claimReply
+			if c.native {
+				r = cc.native(context.Background(), "key1", "K", nativeBodyWith(map[string]any{"create_timeout_seconds": 1}))
+			} else {
+				body := map[string]any{}
+				_ = json.Unmarshal(claimCreateBody("a"), &body)
+				body["create_timeout_seconds"] = 1
+				r = cc.create(context.Background(), "key1", "K", mustMarshal(body))
+			}
+			code := compatCodeOf(r)
+			if c.native {
+				code = nativeCodeOf(r)
+			}
+			if r.status != 503 || code != "create_timeout" || r.hdr.Get("Retry-After") == "" {
+				t.Fatalf("create past its deadline: %d %v %s, want 503 create_timeout", r.status, r.hdr, r.body)
+			}
+			if cc.claimsOn("a") != 0 || cc.claimsOn("b") != 0 || cc.hotelCreates("a", "b") != creates {
+				t.Fatalf("claims a %d, b %d, cold creates %d: want none", cc.claimsOn("a"), cc.claimsOn("b"), cc.hotelCreates("a", "b")-creates)
+			}
+			if cc.counts("a").ready != 3 || (c.bReady && cc.counts("b").ready != 1) {
+				t.Fatalf("ready a %d, b %d: want every room left ready", cc.counts("a").ready, cc.counts("b").ready)
+			}
+		})
+	}
+}

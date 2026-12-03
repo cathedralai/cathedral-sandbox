@@ -61,6 +61,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -554,6 +555,9 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 	tried := map[*hotel]bool{}
 	var attempts []claimAttempt
 	for n := 0; n < claimMaxAttempts; n++ {
+		if b.claimDeadlinePassed(w, rq, pl, tried, own) {
+			return true
+		}
 		if n > 0 && b.claimRetryRefused(w, g, rq, size, own) {
 			return true
 		}
@@ -657,6 +661,9 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 	}
 	// The hand-off (design 2.2 step 8): today's createMany with the
 	// reservation this request holds. Nothing is written for it.
+	if b.claimDeadlinePassed(w, rq, pl, tried, own) {
+		return true
+	}
 	claimBeforeHandOff(ctx)
 	b.mu.Lock()
 	if ctx.Err() != nil {
@@ -677,6 +684,23 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 	b.mu.Unlock()
 	claimAfterHandOff(ctx)
 	return false
+}
+
+// claimDeadlinePassed answers create_timeout, and reports true, when the
+// create's deadline (create_timeout_seconds) is over and the claim path has
+// already taken a room (tried): a queue wait or a lost claim used the time,
+// so no further claim is sent and no cold create follows. This is the cold
+// path's rule for a retry (createMany: a free slot wins over a passed
+// deadline only on the first try); without it the claim slot's free branch,
+// which never reads the deadline, would start a room on the next hotel after
+// the deadline. Nothing was started, so the reservation is released.
+func (b *broker) claimDeadlinePassed(w http.ResponseWriter, rq *claimRequest, pl placement, tried map[*hotel]bool, own *claimReservation) bool {
+	if len(tried) == 0 || !createDeadlinePassed(pl) {
+		return false
+	}
+	own.release()
+	rq.writeEnd(w, createTimedOut())
+	return true
 }
 
 // claimRetryRefused checks the allowance of this moment before a next claim
@@ -714,10 +738,11 @@ func (b *broker) claimHotelStillFits(h *hotel) bool {
 }
 
 // writeCreateEnd answers a create the way compatCreate answers createMany's
-// failure.
+// failure, Retry-After included (create_timeout has one).
 func writeCreateEnd(w http.ResponseWriter, out createResult) {
 	code, msg := compatCreateErr(out)
-	compatErr(w, out.status, code, msg, 0)
+	ra, _ := strconv.Atoi(out.header.Get("Retry-After"))
+	compatErr(w, out.status, code, msg, ra)
 }
 
 func labelsAny(l map[string]string) map[string]any {
