@@ -29,6 +29,7 @@ func (b *broker) hotelWentDown(h *hotel) {
 	h.guestWarm = nil
 	h.warmGen++
 	h.pullsOwed = false // the next come-up decides again
+	h.createPulls.forget()
 }
 
 // prewarms reports whether h pulls the catalog images when it comes up:

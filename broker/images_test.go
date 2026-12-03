@@ -38,6 +38,9 @@ type fakeHotel struct {
 	deleted       []string
 	failPull      bool
 	pullDelay     time.Duration
+	pullOnCreate  time.Duration   // a create of an image not pulled here first waits this long, as the hotel's own pull (create_pull_test.go)
+	pulled        map[string]bool // images a prefetch or a create pulled here (with pullOnCreate)
+	createPulls   int             // creates that had to pull their image (with pullOnCreate)
 	n             int
 	execs         []map[string]any
 	builds        []map[string]any
@@ -141,6 +144,14 @@ func (f *fakeHotel) snapGuestOK(r *http.Request, d map[string]any) bool {
 	return labels[guestLabel] == r.Header.Get(guestHeader)
 }
 
+// markPulled notes an image as held here. Caller holds f.mu.
+func (f *fakeHotel) markPulled(ref string) {
+	if f.pulled == nil {
+		f.pulled = map[string]bool{}
+	}
+	f.pulled[ref] = true
+}
+
 func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if f.upgrade != nil && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		f.mu.Lock()
@@ -163,6 +174,13 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.mu.Unlock()
 			time.Sleep(d)
 			f.mu.Lock()
+		}
+		if img, _ := req["image"].(string); f.pullOnCreate > 0 && img != "" && !f.pulled[img] {
+			f.createPulls++
+			f.mu.Unlock()
+			time.Sleep(f.pullOnCreate)
+			f.mu.Lock()
+			f.markPulled(img)
 		}
 		f.creates = append(f.creates, req)
 		f.createBodies = append(f.createBodies, body)
@@ -502,6 +520,8 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		images := []any{}
 		for _, ref := range req["images"].([]any) {
 			images = append(images, map[string]any{"ref": ref, "size_bytes": 3640000})
+			s, _ := ref.(string)
+			f.markPulled(s)
 		}
 		writeJSON(w, 202, map[string]any{"operation_id": "op_2", "status": "done", "result": map[string]any{"images": images}})
 	case strings.HasPrefix(p, "/v1/sandboxes/") && strings.HasSuffix(p, "/files") && r.Method == "PUT":

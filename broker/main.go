@@ -201,6 +201,10 @@ type config struct {
 	// import) since the hotel last came up. false: guest prefetches pull
 	// but never steer creates (AB#859).
 	PreferGuestWarm *bool `json:"prefer_guest_warm,omitempty"`
+	// PullOutsideSlot (default on): a create's image is pulled before the
+	// create takes a hotel create slot (create_pull.go). false: the hotel
+	// create pulls it inside the slot, as before.
+	PullOutsideSlot *bool `json:"pull_outside_slot,omitempty"`
 	// OperatorKeySHA256 is the SHA-256 of the operator key. It allows hotel
 	// join, change and leave at runtime (hotels.go). Empty: no operator routes.
 	OperatorKeySHA256 string `json:"operator_key_sha256"`
@@ -605,6 +609,8 @@ type hotel struct {
 	// guestPinned: per guest, the refs this hotel pinned for it, so the replay
 	// after a reboot pins them again (AB#860). Guarded by broker.mu.
 	guestPinned map[string]map[string]bool
+	// createPulls: image pulls of creates, outside the create slots (create_pull.go).
+	createPulls createPulls
 	// fileDrain: this config file hotel's drain in the last file applied
 	// (drains.go). Guarded by broker.mu.
 	fileDrain bool
@@ -1536,7 +1542,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 
 		// Wait for a create slot. A create that waits too long moves to
 		// another eligible hotel (placement.go).
-		h = b.waitSlot(ctx, g, h, pl, tried)
+		h = b.waitPullThenSlot(ctx, g, h, pl, tried)
 		if h == nil {
 			if ctx.Err() == nil && createDeadlinePassed(pl) {
 				return finish(createTimedOut())
