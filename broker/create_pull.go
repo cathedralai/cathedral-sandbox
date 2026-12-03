@@ -32,8 +32,8 @@
 //     or whose create_timeout_seconds passes, while the pull runs ends at
 //     once: nothing was sent to the hotel, so no room exists. A pull that has
 //     started goes on, and the image is there for the next create; one still
-//     waiting for its turn when every create of it has left is dropped, so
-//     abandoned creates leave no queue of pulls behind.
+//     waiting for its turn is dropped as soon as every create of it has left,
+//     so abandoned creates leave no queue of pulls or goroutines behind.
 //   - A pull that fails, or is not made, changes nothing: the create goes on
 //     and the hotel create pulls in the slot as before, with the same answers
 //     (507 image_store_full, 502 image_pull_failed) and the same rest and
@@ -73,10 +73,14 @@ const createPullMarksMax = 4096
 type createPullKey struct{ guest, ref string }
 
 // createPullFlight is one pull in progress. done is closed when it ends,
-// whatever its outcome.
+// whatever its outcome. dropped is closed when the last create waiting for
+// it left before its turn came: the pull is not made.
 type createPullFlight struct {
+	key     createPullKey
 	done    chan struct{}
-	waiters int // creates waiting for it; guarded by createPulls.mu
+	dropped chan struct{}
+	waiters int  // creates waiting for it; guarded by createPulls.mu
+	started bool // it took a pull slot; guarded by createPulls.mu
 }
 
 // createPulls is a hotel's pull state. mu is taken after b.mu, never before.
@@ -138,16 +142,18 @@ func (b *broker) createPullFor(ctx context.Context, g *guestState, h *hotel, pl 
 	if p.flights == nil {
 		p.flights = map[createPullKey]*createPullFlight{}
 	}
-	f := &createPullFlight{done: make(chan struct{}), waiters: 1}
+	f := &createPullFlight{key: k, done: make(chan struct{}), dropped: make(chan struct{}), waiters: 1}
 	p.flights[k] = f
 	p.mu.Unlock()
-	go b.runCreatePull(g, h, k, f)
+	go b.runCreatePull(g, h, f)
 	return f
 }
 
-// runCreatePull pulls k.ref on h as guest k.guest, apart from any create.
-func (b *broker) runCreatePull(g *guestState, h *hotel, k createPullKey, f *createPullFlight) {
+// runCreatePull pulls f.key.ref on h as guest f.key.guest, apart from any
+// create.
+func (b *broker) runCreatePull(g *guestState, h *hotel, f *createPullFlight) {
 	p := &h.createPulls
+	k := f.key
 	defer func() {
 		p.mu.Lock()
 		if p.flights[k] == f {
@@ -156,14 +162,18 @@ func (b *broker) runCreatePull(g *guestState, h *hotel, k createPullKey, f *crea
 		p.mu.Unlock()
 		close(f.done)
 	}()
-	p.sem <- struct{}{}
+	select {
+	case p.sem <- struct{}{}:
+	case <-f.dropped:
+		return // every create of it left before its turn (waitCreatePull)
+	}
 	defer func() { <-p.sem }()
 	p.mu.Lock()
 	if f.waiters == 0 {
-		delete(p.flights, k) // same hold: a create from now on starts a new pull
 		p.mu.Unlock()
-		return // every create of it left before its turn
+		return // the slot and the drop came together
 	}
+	f.started = true
 	p.mu.Unlock()
 	// The checks of a guest prefetch, right before the call and in the hold
 	// that takes the claim: a switch to pin_only or a new owner waits for it.
@@ -246,6 +256,15 @@ func (b *broker) waitCreatePull(ctx context.Context, g *guestState, h *hotel, pl
 	p := &h.createPulls
 	p.mu.Lock()
 	f.waiters--
+	if f.waiters == 0 && !f.started {
+		// No create waits for it and it has no pull slot yet: drop it now,
+		// so abandoned creates leave no goroutine queued for a slot. Same
+		// hold: a create from now on starts a new pull.
+		if p.flights[f.key] == f {
+			delete(p.flights, f.key)
+		}
+		close(f.dropped)
+	}
 	p.mu.Unlock()
 	b.mu.Lock()
 	h.queued--

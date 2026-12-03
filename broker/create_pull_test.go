@@ -326,6 +326,16 @@ func TestPullNoCreateWaitsForAnyMoreIsDroppedBeforeItStarts(t *testing.T) {
 	if _, err := postColdCreate(ctx, tc, `{"image": "cold/second:1"}`); err == nil {
 		t.Fatal("the second create answered before its caller left")
 	}
+	// Dropped at once, while the first pull still holds the one pull slot:
+	// no flight or goroutine stays queued for it (Codex P2 on #959).
+	waitFor(t, "the second pull to be dropped", func() bool {
+		p := &tc.b.hotelByID("b").createPulls
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		_, queued := p.flights[createPullKey{"g1", "cold/second:1"}]
+		_, first := p.flights[createPullKey{"g1", "cold/first:1"}]
+		return !queued && first
+	})
 	if st := <-done; st != 202 {
 		t.Fatalf("first create: %d", st)
 	}
@@ -377,10 +387,11 @@ func TestReloadTurnsPullOutsideSlotOnAndOff(t *testing.T) {
 func TestReadyRoomClaimNeverWaitsOnAPull(t *testing.T) {
 	cc := newClaimChain(t, []string{"a"}, 2, func(c *config) { c.Hotels[0].PullOutsideSlot = true })
 	h := cc.b.hotelByID("a")
-	stuck := &createPullFlight{done: make(chan struct{}), waiters: 1}
+	k := createPullKey{"g1", nodeImage()}
+	stuck := &createPullFlight{key: k, done: make(chan struct{}), dropped: make(chan struct{}), waiters: 1, started: true}
 	p := &h.createPulls
 	p.mu.Lock()
-	p.flights = map[createPullKey]*createPullFlight{{"g1", nodeImage()}: stuck}
+	p.flights = map[createPullKey]*createPullFlight{k: stuck}
 	p.mu.Unlock()
 	t.Cleanup(func() { close(stuck.done) })
 	creates := cc.hotelCreates("a")
