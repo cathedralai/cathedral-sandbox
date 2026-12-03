@@ -167,13 +167,18 @@ func (f *fakePoolHotel) addRoomBody(id string, body []byte, receipts ...string) 
 	defer f.mu.Unlock()
 	var doc struct {
 		Image string `json:"image"`
+		Start string `json:"start"`
 	}
 	_ = json.Unmarshal(body, &doc)
 	r := &fakePoolRoom{id: id, labels: map[string]string{poolLabel: "1", guestLabel: poolGuestID}, expires: time.Now().Add(4 * time.Hour)}
 	for _, kind := range receipts {
 		switch kind {
 		case "pool", "create":
-			r.receipts = append(r.receipts, f.receipt(f.priv, f.createStatement(id, doc.Image, kind == "pool", body)))
+			st := f.createStatement(id, doc.Image, kind == "pool", body)
+			if doc.Start != "" && !f.noStartCommand {
+				st["start_command"] = []string{"desktop-supervise"} // as the POST route signs it
+			}
+			r.receipts = append(r.receipts, f.receipt(f.priv, st))
 		case "pool-other-image":
 			other := poolKey{image: "alpine:3.20", resources: map[string]any{"vcpu": 1, "memory_gib": 4, "disk_gib": 10}}
 			r.receipts = append(r.receipts, f.receipt(f.priv, f.createStatement(id, other.image, true, poolCreateBody(other))))

@@ -358,7 +358,8 @@ func TestPoolCreateFailuresAlarm(t *testing.T) {
 	ph := pc.b.pool.hotel("a")
 	fails, alarm := ph.createFails, ph.alarm
 	pc.b.mu.Unlock()
-	if fails != 3 || !strings.Contains(alarm, "3 pool creates in a row were refused") {
+	// The text names the last failure (Spock, PR-945 F1).
+	if fails != 3 || !strings.Contains(alarm, "3 pool creates in a row were refused") || !strings.Contains(alarm, "(last: status 503 pool_state_unknown)") {
 		t.Fatalf("%d failures, alarm %q", fails, alarm)
 	}
 	pc.hotels["a"].set(func(f *fakePoolHotel) { f.createFail = false })
@@ -670,5 +671,86 @@ func TestNode22ClaimInternetStaysOffInEveryExample(t *testing.T) {
 	}
 	if blocks == 0 {
 		t.Fatal("no ready_rooms block found in docs/READY_ROOMS_SWITCH_ON.md")
+	}
+}
+
+// deskKey is the start key t-desk as loadReadyRooms builds it.
+func deskKey(t *testing.T) poolKey {
+	t.Helper()
+	b, err := loadPoolKeys(t, readyRoomKeyEntry{Template: "t-desk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *b.pool.key("t-desk")
+}
+
+// Spock on the rebase (PR-945 B1): a start key's body hash covers its start,
+// because the key's start is set before the hash. Set after it, every room of
+// the key would prove stale (its receipt 1 hashes the body sent, start
+// included) and be deleted.
+func TestPoolStartKeyBodyHashCoversStart(t *testing.T) {
+	withStartTemplate(t, "")
+	k := deskKey(t)
+	body := poolCreateBody(k)
+	if !strings.Contains(string(body), `"start":"image"`) {
+		t.Fatalf("t-desk pool body %s has no start", body)
+	}
+	if k.bodySHA != poolBodySHA(k) {
+		t.Fatalf("t-desk bodySHA %s is not the hash of the body sent (%s)", k.bodySHA, poolBodySHA(k))
+	}
+	bare := k
+	bare.start = ""
+	if k.bodySHA == poolBodySHA(bare) {
+		t.Fatalf("t-desk bodySHA is the hash of the body without start: start was set after the hash")
+	}
+}
+
+// Spock on the rebase (PR-945 B1): after a restart, a start key's room whose
+// receipt 1 hashes the start key's body and names a start command recovers
+// ready under the key. A room of the same image and size whose body had no
+// start, and one whose receipt 1 names no start command, do not prove it:
+// both are stale and deleted.
+func TestPoolStartKeyRoomRecoversAndANoStartBodyDoesNot(t *testing.T) {
+	withStartTemplate(t, "")
+	k := deskKey(t)
+	bare := k
+	bare.start = ""
+	pc := newPoolChain(t, []string{"a"}, func(c *config) {
+		c.ReadyRooms.Keys = []readyRoomKeyEntry{{Template: "t-desk"}}
+	})
+	f := pc.hotels["a"]
+	f.set(func(f *fakePoolHotel) { f.poolStart = true })
+	f.addRoomBody("r-start", poolCreateBody(k), "pool")
+	f.addRoomBody("r-nostart-body", poolCreateBody(bare), "pool")
+	f.set(func(f *fakePoolHotel) { f.noStartCommand = true })
+	f.addRoomBody("r-no-command", poolCreateBody(k), "pool")
+	f.set(func(f *fakePoolHotel) { f.noStartCommand = false })
+	pc.start() // the restart
+	pc.up("a")
+	if st, doc := pc.operator("PUT", "/v1/broker/ready-rooms", map[string]any{"per_hotel": map[string]int{"t-desk": 3},
+		"refill_per_second": 4, "refill_during_claims": 1, "reserve_share": 0.25}); st != 200 {
+		t.Fatalf("PUT: %d %v", st, doc)
+	}
+	pc.steps("a", 3)
+	pc.b.mu.Lock()
+	ph := pc.b.pool.hotel("a")
+	got := map[string]string{}
+	for _, id := range []string{"r-start", "r-nostart-body", "r-no-command"} {
+		if pr := ph.rooms[id]; pr != nil {
+			got[id] = string(pr.state) + "/" + pr.key
+		}
+	}
+	pc.b.mu.Unlock()
+	if got["r-start"] != string(poolReady)+"/t-desk" {
+		t.Fatalf("r-start %q, want ready under t-desk\n%s", got["r-start"], pc.debug("a"))
+	}
+	deleted := map[string]bool{}
+	for _, d := range f.roomDeletes() {
+		deleted[strings.TrimPrefix(d.path, "/v1/sandboxes/")] = true
+	}
+	for _, id := range []string{"r-nostart-body", "r-no-command"} {
+		if s := got[id]; s == string(poolReady)+"/t-desk" || (!deleted[id] && !strings.HasPrefix(s, string(poolStale))) {
+			t.Fatalf("%s %q, deleted %v: want stale and deleted, never ready\n%s", id, s, deleted[id], pc.debug("a"))
+		}
 	}
 }
