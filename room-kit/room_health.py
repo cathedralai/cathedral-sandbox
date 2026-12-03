@@ -44,6 +44,10 @@ SEALED_DATA_STATUS = Path(os.environ.get("ROOM_SEALED_DATA_STATUS", "/run/sealed
 # reads it from this document and refuses the route to a hotel that does not send
 # it, so raise it only together with the route's behaviour.
 GUEST_PORT_WS_VERSION = 1
+# Version of pool creates with a start this hotel serves (spec 2a, AB#894): the front
+# takes start "image" on a pool create and the API waits on the entry's ready probe.
+# The broker sends a start key's pool create only to a hotel that says 1 or more.
+POOL_START_VERSION = 1
 
 
 def run(argv: list[str], timeout: float = 60) -> tuple[int, str]:
@@ -194,6 +198,7 @@ def document() -> dict:
         "runtime": "runsc" if probe.get("default_runtime") == "runsc" else probe.get("default_runtime"),
         "kernel_isolation": probe.get("kernel_isolation"),
         "guest_port_ws": GUEST_PORT_WS_VERSION,
+        "pool_start": POOL_START_VERSION,
         "isolation_probe": probe,
         "machine": {
             "cpu_model": machine["cpu"]["model"], "threads": machine["cpu"]["threads"],

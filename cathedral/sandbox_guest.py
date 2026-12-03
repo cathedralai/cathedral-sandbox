@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import selectors
@@ -58,6 +59,7 @@ from cathedral.sandbox_egress import EgressClient
 from cathedral.sandbox_image_owners import ImageOwnerStore, normalize_image_id, refuse_shared_hotel_build
 from cathedral.sandbox_image_pins import ImagePinStore, hotel_ceiling_bytes, pins_path
 from cathedral.start_commands import (
+    ReadyProbe,
     StartCommandsError,
     image_config_argv,
     image_digest_for_allowlist,
@@ -175,6 +177,9 @@ DIND_DOCKERD_ARGS_DEFAULT = (
 
 # AB#920: the liveness docker ps answers within this or is skipped for one window.
 LIVENESS_PS_TIMEOUT_SECONDS = 2.0
+# The label the receipts front puts on a pool (ready room) create
+# (room-kit/room_receipts.py POOL_LABEL).
+POOL_LABEL = "cathedral_pool"
 
 
 @dataclass(frozen=True)
@@ -1397,6 +1402,31 @@ class DockerClient:
             timeout=30.0,
         )
         return (inspect.stdout.strip() if inspect.returncode == 0 else image_name) or image_name
+
+    def wait_start_ready(self, container_id: str, argv: tuple[str, ...], *, timeout_seconds: float) -> None:
+        """Run *argv* in the room every 100 ms until it exits 0 (spec 2a, AB#894).
+
+        503 start_not_ready when it has not passed within *timeout_seconds*."""
+        deadline = time.monotonic() + timeout_seconds
+        last = ""
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            code, out, err, _ = self.exec(
+                container_id, list(argv), cwd=None, env={},
+                timeout_seconds=max(1, min(5, math.ceil(left))), stdin=None,
+            )
+            if code == 0:
+                return
+            last = (err or out or f"exit code {code}").strip()[:200]
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        raise SandboxOpError(
+            "start_not_ready",
+            503,
+            f"the room's start did not become ready within {timeout_seconds:g} s: {last}",
+            retry_after=30,
+        )
 
     def wait_dind_ready(self, container_id: str, *, timeout_seconds: float = 90.0) -> None:
         deadline = time.monotonic() + timeout_seconds
@@ -2860,6 +2890,7 @@ class DockerGuestProvider:
         entrypoint, image_default, start_command = self._resolve_start(
             request, dind=dind, inspected=inspected,
         )
+        ready = self._ready_probe_for(request, inspected, start_command)
         network = None
         attach = self._attach_for(request.network.mode)
         if self._net_pool is not None and attach:
@@ -2935,7 +2966,28 @@ class DockerGuestProvider:
             tunables=room_tunables[2] if room_tunables is not None else None,
             start_command=start_command,
         )
-        return self._after_start(doc, sandbox_id, container_id, dind)
+        return self._after_start(doc, sandbox_id, container_id, dind, ready)
+
+    def _ready_probe_for(
+        self, request: CreateSandboxRequest, inspected: Mapping[str, Any], start_command: tuple[str, ...] | None,
+    ) -> ReadyProbe | None:
+        """The ready probe the create waits for (spec 2a, AB#894), before anything starts.
+
+        Only a start: "image" create has one, from its allowlist entry. A pool create
+        (label cathedral_pool) with a start must have one: a pool room is listed as
+        ready the moment its create answers, so its start must be done by then."""
+        if start_command is None:
+            return None
+        digest = image_digest_for_allowlist(dict(inspected))
+        entry = self._start_commands.entry_for(digest, start_command) if digest is not None else None
+        ready = entry.ready if entry is not None else None
+        if ready is None and POOL_LABEL in request.labels:
+            raise SandboxOpError(
+                "start_ready_required",
+                400,
+                "a pool create with a start needs a ready probe in this image's allowlist entry",
+            )
+        return ready
 
     def _tunables_for(self, request: CreateSandboxRequest, image: str, dind: bool):
         """(runtime, docker run args, room view) for a create with tunables, else None.
@@ -3102,10 +3154,16 @@ class DockerGuestProvider:
                 args.extend(["--mount", f"type=bind,source={sev},target=/dev/sev-guest"])
         return tuple(args)
 
-    def _after_start(self, doc: dict[str, Any], sandbox_id: str, container_id: str, dind: bool) -> dict[str, Any]:
+    def _after_start(
+        self, doc: dict[str, Any], sandbox_id: str, container_id: str, dind: bool, ready: ReadyProbe | None = None,
+    ) -> dict[str, Any]:
         if dind:
             self._capabilities_dind = True
             self._client.wait_dind_ready(container_id)
+        if ready is not None:
+            # Spec 2a: the create answers once the start is ready. On timeout this
+            # raises; create() then deletes the room, so its container goes.
+            self._client.wait_start_ready(container_id, ready.argv, timeout_seconds=ready.timeout_seconds)
         # AB#732: learn the image's tools while the room is made, so its first
         # command does not wait for the probe. Best effort: on any failure the
         # first command probes, as before.
@@ -4522,6 +4580,26 @@ class DockerGuestProvider:
             self._liveness_at = time.monotonic()  # when the read finished: a slow read is not re-run at once
         finally:
             self._liveness_lock.release()
+
+    def heartbeat(self, sandbox_id: str, ttl_seconds: int | None) -> dict[str, Any]:
+        """Extend a room's lifetime; a pool room whose container ended is refused (spec 2a, AB#894).
+
+        A claim's one upstream call is this one (room_receipts.py handle_claim). Until a list shows
+        the end, the broker may still hand such a room out: 409 room_ended makes the front sign a
+        failed claim, and the broker deletes the room and tries the next hotel. Liveness is at most
+        a few seconds old. Rooms without the pool label are extended as before."""
+        with self._inner._lock:  # noqa: SLF001
+            record = self._inner._sandboxes.get(sandbox_id)  # noqa: SLF001
+            pool = record is not None and POOL_LABEL in (record.labels or {})
+        if pool:
+            self._refresh_liveness()
+            ended, reason = self._ended_reason(sandbox_id)
+            if ended:
+                raise SandboxOpError(
+                    "room_ended", 409,
+                    f"sandbox {sandbox_id}'s container ended ({reason or 'container_exited'}); it cannot be claimed",
+                )
+        return self._inner.heartbeat(sandbox_id, ttl_seconds)
 
     def _ended_reason(self, sandbox_id: str) -> tuple[bool, str | None]:
         with self._inner._lock:  # noqa: SLF001

@@ -628,6 +628,14 @@ class Docker:
 
 # ---------------------------------------------------------------- state
 
+# Spec 2a (AB#894): at load, the docker list that keeps stored policies off
+# gone rooms is asked this many times, this far apart, before the daemon gives
+# up. A list error never drops the stored policies: the daemon exits with the
+# state file as it was, and systemd (Restart=always) starts it again.
+LOAD_LIST_TRIES = 60
+LOAD_LIST_PAUSE_SECONDS = 1.0
+
+
 class Table:
     """Rooms by address and by container. One lock for every change."""
 
@@ -664,15 +672,33 @@ class Table:
         if rooms:
             # After a room daemon restart the old rooms are gone; their
             # addresses must not carry a policy to new rooms.
-            try:
-                running = self.docker.running()
-                rooms = [r for r in rooms if r.container_id in running]
-            except (RuntimeError, subprocess.SubprocessError, OSError, ValueError):
-                rooms = []
+            running = self._running_at_load()
+            rooms = [r for r in rooms if r.container_id in running]
         with self.lock:
             self.rules.install(rooms)
             self.by_ip = {r.ip: r for r in rooms}
             self.by_cid = {r.container_id: r for r in rooms}
+
+    def _running_at_load(self) -> set[str]:
+        """The running containers, asked until docker answers (spec 2a, AB#894).
+
+        Nothing is installed and nothing is served until then, so no room gets a
+        policy it should not have, and the API cannot open a new room. A docker
+        restart restarts this daemon too (PartOf), so the list can fail at load
+        while docker comes back. Before, one failure dropped every stored policy
+        for good: the next save wrote the table without them."""
+        last: BaseException | None = None
+        for attempt in range(LOAD_LIST_TRIES):
+            try:
+                return self.docker.running()
+            except (RuntimeError, subprocess.SubprocessError, OSError, ValueError) as exc:
+                last = exc
+                if attempt == 0:
+                    print(f"room-egress: docker list failed at load, retrying: {exc}", file=sys.stderr, flush=True)
+            if attempt + 1 < LOAD_LIST_TRIES:
+                time.sleep(LOAD_LIST_PAUSE_SECONDS)
+        raise RuntimeError(f"docker list failed {LOAD_LIST_TRIES} times at load ({last}); "
+                           "stored policies kept, exiting for a restart")
 
     def save(self) -> None:
         if not self.state_path:

@@ -4011,6 +4011,9 @@ def snapshot_record(out: bytes, room: str) -> dict | None:
 CLAIM_ROUTE = re.compile("^" + ROOM + r"/claim$")
 DENY_ALL = {"mode": "deny_all", "allow": []}  # the network a pool room is made with, in the form the broker sends
 POOL_CREATE_KEYS = frozenset({"image", "resources", "network", "labels", "ttl_seconds"})
+# Spec 2a (AB#894): a pool create may also carry start, only as "image": the image's allowlisted start
+# command, which the API runs and waits on (its ready probe) before it answers. Receipt 1 names it.
+POOL_CREATE_OPTIONAL_KEYS = frozenset({"start"})
 # A claim is let in only this long before the room's own limit, so the API's clean-up of a room past its
 # limit (which acts a while after it) cannot reach a claimed room. The lifetime call waits at most CLAIM_WAIT.
 POOL_CLAIM_MARGIN_SECONDS = 300
@@ -5561,16 +5564,19 @@ class Handler(BaseHTTPRequestHandler):
         return None, {"serial": True}
 
     def pool_create_check(self, doc: dict, labels: dict) -> tuple[tuple[str, str] | None, dict | None]:
-        """The rules of a pre-made room's create. The room runs nothing at create but the machine's own main process."""
-        invalid = ("pool_create_invalid", "a pool create has an image, resources, the deny_all network, labels and "
-                                          "ttl_seconds, and nothing else")
+        """The rules of a pre-made room's create. The room runs the machine's own main process, or with
+        start "image" its allowlisted start command (spec 2a)."""
+        invalid = ("pool_create_invalid", "a pool create has an image, resources, the deny_all network, labels, "
+                                          "ttl_seconds and optionally start \"image\", and nothing else")
         if labels[POOL_LABEL] != "1" or type(labels[POOL_LABEL]) is not str:
             return ("reserved_label_invalid", f"{POOL_LABEL} must be the string 1"), None
         if self.headers.get_all("Idempotency-Key") is not None:
             return ("idempotency_key_refused", "a pool room is made without an Idempotency-Key"), None
-        if SANDBOX_LINK_LABEL in labels or not set(doc) <= POOL_CREATE_KEYS:
+        if SANDBOX_LINK_LABEL in labels or not set(doc) <= POOL_CREATE_KEYS | POOL_CREATE_OPTIONAL_KEYS:
             return invalid, None
-        if not set(doc) == POOL_CREATE_KEYS:
+        if not set(doc) >= POOL_CREATE_KEYS:
+            return invalid, None
+        if "start" in doc and doc["start"] != "image":
             return invalid, None
         image, resources, ttl = doc["image"], doc["resources"], doc["ttl_seconds"]
         if not isinstance(image, str) or not image or not isinstance(resources, dict) or not resources:
