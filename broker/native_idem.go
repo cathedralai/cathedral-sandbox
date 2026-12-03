@@ -82,6 +82,7 @@ import (
 type nativeIdemConfig struct {
 	TTLSeconds       int   `json:"ttl_seconds,omitempty"`         // how long an answer is kept; 0: 86400
 	MaxPerGuest      int   `json:"max_per_guest,omitempty"`       // answers kept per guest, oldest evicted first; 0: 100000
+	MaxPendingBytes  int64 `json:"max_pending_bytes,omitempty"`   // bytes of answers not yet written, for the whole broker; at it a new key gets 503 idempotency_store_unwritable; 0: 64 MiB
 	MaxBytesPerGuest int64 `json:"max_bytes_per_guest,omitempty"` // bytes of answers kept per guest, oldest evicted first; 0: 256 MiB
 }
 
@@ -90,15 +91,18 @@ const (
 	nativeIdemDefaultMax = 100000
 	// nativeIdemDefaultBytes bounds a guest's answers in memory: a 1000-room
 	// answer is about 600 KB, a one-room answer about 2 KB.
-	nativeIdemDefaultBytes   = 256 << 20
-	nativeIdemDirName        = "native-idempotency"
-	nativeIdemSaveEvery      = time.Second
-	nativeIdemSegmentMax     = 256 << 20 // bytes in one segment before the next starts
-	nativeIdemSweepMax       = 10000     // expired answers removed in one hold of s.mu
-	nativeIdemLineMax        = 16 << 20  // longest record a load reads (a 1000-room answer is about 1 MB)
-	nativeIdemLoadChunk      = 1024      // answers a load inserts in one hold of s.mu
-	nativeIdemFullRetryAfter = 60        // seconds, on the 503 when a guest's store is full
-	nativeIdemRetryAfter     = 2         // seconds, on the 503 while the store loads
+	nativeIdemDefaultBytes         = 256 << 20
+	nativeIdemDirName              = "native-idempotency"
+	nativeIdemSaveEvery            = time.Second
+	nativeIdemSegmentMax           = 256 << 20 // bytes in one segment before the next starts
+	nativeIdemSweepMax             = 10000     // expired answers removed in one hold of s.mu
+	nativeIdemLineMax              = 16 << 20  // longest record a load reads (a 1000-room answer is about 1 MB)
+	nativeIdemLoadChunk            = 1024      // answers a load inserts in one hold of s.mu
+	nativeIdemDefaultPending       = 64 << 20
+	nativeIdemUnwritableRetryAfter = 30 // seconds, on the 503 when the answers cannot be written
+	nativeIdemMaxBackoff           = 30 * time.Second
+	nativeIdemFullRetryAfter       = 60 // seconds, on the 503 when a guest's store is full
+	nativeIdemRetryAfter           = 2  // seconds, on the 503 while the store loads
 	// nativeKeyedCountMax bounds count on a keyed create here, as
 	// compatMaxCount bounds every compat create.
 	nativeKeyedCountMax = compatMaxCount
@@ -124,8 +128,11 @@ type nativeIdemStore struct {
 	guests map[string]*list.List  // guest -> kept answers, oldest first
 	bytes  map[string]int64       // guest -> answerSize of its kept answers
 
-	pmu     sync.Mutex
-	pending [][]byte // records not yet written
+	pmu        sync.Mutex
+	pending    [][]byte // records not yet written
+	unsaved    int64    // bytes of pending and of a batch being written (under pmu)
+	maxUnsaved int64
+	closedLog  bool // the unwritable state was logged (under pmu)
 
 	wmu      sync.Mutex // one save at a time; the writer's fields below
 	seg      *os.File
@@ -163,13 +170,16 @@ var nidemClosed = func() chan struct{} { c := make(chan struct{}); close(c); ret
 
 // newNativeIdemStore is an empty store, loaded: nothing on disk is read.
 func newNativeIdemStore(cfg nativeIdemConfig, stateDir string) *nativeIdemStore {
-	s := &nativeIdemStore{ttl: nativeIdemDefaultTTL, max: nativeIdemDefaultMax, maxBytes: nativeIdemDefaultBytes, loaded: nidemClosed,
+	s := &nativeIdemStore{ttl: nativeIdemDefaultTTL, max: nativeIdemDefaultMax, maxBytes: nativeIdemDefaultBytes, maxUnsaved: nativeIdemDefaultPending, loaded: nidemClosed,
 		m: map[string]*nidemEntry{}, guests: map[string]*list.List{}, bytes: map[string]int64{}}
 	if cfg.TTLSeconds > 0 {
 		s.ttl = time.Duration(cfg.TTLSeconds) * time.Second
 	}
 	if cfg.MaxPerGuest > 0 {
 		s.max = cfg.MaxPerGuest
+	}
+	if cfg.MaxPendingBytes > 0 {
+		s.maxUnsaved = cfg.MaxPendingBytes
 	}
 	if cfg.MaxBytesPerGuest > 0 {
 		s.maxBytes = cfg.MaxBytesPerGuest
@@ -448,6 +458,11 @@ func (s *nativeIdemStore) finish(e *nidemEntry, status int, body []byte, header 
 	if rec != nil {
 		s.pmu.Lock()
 		s.pending = append(s.pending, rec)
+		s.unsaved += int64(len(rec))
+		if s.unsaved >= s.maxUnsaved && !s.closedLog {
+			s.closedLog = true
+			log.Printf("native idempotency: %d bytes of answers are not written (limit %d): new keys get 503 idempotency_store_unwritable until a write succeeds", s.unsaved, s.maxUnsaved)
+		}
 		s.pmu.Unlock()
 	}
 }
@@ -477,6 +492,8 @@ func (s *nativeIdemStore) start(ctx context.Context) <-chan struct{} {
 		defer close(done)
 		t := time.NewTicker(nativeIdemSaveEvery)
 		defer t.Stop()
+		var fails int
+		var retryAt time.Time
 		s.wmu.Lock()
 		s.removeExpiredSegmentsLocked(time.Now())
 		s.wmu.Unlock()
@@ -495,8 +512,17 @@ func (s *nativeIdemStore) start(ctx context.Context) <-chan struct{} {
 				return
 			case <-t.C:
 				now := time.Now()
+				if now.Before(retryAt) {
+					s.sweep(now)
+					continue
+				}
 				if err := s.flush(now); err != nil {
-					log.Printf("native idempotency: answers not written: %v", err)
+					fails++
+					backoff := nativeIdemSaveEvery << min(fails, 5)
+					retryAt = now.Add(min(backoff, nativeIdemMaxBackoff))
+					log.Printf("native idempotency: answers not written (retry in %s): %v", min(backoff, nativeIdemMaxBackoff), err)
+				} else {
+					fails, retryAt = 0, time.Time{}
 				}
 				s.sweep(now)
 			}
@@ -546,9 +572,18 @@ func (s *nativeIdemStore) flush(now time.Time) error {
 		s.requeue(batch)
 		return err
 	}
+	var written int64
 	for _, rec := range batch {
-		s.segBytes += int64(len(rec))
+		written += int64(len(rec))
 	}
+	s.segBytes += written
+	s.pmu.Lock()
+	s.unsaved -= written
+	if s.closedLog && s.unsaved < s.maxUnsaved {
+		s.closedLog = false
+		log.Printf("native idempotency: answers are written again (%d bytes not yet written): new keys are accepted", s.unsaved)
+	}
+	s.pmu.Unlock()
 	return nil
 }
 
@@ -711,6 +746,16 @@ func (b *broker) nativeIdemOn(g *guestState, r *http.Request) bool {
 	return g.limits.NativeIdempotency
 }
 
+// unwritable reports whether the answers not yet written are at the limit.
+func (s *nativeIdemStore) unwritable() bool {
+	if s == nil {
+		return false
+	}
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	return s.unsaved >= s.maxUnsaved
+}
+
 // nativeIdemCreate runs keyed native create r of guest g through the store.
 func (b *broker) nativeIdemCreate(w http.ResponseWriter, r *http.Request, g *guestState, raw []byte, tRecv time.Time) {
 	if e := nativeKeyedCountRefusal(raw); e != nil {
@@ -723,6 +768,13 @@ func (b *broker) nativeIdemCreate(w http.ResponseWriter, r *http.Request, g *gue
 		return
 	}
 	k, fp := nativeIdemKeyOf(g, r), nativeFingerprintOf(raw)
+	// Fail closed: with the answers unwritable, a new key could be lost at a
+	// restart and make a second room, so it is refused; a held key replays.
+	if !b.nidem.has(k, time.Now()) && b.nidem.unwritable() {
+		writeLimitErr(w, &apiErr{503, "idempotency_store_unwritable",
+			"the broker cannot write its Idempotency-Key answers; retry later, or create without a key"}, nativeIdemUnwritableRetryAfter)
+		return
+	}
 	for {
 		e, owner := b.nidem.begin(k, g.cfg.ID, fp, time.Now())
 		if e == nil {

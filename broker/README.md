@@ -873,6 +873,13 @@ code is native_idem.go; TestNativeIdemScale measures it at 1M answers.
   60); a held key still replays and a create without a key is unaffected.
   A create in flight is never evicted. A new segment starts every TTL/24 and
   is deleted once the next one is older than the TTL.
+- If the state dir cannot be written, the writer retries with backoff (1 s
+  doubling to 30 s) and answers pile up in memory. At `max_pending_bytes`
+  (default 64 MiB, whole broker) a create with a new key answers 503
+  `idempotency_store_unwritable` (Retry-After 30), because a key lost at a
+  restart could make a second room. Held keys still replay; unkeyed creates
+  and guests without the switch are unaffected. Nothing is dropped. The
+  broker logs once when this opens and once when a write succeeds again.
 - A start does not wait for the store: the answers on disk load in the
   background (about 12 s for 1.1M answers on an Apple M4). Until then a
   keyed create for a guest with the switch on answers 503

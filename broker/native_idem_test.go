@@ -1124,3 +1124,62 @@ func TestNativeIdemLoadingBeatsReadyRooms(t *testing.T) {
 		t.Fatalf("after the load: %d %s", r.status, r.body)
 	}
 }
+
+// Fail closed: with the state dir unwritable, answers pile up unwritten until
+// max_pending_bytes; then a NEW key gets 503 idempotency_store_unwritable
+// (Retry-After 30), a held key still replays, unkeyed creates and guests
+// without the switch are unaffected, and once a write succeeds new keys are
+// accepted again. No answer is dropped.
+func TestNativeIdemUnwritableFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	tc := idemChain(t, dir, nativeIdemConfig{MaxPendingBytes: 3000}, "g1")
+	ctx := context.Background()
+	blocker := filepath.Join(dir, nativeIdemDirName)
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil { // MkdirAll fails under a file
+		t.Fatal(err)
+	}
+	first := idemNative(ctx, t, tc, "key1", "K0", idemBody("a"))
+	if first.status != 202 {
+		t.Fatalf("first: %d %s", first.status, first.body)
+	}
+	if err := tc.b.nidem.flush(time.Now()); err == nil {
+		t.Fatal("flush into an unwritable dir succeeded")
+	}
+	for i := 1; !tc.b.nidem.unwritable(); i++ {
+		if i > 10 {
+			t.Fatal("pending never reached the cap")
+		}
+		if r := idemNative(ctx, t, tc, "key1", fmt.Sprintf("K%d", i), idemBody("a")); r.status != 202 {
+			t.Fatalf("K%d below the cap: %d %s", i, r.status, r.body)
+		}
+	}
+	r := idemNative(ctx, t, tc, "key1", "NEW", idemBody("a"))
+	if r.status != 503 || nativeCodeOf(r) != "idempotency_store_unwritable" || r.hdr.Get("Retry-After") != "30" {
+		t.Fatalf("new key at the cap: %d %v %s; want 503 idempotency_store_unwritable, Retry-After 30", r.status, r.hdr, r.body)
+	}
+	if again := idemNative(ctx, t, tc, "key1", "K0", idemBody("a")); again.status != 202 || !bytes.Equal(again.body, first.body) {
+		t.Fatalf("old key at the cap: %d %s; want the first answer", again.status, again.body)
+	}
+	if r := idemNative(ctx, t, tc, "key1", "", idemBody("b")); r.status != 202 {
+		t.Fatalf("unkeyed at the cap: %d %s", r.status, r.body)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := tc.b.nidem.flush(time.Now()); err != nil {
+		t.Fatalf("flush after the dir is writable: %v", err)
+	}
+	if tc.b.nidem.unwritable() {
+		t.Fatal("still unwritable after a successful flush")
+	}
+	if r := idemNative(ctx, t, tc, "key1", "NEW", idemBody("a")); r.status != 202 {
+		t.Fatalf("new key after recovery: %d %s", r.status, r.body)
+	}
+	if err := tc.b.nidem.flush(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st := loadNativeIdemStore(nativeIdemConfig{}, dir, time.Now())
+	if !st.has(replayKey("g1", "K0"), time.Now()) || !st.has(replayKey("g1", "NEW"), time.Now()) {
+		t.Fatal("answers kept while unwritable were not written after recovery")
+	}
+}
