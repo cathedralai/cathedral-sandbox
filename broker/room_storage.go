@@ -557,6 +557,16 @@ directory_name_encryption = true
 		accessKeyID, string(secret), endpoint, region, bucket, prefix)), nil
 }
 
+// The rclone the helper fetches where the room's own is missing or older than 1.61 (Debian and
+// Ubuntu ship 1.60.1, which always sends x-amz-acl; Hippius refuses it). 1.66.0 is what Alpine 3.20,
+// the hotel default image, installs. The sha256 is the one in downloads.rclone.org/v1.66.0/SHA256SUMS,
+// and the GitHub release asset has the same bytes.
+const (
+	roomStorageRcloneVersion = "1.66.0"
+	roomStorageRcloneURL     = "https://downloads.rclone.org/v1.66.0/rclone-v1.66.0-linux-amd64.deb"
+	roomStorageRcloneSHA256  = "c86db29845f8c6a4720c47a28c1a53e75ecab95cb14a5ecb6678489d2d8e2a84"
+)
+
 // roomStorageHelperScript is the room's one command. Any rclone command
 // works; the helper sets the config and the crypt key. The key is made in
 // the room on first use and never leaves it. CATHEDRAL_STORAGE_DIR is for
@@ -575,21 +585,56 @@ if [ $# -eq 0 ]; then
   sed -n '2,7p' "$0" | sed 's/^# //' >&2
   exit 2
 fi
-if ! command -v rclone >/dev/null 2>&1; then
-  echo "cathedral-storage: installing rclone" >&2
-  if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends rclone ca-certificates >/dev/null
-  elif command -v apk >/dev/null 2>&1; then
+# rclone 1.61 or newer: older ones always send an x-amz-acl header, and Hippius refuses every
+# write that carries one (AccessControlListNotSupported). Debian and Ubuntu ship 1.60.1, so there
+# the helper fetches rclone ` + roomStorageRcloneVersion + ` (the version Alpine 3.20 ships) and checks its sha256.
+pinned="$dir/rclone-` + roomStorageRcloneVersion + `/usr/bin/rclone"
+rclone_ok() {
+  v=$("$1" version 2>/dev/null | sed -n '1s/^rclone v\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+  [ -n "$v" ] || return 1
+  set -- $v
+  [ "$1" -gt 1 ] || [ "$2" -ge 61 ]
+}
+apt_add() {
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null
+}
+if command -v rclone >/dev/null 2>&1 && rclone_ok rclone; then
+  rc=rclone
+elif [ -x "$pinned" ] && rclone_ok "$pinned"; then
+  rc=$pinned
+else
+  if ! command -v rclone >/dev/null 2>&1 && command -v apk >/dev/null 2>&1; then
+    echo "cathedral-storage: installing rclone" >&2
     apk add --no-cache rclone ca-certificates >/dev/null
+  fi
+  if command -v rclone >/dev/null 2>&1 && rclone_ok rclone; then
+    rc=rclone
+  elif [ "$(uname -m)" = x86_64 ] && command -v dpkg-deb >/dev/null 2>&1; then
+    echo "cathedral-storage: fetching rclone ` + roomStorageRcloneVersion + `" >&2
+    need=
+    [ -s /etc/ssl/certs/ca-certificates.crt ] || need=ca-certificates
+    command -v curl >/dev/null 2>&1 || need="$need curl"
+    if [ -n "$need" ]; then apt_add $need; fi
+    deb="$dir/rclone.deb.part"
+    curl -fsSL -o "$deb" ` + roomStorageRcloneURL + `
+    if [ "$(sha256sum "$deb" | cut -d' ' -f1)" != ` + roomStorageRcloneSHA256 + ` ]; then
+      rm -f "$deb"
+      echo "cathedral-storage: the rclone download failed its sha256 check" >&2
+      exit 1
+    fi
+    rm -rf "$dir/rclone-` + roomStorageRcloneVersion + `"
+    dpkg-deb -x "$deb" "$dir/rclone-` + roomStorageRcloneVersion + `"
+    rm -f "$deb"
+    rc=$pinned
   else
-    echo "cathedral-storage: install rclone first: https://rclone.org/install/" >&2
+    echo "cathedral-storage: needs rclone 1.61 or newer (older ones send an ACL header Hippius refuses): https://rclone.org/install/" >&2
     exit 1
   fi
 fi
 if [ ! -s "$key" ]; then
   # The key that encrypts the storage: made here, kept here, never sent to Cathedral.
-  (umask 077 && rclone obscure "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > "$key.new" && mv "$key.new" "$key")
+  (umask 077 && "$rc" obscure "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > "$key.new" && mv "$key.new" "$key")
   echo "cathedral-storage: made the storage key $key; the storage cannot be read without it, so keep a copy" >&2
 fi
 if [ "$(id -u)" = 0 ] && [ ! -e /root/.config/rclone/rclone.conf ] && [ ! -L /root/.config/rclone/rclone.conf ]; then
@@ -598,7 +643,7 @@ fi
 RCLONE_CONFIG="$dir/rclone.conf"
 RCLONE_CONFIG_STORAGE_PASSWORD="$(cat "$key")"
 export RCLONE_CONFIG RCLONE_CONFIG_STORAGE_PASSWORD
-exec rclone "$@"
+exec "$rc" "$@"
 `
 
 // roomStorageEnsure mints and writes a key when the room needs one: the VM

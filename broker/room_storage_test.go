@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -431,4 +432,113 @@ func TestStorageTokenPrefixKeepsVMNames(t *testing.T) {
 	if got := storageTokenPrefix("nc-sealed-2.sbx_0123456789ab"); got != "csb-nc-sealed-2.sbx_0123456789ab-" {
 		t.Fatalf("room prefix %q", got)
 	}
+}
+
+// The helper never runs an rclone older than 1.61: those always send x-amz-acl, and Hippius
+// refuses every write that carries it (AccessControlListNotSupported). Fake rclones and stubs
+// only; nothing is fetched.
+func TestRoomStorageHelperRunsAnRcloneThatSendsNoACL(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("as root the helper links /root/.config/rclone/rclone.conf")
+	}
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakeRclone := func(path, version, tag string) {
+		write(path, `case "$1" in
+version) echo "rclone v`+version+`"; echo "- os/version: fake";;
+obscure) echo obscured;;
+*) echo "`+tag+` $* $RCLONE_CONFIG";;
+esac
+`)
+	}
+	type result struct {
+		out, errOut string
+		code        int
+		dir         string
+	}
+	run := func(t *testing.T, setup func(bin, dir string)) result {
+		t.Helper()
+		root := t.TempDir()
+		bin, dir := filepath.Join(root, "bin"), filepath.Join(root, "storage")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		helper := filepath.Join(dir, "cathedral-storage")
+		if err := os.WriteFile(helper, []byte(roomStorageHelperScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Shadow anything on the host that would install or fetch for real.
+		for _, stub := range []string{"apt-get", "apk", "dpkg-deb"} {
+			write(filepath.Join(bin, stub), "echo \"stub $0 $*\" >&2\nexit 0\n")
+		}
+		setup(bin, dir)
+		cmd := exec.Command(shell, helper, "copy", "/work/data", "storage:data")
+		cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin:/usr/sbin:/sbin", "CATHEDRAL_STORAGE_DIR=" + dir}
+		var out, errOut strings.Builder
+		cmd.Stdout, cmd.Stderr = &out, &errOut
+		err := cmd.Run()
+		code := 0
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return result{out.String(), errOut.String(), code, dir}
+	}
+
+	t.Run("a new enough rclone on PATH runs as is", func(t *testing.T) {
+		r := run(t, func(bin, _ string) { fakeRclone(filepath.Join(bin, "rclone"), "1.66.0", "PATH") })
+		if r.code != 0 || !strings.HasPrefix(r.out, "PATH copy /work/data storage:data "+r.dir+"/rclone.conf") {
+			t.Fatalf("code %d out %q err %q", r.code, r.out, r.errOut)
+		}
+		if b, _ := os.ReadFile(filepath.Join(r.dir, "key")); string(b) != "obscured\n" {
+			t.Fatalf("key %q", b)
+		}
+	})
+	t.Run("1.60.1 on PATH: the pinned copy runs instead", func(t *testing.T) {
+		r := run(t, func(bin, dir string) {
+			fakeRclone(filepath.Join(bin, "rclone"), "1.60.1-DEV", "OLD")
+			fakeRclone(filepath.Join(dir, "rclone-"+roomStorageRcloneVersion, "usr", "bin", "rclone"), roomStorageRcloneVersion, "PINNED")
+		})
+		if r.code != 0 || !strings.HasPrefix(r.out, "PINNED copy /work/data storage:data ") {
+			t.Fatalf("code %d out %q err %q", r.code, r.out, r.errOut)
+		}
+	})
+	t.Run("a fetch that fails the sha256 check runs nothing", func(t *testing.T) {
+		r := run(t, func(bin, _ string) {
+			fakeRclone(filepath.Join(bin, "rclone"), "1.60.1-DEV", "OLD")
+			write(filepath.Join(bin, "uname"), "echo x86_64\n")
+			write(filepath.Join(bin, "curl"), `while [ $# -gt 0 ]; do if [ "$1" = -o ]; then echo "not rclone" > "$2"; fi; shift; done
+`)
+		})
+		if r.code == 0 || strings.Contains(r.out, "OLD copy") || !strings.Contains(r.errOut, "failed its sha256 check") {
+			t.Fatalf("code %d out %q err %q", r.code, r.out, r.errOut)
+		}
+		for _, p := range []string{"rclone.deb.part", "rclone-" + roomStorageRcloneVersion, "key"} {
+			if _, err := os.Stat(filepath.Join(r.dir, p)); !os.IsNotExist(err) {
+				t.Fatalf("%s left behind: %v", p, err)
+			}
+		}
+	})
+	t.Run("1.60.1 where no pinned copy fits: refused, never run", func(t *testing.T) {
+		r := run(t, func(bin, _ string) {
+			fakeRclone(filepath.Join(bin, "rclone"), "1.60.1-DEV", "OLD")
+			write(filepath.Join(bin, "uname"), "echo aarch64\n")
+		})
+		if r.code == 0 || strings.Contains(r.out, "OLD copy") || !strings.Contains(r.errOut, "needs rclone 1.61 or newer") {
+			t.Fatalf("code %d out %q err %q", r.code, r.out, r.errOut)
+		}
+	})
 }
