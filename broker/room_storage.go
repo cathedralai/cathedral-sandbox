@@ -14,7 +14,9 @@
 // of 3 Dec 2026), so there is no /storage mount. The broker writes an rclone
 // config with the folder's scoped key into the room through the hotel's
 // files API (roomStoragePath), and the customer copies with rclone. The file
-// is rewritten at each key renewal.
+// is rewritten at each key renewal. The broker also writes a checked rclone
+// there once (roomStorageClient), so a room that reaches only the S3 endpoint
+// has one.
 //
 // Encryption mirrors the VM path: the config's "storage" remote is rclone
 // crypt over the folder, and its key is made in the room and never leaves
@@ -30,11 +32,13 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -45,6 +49,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -95,6 +100,7 @@ type roomStorageLine struct {
 	State            string `json:"state"`
 	RetryAt          int64  `json:"retry_at,omitempty"`
 	DeletingSince    int64  `json:"deleting_since,omitempty"`
+	ClientSent       bool   `json:"client_sent,omitempty"` // the rclone binary is in the room
 }
 
 type roomStorageDoc struct {
@@ -109,14 +115,16 @@ func (l roomStorageLine) entry() *vmStorage {
 	return &vmStorage{VM: l.Room, Kind: vmStorageKindHippius, Bucket: l.Bucket, Prefix: l.Prefix,
 		TokenID: l.TokenID, ExpiresAt: l.ExpiresAt, PendingTokenID: l.PendingTokenID, PendingExpiresAt: l.PendingExpiresAt,
 		PrevTokenID: l.PrevTokenID, Seq: l.Seq, Created: l.Created, OrderedDiskGiB: l.OrderedDiskGiB, State: l.State,
-		RetryAt: l.RetryAt, DeletingSince: l.DeletingSince, Room: true, Guest: l.Guest, LocalDiskGiB: l.LocalDiskGiB}
+		RetryAt: l.RetryAt, DeletingSince: l.DeletingSince, Room: true, Guest: l.Guest, LocalDiskGiB: l.LocalDiskGiB,
+		ClientSent: l.ClientSent}
 }
 
 func roomStorageLineOf(e *vmStorage) roomStorageLine {
 	return roomStorageLine{Room: e.VM, Guest: e.Guest, Bucket: e.Bucket, Prefix: e.Prefix, TokenID: e.TokenID,
 		ExpiresAt: e.ExpiresAt, PendingTokenID: e.PendingTokenID, PendingExpiresAt: e.PendingExpiresAt,
 		PrevTokenID: e.PrevTokenID, Seq: e.Seq, Created: e.Created, OrderedDiskGiB: e.OrderedDiskGiB,
-		LocalDiskGiB: e.LocalDiskGiB, State: e.State, RetryAt: e.RetryAt, DeletingSince: e.DeletingSince}
+		LocalDiskGiB: e.LocalDiskGiB, State: e.State, RetryAt: e.RetryAt, DeletingSince: e.DeletingSince,
+		ClientSent: e.ClientSent}
 }
 
 func (l roomStorageLine) check() error {
@@ -557,15 +565,30 @@ directory_name_encryption = true
 		accessKeyID, string(secret), endpoint, region, bucket, prefix)), nil
 }
 
-// The rclone the helper fetches where the room's own is missing or older than 1.61 (Debian and
-// Ubuntu ship 1.60.1, which always sends x-amz-acl; Hippius refuses it). 1.66.0 is what Alpine 3.20,
-// the hotel default image, installs. The sha256 is the one in downloads.rclone.org/v1.66.0/SHA256SUMS,
-// and the GitHub release asset has the same bytes.
+// The rclone the broker writes into each Hippius room (roomStorageClient). Rooms often have no
+// rclone, or Debian's 1.60.1, which always sends x-amz-acl (Hippius refuses every write that
+// carries it), and an allowlist room reaches s3.hippius.com only, so it cannot fetch one. 1.66.0
+// is what Alpine 3.20, the hotel default image, installs. The broker fetches the release zip once
+// into its state dir: the zip's sha256 is the one in downloads.rclone.org/v1.66.0/SHA256SUMS (the
+// GitHub asset has the same bytes), and roomStorageRcloneSHA256 is the binary inside it (the same
+// as in the release's .deb). The helper checks that sha256 again before it runs the file.
 const (
-	roomStorageRcloneVersion = "1.66.0"
-	roomStorageRcloneURL     = "https://downloads.rclone.org/v1.66.0/rclone-v1.66.0-linux-amd64.deb"
-	roomStorageRcloneSHA256  = "c86db29845f8c6a4720c47a28c1a53e75ecab95cb14a5ecb6678489d2d8e2a84"
+	roomStorageClient       = roomStorageDir + "/rclone"
+	roomStorageClientWait   = 10 * time.Minute
+	roomStorageRcloneSHA256 = "8cb7a66c028a81f5ed67460d0ae7bb9996ff439451514c8586463eaa905d6f82"
 )
+
+// roomStorageRclone is where the broker gets the client; tests point it at a local server.
+var roomStorageRclone = struct{ url, zipSHA256, entry, sha256, file string }{
+	url:       "https://downloads.rclone.org/v1.66.0/rclone-v1.66.0-linux-amd64.zip",
+	zipSHA256: "b4d304b1dc76001b1d3bb820ae8d1ae60a072afbd3296be904a3ee00b3d4fab9",
+	entry:     "rclone-v1.66.0-linux-amd64/rclone",
+	sha256:    roomStorageRcloneSHA256,
+	file:      "rclone-v1.66.0-linux-amd64", // the checked binary, in the state dir
+}
+
+// roomStorageClientMu: one client write at a time (about 58 MiB each).
+var roomStorageClientMu sync.Mutex
 
 // roomStorageHelperScript is the room's one command. Any rclone command
 // works; the helper sets the config and the crypt key. The key is made in
@@ -585,52 +608,23 @@ if [ $# -eq 0 ]; then
   sed -n '2,7p' "$0" | sed 's/^# //' >&2
   exit 2
 fi
-# rclone 1.61 or newer: older ones always send an x-amz-acl header, and Hippius refuses every
-# write that carries one (AccessControlListNotSupported). Debian and Ubuntu ship 1.60.1, so there
-# the helper fetches rclone ` + roomStorageRcloneVersion + ` (the version Alpine 3.20 ships) and checks its sha256.
-pinned="$dir/rclone-` + roomStorageRcloneVersion + `/usr/bin/rclone"
+# rclone 1.61 or newer only: older ones always send an x-amz-acl header, and Hippius refuses
+# every write that carries one (AccessControlListNotSupported). Cathedral writes rclone 1.66.0
+# to $dir/rclone, and it runs only if its sha256 matches.
 rclone_ok() {
   v=$("$1" version 2>/dev/null | sed -n '1s/^rclone v\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
   [ -n "$v" ] || return 1
   set -- $v
   [ "$1" -gt 1 ] || [ "$2" -ge 61 ]
 }
-apt_add() {
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null
-}
-if command -v rclone >/dev/null 2>&1 && rclone_ok rclone; then
+if [ -x "$dir/rclone" ] && command -v sha256sum >/dev/null 2>&1 &&
+  [ "$(sha256sum "$dir/rclone" | cut -d' ' -f1)" = ` + roomStorageRcloneSHA256 + ` ]; then
+  rc="$dir/rclone"
+elif command -v rclone >/dev/null 2>&1 && rclone_ok rclone; then
   rc=rclone
-elif [ -x "$pinned" ] && rclone_ok "$pinned"; then
-  rc=$pinned
 else
-  if ! command -v rclone >/dev/null 2>&1 && command -v apk >/dev/null 2>&1; then
-    echo "cathedral-storage: installing rclone" >&2
-    apk add --no-cache rclone ca-certificates >/dev/null
-  fi
-  if command -v rclone >/dev/null 2>&1 && rclone_ok rclone; then
-    rc=rclone
-  elif [ "$(uname -m)" = x86_64 ] && command -v dpkg-deb >/dev/null 2>&1; then
-    echo "cathedral-storage: fetching rclone ` + roomStorageRcloneVersion + `" >&2
-    need=
-    [ -s /etc/ssl/certs/ca-certificates.crt ] || need=ca-certificates
-    command -v curl >/dev/null 2>&1 || need="$need curl"
-    if [ -n "$need" ]; then apt_add $need; fi
-    deb="$dir/rclone.deb.part"
-    curl -fsSL -o "$deb" ` + roomStorageRcloneURL + `
-    if [ "$(sha256sum "$deb" | cut -d' ' -f1)" != ` + roomStorageRcloneSHA256 + ` ]; then
-      rm -f "$deb"
-      echo "cathedral-storage: the rclone download failed its sha256 check" >&2
-      exit 1
-    fi
-    rm -rf "$dir/rclone-` + roomStorageRcloneVersion + `"
-    dpkg-deb -x "$deb" "$dir/rclone-` + roomStorageRcloneVersion + `"
-    rm -f "$deb"
-    rc=$pinned
-  else
-    echo "cathedral-storage: needs rclone 1.61 or newer (older ones send an ACL header Hippius refuses): https://rclone.org/install/" >&2
-    exit 1
-  fi
+  echo "cathedral-storage: rclone is not in place yet. Cathedral writes it to $dir/rclone within minutes of the start; try again soon, or install rclone 1.61 or newer (older ones send an ACL header that Hippius refuses)." >&2
+  exit 1
 fi
 if [ ! -s "$key" ]; then
   # The key that encrypts the storage: made here, kept here, never sent to Cathedral.
@@ -813,6 +807,133 @@ func (b *broker) roomStorageEnsure(ctx context.Context, id string) error {
 // carries the scoped key, the bucket or the prefix: the key goes to the
 // room alone, through the files the broker writes there. No hotel call.
 // 404 storage_not_found: the room has no Hippius storage.
+// roomStorageStart is a new Hippius room's first key, then its rclone.
+func (b *broker) roomStorageStart(id string) {
+	ctx := context.Background()
+	if err := b.roomStorageEnsure(ctx, id); err != nil {
+		log.Printf("sandboxes: storage key of %s: %v; the tick tries again", id, err)
+		return
+	}
+	if err := b.roomStorageSendClient(ctx, id); err != nil {
+		log.Printf("sandboxes: rclone for %s: %v; the tick tries again", id, err)
+	}
+}
+
+// roomStorageSendClient writes the checked rclone into an attached Hippius
+// room that does not have it yet, through the same files API as the config.
+// The room needs no egress beyond the S3 endpoint for it. A failure costs no
+// key: the next tick tries again.
+func (b *broker) roomStorageSendClient(ctx context.Context, id string) error {
+	s := b.vms
+	if s == nil {
+		return nil
+	}
+	roomStorageClientMu.Lock()
+	defer roomStorageClientMu.Unlock()
+	s.mu.Lock()
+	st := s.st
+	if st == nil || st.roomErr != nil || st.busy[id] {
+		s.mu.Unlock()
+		return nil
+	}
+	e := st.entries[id]
+	if e == nil || !e.Room || e.State != vmStorageAttached || e.ClientSent {
+		s.mu.Unlock()
+		return nil
+	}
+	st.busy[id] = true // no key write or teardown under the send
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(st.busy, id)
+		s.mu.Unlock()
+	}()
+	h, hid, _, live := b.roomStorageTarget(id)
+	if !live {
+		return nil
+	}
+	bin, err := roomStorageRcloneBytes(ctx, s.dir)
+	if err != nil {
+		return err
+	}
+	status, _, _, err := h.do(ctx, http.MethodPut, "/v1/sandboxes/"+url.PathEscape(hid)+"/files",
+		url.Values{"path": {roomStorageClient}, "mode": {"755"}}, bin, roomStorageClientWait)
+	if err != nil {
+		return fmt.Errorf("write: %v", err)
+	}
+	if status != 200 {
+		return fmt.Errorf("write: hotel answered %d", status)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := st.entries[id]; e != nil && e.Room && e.State != vmStorageDeleting {
+		e.ClientSent = true
+		if err := s.saveStorageLocked(); err != nil {
+			log.Printf("sandboxes: %s not saved after writing rclone to %s: %v; it is written again after a restart", roomStorageFile, id, err)
+		}
+	}
+	return nil
+}
+
+// roomStorageRcloneBytes is the pinned rclone binary: the checked copy in
+// dir, or else the release zip fetched once, checked by its sha256, and the
+// binary in it checked by its own. An operator can also place the binary in
+// dir by hand; it is used only if its sha256 matches.
+func roomStorageRcloneBytes(ctx context.Context, dir string) ([]byte, error) {
+	pin := roomStorageRclone
+	path := filepath.Join(dir, pin.file)
+	if raw, err := os.ReadFile(path); err == nil && sha256Hex(raw) == pin.sha256 {
+		return raw, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, roomStorageClientWait)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pin.url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("rclone download: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("rclone download: %s answered %d", pin.url, resp.StatusCode)
+	}
+	zipped, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return nil, fmt.Errorf("rclone download: %v", err)
+	}
+	if sha256Hex(zipped) != pin.zipSHA256 {
+		return nil, errors.New("rclone download: the zip failed its sha256 check")
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipped), int64(len(zipped)))
+	if err != nil {
+		return nil, fmt.Errorf("rclone download: %v", err)
+	}
+	var raw []byte
+	for _, f := range zr.File {
+		if f.Name != pin.entry {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, fmt.Errorf("rclone download: %v", err)
+		}
+		raw, err = io.ReadAll(io.LimitReader(rc, 256<<20))
+		rc.Close()
+		if err != nil {
+			return nil, fmt.Errorf("rclone download: %v", err)
+		}
+	}
+	if raw == nil || sha256Hex(raw) != pin.sha256 {
+		return nil, errors.New("rclone download: the binary failed its sha256 check")
+	}
+	if err := writeFileDurable(path, raw); err != nil {
+		log.Printf("sandboxes: checked rclone not kept in %s: %v; it is fetched again next time", path, err)
+	}
+	return raw, nil
+}
+
 func (b *broker) handleRoomStorage(w http.ResponseWriter, bid string) {
 	if !b.roomStorageAny() {
 		writeErr(w, 404, "storage_not_found", "sandbox "+bid+" has no Hippius storage")
@@ -917,6 +1038,9 @@ func (b *broker) roomStorageTick(ctx context.Context, missing map[string]bool) m
 	for _, id := range live {
 		if err := b.roomStorageEnsure(ctx, id); err != nil && !errors.Is(err, errStorageBusy) {
 			log.Printf("sandboxes: storage key of %s: %v", id, err)
+		}
+		if err := b.roomStorageSendClient(ctx, id); err != nil {
+			log.Printf("sandboxes: rclone for %s: %v; the next tick tries again", id, err)
 		}
 	}
 	return now

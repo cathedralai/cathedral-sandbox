@@ -1734,8 +1734,8 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			h.noteCreate(call)
 			b.mu.Unlock()
 			if hipID != "" {
-				b.roomStorageDocs([]map[string]any{doc})            // the ordered disk_gib and storage
-				go b.roomStorageEnsure(context.Background(), hipID) // its first key, off the answer
+				b.roomStorageDocs([]map[string]any{doc}) // the ordered disk_gib and storage
+				go b.roomStorageStart(hipID)             // its first key and rclone, off the answer
 			}
 			hdrs := http.Header{}
 			copyRoomHeaders(hdrs, hdr)

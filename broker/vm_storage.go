@@ -170,6 +170,7 @@ type vmStorage struct {
 	Room         bool   `json:"-"`
 	Guest        string `json:"-"`
 	LocalDiskGiB int    `json:"-"`
+	ClientSent   bool   `json:"-"` // the rclone binary is in the room
 }
 
 type vmStorageDoc struct {

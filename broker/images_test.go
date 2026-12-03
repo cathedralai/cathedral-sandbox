@@ -119,8 +119,9 @@ type fakeHotel struct {
 	upgrade http.HandlerFunc
 	// Files API writes (PUT /v1/sandboxes/{id}/files, room_storage_test.go):
 	// every write, and a status to answer instead of 200.
-	filePuts    []fakeFilePut
-	filePutFail int
+	filePuts        []fakeFilePut
+	filePutFail     int
+	filePutFailPath string // only puts to this path fail; empty: every put
 	// roomResources: a room GET carries the resources the create sent, as
 	// the real hotel's room document does (room_storage_test.go).
 	roomResources bool
@@ -506,7 +507,7 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(p, "/v1/sandboxes/") && strings.HasSuffix(p, "/files") && r.Method == "PUT":
 		id := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/sandboxes/"), "/files")
 		f.filePuts = append(f.filePuts, fakeFilePut{room: id, path: r.URL.Query().Get("path"), mode: r.URL.Query().Get("mode"), body: body})
-		if f.filePutFail != 0 {
+		if f.filePutFail != 0 && (f.filePutFailPath == "" || f.filePutFailPath == r.URL.Query().Get("path")) {
 			writeErr(w, f.filePutFail, "write_failed", "the room is not running")
 			return
 		}

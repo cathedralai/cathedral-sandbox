@@ -1,14 +1,18 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -19,8 +23,9 @@ import (
 
 type roomStorageTest struct {
 	*testChain
-	api *fakeHippiusAPI
-	s   *vmStore
+	api    *fakeHippiusAPI
+	s      *vmStore
+	rclone *fakeRcloneRelease
 }
 
 func newRoomStorageTest(t *testing.T, guests ...string) *roomStorageTest {
@@ -31,6 +36,7 @@ func newRoomStorageTest(t *testing.T, guests ...string) *roomStorageTest {
 	}
 	s := &vmStore{dir: t.TempDir(), recs: map[string]*vmRecord{}, busy: map[string]bool{}, now: time.Now}
 	s.loadStorageAtStart(&hippiusConfig{HotkeySS58: hippiusTestHotkey, SignerSocket: "/run/hippius-signer/sign.sock"}, nil)
+	rel := newFakeRcloneRelease(t)
 	api := &fakeHippiusAPI{t: t, balance: "5.000000000"}
 	apiSrv := httptest.NewServer(api)
 	t.Cleanup(apiSrv.Close)
@@ -48,7 +54,77 @@ func newRoomStorageTest(t *testing.T, guests ...string) *roomStorageTest {
 	st.roomGuests = guests
 	s.mu.Unlock()
 	tc.b.vms = s
-	return &roomStorageTest{testChain: tc, api: api, s: s}
+	rt := &roomStorageTest{testChain: tc, api: api, s: s, rclone: rel}
+	// Before the state dir goes: no rclone write still running into it.
+	t.Cleanup(func() { rt.settled(t) })
+	return rt
+}
+
+// fakeRcloneRelease stands in for downloads.rclone.org: a zip with a small
+// "binary" at the pinned entry, and roomStorageRclone pinned to its sums.
+type fakeRcloneRelease struct {
+	mu   sync.Mutex
+	zip  []byte
+	bin  []byte
+	gets int
+}
+
+func newFakeRcloneRelease(t *testing.T) *fakeRcloneRelease {
+	t.Helper()
+	rel := &fakeRcloneRelease{bin: []byte("#!/bin/sh\necho fake rclone\n")}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create(roomStorageRclone.entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(rel.bin)
+	zw.Close()
+	rel.zip = buf.Bytes()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rel.mu.Lock()
+		defer rel.mu.Unlock()
+		rel.gets++
+		w.Write(rel.zip)
+	}))
+	t.Cleanup(srv.Close)
+	old := roomStorageRclone
+	t.Cleanup(func() { roomStorageRclone = old })
+	roomStorageRclone.url = srv.URL + "/rclone.zip"
+	roomStorageRclone.zipSHA256 = sha256Hex(rel.zip)
+	roomStorageRclone.sha256 = sha256Hex(rel.bin)
+	return rel
+}
+
+func (rel *fakeRcloneRelease) count() int {
+	rel.mu.Lock()
+	defer rel.mu.Unlock()
+	return rel.gets
+}
+
+// settled: no storage work running, and every attached live room has its rclone.
+func (rt *roomStorageTest) settled(t *testing.T) {
+	t.Helper()
+	waitFor(t, "storage settled", func() bool {
+		rt.s.mu.Lock()
+		var ids []string
+		busy := len(rt.s.st.busy) > 0
+		for id, e := range rt.s.st.entries {
+			if e.Room && e.State == vmStorageAttached && !e.ClientSent {
+				ids = append(ids, id)
+			}
+		}
+		rt.s.mu.Unlock()
+		if busy {
+			return false
+		}
+		for _, id := range ids {
+			if _, _, _, live := rt.b.roomStorageTarget(id); live {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func (rt *roomStorageTest) entry(id string) *vmStorage {
@@ -196,14 +272,22 @@ func TestRoomStorageFallbackPlacesLocalDiskAndWritesTheKey(t *testing.T) {
 	if tok.Prefix != "sbx/"+id+"/" || tok.Bucket != hippiusTestBucket {
 		t.Fatalf("key scope %s %s", tok.Bucket, tok.Prefix)
 	}
+	rt.settled(t)
 	f.mu.Lock()
 	puts := append([]fakeFilePut(nil), f.filePuts...)
 	f.mu.Unlock()
 	hid := strings.SplitN(id, ".", 2)[1]
-	if len(puts) != 2 || puts[0].room != hid || puts[1].room != hid ||
+	if len(puts) != 3 || puts[0].room != hid || puts[1].room != hid || puts[2].room != hid ||
 		puts[0].path != roomStorageHelper || puts[0].mode != "755" || string(puts[0].body) != roomStorageHelperScript ||
-		puts[1].path != roomStoragePath || puts[1].mode != "600" {
+		puts[1].path != roomStoragePath || puts[1].mode != "600" ||
+		puts[2].path != roomStorageClient || puts[2].mode != "755" || !bytes.Equal(puts[2].body, rt.rclone.bin) {
 		t.Fatalf("file writes %+v", puts)
+	}
+	if e := rt.entry(id); !e.ClientSent {
+		t.Fatalf("rclone not marked sent: %+v", e)
+	}
+	if kept, err := os.ReadFile(filepath.Join(rt.s.dir, roomStorageRclone.file)); err != nil || !bytes.Equal(kept, rt.rclone.bin) {
+		t.Fatalf("checked rclone not kept in the state dir: %v", err)
 	}
 	conf := string(puts[1].body)
 	for _, want := range []string{"[hippius]\ntype = s3\n", "endpoint = https://s3.hippius.com\n", "[storage]\ntype = crypt\n",
@@ -411,8 +495,11 @@ func TestRoomStorageFileRoundTrip(t *testing.T) {
 	_, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
 	id, _ := doc["id"].(string)
 	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
-	rt.idle(t)
+	rt.settled(t)
 	want := rt.entry(id)
+	if !want.ClientSent {
+		t.Fatalf("rclone not sent before the reload: %+v", want)
+	}
 	s := &vmStore{dir: rt.s.dir, recs: map[string]*vmRecord{}, busy: map[string]bool{}, now: time.Now}
 	s.loadStorageAtStart(&hippiusConfig{HotkeySS58: hippiusTestHotkey, SignerSocket: "/run/hippius-signer/sign.sock"}, nil)
 	got := s.st.entries[id]
@@ -435,8 +522,8 @@ func TestStorageTokenPrefixKeepsVMNames(t *testing.T) {
 }
 
 // The helper never runs an rclone older than 1.61: those always send x-amz-acl, and Hippius
-// refuses every write that carries it (AccessControlListNotSupported). Fake rclones and stubs
-// only; nothing is fetched.
+// refuses every write that carries it (AccessControlListNotSupported). It runs the rclone the
+// broker wrote only if its sha256 matches. Fake rclones only; nothing is fetched or installed.
 func TestRoomStorageHelperRunsAnRcloneThatSendsNoACL(t *testing.T) {
 	shell, err := exec.LookPath("sh")
 	if err != nil {
@@ -445,44 +532,52 @@ func TestRoomStorageHelperRunsAnRcloneThatSendsNoACL(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("as root the helper links /root/.config/rclone/rclone.conf")
 	}
-	write := func(path, body string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := exec.Command(shell, "-c", "PATH=/usr/bin:/bin:/usr/sbin:/sbin command -v sha256sum").Output(); err != nil {
+		t.Skip("no sha256sum")
 	}
-	fakeRclone := func(path, version, tag string) {
-		write(path, `case "$1" in
-version) echo "rclone v`+version+`"; echo "- os/version: fake";;
+	fake := func(version, tag string) []byte {
+		return []byte(`#!/bin/sh
+case "$1" in
+version) echo "rclone v` + version + `"; echo "- os/version: fake";;
 obscure) echo obscured;;
-*) echo "`+tag+` $* $RCLONE_CONFIG";;
+*) echo "` + tag + ` $* $RCLONE_CONFIG";;
 esac
 `)
+	}
+	pinned := fake("1.66.0", "PINNED")
+	// The helper as the broker writes it, pinned to the fake's sha256.
+	script := strings.Replace(roomStorageHelperScript, roomStorageRcloneSHA256, sha256Hex(pinned), 1)
+	if script == roomStorageHelperScript {
+		t.Fatal("the helper does not carry roomStorageRcloneSHA256")
 	}
 	type result struct {
 		out, errOut string
 		code        int
 		dir         string
 	}
-	run := func(t *testing.T, setup func(bin, dir string)) result {
+	run := func(t *testing.T, onPath, inDir []byte) result {
 		t.Helper()
 		root := t.TempDir()
 		bin, dir := filepath.Join(root, "bin"), filepath.Join(root, "storage")
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
+		for _, d := range []string{bin, dir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
 		}
 		helper := filepath.Join(dir, "cathedral-storage")
-		if err := os.WriteFile(helper, []byte(roomStorageHelperScript), 0o755); err != nil {
+		if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		// Shadow anything on the host that would install or fetch for real.
-		for _, stub := range []string{"apt-get", "apk", "dpkg-deb"} {
-			write(filepath.Join(bin, stub), "echo \"stub $0 $*\" >&2\nexit 0\n")
+		if onPath != nil {
+			if err := os.WriteFile(filepath.Join(bin, "rclone"), onPath, 0o755); err != nil {
+				t.Fatal(err)
+			}
 		}
-		setup(bin, dir)
+		if inDir != nil {
+			if err := os.WriteFile(filepath.Join(dir, "rclone"), inDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
 		cmd := exec.Command(shell, helper, "copy", "/work/data", "storage:data")
 		cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin:/usr/sbin:/sbin", "CATHEDRAL_STORAGE_DIR=" + dir}
 		var out, errOut strings.Builder
@@ -497,48 +592,104 @@ esac
 		}
 		return result{out.String(), errOut.String(), code, dir}
 	}
-
-	t.Run("a new enough rclone on PATH runs as is", func(t *testing.T) {
-		r := run(t, func(bin, _ string) { fakeRclone(filepath.Join(bin, "rclone"), "1.66.0", "PATH") })
-		if r.code != 0 || !strings.HasPrefix(r.out, "PATH copy /work/data storage:data "+r.dir+"/rclone.conf") {
-			t.Fatalf("code %d out %q err %q", r.code, r.out, r.errOut)
-		}
-		if b, _ := os.ReadFile(filepath.Join(r.dir, "key")); string(b) != "obscured\n" {
-			t.Fatalf("key %q", b)
-		}
-	})
-	t.Run("1.60.1 on PATH: the pinned copy runs instead", func(t *testing.T) {
-		r := run(t, func(bin, dir string) {
-			fakeRclone(filepath.Join(bin, "rclone"), "1.60.1-DEV", "OLD")
-			fakeRclone(filepath.Join(dir, "rclone-"+roomStorageRcloneVersion, "usr", "bin", "rclone"), roomStorageRcloneVersion, "PINNED")
-		})
-		if r.code != 0 || !strings.HasPrefix(r.out, "PINNED copy /work/data storage:data ") {
-			t.Fatalf("code %d out %q err %q", r.code, r.out, r.errOut)
-		}
-	})
-	t.Run("a fetch that fails the sha256 check runs nothing", func(t *testing.T) {
-		r := run(t, func(bin, _ string) {
-			fakeRclone(filepath.Join(bin, "rclone"), "1.60.1-DEV", "OLD")
-			write(filepath.Join(bin, "uname"), "echo x86_64\n")
-			write(filepath.Join(bin, "curl"), `while [ $# -gt 0 ]; do if [ "$1" = -o ]; then echo "not rclone" > "$2"; fi; shift; done
-`)
-		})
-		if r.code == 0 || strings.Contains(r.out, "OLD copy") || !strings.Contains(r.errOut, "failed its sha256 check") {
-			t.Fatalf("code %d out %q err %q", r.code, r.out, r.errOut)
-		}
-		for _, p := range []string{"rclone.deb.part", "rclone-" + roomStorageRcloneVersion, "key"} {
-			if _, err := os.Stat(filepath.Join(r.dir, p)); !os.IsNotExist(err) {
-				t.Fatalf("%s left behind: %v", p, err)
+	for _, tc := range []struct {
+		name          string
+		onPath, inDir []byte
+		want          string // the tag that ran; "" = refused
+	}{
+		{"the checked rclone the broker wrote runs", fake("1.60.1-DEV", "OLD"), pinned, "PINNED"},
+		{"the checked rclone wins over a new enough one on PATH", fake("1.73.3", "PATH"), pinned, "PINNED"},
+		{"not yet written: a new enough rclone on PATH runs", fake("1.66.0", "PATH"), nil, "PATH"},
+		{"a file that fails the sha256 check never runs", fake("1.66.0", "PATH"), fake("1.66.0", "TAMPERED"), "PATH"},
+		{"1.60.1 only: refused", fake("1.60.1-DEV", "OLD"), nil, ""},
+		{"1.60.1 and a bad file: refused", fake("1.60.1-DEV", "OLD"), fake("1.66.0", "TAMPERED"), ""},
+		{"no rclone at all: refused", nil, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run(t, tc.onPath, tc.inDir)
+			if tc.want == "" {
+				if r.code == 0 || r.out != "" || !strings.Contains(r.errOut, "rclone 1.61 or newer") {
+					t.Fatalf("code %d out %q err %q", r.code, r.out, r.errOut)
+				}
+				if _, err := os.Stat(filepath.Join(r.dir, "key")); !os.IsNotExist(err) {
+					t.Fatalf("key made by a refused run: %v", err)
+				}
+				return
 			}
-		}
-	})
-	t.Run("1.60.1 where no pinned copy fits: refused, never run", func(t *testing.T) {
-		r := run(t, func(bin, _ string) {
-			fakeRclone(filepath.Join(bin, "rclone"), "1.60.1-DEV", "OLD")
-			write(filepath.Join(bin, "uname"), "echo aarch64\n")
+			if r.code != 0 || !strings.HasPrefix(r.out, tc.want+" copy /work/data storage:data "+r.dir+"/rclone.conf") {
+				t.Fatalf("code %d out %q err %q", r.code, r.out, r.errOut)
+			}
+			if b, _ := os.ReadFile(filepath.Join(r.dir, "key")); string(b) != "obscured\n" {
+				t.Fatalf("key %q", b)
+			}
 		})
-		if r.code == 0 || strings.Contains(r.out, "OLD copy") || !strings.Contains(r.errOut, "needs rclone 1.61 or newer") {
-			t.Fatalf("code %d out %q err %q", r.code, r.out, r.errOut)
+	}
+}
+
+// The broker writes the checked rclone into each attached room once, through
+// the files API, so a room that reaches only the S3 endpoint has a client. A
+// release that fails its sha256 check, or a failed write, costs no key and is
+// tried again; a written one is not written again.
+func TestRoomStorageClientWrittenOnceAndOnlyChecked(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	good := roomStorageRclone.zipSHA256
+	roomStorageRclone.zipSHA256 = strings.Repeat("0", 64)
+	_, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, "internet"))
+	id, _ := doc["id"].(string)
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+	waitFor(t, "download tried", func() bool { return rt.rclone.count() >= 1 })
+	rt.idle(t)
+	clientPuts := func() (n int) {
+		for _, f := range rt.hotels {
+			f.mu.Lock()
+			for _, p := range f.filePuts {
+				if p.path == roomStorageClient {
+					n++
+				}
+			}
+			f.mu.Unlock()
 		}
-	})
+		return n
+	}
+	if e := rt.entry(id); e.ClientSent || clientPuts() != 0 || e.State != vmStorageAttached || len(rt.api.active("csb-"+id+"-")) != 1 {
+		t.Fatalf("a zip that fails its check: sent %v, puts %d, %+v", e.ClientSent, clientPuts(), e)
+	}
+	if _, err := os.Stat(filepath.Join(rt.s.dir, roomStorageRclone.file)); !os.IsNotExist(err) {
+		t.Fatalf("an unchecked binary was kept: %v", err)
+	}
+	if err := rt.b.roomStorageSendClient(context.Background(), id); err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("want a sha256 refusal, got %v", err)
+	}
+
+	// The release is right now, but the hotel refuses the write: still no key lost.
+	roomStorageRclone.zipSHA256 = good
+	for _, f := range rt.hotels {
+		f.mu.Lock()
+		f.filePutFail, f.filePutFailPath = 507, roomStorageClient
+		f.mu.Unlock()
+	}
+	if err := rt.b.roomStorageSendClient(context.Background(), id); err == nil {
+		t.Fatal("a refused write reported no error")
+	}
+	if e := rt.entry(id); e.ClientSent || e.State != vmStorageAttached || len(rt.api.active("csb-"+id+"-")) != 1 {
+		t.Fatalf("after a refused write: %+v", e)
+	}
+	for _, f := range rt.hotels {
+		f.mu.Lock()
+		f.filePutFail, f.filePutFailPath = 0, ""
+		f.mu.Unlock()
+	}
+
+	// The tick writes it, from the kept copy after the first fetch; then never again.
+	rt.b.roomStorageTick(context.Background(), map[string]bool{})
+	rt.settled(t)
+	gets := rt.rclone.count()
+	if e := rt.entry(id); !e.ClientSent || clientPuts() != 2 {
+		t.Fatalf("after the tick: sent %v, client puts %d (one refused, one written)", e.ClientSent, clientPuts())
+	}
+	rt.b.roomStorageTick(context.Background(), map[string]bool{})
+	rt.idle(t)
+	if clientPuts() != 2 || rt.rclone.count() != gets {
+		t.Fatalf("written again: puts %d, downloads %d then %d", clientPuts(), gets, rt.rclone.count())
+	}
 }
