@@ -459,6 +459,11 @@ func (h *hotel) uncertainStartsLocked() int {
 	return n
 }
 
+// restartCreateWindow is how long a new hotel object (a broker start, a
+// join) may still have a create in flight that the broker no longer knows.
+// A variable so tests can shorten it.
+var restartCreateWindow = func() time.Duration { return hotelCreateTimeout + lostMargin }
+
 // noteLostCreate records that a create sent to h (any POST /v1/sandboxes,
 // from doHeadersMax) got no usable answer, so the hotel may still start its
 // room until t. It keeps the drain anchor

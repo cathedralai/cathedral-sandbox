@@ -468,3 +468,44 @@ func TestStartupKeepsTheHotelDrainedWhenTheStaleAnchorCannotBeCleared(t *testing
 		t.Fatalf("a create started on the hotel: %v", doc)
 	}
 }
+
+// A broker restart loses the in-memory mark of a create whose answer never
+// came, and a proxy may still hold that POST: a drain inside one create
+// deadline after the start records no anchor (Codex P1 on d2ad82f2).
+func TestDrainRightAfterAStartIsUnknown(t *testing.T) {
+	dir := t.TempDir()
+	tc := configReserved(t, dir)
+	listSync(tc, "a")
+	setLaunch(t, tc, "a", 0x11)
+	lend(t, tc, "a")
+	old := restartCreateWindow
+	restartCreateWindow = func() time.Duration { return 400 * time.Millisecond }
+	t.Cleanup(func() { restartCreateWindow = old })
+	tc.start(t)
+	if doc := setDrain(t, tc, "a", true); doc["drain_launch_id"] != drainLaunchUnknown {
+		t.Fatalf("drain right after the start: %v", doc)
+	}
+	time.Sleep(450 * time.Millisecond)
+	if doc := setDrain(t, tc, "a", true); doc["drain_launch_id"] != launchID(0x11) {
+		t.Fatalf("drain after the window: %v", doc)
+	}
+}
+
+// A config hotel whose file already says drain:true: the PATCH that records
+// an anchor keeps its drain record, so a restart keeps the anchor (Codex P2
+// on d2ad82f2).
+func TestAnchorOnAFileDrainedHotelSurvivesARestart(t *testing.T) {
+	dir := t.TempDir()
+	tc := configReserved(t, dir)
+	editConfig(t, tc, func(c *config) { c.Hotels[0].Drain = true })
+	listSync(tc, "a")
+	setLaunch(t, tc, "a", 0x11)
+	lend(t, tc, "a")
+	if doc := setDrain(t, tc, "a", true); doc["drain_launch_id"] != launchID(0x11) {
+		t.Fatalf("drain: %v", doc)
+	}
+	tc.start(t)
+	if h := tc.b.hotelByID("a"); h.drainLaunchID() != launchID(0x11) || !h.cfgDrain() {
+		t.Fatalf("after the restart: drain %v id %q", h.cfgDrain(), h.drainLaunchID())
+	}
+}

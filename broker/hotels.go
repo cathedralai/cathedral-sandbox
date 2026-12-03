@@ -84,6 +84,9 @@ func newHotel(hc hotelConfig, key string) *hotel {
 	// guest's long execs hold every data connection, the hotel must not look down.
 	ctl := &http.Transport{MaxIdleConns: 8, MaxIdleConnsPerHost: 8, MaxConnsPerHost: 8, IdleConnTimeout: 90 * time.Second}
 	h := &hotel{cfg: hc, key: key, client: &http.Client{Transport: tr}, ctl: &http.Client{Transport: ctl}, conns: newConnGate(hc), sem: make(chan struct{}, hc.Concurrency), rooms: map[string]*room{}}
+	// A POST a proxy kept from before this broker started is not in memory:
+	// until one create deadline has passed, a drain records no anchor (lend.go).
+	h.noteLostCreate(time.Now().Add(restartCreateWindow()))
 	h.tlsPinErr = pinMinerHotel(h)
 	return h
 }
