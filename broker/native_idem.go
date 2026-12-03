@@ -32,12 +32,13 @@ package main
 // client-state.json, and never under compat.mu:
 //   - In memory: one map under s.mu, held only for a lookup or an insert,
 //     never across I/O. A per-guest list in answer order bounds each guest to
-//     max_per_guest answers, the oldest evicted first, and expired answers
-//     are swept from its front. max_bytes_per_guest (body, headers, keys) is
-//     a refusal, not an eviction: at the bound, expired answers go first, then
-//     a create with a NEW key gets 503 idempotency_store_full (answers in
-//     flight add their bytes when kept, so the bound overshoots by them). No
-//     cap or TTL ever removes a create in flight, so its retry always waits.
+//     max_per_guest answers and max_bytes_per_guest bytes (body, headers,
+//     keys). Both are refusals, not evictions: at a bound, expired answers go
+//     first (swept from the front), then a create with a NEW key gets 503
+//     idempotency_store_full, so a live key is never dropped (answers in
+//     flight add to the count and bytes when kept, so the bounds overshoot by
+//     them). No bound or TTL ever removes a create in flight, so its retry
+//     always waits.
 //   - On disk: state_dir/native-idempotency/seg-<start>.jsonl, one JSON line
 //     per kept answer, appended. A create marshals its own record and adds it
 //     to a pending batch (s.pmu, a slice append); the writer goroutine swaps
@@ -81,9 +82,9 @@ import (
 // nativeIdemConfig is the config's "native_idempotency_store".
 type nativeIdemConfig struct {
 	TTLSeconds       int   `json:"ttl_seconds,omitempty"`         // how long an answer is kept; 0: 86400
-	MaxPerGuest      int   `json:"max_per_guest,omitempty"`       // answers kept per guest, oldest evicted first; 0: 100000
+	MaxPerGuest      int   `json:"max_per_guest,omitempty"`       // answers kept per guest; at it a new key gets 503 idempotency_store_full; 0: 100000
 	MaxPendingBytes  int64 `json:"max_pending_bytes,omitempty"`   // bytes of answers not yet written, for the whole broker; at it a new key gets 503 idempotency_store_unwritable; 0: 64 MiB
-	MaxBytesPerGuest int64 `json:"max_bytes_per_guest,omitempty"` // bytes of answers kept per guest, oldest evicted first; 0: 256 MiB
+	MaxBytesPerGuest int64 `json:"max_bytes_per_guest,omitempty"` // bytes of answers kept per guest; at it a new key gets 503 idempotency_store_full; 0: 256 MiB
 }
 
 const (
@@ -248,7 +249,7 @@ func (s *nativeIdemStore) load(now time.Time) {
 			if old := s.m[e.k]; old != nil && old.elem == nil {
 				continue // a create in flight is newer than any line (none starts before the load ends)
 			}
-			s.insertKeptLocked(e, true) // a load applies the byte bound as an eviction (the config may have shrunk it)
+			s.insertKeptLocked(e, true) // a load applies both bounds as evictions (the config may have shrunk them)
 		}
 		s.mu.Unlock()
 		chunk = chunk[:0]
@@ -334,10 +335,11 @@ func (s *nativeIdemStore) segments() ([]nidemSegment, error) {
 }
 
 // insertKeptLocked adds kept answer e as its guest's newest and evicts the
-// guest's oldest answers past either cap. The newest stays even when it alone
+// guest's oldest answers past either cap when evict (a load; live answers are
+// refused at begin instead). The newest stays even when it alone
 // is over max_bytes_per_guest. Creates in flight are in no list, so this never
 // evicts one. Caller holds s.mu.
-func (s *nativeIdemStore) insertKeptLocked(e *nidemEntry, evictBytes bool) {
+func (s *nativeIdemStore) insertKeptLocked(e *nidemEntry, evict bool) {
 	if old := s.m[e.k]; old != nil && old != e && old.elem != nil {
 		s.removeLocked(old)
 	}
@@ -350,7 +352,7 @@ func (s *nativeIdemStore) insertKeptLocked(e *nidemEntry, evictBytes bool) {
 	e.size = answerSize(e)
 	e.elem = l.PushBack(e)
 	s.bytes[e.guest] += e.size
-	for l.Len() > 1 && (l.Len() > s.max || (evictBytes && s.bytes[e.guest] > s.maxBytes)) {
+	for l.Len() > 1 && evict && (l.Len() > s.max || s.bytes[e.guest] > s.maxBytes) {
 		s.removeLocked(l.Front().Value.(*nidemEntry))
 	}
 }
@@ -413,7 +415,11 @@ func (s *nativeIdemStore) begin(k, guest, fp string, now time.Time) (*nidemEntry
 		}
 		s.removeLocked(e)
 	}
-	if s.bytes[guest] >= s.maxBytes {
+	full := func() bool {
+		l := s.guests[guest]
+		return s.bytes[guest] >= s.maxBytes || (l != nil && l.Len() >= s.max)
+	}
+	if full() {
 		if l := s.guests[guest]; l != nil {
 			for f := l.Front(); f != nil && s.expired(f.Value.(*nidemEntry), now); f = l.Front() {
 				s.removeLocked(f.Value.(*nidemEntry))
@@ -422,7 +428,7 @@ func (s *nativeIdemStore) begin(k, guest, fp string, now time.Time) (*nidemEntry
 				}
 			}
 		}
-		if s.bytes[guest] >= s.maxBytes {
+		if full() {
 			return nil, false
 		}
 	}
@@ -449,7 +455,7 @@ func (s *nativeIdemStore) finish(e *nidemEntry, status int, body []byte, header 
 	}
 	s.mu.Lock()
 	if kept {
-		s.insertKeptLocked(e, false) // the byte bound is checked at begin: a live answer is never dropped for it
+		s.insertKeptLocked(e, false) // both bounds are checked at begin: a live answer is never dropped for them
 	} else if s.m[e.k] == e {
 		delete(s.m, e.k)
 	}
@@ -779,7 +785,7 @@ func (b *broker) nativeIdemCreate(w http.ResponseWriter, r *http.Request, g *gue
 		e, owner := b.nidem.begin(k, g.cfg.ID, fp, time.Now())
 		if e == nil {
 			writeLimitErr(w, &apiErr{503, "idempotency_store_full",
-				"this guest's Idempotency-Key answers are at max_bytes_per_guest; retry later, or create without a key"}, nativeIdemFullRetryAfter)
+				"this guest's Idempotency-Key answers are at max_per_guest or max_bytes_per_guest; retry later, or create without a key"}, nativeIdemFullRetryAfter)
 			return
 		}
 		if owner {

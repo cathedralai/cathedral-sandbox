@@ -866,11 +866,12 @@ code is native_idem.go; TestNativeIdemScale measures it at 1M answers.
   `client-state.json` and never under the compat lock. Config
   `"native_idempotency_store": {"ttl_seconds": 86400, "max_per_guest":
   100000, "max_bytes_per_guest": 268435456}`: answers older than the TTL go
-  (also at load), and past `max_per_guest` a guest's oldest answers go first.
-  `max_bytes_per_guest` (body, headers, keys; default 256 MiB) never drops a
-  live answer: at the bound the guest's expired answers go first, then a
-  create with a new key answers 503 `idempotency_store_full` (Retry-After
-  60); a held key still replays and a create without a key is unaffected.
+  (also at load). `max_per_guest` and `max_bytes_per_guest` (body, headers,
+  keys; default 256 MiB) both refuse, never evict: at either, the guest's
+  expired answers go first, then a create with a new key answers 503
+  `idempotency_store_full` (Retry-After 60), so a live key is never dropped.
+  A held key still replays and a create without a key is unaffected. A load
+  that finds a lowered bound keeps the newest answers.
   A create in flight is never evicted. A new segment starts every TTL/24 and
   is deleted once the next one is older than the TTL.
 - If the state dir cannot be written, the writer retries with backoff (1 s

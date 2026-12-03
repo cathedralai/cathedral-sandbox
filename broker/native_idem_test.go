@@ -462,12 +462,13 @@ func keepOne(s *nativeIdemStore, guest, key string, at time.Time, body, receipt 
 	s.finish(e, 202, append([]byte(nil), body...), http.Header{"X-Room-Receipt": {string(receipt)}, "X-Broker-Hotel": {"a"}}, true, at)
 }
 
-// The TTL and the per-guest cap: oldest first, live and after a load, and a
-// segment goes once its successor is older than the TTL.
+// The TTL, and the per-guest cap applied by a load (a live store refuses at
+// the cap instead: TestNativeIdemStoreFullByCount): oldest first after a
+// load, and a segment goes once its successor is older than the TTL.
 func TestNativeIdemStoreTTLAndCap(t *testing.T) {
 	dir := t.TempDir()
 	cfg := nativeIdemConfig{TTLSeconds: 3600, MaxPerGuest: 3}
-	s := newNativeIdemStore(cfg, dir)
+	s := newNativeIdemStore(nativeIdemConfig{TTLSeconds: 3600}, dir) // the writer before the cap was lowered
 	t0 := time.Now().Add(-30 * time.Minute)
 	keepN(s, "ga", 0, 5, t0, []byte(`{"id":"x"}`), []byte("r"))
 	keepN(s, "gb", 0, 1, t0, []byte(`{"id":"y"}`), []byte("r"))
@@ -484,7 +485,7 @@ func TestNativeIdemStoreTTLAndCap(t *testing.T) {
 		}
 	}
 	all := []string{"ga|/v1/sandboxes|k2", "ga|/v1/sandboxes|k3", "ga|/v1/sandboxes|k4", "gb|/v1/sandboxes|k0"}
-	want(s, "live", time.Now(), all...)
+	want(s, "live", time.Now(), append([]string{"ga|/v1/sandboxes|k0", "ga|/v1/sandboxes|k1"}, all...)...)
 	if err := s.flush(t0); err != nil {
 		t.Fatal(err)
 	}
@@ -559,9 +560,9 @@ func TestNativeIdemLoadingAnswers503(t *testing.T) {
 	}
 }
 
-// No cap removes a create in flight: with the guest's count cap hit while a
-// keyed create runs, its retry still waits and gets its answer, which is then
-// the one kept. (The byte bound refuses a new key instead: TestNativeIdemStoreFull.)
+// A create in flight is never evicted or refused its answer: with the guest's
+// count cap hit while a keyed create runs, a new key is refused, the retry of
+// the running one still waits and gets its answer, and that answer is kept.
 func TestNativeIdemEvictionSparesInFlight(t *testing.T) {
 	for name, store := range map[string]nativeIdemConfig{"max_per_guest": {MaxPerGuest: 1}} {
 		t.Run(name, func(t *testing.T) {
@@ -572,24 +573,25 @@ func TestNativeIdemEvictionSparesInFlight(t *testing.T) {
 			go func() { owner <- idemNative(ctx, t, tc, "key1", "K0", idemBody("a")) }()
 			waitFor(t, "the owner's hotel create", func() bool { return hotelPostsOf(tc) == 1 })
 			setCreateDelay(tc, 0)
-			for _, k := range []string{"K1", "K2"} {
-				if r := idemNative(ctx, t, tc, "key1", k, idemBody(k)); r.status != 202 {
-					t.Fatalf("%s: %d %s", k, r.status, r.body)
-				}
+			if r := idemNative(ctx, t, tc, "key1", "K1", idemBody("K1")); r.status != 202 {
+				t.Fatalf("K1: %d %s", r.status, r.body)
 			}
-			if nidemHas(tc, "g1", "K1") || !nidemHas(tc, "g1", "K2") || !nidemHas(tc, "g1", "K0") {
-				t.Fatalf("cap hit: K1 %v, K2 %v, K0 in flight %v; want K2 and K0", nidemHas(tc, "g1", "K1"), nidemHas(tc, "g1", "K2"), nidemHas(tc, "g1", "K0"))
+			if r := idemNative(ctx, t, tc, "key1", "K2", idemBody("K2")); r.status != 503 || nativeCodeOf(r) != "idempotency_store_full" {
+				t.Fatalf("K2 at the cap: %d %s; want 503 idempotency_store_full", r.status, r.body)
+			}
+			if !nidemHas(tc, "g1", "K1") || nidemHas(tc, "g1", "K2") || !nidemHas(tc, "g1", "K0") {
+				t.Fatalf("cap hit: K1 %v, K2 %v, K0 in flight %v; want K1 and K0", nidemHas(tc, "g1", "K1"), nidemHas(tc, "g1", "K2"), nidemHas(tc, "g1", "K0"))
 			}
 			waiting := waitingHook(t)
 			retry := make(chan claimReply, 1)
 			go func() { retry <- idemNative(ctx, t, tc, "key1", "K0", idemBody("a")) }()
 			within(t, "the retry waiting", waiting)
 			o, r := <-owner, <-retry
-			if o.status != 202 || r.status != 202 || !bytes.Equal(o.body, r.body) || hotelPostsOf(tc) != 3 {
-				t.Fatalf("owner %d %s, retry %d %s, %d hotel creates; want the owner's 202 twice and 3 creates", o.status, o.body, r.status, r.body, hotelPostsOf(tc))
+			if o.status != 202 || r.status != 202 || !bytes.Equal(o.body, r.body) || hotelPostsOf(tc) != 2 {
+				t.Fatalf("owner %d %s, retry %d %s, %d hotel creates; want the owner's 202 twice and 2 creates", o.status, o.body, r.status, r.body, hotelPostsOf(tc))
 			}
-			if !nidemHas(tc, "g1", "K0") || nidemHas(tc, "g1", "K2") {
-				t.Fatalf("after: K0 %v, K2 %v; want K0 kept as the newest", nidemHas(tc, "g1", "K0"), nidemHas(tc, "g1", "K2"))
+			if !nidemHas(tc, "g1", "K0") || !nidemHas(tc, "g1", "K1") {
+				t.Fatalf("after: K0 %v, K1 %v; want both kept (no live key dropped)", nidemHas(tc, "g1", "K0"), nidemHas(tc, "g1", "K1"))
 			}
 		})
 	}
@@ -756,7 +758,7 @@ func TestNativeIdemBytesPerEntry(t *testing.T) {
 func TestNativeIdemLoadAppliesCaps(t *testing.T) {
 	dir := t.TempDir()
 	cfg := nativeIdemConfig{TTLSeconds: 3600, MaxPerGuest: 3}
-	s := newNativeIdemStore(cfg, dir)
+	s := newNativeIdemStore(nativeIdemConfig{TTLSeconds: 3600}, dir) // the writer before the cap was lowered
 	t0 := time.Now().Add(-50 * time.Minute)
 	keepN(s, "ga", 0, 3, t0, []byte(`{"id":"x"}`), []byte("r"))
 	if err := s.flush(t0); err != nil {
@@ -780,8 +782,8 @@ func TestNativeIdemLoadAppliesCaps(t *testing.T) {
 		return out
 	}
 	now := time.Now()
-	if got := fmt.Sprint(held(loadNativeIdemStore(cfg, dir, now), now)); got != "[k2 k3 k4]" || got != fmt.Sprint(held(s, now)) {
-		t.Fatalf("loaded %s, live %v; want [k2 k3 k4] both", got, held(s, now))
+	if got := fmt.Sprint(held(loadNativeIdemStore(cfg, dir, now), now)); got != "[k2 k3 k4]" || fmt.Sprint(held(s, now)) != "[k0 k1 k2 k3 k4]" {
+		t.Fatalf("loaded %s, live %v; want [k2 k3 k4] loaded, all five live", got, held(s, now))
 	}
 	past := t0.Add(61 * time.Minute) // the first segment's answers are past the TTL
 	if got := fmt.Sprint(held(loadNativeIdemStore(cfg, dir, past), past)); got != "[k3 k4]" {
@@ -1181,5 +1183,26 @@ func TestNativeIdemUnwritableFailsClosed(t *testing.T) {
 	st := loadNativeIdemStore(nativeIdemConfig{}, dir, time.Now())
 	if !st.has(replayKey("g1", "K0"), time.Now()) || !st.has(replayKey("g1", "NEW"), time.Now()) {
 		t.Fatal("answers kept while unwritable were not written after recovery")
+	}
+}
+
+// max_per_guest is a refusal like the byte bound: at the cap a new key gets
+// 503 idempotency_store_full, a held key replays, and no live key is dropped.
+func TestNativeIdemStoreFullByCount(t *testing.T) {
+	ctx := context.Background()
+	tc := idemChain(t, "", nativeIdemConfig{MaxPerGuest: 2}, "g1")
+	first := idemNative(ctx, t, tc, "key1", "K0", idemBody("a"))
+	if r := idemNative(ctx, t, tc, "key1", "K1", idemBody("b")); first.status != 202 || r.status != 202 {
+		t.Fatalf("under the cap: %d, %d", first.status, r.status)
+	}
+	r := idemNative(ctx, t, tc, "key1", "K2", idemBody("c"))
+	if r.status != 503 || nativeCodeOf(r) != "idempotency_store_full" || r.hdr.Get("Retry-After") != "60" {
+		t.Fatalf("new key at the cap: %d %v %s; want 503 idempotency_store_full, Retry-After 60", r.status, r.hdr, r.body)
+	}
+	if again := idemNative(ctx, t, tc, "key1", "K0", idemBody("a")); again.status != 202 || !bytes.Equal(again.body, first.body) {
+		t.Fatalf("oldest key at the cap: %d %s; want the first answer, not a new room", again.status, again.body)
+	}
+	if n := hotelCreatesOf(tc); n != 2 {
+		t.Fatalf("%d hotel creates, want 2", n)
 	}
 }
