@@ -42,8 +42,11 @@
 // before it, so a room started since then may run in it, and it becomes
 // lent_report_id (observeLaunchLocked). That catches a relaunch the sync
 // loop never saw as a down, even when the reclaim comes before any periodic
-// pass. A relaunch with no room start (after drain, for the reclaim) does
-// not move it, so the reclaim then passes.
+// pass. The first room start after each sighting also sets
+// lent_rooms_pending (on disk before the hotel call; the next sighting
+// clears it): after a restart it makes the first launch seen other than
+// lent_report_id the new one. A relaunch with no room start (after drain,
+// for the reclaim) does not move it, so the reclaim then passes.
 //
 // A reclaim sets reserved_for and clears lent_from and lent_report_id. Any
 // guest may be named; the re-seal is what makes it safe. "reserved_for": null
@@ -88,6 +91,7 @@ const lendsFile = "hotel-lends.json"
 type lendEntry struct {
 	LentFrom     string `json:"lent_from"`
 	LentReportID string `json:"lent_report_id"`
+	RoomsPending bool   `json:"lent_rooms_pending,omitempty"` // hotelConfig.LentRoomsPending
 }
 
 // lentFrom is the guest the hotel is lent from, or "" when it is not lent.
@@ -146,7 +150,7 @@ func (b *broker) launchReportID(ctx context.Context, h *hotel) (string, *apiErr)
 	var fe attestFetchErr
 	switch {
 	case !current:
-		return "", &apiErr{409, "hotel_changed", "hotel " + h.cfg.ID + " answered with an SNP launch the broker already saw replaced; try again"}
+		return "", &apiErr{409, "hotel_changed", "hotel " + h.cfg.ID + "'s SNP launch changed during the attestation check; try again"}
 	case errors.As(err, &fe):
 		return "", &apiErr{502, "hotel_unreachable", "the hotel did not answer GET /room/attestation"}
 	case err != nil:
@@ -281,12 +285,14 @@ func (c lendChange) applyLend(h *hotel) *apiErr {
 	}
 	if c.lend {
 		h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = c.owner, c.reportID, "", false
+		h.cfg.LentRoomsPending = false
 		h.cfg.ReservationGeneration++ // reserved_for changed (reservations.go, AB#982); the ref stays the owner's
 		log.Printf("hotel %s lent from %s (REPORT_ID %s)", h.cfg.ID, c.owner, short(c.reportID))
 		return nil
 	}
 	log.Printf("hotel %s reclaimed for %s (REPORT_ID %s, lent with %s)", h.cfg.ID, c.owner, short(c.reportID), short(c.lentID))
 	h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = "", "", c.owner, false
+	h.cfg.LentRoomsPending = false
 	h.cfg.ReservationGeneration++ // patchHotel sets the reclaim's reservation_ref (reservations.go, AB#982)
 	return nil
 }
@@ -388,6 +394,7 @@ func (b *broker) checkReservedRooms(h *hotel) bool {
 	changed := h.cfg.ReservedFor == owner && h.cfg.LentFrom == ""
 	if changed {
 		h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = owner, lentReportUnknown, "", false
+		h.cfg.LentRoomsPending = false
 		h.cfg.ReservationGeneration++ // reserved_for changed (reservations.go, AB#982)
 	}
 	h.cfgMu.Unlock()
@@ -431,13 +438,20 @@ func (h *hotel) runningLaunchLocked() string {
 // may run in it, and it becomes lent_report_id. With no earlier launch seen
 // since the broker started, only rooms started since the start count: the
 // rooms before it wrote their launch at their start (noteLentRoomLocked).
-// An unknown baseline takes id (fillLentBaseline). A REPORT_ID never comes
-// back, so a fetch that saw a launch already replaced is stale: it is
-// dropped and the result is false. The baseline never moves back to an
-// older launch. Caller holds b.mu.
+// After a restart, lent_rooms_pending stands for the rooms before it: set,
+// the first launch seen other than the baseline moves it. An unknown
+// baseline takes id (fillLentBaseline). A sighting that started after the
+// last room start clears lent_rooms_pending: the rule has run for those
+// rooms.
+//
+// A REPORT_ID never comes back, and a fetch can answer late: a sighting of a
+// launch already replaced, or of a new launch by a fetch that started
+// before the sighting on record, is stale. It is dropped and the result is
+// false, so the baseline never moves back to an older launch (the caller
+// asks again). Caller holds b.mu.
 func (b *broker) observeLaunchLocked(h *hotel, id string, at time.Time, downs uint64) bool {
 	o := &h.launchObs
-	if slices.Contains(o.gone, id) {
+	if slices.Contains(o.gone, id) || (o.id != "" && id != o.id && at.Before(o.at)) {
 		return false
 	}
 	if id == "" {
@@ -452,7 +466,7 @@ func (b *broker) observeLaunchLocked(h *hotel, id string, at time.Time, downs ui
 		move := base == lentReportUnknown
 		if move {
 			log.Printf("hotel %s: lent baseline REPORT_ID %s recorded", h.cfg.ID, short(id))
-		} else if h.lentPlacedAt.After(began) {
+		} else if h.lentPlacedAt.After(began) || (began.IsZero() && h.cfg.LentRoomsPending) {
 			move = true
 			log.Printf("hotel %s (lent from %s): pool rooms may have run in launch %s (a room started after the broker last saw the launch before it); "+
 				"reclaim needs a newer launch than this one (was %s)", h.cfg.ID, h.cfg.LentFrom, short(id), short(base))
@@ -461,6 +475,10 @@ func (b *broker) observeLaunchLocked(h *hotel, id string, at time.Time, downs ui
 			h.cfg.LentReportID = id
 			h.lendSaveDue.Store(true)
 		}
+	}
+	if h.cfg.LentRoomsPending && at.After(h.lentPlacedAt) {
+		h.cfg.LentRoomsPending = false
+		h.lendSaveDue.Store(true)
 	}
 	h.cfgMu.Unlock()
 	switch {
@@ -483,7 +501,10 @@ func (b *broker) observeLaunchLocked(h *hotel, id string, at time.Time, downs ui
 // a lent hotel that room runs in the running launch, which becomes
 // lent_report_id; "unknown" when the launch is not known (fail closed:
 // fillLentBaseline and the next attestation fill it, and reclaim waits).
-// lendSaveDue asks saveLendIfDue to write it. Caller holds b.mu.
+// The broker has not seen the launch since the room started, so it sets
+// lent_rooms_pending: a restart before the next sighting still checks that
+// launch (observeLaunchLocked). lendSaveDue asks saveLendIfDue to write
+// either change. Caller holds b.mu.
 func (h *hotel) noteLentRoomLocked() {
 	h.cfgMu.Lock()
 	defer h.cfgMu.Unlock()
@@ -491,6 +512,10 @@ func (h *hotel) noteLentRoomLocked() {
 		return
 	}
 	h.lentPlacedAt = time.Now()
+	if !h.cfg.LentRoomsPending {
+		h.cfg.LentRoomsPending = true // the first room start since the last sighting: one write
+		h.lendSaveDue.Store(true)
+	}
 	want := h.runningLaunchLocked()
 	if want == "" {
 		want = lentReportUnknown
@@ -610,8 +635,11 @@ func (b *broker) saveConfigLendsLocked() error {
 		if h.runtime {
 			continue
 		}
-		if l := h.lentFrom(); l != "" {
-			out[h.cfg.ID] = lendEntry{LentFrom: l, LentReportID: h.lentReportID()}
+		h.cfgMu.RLock()
+		e := lendEntry{LentFrom: h.cfg.LentFrom, LentReportID: h.cfg.LentReportID, RoomsPending: h.cfg.LentRoomsPending}
+		h.cfgMu.RUnlock()
+		if e.LentFrom != "" {
+			out[h.cfg.ID] = e
 		}
 	}
 	raw, err := json.MarshalIndent(out, "", "  ")
@@ -663,6 +691,7 @@ func (b *broker) loadConfigLends() error {
 			log.Printf("hotel %s is lent from %s (state_dir); config reserved_for %s waits for a reclaim", id, e.LentFrom, r)
 		}
 		h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = e.LentFrom, e.LentReportID, "", false
+		h.cfg.LentRoomsPending = e.RoomsPending
 	}
 	return nil
 }

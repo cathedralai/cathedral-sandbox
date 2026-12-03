@@ -499,18 +499,21 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   sync loop's, a lend's, the reclaim's own) that finds a launch other than
   `lent_report_id`, with a room started after the launch before it was last
   seen, records it too, so a reclaim right after a relaunch the broker never
-  saw is refused. So a hotel rolled while lent and used by pool rooms needs
-  one more relaunch, after drain and with no room start, before the reclaim
-  passes.
+  saw is refused. The first room start after each attestation also sets
+  `lent_rooms_pending` in the lend state (written before the hotel call;
+  the next attestation clears it), so after a broker restart the first
+  launch seen other than `lent_report_id` becomes it. So a hotel rolled
+  while lent and used by pool rooms needs one more relaunch, after drain and
+  with no room start, before the reclaim passes.
 - Other refusals: 409 `hotel_not_reserved`, 409 `hotel_not_sealed`, 422
   `attestation_failed` (also for a report with no REPORT_ID), 502
   `hotel_unreachable`, 400 `invalid_lend` (`lend: false`, or `lend` with
   `reserved_for`). A refused lend or reclaim applies none of the PATCH. A
   lend or reclaim that `state_dir` cannot keep answers 500
   `state_write_failed` and changes nothing.
-- Restart: the lend survives it. A joined hotel keeps `lent_from` and
-  `lent_report_id` in `state_dir/hotels.json`; a hotel from the config file
-  keeps them in `state_dir/hotel-lends.json`, and that state wins over the
+- Restart: the lend survives it. A joined hotel keeps `lent_from`,
+  `lent_report_id` and `lent_rooms_pending` in `state_dir/hotels.json`; a
+  hotel from the config file keeps them in `state_dir/hotel-lends.json`, and that state wins over the
   config file's `reserved_for` at load. Lending a config hotel needs
   `state_dir` (409 `no_state_dir`). The config file cannot set the lend
   fields, and a `hotel-lends.json` that does not parse stops the broker. A

@@ -500,6 +500,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		}
 		if e, ok := b.lendsOnDisk[h.cfg.ID]; ok { // a lent hotel back in the file keeps its lend
 			h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = e.LentFrom, e.LentReportID, "", false
+			h.cfg.LentRoomsPending = e.RoomsPending
 			delete(b.lendsOnDisk, h.cfg.ID)
 		}
 	}

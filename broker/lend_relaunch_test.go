@@ -344,20 +344,27 @@ func TestReclaimRefusesWhileACreateIsInFlight(t *testing.T) {
 	}
 }
 
-// The rule's edges, on observeLaunchLocked directly. A sighting of a launch
-// already replaced (a slow fetch that answers late) never moves the baseline
-// back. A broker that has seen no launch since it started counts only the
-// rooms started since then: a restart between a drain relaunch and the
-// reclaim costs no extra relaunch.
+// The rule's edges, on observeLaunchLocked directly. A late answer naming
+// a launch already replaced, or a new launch its fetch saw before the
+// sighting on record, never moves the baseline back and never retires the
+// running launch. A broker that has seen no launch since it started counts
+// only the rooms started since then (lent_rooms_pending covers the rest):
+// a restart between a drain relaunch and the reclaim costs no extra
+// relaunch.
 func TestLaunchSightingEdges(t *testing.T) {
 	tc := lendChain(t)
 	gateHotel(t, tc, "nc")
 	lend(t, tc, "nc")
 	h := tc.b.hotelByID("nc")
-	see := func(fill byte, at time.Time) {
+	see := func(fill byte, at time.Time) bool {
 		tc.b.mu.Lock()
-		tc.b.observeLaunchLocked(h, launchID(fill), at, h.downs)
-		tc.b.mu.Unlock()
+		defer tc.b.mu.Unlock()
+		return tc.b.observeLaunchLocked(h, launchID(fill), at, h.downs)
+	}
+	running := func() string {
+		tc.b.mu.Lock()
+		defer tc.b.mu.Unlock()
+		return h.launchObs.id
 	}
 	t0 := time.Now()
 	tc.b.mu.Lock()
@@ -367,25 +374,32 @@ func TestLaunchSightingEdges(t *testing.T) {
 	if b := lentBaseline(tc, "nc"); b != launchID(0x22) {
 		t.Fatalf("baseline after a new launch with a room since: %s", b)
 	}
-	see(0x11, t0.Add(2*time.Second)) // late answer of a fetch that hit the old launch
+	if see(0x11, t0.Add(2*time.Second)) || lentBaseline(tc, "nc") != launchID(0x22) || running() != launchID(0x22) {
+		t.Fatalf("a late sighting of a replaced launch counted: baseline %s, running %s", lentBaseline(tc, "nc"), running())
+	}
+	see(0x33, t0.Add(4*time.Second)) // no room since 0x22 was seen: no move
 	if b := lentBaseline(tc, "nc"); b != launchID(0x22) {
-		t.Fatalf("a stale sighting moved the baseline back to %s", b)
+		t.Fatalf("a launch with no room start since moved the baseline to %s", b)
 	}
+	if see(0x55, t0.Add(3*time.Second)) || running() != launchID(0x33) || lentBaseline(tc, "nc") != launchID(0x22) {
+		t.Fatalf("a late sighting from an older fetch counted: baseline %s, running %s", lentBaseline(tc, "nc"), running())
+	}
+	if !see(0x33, t0.Add(5*time.Second)) {
+		t.Fatal("the running launch was retired by a late sighting")
+	}
+
 	tc.b.mu.Lock()
-	if h.launchObs.id != launchID(0x22) {
-		t.Fatalf("a stale sighting replaced the running launch: %s", h.launchObs.id)
-	}
-	h.launchObs, h.lentPlacedAt = launchObs{}, time.Time{} // as after a restart
+	h.launchObs, h.lentPlacedAt = launchObs{}, time.Time{} // as after a restart, no rooms pending
 	tc.b.mu.Unlock()
-	see(0x33, time.Now())
+	see(0x44, time.Now())
 	if b := lentBaseline(tc, "nc"); b != launchID(0x22) {
 		t.Fatalf("first sighting after a start, no room since: baseline %s", b)
 	}
 	tc.b.mu.Lock()
 	h.launchObs, h.lentPlacedAt = launchObs{}, time.Now() // a restart, then a room
 	tc.b.mu.Unlock()
-	see(0x44, time.Now().Add(time.Second))
-	if b := lentBaseline(tc, "nc"); b != launchID(0x44) {
+	see(0x66, time.Now().Add(time.Second))
+	if b := lentBaseline(tc, "nc"); b != launchID(0x66) {
 		t.Fatalf("first sighting after a start, a room since: baseline %s", b)
 	}
 }
@@ -444,5 +458,47 @@ func TestUnsavedBaselineStartsNoRoom(t *testing.T) {
 	}
 	if hotelID, _, _ := createdOn(t, tc, map[string]any{"image": "alpine:3.20", "sealed": true, "hotels": []string{"nc"}}); hotelID != "nc" {
 		t.Fatalf("create after the write: on %s", hotelID)
+	}
+}
+
+// A relaunch the broker never saw, a room in it, the room gone, and a broker
+// restart before any attestation (Codex on e507ea0). lent_rooms_pending is
+// on disk from the room start, so the first sighting after the restart
+// moves the baseline to the new launch and the reclaim is refused. Without
+// rooms, a sighting clears the bit.
+func TestPendingRoomsSurviveARestart(t *testing.T) {
+	dir := t.TempDir()
+	tc := configReserved(t, dir)
+	editConfig(t, tc, func(c *config) { c.Hotels[0].SealedAdmission = sealedAdmissionGate })
+	setLaunch(t, tc, "a", 0x11)
+	admitNow(t, tc, "a")
+	listSync(tc, "a")
+	lend(t, tc, "a")
+	if raw := onDisk(t, tc, "a"); strings.Contains(raw, "lent_rooms_pending") {
+		t.Fatalf("pending before any room: %s", raw)
+	}
+	setLaunch(t, tc, "a", 0x22) // no down seen, no attestation
+	room := tc.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"a"}})
+	if raw := onDisk(t, tc, "a"); !strings.Contains(raw, `"lent_rooms_pending": true`) || !strings.Contains(raw, launchID(0x11)) {
+		t.Fatalf("%s after the room start: %s", lendsFile, raw)
+	}
+	drainHotel(t, tc, "a")
+	deleteRoom(t, tc, "a", room)
+
+	tc.start(t) // restart before any attestation sees 0x22
+	listSync(tc, "a")
+	admitNow(t, tc, "a")
+	if b := lentBaseline(tc, "a"); b != launchID(0x22) {
+		t.Fatalf("baseline after the first sighting since the restart: %s", b)
+	}
+	if status, doc := reclaimHotel(t, tc, "a"); status != 409 || errCode(doc) != "reseal_required" {
+		t.Fatalf("reclaim on the launch the room may have run in: %d %v", status, doc)
+	}
+	if raw := onDisk(t, tc, "a"); !strings.Contains(raw, launchID(0x22)) || strings.Contains(raw, "lent_rooms_pending") {
+		t.Fatalf("%s after the refused reclaim: %s", lendsFile, raw)
+	}
+	relaunchHotel(t, tc, "a", 0x33)
+	if status, doc := reclaimHotel(t, tc, "a"); status != 200 || doc["reserved_for"] != "g2" {
+		t.Fatalf("reclaim after a launch with no rooms: %d %v", status, doc)
 	}
 }

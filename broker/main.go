@@ -75,6 +75,9 @@ type hotelConfig struct {
 	// needs a different one (a new launch). Set by PATCH {"lend": true}.
 	LentFrom     string `json:"lent_from,omitempty"`
 	LentReportID string `json:"lent_report_id,omitempty"`
+	// LentRoomsPending: a room started on the lent hotel after the broker
+	// last saw its launch (lend.go, #952); kept so a restart still checks it.
+	LentRoomsPending bool `json:"lent_rooms_pending,omitempty"`
 	// ReservationGeneration: bumped by every change of ReservedFor or
 	// ReservationRef; a PATCH with expect_generation is fenced by it.
 	// ReservationRef: the caller's name for the reservation (an order id).

@@ -1072,6 +1072,7 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 		h.cfg.CustomGuestHold = oldCfg.CustomGuestHold
 		h.cfg.LentFrom = oldCfg.LentFrom
 		h.cfg.LentReportID = oldCfg.LentReportID
+		h.cfg.LentRoomsPending = oldCfg.LentRoomsPending
 		h.cfg.AlertChatID = oldCfg.AlertChatID
 		h.cfg.MemFullPct = oldCfg.MemFullPct
 		h.cfgMu.Unlock()
