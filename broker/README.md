@@ -1105,6 +1105,9 @@ says `"images_list": "not_supported"`.
 
 `GET /v1/broker/stats` gives per-hotel counts and latency percentiles
 (hotel call, wait in the broker queue, broker overhead). `POST` resets them.
+Each hotel also has `pull_slots_used`, the pull slots held now by creates'
+pulls outside the slot and by the refill (`pull_outside_slot`,
+`refill_images`), and `refill_pulls`, the refill's share of them.
 Each create answer has `X-Broker-Hotel`, `X-Broker-Queue-Ms`,
 `X-Broker-Hotel-Ms` and `X-Broker-Overhead-Ms`.
 
@@ -1415,7 +1418,7 @@ POST /v1/broker/config/reload   operator key   {"sha256": "<sha256 of the config
 
 - The broker reads its config file again and runs the start's config checks on it. `thin-broker -check-config -config <file>` runs the same checks with no side effect (exit 0 or 1). Not covered (checked only at start; a reload cannot change them anyway): `listen`, `uncertain_create_hold_seconds`, `usage_meter_every_seconds`, `ready_rooms`.
 - The file is compared with the last file applied, not with live state, so a runtime PATCH stays unless the file changed that field.
-- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain` and `disk_admit_used_pct` (set, changed, or removed back to the `disk_extra_gib` rule; the same 1 to 99 check as a start; the answer lists the hotel ids in `hotels_disk_admit_changed`).
+- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain` and `disk_admit_used_pct` (set, changed, or removed back to the `disk_extra_gib` rule; the same 1 to 99 check as a start; the answer lists the hotel ids in `hotels_disk_admit_changed`); a config hotel's `pull_outside_slot` (`hotels_pull_outside_slot_changed`), and `refill_images` and `refill_stop_used_pct` (`hotels_refill_changed`).
 - Anything else (a removed guest or hotel, any other field) answers 409 `needs_restart` naming each field, and nothing changes. A wrong sha256 answers 409 `config_changed`; a file that would not start answers 400 `invalid_config`.
 - A measurement that leaves the list refuses its hotels at once; every gated hotel is checked again under the new lists. A removed `sealed_host_data` entry applies at the hotel's next successful check.
 - The answer lists ids and counts only, never a key or hash.

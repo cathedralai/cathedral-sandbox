@@ -500,3 +500,28 @@ func TestJoinCannotSetRefill(t *testing.T) {
 		t.Fatalf("operator join with refill_images: %d %v", status, doc)
 	}
 }
+
+// GET /v1/broker/stats shows the pull slots held now and the refill's share.
+func TestStatsShowPullSlotUse(t *testing.T) {
+	tc := newChain(t)
+	h := tc.b.hotelByID("b")
+	if !tc.b.takeRefillSlot(h, func() bool { return false }) {
+		t.Fatal("no refill slot")
+	}
+	h.createPulls.sem <- struct{}{} // a create's pull holds one too
+	t.Cleanup(func() { <-h.createPulls.sem; tc.b.releaseRefillSlot(h) })
+	status, doc := tc.call(t, "key1", "GET", "/v1/broker/stats", nil)
+	if status != 200 {
+		t.Fatalf("stats: %d %v", status, doc)
+	}
+	for _, x := range doc["hotels"].([]any) {
+		hs := x.(map[string]any)
+		want := [2]float64{0, 0}
+		if hs["id"] == "b" {
+			want = [2]float64{2, 1}
+		}
+		if got := [2]float64{hs["pull_slots_used"].(float64), hs["refill_pulls"].(float64)}; got != want {
+			t.Fatalf("hotel %v: pull_slots_used, refill_pulls %v; want %v", hs["id"], got, want)
+		}
+	}
+}

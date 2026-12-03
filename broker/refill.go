@@ -357,6 +357,14 @@ func (p *createPulls) createWaitingLocked() bool {
 	return false
 }
 
+// slotUse is the pull slots held now (creates' pulls and the refill's) and,
+// of those, the refill's, for GET /v1/broker/stats. Caller may hold b.mu.
+func (p *createPulls) slotUse() (used, refills int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.sem), p.refills
+}
+
 // takeRefillSlot takes one of h's pull slots for a refill pull: only while
 // no create's pull waits for one and the refill holds fewer than
 // refillPullsFor. It looks again every refillRetry. False: stopped first.
