@@ -29,6 +29,15 @@ def test_every_input_has_an_https_url_and_a_sha256():
     assert pins["go"]["go1.26.11.linux-amd64.tar.gz"][1] == \
         "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec"
     assert all(name.startswith("zstandard-0.25.0-cp314-") for name in pins["python"])
+    # Upstream rclone for the base root (noble's 1.60.1 sends x-amz-acl, which Hippius refuses), by
+    # the sha256 of rclone's signed SHA256SUMS; build-bundle.sh pins the same zip and sha256.
+    assert pins["guest"] == {"rclone-v1.76.0-linux-amd64.zip": (
+        "https://downloads.rclone.org/v1.76.0/rclone-v1.76.0-linux-amd64.zip",
+        "b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7")}
+    script = (REPO / "room-kit" / "vm" / "build-bundle.sh").read_text()
+    assert "RCLONE_ZIP=rclone-v1.76.0-linux-amd64.zip RCLONE_ZIP_SHA256=" \
+        "b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7\n" in script
+    assert "rclone" not in script.split("\nBASE_PKGS=", 1)[1].split("\n", 1)[0].split(",")
     # The debs come from the bundle's own snapshot, so the firmware and the roots share one id.
     snapshot = next(line.split(":", 1)[1].strip() for line in WORKFLOW.read_text().splitlines()
                     if line.strip().startswith("VM_BUNDLE_SNAPSHOT:"))
@@ -563,6 +572,7 @@ def test_an_edit_to_the_package_list_tools_or_mmdebstrap_moves_the_recipe(tmp_pa
     base = summary_mod.recipe_sha256(REPO)
     edits = [
         (summary_mod.RECIPE_SCRIPT, "BASE_PKGS=systemd,", "BASE_PKGS=systemd,jq,"),
+        (summary_mod.RECIPE_SCRIPT, "RCLONE_ZIP_SHA256=b00f00b3", "RCLONE_ZIP_SHA256=00f00b3x"),
         ("scripts/vm_initrd_tools_inputs.json", "{", "{ "),
         ("scripts/build_vm_initrd_tools.py", "import", "import  "),
         ("scripts/vm_bundle_build_inputs.json", "d4acfd32", "00acfd32"),

@@ -9,5 +9,5 @@
   "schema": "cathedral.vm.base-root-pin/v1",
   "snapshot": "20261126T000000Z",
   "source_date_epoch": 1796238754,
-  "status": "pinned"
+  "status": "unpinned"
 }

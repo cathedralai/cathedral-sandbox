@@ -32,8 +32,15 @@ LOCK_TOOL=$KIT/sealed/packages_lock.py
 # bundle's and its modules are bind-mounted from the measured initrd. No cloud-init and no
 # qemu-guest-agent (spec r2 7.3, 6.5). systemd-networkd reads the file the init writes from
 # the link; sshd takes the host keys the init makes at first boot.
-# rclone and fuse3 are the Hippius storage mount (AB#1142 step 3, spec 5); both come from universe.
-BASE_PKGS=systemd,systemd-sysv,systemd-resolved,systemd-timesyncd,udev,kmod,dbus,iproute2,iputils-ping,netbase,openssh-server,sudo,ca-certificates,curl,gnupg,less,vim-tiny,procps,psmisc,util-linux,passwd,e2fsprogs,tzdata,locales,bash-completion,apt-utils,lsb-release,rclone,fuse3
+# rclone and fuse3 are the Hippius storage mount (AB#1142 step 3, spec 5). fuse3 comes from universe;
+# rclone does not (RCLONE_ZIP below).
+BASE_PKGS=systemd,systemd-sysv,systemd-resolved,systemd-timesyncd,udev,kmod,dbus,iproute2,iputils-ping,netbase,openssh-server,sudo,ca-certificates,curl,gnupg,less,vim-tiny,procps,psmisc,util-linux,passwd,e2fsprogs,tzdata,locales,bash-completion,apt-utils,lsb-release,fuse3
+# rclone is upstream's static release, not noble's 1.60.1: 1.60.1 turns an empty acl into
+# "private" and sends x-amz-acl on every upload, and Hippius refuses any ACL header (400
+# AccessControlListNotSupported), so /storage kept no bytes. 1.61.0 stopped sending it
+# (rclone changelog v1.61.0). The sha256 is the zip's in rclone's signed SHA256SUMS (key
+# FBF737ECE9F8AB18604BD2AC93935E02FF3B54FA); scripts/vm_bundle_build_inputs.json fetches it.
+RCLONE_ZIP=rclone-v1.76.0-linux-amd64.zip RCLONE_ZIP_SHA256=b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7
 # Stock Ubuntu kernel, the package the kit boots (build-guest.sh PKGS). Only its vmlinuz
 # and module tree leave this root.
 KERNEL_PKGS=linux-image-virtual
@@ -85,6 +92,10 @@ OUT=${VM_BUNDLE_OUT:-}
 B=$OUT/build
 LOCK_UPDATE=${VM_BUNDLE_LOCK_UPDATE:-0}
 TOOLS=${VM_BUNDLE_TOOLS:-}
+GUEST_INPUTS=${VM_BUNDLE_GUEST_INPUTS:-}
+if [ "$CMD" = base-root ] && ! [ -f "$GUEST_INPUTS/$RCLONE_ZIP" ]; then
+  die "VM_BUNDLE_GUEST_INPUTS must hold $RCLONE_ZIP (scripts/fetch_vm_bundle_inputs.py --group guest)"
+fi
 if [ -n "$TOOLS" ] && ! { [ -x "$TOOLS/mke2fs" ] && [ -x "$TOOLS/veritysetup" ]; }; then
   die "VM_BUNDLE_TOOLS must hold executable mke2fs and veritysetup"
 fi
@@ -255,6 +266,11 @@ EOF
     install -m 0644 "$KIT/custom-guest/cmd/cathedral-storage/units/$u" "$R/etc/systemd/system/$u"
   done
   in_root systemctl enable -q cathedral-storage-mount.service cathedral-storage-sync.timer
+  # The mount unit runs /usr/bin/rclone: the one binary of the pinned upstream zip.
+  echo "$RCLONE_ZIP_SHA256  $GUEST_INPUTS/$RCLONE_ZIP" | sha256sum -c --quiet - || die "$RCLONE_ZIP: sha256 is not the pin"
+  python3 -I -c 'import sys, zipfile; open(sys.argv[2], "xb").write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[3]))' \
+    "$GUEST_INPUTS/$RCLONE_ZIP" "$R/usr/bin/rclone" "${RCLONE_ZIP%.zip}/rclone"
+  chmod 0755 "$R/usr/bin/rclone"
   # sudo's secure_path has /usr/local/sbin but not /run/cathedral/bin, so `sudo cathedral-storage
   # export-key` needs this link; it dangles until the init binds the program at boot.
   mkdir -p "$R/usr/local/sbin"
