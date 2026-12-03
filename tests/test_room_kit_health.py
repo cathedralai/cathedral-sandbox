@@ -197,7 +197,7 @@ def test_health_advertises_the_guest_port_ws_version(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(health, "_cached", lambda path, parse: files[path.name])
     monkeypatch.setattr(health, "meminfo", lambda: {"MemTotal": 2**34, "MemAvailable": 2**33})  # no /proc off Linux
     health._live.update(containers=0, containers_at=1.0)
-    monkeypatch.setattr(health, "pool_start_version", lambda: 1)
+    health._pool_start_now["value"] = 1  # what pool_start_loop found
     doc = health.document()
     assert doc["guest_port_ws"] == 1
     # Spec 2a: the broker sends a start key's pool create only where this is 1 or more.
@@ -232,3 +232,58 @@ def test_pool_start_follows_the_installed_api_not_the_kit(monkeypatch, tmp_path)
     assert health.pool_start_version(str(tmp_path / "old")) == 0
     # No API at the path: 0, even where another cathedral is importable (CI installs this repository).
     assert health.pool_start_version(str(tmp_path / "missing")) == 0
+
+
+def test_a_failed_pool_start_check_is_retried_and_a_clean_answer_is_kept(monkeypatch, tmp_path) -> None:
+    """One slow or failed check must not pin pool_start 0 until a restart; a clean 0 or 1 is kept."""
+    monkeypatch.setenv("ROOM_DOCKER_SOCK", "/nonexistent.sock")
+    health = _load("room_health")
+    answers = [(127, ""), (0, "1")]  # a timeout, then the check passes
+    calls = []
+    monkeypatch.setattr(health, "run", lambda argv, timeout=60: calls.append(argv) or answers.pop(0))
+    assert health.pool_start_version(str(tmp_path)) == 0
+    assert health.pool_start_version(str(tmp_path)) == 1
+    assert health.pool_start_version(str(tmp_path)) == 1 and len(calls) == 2  # kept: no third child
+    # An old API that loads cleanly says 0: a real answer, kept like a 1.
+    answers[:] = [(0, "0"), (0, "1")]
+    assert health.pool_start_version(str(tmp_path / "old")) == 0
+    assert health.pool_start_version(str(tmp_path / "old")) == 0 and len(calls) == 3
+
+
+def test_the_health_document_does_not_wait_for_a_pool_start_check(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ROOM_DOCKER_SOCK", "/nonexistent.sock")
+    health = _load("room_health")
+    files = {
+        "room.env": {"ROOM_DATA_DIR": str(tmp_path)},
+        "machine.json": {"cpu": {"model": "m", "threads": 4}, "memory": {"total_bytes": 2**34}, "kernel": "k",
+                         "os": {}, "tee": None, "assessed_at": "t"},
+        "size.json": {"already_used": {}, "shape": {}, "slots": 1, "limiting": "ram", "slots_by_resource": {}},
+    }
+    monkeypatch.setattr(health, "_cached", lambda path, parse: files[path.name])
+    monkeypatch.setattr(health, "meminfo", lambda: {"MemTotal": 2**34, "MemAvailable": 2**33})
+    health._live.update(containers=0, containers_at=1.0)
+    started, release, stop = threading.Event(), threading.Event(), threading.Event()
+
+    def hanging_check(argv, timeout=60):
+        started.set()
+        release.wait(10)
+        return 0, "1"
+
+    monkeypatch.setattr(health, "run", hanging_check)
+    monkeypatch.setattr(health, "CATHEDRAL_SRC", str(tmp_path))
+    loop = threading.Thread(target=health.pool_start_loop, args=(stop,), daemon=True)
+    loop.start()
+    try:
+        assert started.wait(5)
+        t0 = time.monotonic()
+        assert health.document()["pool_start"] == 0  # the check is still running
+        assert time.monotonic() - t0 < 1
+        release.set()
+        deadline = time.monotonic() + 5
+        while health.document()["pool_start"] != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert health.document()["pool_start"] == 1
+    finally:
+        release.set()
+        stop.set()
+        loop.join(5)
