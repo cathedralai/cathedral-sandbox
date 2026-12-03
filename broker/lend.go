@@ -32,14 +32,20 @@
 // roll, a reboot); the rooms placed after that run in the new launch, and a
 // reclaim on that launch would hand the owner a machine pool guests used.
 // So every room start on a lent hotel (hotel.place: a create, a pool create,
-// a room the hotel lists) records the running launch: the attested REPORT_ID
-// when the hotel passed attestation since it last went down, else the
-// REPORT_ID a direct fetch saw since then, else "unknown" (fail closed: the
-// next attestation fills it). createOne and the pool keeper write it to disk
-// before the hotel call. An attestation that finds a new launch while the
-// hotel never went down, with rooms started since the last pass, records
-// that launch too. A relaunch with no room start (after drain, for the
-// reclaim) does not move it, so the reclaim then passes. reserved_for is set, lent_from and lent_report_id are cleared. Any
+// a room the hotel lists) records the running launch: the last launch an
+// attestation fetch saw, while the hotel was not seen down since, else
+// "unknown" (fail closed: the next attestation fills it). createOne and the
+// pool keeper write it to disk before the hotel call, and start no room
+// there when it cannot be written. Every attestation fetch (the sync loop's,
+// the lend's, the reclaim's own) also checks the launch it sees: a launch
+// other than lent_report_id began after the broker last saw the launch
+// before it, so a room started since then may run in it, and it becomes
+// lent_report_id (observeLaunchLocked). That catches a relaunch the sync
+// loop never saw as a down, even when the reclaim comes before any periodic
+// pass. A relaunch with no room start (after drain, for the reclaim) does
+// not move it, so the reclaim then passes.
+//
+// A reclaim sets reserved_for and clears lent_from and lent_report_id. Any
 // guest may be named; the re-seal is what makes it safe. "reserved_for": null
 // on a lent hotel is refused (409 hotel_lent): reclaim is the only way out.
 //
@@ -68,6 +74,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -123,18 +130,23 @@ func ownerBusy(h *hotel, owner string) int {
 
 // launchReportID fetches h's attestation now and checks it as admission does
 // (checkAttestation). It returns the REPORT_ID of the current SNP launch.
+// The launch it sees is recorded (observeLaunchLocked), which may move a lent
+// hotel's lent_report_id to it.
 func (b *broker) launchReportID(ctx context.Context, h *hotel) (string, *apiErr) {
 	b.mu.Lock()
-	downs := h.downs // read before the fetch: a down during it makes the result stale
+	start, downs := time.Now(), h.downs // read before the fetch: the launch seen was running then
 	b.mu.Unlock()
 	res, err := b.checkAttestation(ctx, h)
-	if err == nil && res.reportID != "" {
+	current := true
+	if err == nil {
 		b.mu.Lock()
-		h.launchSeen, h.launchSeenDowns = res.reportID, downs
+		current = b.observeLaunchLocked(h, res.reportID, start, downs)
 		b.mu.Unlock()
 	}
 	var fe attestFetchErr
 	switch {
+	case !current:
+		return "", &apiErr{409, "hotel_changed", "hotel " + h.cfg.ID + " answered with an SNP launch the broker already saw replaced; try again"}
 	case errors.As(err, &fe):
 		return "", &apiErr{502, "hotel_unreachable", "the hotel did not answer GET /room/attestation"}
 	case err != nil:
@@ -198,6 +210,26 @@ func (b *broker) prepareLend(ctx context.Context, h *hotel, lend bool, reserve *
 	id, e := b.launchReportID(ctx, h)
 	if e != nil {
 		return c, e
+	}
+	if c.reclaim {
+		// The fetch may have moved the baseline to this launch: rooms started
+		// after the broker last saw another launch (observeLaunchLocked).
+		// patchHotel holds hotelsMutationMu, so the move is written here,
+		// before the answer.
+		b.mu.Lock()
+		if h.lendSaveDue.Load() {
+			if err := b.saveLendStateLocked(h); err != nil {
+				log.Printf("LEND STATE NOT SAVED: hotel %s: %v; the sync loop tries again", h.cfg.ID, err)
+			} else {
+				h.lendSaveDue.Store(false)
+			}
+		}
+		moved := h.lentReportID()
+		b.mu.Unlock()
+		if moved != c.lentID && moved == id {
+			return c, &apiErr{409, "reseal_required", "hotel " + h.cfg.ID + " runs SNP launch " + short(id) + ", and rooms started after the broker last " +
+				"saw another launch, so pool rooms may have run in it; drain, destroy and relaunch the sealed machine, then reclaim"}
+		}
 	}
 	if c.reclaim && id == c.lentID {
 		return c, &apiErr{409, "reseal_required", "hotel " + h.cfg.ID + " runs the SNP launch it was lent with (REPORT_ID " + short(id) +
@@ -366,18 +398,85 @@ func (b *broker) checkReservedRooms(h *hotel) bool {
 	return changed
 }
 
+// launchObs is what the broker last saw of a hotel's SNP launch: every
+// attestation fetch of the sync loop, a lend or a reclaim records it.
+// Guarded by b.mu.
+type launchObs struct {
+	id     string    // REPORT_ID last seen
+	at     time.Time // when id was last seen: the start of that fetch
+	downs  uint64    // h.downs at the start of that fetch
+	prevAt time.Time // when the launch before id was last seen; zero: none since the broker started, so rooms count from the start
+	gone   []string  // launches seen before id, oldest first (at most maxGoneLaunches)
+}
+
+// maxGoneLaunches bounds launchObs.gone; a hotel relaunches a few times a day.
+const maxGoneLaunches = 8
+
 // runningLaunchLocked is the REPORT_ID of the SNP launch h runs now, as far
-// as the broker can tell, or "" when it cannot. A relaunch always takes the
-// hotel down (minutes with no health or room answer), and a down clears the
-// admission pass and makes launchSeen stale. Caller holds b.mu.
+// as the broker can tell, or "" when it cannot: the last launch seen, while
+// the sync loop has not seen the hotel go down since (a relaunch normally
+// does). A relaunch it did not see is caught by observeLaunchLocked. Caller
+// holds b.mu.
 func (h *hotel) runningLaunchLocked() string {
-	if !h.adm.attestedAt.IsZero() && h.adm.reportID != "" {
-		return h.adm.reportID
-	}
-	if h.launchSeen != "" && h.launchSeenDowns == h.downs {
-		return h.launchSeen
+	if o := h.launchObs; o.id != "" && o.downs == h.downs {
+		return o.id
 	}
 	return ""
+}
+
+// observeLaunchLocked records that an attestation fetch that started at at,
+// with h.downs then downs, saw launch id. On a lent hotel it first applies
+// the #952 rule: a launch other than lent_report_id began after the broker
+// last saw the launch before it, so a room that started after that sighting
+// may run in it, and it becomes lent_report_id. With no earlier launch seen
+// since the broker started, only rooms started since the start count: the
+// rooms before it wrote their launch at their start (noteLentRoomLocked).
+// An unknown baseline takes id (fillLentBaseline). A REPORT_ID never comes
+// back, so a fetch that saw a launch already replaced is stale: it is
+// dropped and the result is false. The baseline never moves back to an
+// older launch. Caller holds b.mu.
+func (b *broker) observeLaunchLocked(h *hotel, id string, at time.Time, downs uint64) bool {
+	o := &h.launchObs
+	if slices.Contains(o.gone, id) {
+		return false
+	}
+	if id == "" {
+		return true
+	}
+	began := o.at // id began after the launch before it was last seen
+	if id == o.id {
+		began = o.prevAt
+	}
+	h.cfgMu.Lock()
+	if base := h.cfg.LentReportID; h.cfg.LentFrom != "" && base != id {
+		move := base == lentReportUnknown
+		if move {
+			log.Printf("hotel %s: lent baseline REPORT_ID %s recorded", h.cfg.ID, short(id))
+		} else if h.lentPlacedAt.After(began) {
+			move = true
+			log.Printf("hotel %s (lent from %s): pool rooms may have run in launch %s (a room started after the broker last saw the launch before it); "+
+				"reclaim needs a newer launch than this one (was %s)", h.cfg.ID, h.cfg.LentFrom, short(id), short(base))
+		}
+		if move {
+			h.cfg.LentReportID = id
+			h.lendSaveDue.Store(true)
+		}
+	}
+	h.cfgMu.Unlock()
+	switch {
+	case id != o.id:
+		if o.id != "" {
+			o.gone = append(o.gone, o.id)
+			if len(o.gone) > maxGoneLaunches {
+				o.gone = o.gone[1:]
+			}
+			o.prevAt = o.at
+		}
+		o.id, o.at, o.downs = id, at, downs
+	case at.After(o.at):
+		o.at, o.downs = at, downs
+	}
+	return true
 }
 
 // noteLentRoomLocked runs for every room that takes a slot on h (place). On
@@ -405,56 +504,31 @@ func (h *hotel) noteLentRoomLocked() {
 	h.lendSaveDue.Store(true)
 }
 
-// noteLentLaunchLocked runs when an attestation of h passes with REPORT_ID
-// id, before h.adm takes it. On a lent hotel it records id as lent_report_id
-// when the baseline is unknown (as fillLentBaseline does), or when the
-// launch changed although the hotel was never seen down since the last pass
-// and a room started since then: that room may run in this launch. Caller
-// holds b.mu.
-func (b *broker) noteLentLaunchLocked(h *hotel, id string) {
-	if id == "" {
-		return
-	}
-	prev, prevAt := h.adm.reportID, h.adm.attestedAt
-	h.cfgMu.Lock()
-	defer h.cfgMu.Unlock()
-	if h.cfg.LentFrom == "" || h.cfg.LentReportID == id {
-		return
-	}
-	switch {
-	case h.cfg.LentReportID == lentReportUnknown:
-	case !prevAt.IsZero() && prev != "" && prev != id && h.lentPlacedAt.After(prevAt):
-		log.Printf("hotel %s (lent from %s): launch %s replaced %s with no down seen, and rooms started since; reclaim needs a newer launch",
-			h.cfg.ID, h.cfg.LentFrom, short(id), short(prev))
-	default:
-		return
-	}
-	h.cfg.LentReportID = id
-	h.lendSaveDue.Store(true)
-}
-
 // saveLendIfDue writes h's lend state when a room start or an attestation
 // moved its reclaim baseline (lendSaveDue). createOne and the pool keeper
-// call it after place and before the hotel call, so the baseline is on disk
-// before a room can run in that launch; the sync loop calls it for the rest.
-// Call with neither hotelsMutationMu nor b.mu held.
-func (b *broker) saveLendIfDue(h *hotel) {
+// call it after place and before the hotel call, and send no create when it
+// fails: the baseline is on disk before a room can run in that launch. The
+// flag clears only after a write that worked (under b.mu, as every change
+// that sets it), so a caller that finds it clear knows the baseline it saw
+// is on disk; the sync loop tries a failed write again. Call with neither
+// hotelsMutationMu nor b.mu held.
+func (b *broker) saveLendIfDue(h *hotel) error {
 	if !h.lendSaveDue.Load() {
-		return
+		return nil
 	}
 	b.hotelsMutationMu.Lock()
 	defer b.hotelsMutationMu.Unlock()
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if !h.lendSaveDue.Load() {
-		b.mu.Unlock()
-		return // another caller wrote it
+		return nil // another caller wrote it
+	}
+	if err := b.saveLendStateLocked(h); err != nil {
+		log.Printf("LEND STATE NOT SAVED: hotel %s: %v; no room starts there until it is", h.cfg.ID, err)
+		return err
 	}
 	h.lendSaveDue.Store(false)
-	err := b.saveLendStateLocked(h)
-	b.mu.Unlock()
-	if err != nil {
-		log.Printf("LEND STATE NOT SAVED: hotel %s: %v; a restart would lose its reclaim baseline", h.cfg.ID, err)
-	}
+	return nil
 }
 
 // fillLentBaseline records the running launch's REPORT_ID for a hotel the
@@ -462,7 +536,7 @@ func (b *broker) saveLendIfDue(h *hotel) {
 // broker did not know (noteLentRoomLocked). A launch seen after that is the
 // one pool rooms ran in, or a later one; either way reclaim needs a newer one.
 func (b *broker) fillLentBaseline(ctx context.Context, h *hotel, healthOK bool) {
-	b.saveLendIfDue(h) // a baseline this sync step moved (a listed room, an attestation)
+	_ = b.saveLendIfDue(h) // a baseline this sync step moved (a listed room, an attestation); logged, tried again next step
 	if !healthOK || h.lentReportID() != lentReportUnknown {
 		return
 	}
@@ -480,16 +554,10 @@ func (b *broker) fillLentBaseline(ctx context.Context, h *hotel, healthOK bool) 
 	if e != nil {
 		return // tried again at attestRetry; reclaim stays refused meanwhile
 	}
-	b.mu.Lock()
-	h.cfgMu.Lock()
-	set := h.cfg.LentReportID == lentReportUnknown
-	if set {
-		h.cfg.LentReportID = id
-	}
-	h.cfgMu.Unlock()
-	b.mu.Unlock()
-	if set {
-		log.Printf("hotel %s: lent baseline REPORT_ID %s recorded", h.cfg.ID, short(id))
+	// The fetch filled the unknown baseline (observeLaunchLocked). This write
+	// also keeps the fail-closed generation bump; lendSaveDue stays for the
+	// next step's saveLendIfDue.
+	if h.lentReportID() == id {
 		b.saveLendStateLogged(h)
 	}
 }

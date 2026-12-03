@@ -68,7 +68,7 @@ A dedicated machine with no rooms is idle capacity. Lending it to the shared poo
 | Re-admit | A joined hotel passes admission again (health and attestation) | |
 | Reclaim | `PATCH {"reserved_for": "<owner>", "drain": false}` | rooms or creates on it (`409 rooms_active`); the `REPORT_ID` of the last launch a pool room may have run in, or that launch still unknown (`409 reseal_required`) |
 
-`lent_report_id` starts as the launch at lend and moves to each launch a pool room starts in while the hotel is lent (#952). A hotel relaunched while lent (a roll, a reboot) and then used by pool rooms needs one more relaunch, after drain and with no room start, before the reclaim passes.
+`lent_report_id` starts as the launch at lend and moves to each launch a pool room may have run in while the hotel is lent (#952): the launch a room starts in, and any launch an attestation fetch (the reclaim's own included) finds after a room start. A hotel relaunched while lent (a roll, a reboot) and then used by pool rooms needs one more relaunch, after drain and with no room start, before the reclaim passes.
 
 The hotel document and the operator capacity catalog show `lent_from`; the hotel document also shows `lent_report_id` and, once attested, `admission.report_id`. Guests never see whose machine it is.
 

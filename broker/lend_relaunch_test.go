@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,5 +258,191 @@ func TestRoomInAnUnknownLaunchFailsClosed(t *testing.T) {
 	relaunchHotel(t, tc, "a", 0x33)
 	if status, doc := reclaimHotel(t, tc, "a"); status != 200 {
 		t.Fatalf("reclaim after a launch with no rooms: %d %v", status, doc)
+	}
+}
+
+// The unseen relaunch with no attestation pass between the room and the
+// reclaim: a room starts in L1, the hotel is relaunched to L2 with no down
+// seen, and the operator drains and reclaims at once. The reclaim's own
+// attestation fetch applies the rule (a room started after L1 was last
+// seen), so the baseline moves to L2, on disk, and the reclaim is refused.
+func TestUnseenRelaunchThenImmediateReclaimIsRefused(t *testing.T) {
+	tc := lendChain(t) // nc serves launch 0x11
+	gateHotel(t, tc, "nc")
+	lend(t, tc, "nc")
+	setHotel(tc, "a", func(h *hotel) { h.slots = 0 })
+	_, _, room := createdOn(t, tc, map[string]any{"image": "alpine:3.20", "sealed": true})
+	if b := lentBaseline(tc, "nc"); b != launchID(0x11) {
+		t.Fatalf("baseline after a room in the lend launch: %s", b)
+	}
+	setLaunch(t, tc, "nc", 0x22) // no down seen, and no attestation pass from here to the reclaim
+	drainHotel(t, tc, "nc")
+	deleteRoom(t, tc, "nc", room)
+	if status, doc := reclaimHotel(t, tc, "nc"); status != 409 || errCode(doc) != "reseal_required" {
+		t.Fatalf("reclaim on the unseen launch the room may have run in: %d %v", status, doc)
+	}
+	if b := lentBaseline(tc, "nc"); b != launchID(0x22) {
+		t.Fatalf("baseline after the refused reclaim: %s", b)
+	}
+	if raw := onDisk(t, tc, "nc"); !strings.Contains(raw, launchID(0x22)) {
+		t.Fatalf("the moved baseline is not on disk: %s", raw)
+	}
+	if h := tc.b.hotelByID("nc"); h.lentFrom() != "g2" || h.reservedFor() != "" {
+		t.Fatalf("refused reclaim changed the hotel: %+v", h.cfg)
+	}
+	// A relaunch with no room start since: the reclaim passes.
+	setLaunch(t, tc, "nc", 0x33)
+	if status, doc := reclaimHotel(t, tc, "nc"); status != 200 || doc["reserved_for"] != "g2" || doc["lent_from"] != nil {
+		t.Fatalf("reclaim after a launch with no rooms: %d %v", status, doc)
+	}
+}
+
+// A create in flight on the lent hotel (sent, not answered) blocks the
+// reclaim: it counts in h.used() from the queue to the answer.
+func TestReclaimRefusesWhileACreateIsInFlight(t *testing.T) {
+	tc := lendChain(t)
+	gateHotel(t, tc, "nc")
+	lend(t, tc, "nc")
+	setHotel(tc, "a", func(h *hotel) { h.slots = 0 })
+	f := tc.hotels["nc"]
+	f.mu.Lock()
+	f.createDelay = 2 * time.Second
+	f.mu.Unlock()
+	done := make(chan int, 1)
+	go func() {
+		raw, _ := json.Marshal(map[string]any{"image": "alpine:3.20", "sealed": true})
+		req, _ := http.NewRequest("POST", tc.srv.URL+"/v1/sandboxes", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer key1")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			done <- 0
+			return
+		}
+		resp.Body.Close()
+		done <- resp.StatusCode
+	}()
+	h := tc.b.hotelByID("nc")
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		tc.b.mu.Lock()
+		n := h.creating
+		tc.b.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the create never reached the hotel")
+		}
+	}
+	if status, doc := reclaimHotel(t, tc, "nc"); status != 409 || errCode(doc) != "rooms_active" {
+		t.Fatalf("reclaim with a create in flight: %d %v", status, doc)
+	}
+	if status := <-done; status != 202 {
+		t.Fatalf("the create in flight: %d", status)
+	}
+	if h.lentFrom() != "g2" {
+		t.Fatalf("the refused reclaim changed the hotel: %+v", h.cfg)
+	}
+}
+
+// The rule's edges, on observeLaunchLocked directly. A sighting of a launch
+// already replaced (a slow fetch that answers late) never moves the baseline
+// back. A broker that has seen no launch since it started counts only the
+// rooms started since then: a restart between a drain relaunch and the
+// reclaim costs no extra relaunch.
+func TestLaunchSightingEdges(t *testing.T) {
+	tc := lendChain(t)
+	gateHotel(t, tc, "nc")
+	lend(t, tc, "nc")
+	h := tc.b.hotelByID("nc")
+	see := func(fill byte, at time.Time) {
+		tc.b.mu.Lock()
+		tc.b.observeLaunchLocked(h, launchID(fill), at, h.downs)
+		tc.b.mu.Unlock()
+	}
+	t0 := time.Now()
+	tc.b.mu.Lock()
+	h.lentPlacedAt = t0 // a room started
+	tc.b.mu.Unlock()
+	see(0x22, t0.Add(time.Second)) // a launch change after the room: it moves
+	if b := lentBaseline(tc, "nc"); b != launchID(0x22) {
+		t.Fatalf("baseline after a new launch with a room since: %s", b)
+	}
+	see(0x11, t0.Add(2*time.Second)) // late answer of a fetch that hit the old launch
+	if b := lentBaseline(tc, "nc"); b != launchID(0x22) {
+		t.Fatalf("a stale sighting moved the baseline back to %s", b)
+	}
+	tc.b.mu.Lock()
+	if h.launchObs.id != launchID(0x22) {
+		t.Fatalf("a stale sighting replaced the running launch: %s", h.launchObs.id)
+	}
+	h.launchObs, h.lentPlacedAt = launchObs{}, time.Time{} // as after a restart
+	tc.b.mu.Unlock()
+	see(0x33, time.Now())
+	if b := lentBaseline(tc, "nc"); b != launchID(0x22) {
+		t.Fatalf("first sighting after a start, no room since: baseline %s", b)
+	}
+	tc.b.mu.Lock()
+	h.launchObs, h.lentPlacedAt = launchObs{}, time.Now() // a restart, then a room
+	tc.b.mu.Unlock()
+	see(0x44, time.Now().Add(time.Second))
+	if b := lentBaseline(tc, "nc"); b != launchID(0x44) {
+		t.Fatalf("first sighting after a start, a room since: baseline %s", b)
+	}
+}
+
+// A create whose new reclaim baseline cannot be written starts no room on
+// the lent hotel: not sent, 503 state_write_failed with Retry-After. The
+// write stays due, and the sync loop makes it once it can. A directory where
+// the write's temp file goes blocks it, as in
+// TestLendThatCannotBeSavedChangesNothing (works as root too).
+func TestUnsavedBaselineStartsNoRoom(t *testing.T) {
+	tc := lendChain(t)
+	gateHotel(t, tc, "nc")
+	lend(t, tc, "nc")
+	relaunchHotel(t, tc, "nc", 0x22) // no room: the baseline stays 0x11; a room now moves it
+	h := tc.b.hotelByID("nc")
+	name := lendsFile
+	if h.runtime {
+		name = runtimeHotelsFile
+	}
+	block := filepath.Join(tc.b.cfg.StateDir, name+".tmp")
+	if err := os.Mkdir(block, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before := creates(tc, "nc")
+	req, _ := http.NewRequest("POST", tc.srv.URL+"/v1/sandboxes", strings.NewReader(`{"image":"alpine:3.20","sealed":true,"hotels":["nc"]}`))
+	req.Header.Set("Authorization", "Bearer key1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&doc)
+	resp.Body.Close()
+	if resp.StatusCode != 503 || errCode(doc) != "state_write_failed" || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("create with an unsaved baseline: %d %q %v", resp.StatusCode, resp.Header.Get("Retry-After"), doc)
+	}
+	if n := creates(tc, "nc"); n != before {
+		t.Fatalf("the create was sent to the hotel: %d creates, want %d", n, before)
+	}
+	tc.b.mu.Lock()
+	used := h.used()
+	tc.b.mu.Unlock()
+	if used != 0 || !h.lendSaveDue.Load() {
+		t.Fatalf("after the refused create: used %d, save due %v", used, h.lendSaveDue.Load())
+	}
+	if raw := onDisk(t, tc, "nc"); strings.Contains(raw, launchID(0x22)) {
+		t.Fatalf("written although the write was blocked: %s", raw)
+	}
+
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
+	syncNow(tc, "nc")
+	if raw := onDisk(t, tc, "nc"); !strings.Contains(raw, launchID(0x22)) || h.lendSaveDue.Load() {
+		t.Fatalf("the sync step did not write the due baseline: %s", raw)
+	}
+	if hotelID, _, _ := createdOn(t, tc, map[string]any{"image": "alpine:3.20", "sealed": true, "hotels": []string{"nc"}}); hotelID != "nc" {
+		t.Fatalf("create after the write: on %s", hotelID)
 	}
 }

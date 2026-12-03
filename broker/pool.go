@@ -1360,7 +1360,18 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	tStart := time.Now()
 	ph.started[rm] = tStart // before the POST is sent: no listing of its room can come earlier
 	b.mu.Unlock()
-	b.saveLendIfDue(h) // a lent hotel's new reclaim baseline is on disk before the room starts (lend.go)
+	if b.saveLendIfDue(h) != nil {
+		// A lent hotel's new reclaim baseline is not on disk: start no room (lend.go).
+		<-h.sem
+		b.mu.Lock()
+		h.creating--
+		h.holdDisk(pl, -1)
+		ph.creating[k.name]--
+		delete(ph.started, rm)
+		h.release(rm)
+		b.mu.Unlock()
+		return
+	}
 
 	status, hdr, out, err := h.doHeaders(noConnWait(context.WithoutCancel(ctx)), h.cfg.API, "POST", "/v1/sandboxes", nil, body, poolCreateTimeout, nil)
 	<-h.sem

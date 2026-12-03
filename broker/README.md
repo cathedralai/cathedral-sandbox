@@ -491,14 +491,17 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
 - Relaunch while lent (#952): `lent_report_id` is the last launch a pool
   room may have run in, not only the launch at lend. Every room start on a
   lent hotel (a create, a pool create, a room the hotel lists) records the
-  running launch: the attested REPORT_ID when the hotel passed attestation
-  since it last went down, else the one a direct fetch saw since then, else
-  `unknown` (the next attestation fills it; reclaim waits). Creates and pool
-  creates write it to `state_dir` before the hotel call. An attestation that
-  finds a new launch although the hotel was never seen down, with rooms
-  started since the last pass, records that launch too. So a hotel rolled
-  while lent and used by pool rooms needs one more relaunch, after drain and
-  with no room start, before the reclaim passes.
+  running launch: the last one an attestation fetch saw, while the hotel was
+  not seen down since, else `unknown` (the next attestation fills it;
+  reclaim waits). Creates and pool creates write it to `state_dir` before
+  the hotel call; when that write fails, no room starts there (`503
+  state_write_failed`, another hotel is tried). Every attestation fetch (the
+  sync loop's, a lend's, the reclaim's own) that finds a launch other than
+  `lent_report_id`, with a room started after the launch before it was last
+  seen, records it too, so a reclaim right after a relaunch the broker never
+  saw is refused. So a hotel rolled while lent and used by pool rooms needs
+  one more relaunch, after drain and with no room start, before the reclaim
+  passes.
 - Other refusals: 409 `hotel_not_reserved`, 409 `hotel_not_sealed`, 422
   `attestation_failed` (also for a report with no REPORT_ID), 502
   `hotel_unreachable`, 400 `invalid_lend` (`lend: false`, or `lend` with
