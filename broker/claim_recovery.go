@@ -324,7 +324,7 @@ func (h *claimHistory) set(guest, key, run string, a *claimAnswer) {
 func (h *claimHistory) unknown(guest, key, fingerprint string, at time.Time) {
 	c := &capture{hdr: http.Header{}, status: 200}
 	compatErr(c, 409, "request_outcome_unknown", claimUnknownMessage, 0)
-	h.set(guest, key, "", &claimAnswer{status: 409, body: c.buf.Bytes(), fingerprint: fingerprint, at: at})
+	h.set(guest, key, "", &claimAnswer{status: 409, body: c.buf.Bytes(), fingerprint: fingerprint, at: at, unknown: true})
 }
 
 // finish ends the pass: every superseded, abandoned or failed attempt of a

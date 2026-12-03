@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -31,6 +32,12 @@ type savedIdem struct {
 	Status int       `json:"status"`
 	Body   []byte    `json:"body"`
 	At     time.Time `json:"at"`
+	// The native door's fields (idemEntry, spec 2c). Absent on a compat
+	// entry, so its record is as before; an older binary reads this file
+	// with plain json.Unmarshal (loadCompat) and ignores them.
+	Door        string      `json:"door,omitempty"`
+	Fingerprint string      `json:"fingerprint,omitempty"`
+	Header      http.Header `json:"header,omitempty"`
 }
 
 type savedTomb struct {
@@ -133,7 +140,7 @@ func (b *broker) saveCompat() error {
 			delete(b.compat.idem, k)
 			continue
 		}
-		st.Idem[k] = savedIdem{Status: e.status, Body: e.body, At: e.at}
+		st.Idem[k] = savedIdem{Status: e.status, Body: e.body, At: e.at, Door: e.door, Fingerprint: e.fingerprint, Header: e.header}
 	}
 	for u, t := range b.compat.tombs {
 		if now.Sub(t.at) > stateKeep {
@@ -244,7 +251,7 @@ func (b *broker) loadCompat() error {
 	for k, e := range st.Idem {
 		done := make(chan struct{})
 		close(done)
-		b.compat.idem[k] = &idemEntry{done: done, status: e.Status, body: e.Body, at: e.At}
+		b.compat.idem[k] = &idemEntry{done: done, status: e.Status, body: e.Body, at: e.At, door: e.Door, fingerprint: e.Fingerprint, header: e.Header}
 	}
 	for u, t := range st.Tombs {
 		b.compat.tombs[u] = compatTomb{bid: t.BID, at: t.At}

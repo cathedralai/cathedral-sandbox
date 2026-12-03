@@ -262,6 +262,8 @@ type readyRooms struct {
 	retryStop chan struct{} // closed by close(): the retry ends
 	retryDone chan struct{} // closed when the retry has ended
 	closed    bool
+	// would is the would-claim counter of native creates (native_claim.go).
+	would wouldClaims
 }
 
 // poolOpenJournal opens the claim journal; a variable so a test can make an

@@ -715,6 +715,72 @@ against the broker's output. The same file holds `sizes`: the `resources`
 object a one-shot create carries for each sealed size name, so the receipt
 checker and the caller read one table.
 
+## Ready rooms on native creates (AB#1090, spec 2c step 1)
+
+For a guest with `ready_rooms` on, a native `POST /v1/sandboxes` of a ready
+room key's exact shape takes a ready room (a claim) instead of starting one.
+Every other create goes cold with today's answer, unchanged.
+
+- **The shape** (`native_claim.go`, `nativeReadyKeyOf`): `count` 1; no
+  `X-Broker-Return-Create-Request` and no owner-signature header; only the
+  fields `image`, `resources`, `network`, `ttl_seconds`, `labels`, `sealed`,
+  `create_timeout_seconds`, `count` and `start` (a `template` is expanded
+  first); no client `auto:` key; `sealed` absent or true; `start` equal to
+  the key's (absent is none, so a create without a start key's command never
+  takes its room; a template adds its own); labels of the hotel's grammar and
+  none of the broker's own; network absent, `"deny_all"`, or
+  `{"mode": "deny_all"}` with `allow` absent or `[]` and no other member
+  (the hotel reads a missing allow as an empty one; an internet create goes
+  cold, even on a `claim_internet` key, for now);
+  `ttl_seconds` a whole number from 1 to 48 hours; the key's image and
+  resources. An absent resource field
+  is the hotel's default (vcpu 1, memory_gib 4, disk_gib 10; a test reads
+  them from `cathedral/sandbox_api.py`).
+- **The answer:** 202 in the cold shape, with `id` `<hotel>.<room>` and
+  `run_id`, the claim's attempt id. `run_id` names the room's usage rows and
+  receipts (`verify_receipts.py --cathedral-sandbox <run_id>`). A cold answer
+  has no `run_id`. The receipt headers (`X-Room-*`) are the claim's.
+- **Errors** use the native envelope `{"error": {"code", "message"}}`, with
+  `Retry-After` as a header: 503 `sold_out` (the claim journal is not read
+  yet, or a won claim was not recorded), 409 `deleted_during_create`, 409
+  `request_outcome_unknown`, 422 `idempotency_key_reused`.
+- **The would-claim counter:** while ready rooms are configured, every native
+  create that reaches admission is counted per guest, flag on or off, so one
+  day of counts shows which fix would let a guest's creates claim.
+  `GET /v1/broker/ready-rooms` shows it under `would_claim`: `since`, then
+  per guest `creates`, `would_claim`, `gates` and `body`.
+  - `gates`: the gates a create fails, joined by `+` in this order:
+    `flag_off` (no `ready_rooms`), `no_pool_hotel` (none of the hotels the
+    guest and the create allow is a pool hotel: sealed, not a miner, not
+    reserved for any guest, the guest's own included), `no_key` (the body
+    matches no key). A create that fails none counts as `would_claim`.
+    Whether a room is ready at that moment is not a gate.
+  - `body`: `key` (the key the body matches) or `no_key` (the first rule it
+    breaks), each by the template or image it named.
+  - In memory only, at most 32 names per guest, and it changes no answer. A
+    create refused before admission (bad JSON, a hotel list the guest cannot
+    use) is not counted.
+
+**Idempotency-Key on native creates.** For a guest with `ready_rooms` on, a
+native create runs on the same replay runner as compat creates:
+
+- Send one random key (a UUID) per create. A retry of that create sends the
+  same key and the same body. The key is kept 48 hours: within that time the
+  same key and body get the first answer (status, body and receipt headers),
+  live and after a restart, and never a second room. A fixed key reused for
+  new creates gets the old answer, not a new room.
+- Another body under the key, or the key first used by the other door
+  (compat or native), answers 422 `idempotency_key_reused` in the
+  requester's envelope.
+- A retry while the first create is in flight waits for it and gets its
+  answer. A keyed create runs to its end after its caller leaves.
+- 429, 5xx, an answer with `Retry-After`, and 499 are not kept: a retry runs
+  again.
+- A key that was kept stays on the runner after the guest's flag is turned
+  off, so its retry still replays. A guest that never had the flag keeps
+  today's native create: `Idempotency-Key` is ignored and a retry can make
+  a second room.
+
 ## Room terminals
 
 Room terminal routes (`/v1/sandboxes/<id>/terminals` and below) reach a hotel
@@ -986,7 +1052,9 @@ Each create answer has `X-Broker-Hotel`, `X-Broker-Queue-Ms`,
 - With `state_dir` set, the broker keeps client room ids, Idempotency-Key
   answers (48 hours), deleted-room tombstones, room end records (24 hours),
   images, and guest→hotel→room mappings in `state_dir/client-state.json` (mode 0600). After a restart, a repeated create with
-  the same key returns the first answer, a room keeps its client id, and
+  the same key returns the first answer (compat creates, and native creates
+  of a guest with `ready_rooms`; see "Ready rooms on native creates"), a
+  room keeps its client id, and
   `GET /v1/hotels/<id>/receipts` still filters correctly for each guest
   (the room→guest mapping is persisted, so a reload does not expose another
   guest's receipts).
