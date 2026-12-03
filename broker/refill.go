@@ -102,6 +102,12 @@ func checkRefillConfig(hc hotelConfig) error {
 	if p := hc.RefillStopUsedPct; p != nil && (math.IsNaN(*p) || *p < 1 || *p > 99) {
 		return fmt.Errorf("refill_stop_used_pct must be absent (%v) or 1 to 99", refillStopPct)
 	}
+	// A refill never takes the last pull slot (refillPullsFor), so a hotel
+	// with one slot would never refill, and a create arriving after a refill
+	// pull started would wait behind it. Concurrency 0 means the default (16).
+	if hc.RefillImages > 0 && hc.Concurrency == 1 {
+		return fmt.Errorf("refill_images needs concurrency 2 or more, so a create always keeps a pull slot")
+	}
 	return nil
 }
 
@@ -341,9 +347,12 @@ func (b *broker) waitRefillAdmitted(h *hotel, stopped func() bool) bool {
 }
 
 // refillPullsFor is how many of capacity pull slots a refill may hold:
-// refillPullsMax, and never more than half (at least 1).
+// refillPullsMax, and never more than half, so at least one slot always stays
+// for creates. A one-slot hotel gets 0 (checkRefillConfig refuses refill
+// there): a refill holding the only slot would make a cold create that
+// arrives after it wait for the whole background pull.
 func refillPullsFor(capacity int) int {
-	return min(refillPullsMax, max(1, capacity/2))
+	return min(refillPullsMax, capacity/2)
 }
 
 // createWaitingLocked reports whether a create's pull waits for a pull slot.
@@ -370,6 +379,9 @@ func (p *createPulls) slotUse() (used, refills int) {
 // refillPullsFor. It looks again every refillRetry. False: stopped first.
 func (b *broker) takeRefillSlot(h *hotel, stopped func() bool) bool {
 	p := &h.createPulls
+	if refillPullsFor(max(1, cap(h.sem))) == 0 {
+		return false // no slot can be spared for a refill on this hotel
+	}
 	for {
 		if stopped() { // takes b.mu: never while p.mu is held
 			return false

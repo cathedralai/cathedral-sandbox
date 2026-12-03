@@ -446,6 +446,10 @@ func TestRefillConfigChecked(t *testing.T) {
 		{hotelConfig{RefillImages: refillImagesMax + 1}, false},
 		{hotelConfig{RefillImages: 8, RefillStopUsedPct: pct(0)}, false},
 		{hotelConfig{RefillImages: 8, RefillStopUsedPct: pct(100)}, false},
+		{hotelConfig{RefillImages: 8, Concurrency: 1}, false}, // the refill would hold the only pull slot
+		{hotelConfig{RefillImages: 8, Concurrency: 2}, true},
+		{hotelConfig{RefillImages: 8}, true}, // 0 is the default, 16
+		{hotelConfig{Concurrency: 1}, true},  // refill off: no limit
 	} {
 		if err := checkRefillConfig(c.hc); (err == nil) != c.ok {
 			t.Errorf("%+v: %v, want ok %v", c.hc, err, c.ok)
@@ -522,6 +526,16 @@ func TestStatsShowPullSlotUse(t *testing.T) {
 		}
 		if got := [2]float64{hs["pull_slots_used"].(float64), hs["refill_pulls"].(float64)}; got != want {
 			t.Fatalf("hotel %v: pull_slots_used, refill_pulls %v; want %v", hs["id"], got, want)
+		}
+	}
+}
+
+// A refill always leaves at least one pull slot for creates (Codex P2 on
+// #962): a one-slot hotel gives the refill none.
+func TestRefillPullsLeaveACreateSlot(t *testing.T) {
+	for capacity, want := range map[int]int{1: 0, 2: 1, 3: 1, 4: 2, 16: refillPullsMax} {
+		if got := refillPullsFor(capacity); got != want || (capacity > 0 && got >= capacity) {
+			t.Errorf("refillPullsFor(%d) = %d, want %d and fewer than %d", capacity, got, want, capacity)
 		}
 	}
 }
