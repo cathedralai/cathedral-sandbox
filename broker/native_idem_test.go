@@ -824,7 +824,7 @@ func TestNativeIdemReloadSwitch(t *testing.T) {
 //     the create step during a save, and a broker start over the store (time
 //     to its first served request, and to the end of its load).
 //   - mix: 4 guests x 100k answers, 1% of them count=1000 (about 600 KB):
-//     max_bytes_per_guest (256 MiB) bounds each guest, live and loaded.
+//     max_bytes_per_guest (256 MiB) bounds each guest (a new key is refused at it), live and loaded.
 func TestNativeIdemScale(t *testing.T) {
 	if os.Getenv("NATIVE_IDEM_SCALE") == "" {
 		t.Skip("set NATIVE_IDEM_SCALE=1 (about 4 GB of memory and 4 GB of disk)")
@@ -890,7 +890,12 @@ func scaleOneRoom(t *testing.T) {
 	// while a save of a 200k-answer batch runs.
 	step := func(i int, tag string) time.Duration {
 		t0 := time.Now()
-		e, _ := s.begin(fmt.Sprintf("guest0|/v1/sandboxes|%s%d", tag, i), "guest0", "f", time.Now())
+		// A guest per 50k steps: a guest at max_per_guest refuses new keys.
+		g := fmt.Sprintf("%s%d", tag, i/50000)
+		e, _ := s.begin(fmt.Sprintf("%s|/v1/sandboxes|%s%d", g, tag, i), g, "f", time.Now())
+		if e == nil {
+			t.Fatalf("step %s %d refused: the store is full", tag, i)
+		}
 		s.finish(e, 202, body, http.Header{"X-Room-Receipt": {string(receipt)}}, true, time.Now())
 		return time.Since(t0)
 	}
@@ -924,6 +929,7 @@ func scaleOneRoom(t *testing.T) {
 			during = append(during, step(len(during), "during"))
 		}
 	}
+	live := len(s.m)
 	s = nil
 	h1 := heapNow()
 	began = time.Now()
@@ -937,9 +943,10 @@ func scaleOneRoom(t *testing.T) {
 	t.Logf("create step, no save: %s", pct(quiet))
 	t.Logf("create step, during a %s save of 200k: %s", batchSave.Round(time.Millisecond), pct(during))
 	t.Logf("load: %s for %d answers, heap %d MB", load.Round(time.Millisecond), loaded, loadedHeap>>20)
-	// Each guest at its cap: guest0 to guest9, and guest10's 200k cut to 100k.
-	if loaded != (guests+1)*perGuest {
-		t.Fatalf("loaded %d answers, want %d", loaded, (guests+1)*perGuest)
+	// A live store refuses at max_per_guest, never evicts: guest10's 200k
+	// stopped at 100k, so every guest holds 100k, plus the create steps' guests.
+	if want := (guests+1)*perGuest + len(quiet) + len(during); live != want || loaded != live {
+		t.Fatalf("live %d, loaded %d answers, want %d both", live, loaded, want)
 	}
 	firstServed(t, dir, cfg)
 }
@@ -979,7 +986,7 @@ func firstServed(t *testing.T, dir string, store nativeIdemConfig) {
 func scaleMix(t *testing.T) {
 	const guests, perGuest = 4, 100000
 	dir := t.TempDir()
-	cfg := nativeIdemConfig{MaxPerGuest: perGuest} // max_bytes_per_guest: the default
+	cfg := nativeIdemConfig{MaxPerGuest: perGuest} // max_bytes_per_guest: the default; a guest at a bound refuses new keys
 	s := newNativeIdemStore(cfg, dir)
 	one, receipt, bulk := oneRoomAnswer(), []byte(strings.Repeat("R", 1500)), bulkAnswer(1000)
 	h0 := heapNow()
