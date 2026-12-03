@@ -150,6 +150,12 @@ type hotelConfig struct {
 	// full, nor past the prefetch line. Nil: 70, under the image cleanup's
 	// lines, so a refill never starts a cleanup. A config reload changes it.
 	RefillStopUsedPct *float64 `json:"refill_stop_used_pct,omitempty"`
+	// HippiusAdmitUsedPct: the line for a Hippius fallback room only
+	// (room_storage.go), whose local disk is the base 10 GiB: such a room is
+	// still admitted while room_data_used_pct is under this value, when a
+	// normal room is refused at disk_admit_used_pct. Nil: disk_admit_used_pct
+	// for every room, as before. Needs disk_admit_used_pct, and at least it.
+	HippiusAdmitUsedPct *float64 `json:"hippius_admit_used_pct,omitempty"`
 	// MemFullPct: this hotel's memory limit for new rooms, in place of the
 	// broker-wide mem_full_pct (placement.go memFull, AB#855). A sealed hotel
 	// that holds many rooms needs a lower mark than a plain one. Nil: the
@@ -1371,7 +1377,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 	total := 0.0
 	weight := make([]float64, len(hotels))
 	for i, h := range hotels {
-		if exclude[h] || !pl.allows(h) || !b.diskFits(h, pl.diskGiB) {
+		if exclude[h] || !pl.allows(h) || !b.diskFitsPlaced(h, pl) {
 			continue
 		}
 		// require_chip_id is a hard constraint: a hotel on another chip never gets weight,

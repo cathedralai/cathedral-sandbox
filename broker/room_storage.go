@@ -2,9 +2,12 @@
 // 20877).
 //
 // A sandbox create that no hotel can place only because of its disk
-// (diskOnly in createOne) takes the Hippius fallback when the VM storage gate
-// is open (storageGateLocked) and the guest is on the sandbox switch: the
-// room is placed again with a local disk of baseRoomDiskGiB, and the rest of
+// (diskOnly in createOne) takes the Hippius fallback when the sandbox switch
+// is on (its own, apart from the VM switch), the guest is listed on it, and
+// the rest of the VM gate holds (storageHealthLocked: signer, cap, master
+// key, an open space, balance): the room is placed again, on a hotel with a
+// public egress_ip, with a local disk of baseRoomDiskGiB (admitted up to the
+// hotel's hippius_admit_used_pct, disk.go diskFitsPlaced), and the rest of
 // its ordered disk is a Hippius folder, sbx/<room id>/, in the same
 // spaces, with the same signer, master key and scoped key rules as a VM
 // folder (vm_storage.go, vm_storage_wiring.go). Gate shut, guest not listed,
@@ -107,8 +110,11 @@ type roomStorageLine struct {
 
 type roomStorageDoc struct {
 	Version int `json:"version"`
-	// FallbackGuests: the sandbox switch. Empty: no sandbox takes the
-	// fallback, whatever the VM switch says.
+	// On: the sandbox switch, its own, apart from the VM switch
+	// (hippius-buckets.json fallback_on). Off (the default): no sandbox takes
+	// the fallback. Omitted when off, so a broker before it reads the file.
+	On bool `json:"on,omitempty"`
+	// FallbackGuests: the guests that may take it while On. Empty: none.
 	FallbackGuests []string          `json:"fallback_guests"`
 	Rooms          []roomStorageLine `json:"rooms"`
 }
@@ -199,12 +205,12 @@ func (s *vmStore) loadRoomStorage() {
 		return
 	}
 	st.roomFile = true
-	st.roomGuests = doc.FallbackGuests
+	st.roomOn, st.roomGuests = doc.On, doc.FallbackGuests
 	for _, l := range doc.Rooms {
 		st.entries[l.Room] = l.entry()
 	}
 	st.roomsSeen.Store(len(doc.Rooms) > 0)
-	log.Printf("sandboxes: Hippius storage: %d folders, fallback guests %v", len(doc.Rooms), doc.FallbackGuests)
+	log.Printf("sandboxes: Hippius storage: %d folders, sandbox switch on %v, fallback guests %v", len(doc.Rooms), doc.On, doc.FallbackGuests)
 }
 
 // saveRoomStorageLocked writes sandbox-storage.json. Never while fenced.
@@ -219,7 +225,7 @@ func (s *vmStore) saveRoomStorageLocked() error {
 			return err
 		}
 	}
-	doc := roomStorageDoc{Version: 1, FallbackGuests: append([]string{}, st.roomGuests...), Rooms: []roomStorageLine{}}
+	doc := roomStorageDoc{Version: 1, On: st.roomOn, FallbackGuests: append([]string{}, st.roomGuests...), Rooms: []roomStorageLine{}}
 	for _, e := range st.entries {
 		if e.Room {
 			doc.Rooms = append(doc.Rooms, roomStorageLineOf(e))
@@ -240,11 +246,13 @@ func (s *vmStore) saveRoomStorageLocked() error {
 // roomStorageGateLocked is the VM gate plus the sandbox switch. Caller holds s.mu.
 func (s *vmStore) roomStorageGateLocked(guest string, ordered int) bool {
 	st := s.st
-	if st == nil || st.err != nil || st.roomErr != nil || !slices.Contains(st.roomGuests, guest) ||
+	if st == nil || st.err != nil || st.roomErr != nil || !st.roomOn || !slices.Contains(st.roomGuests, guest) ||
 		ordered <= roomStorageLocalGiB || ordered > roomStorageMaxGiB {
 		return false
 	}
-	ok, why := s.storageGateLocked()
+	// The sandbox switch is its own: the VM switch is not asked, the rest of
+	// the VM gate (signer, cap, master key, space, balance) is.
+	ok, why := s.storageHealthLocked()
 	if !ok {
 		log.Printf("sandboxes: Hippius fallback not taken for guest %s: %s", guest, why)
 	}
@@ -311,6 +319,7 @@ func (b *broker) roomStorageFallback(g *guestState, pl placement, body []byte) *
 	lpl := pl
 	lpl.diskGiB = roomStorageLocalGiB
 	lpl.ids, lpl.prefer = ids, false // no "prefer" move to a hotel outside them
+	lpl.hippius = true               // may use hippius_admit_used_pct (disk.go)
 	return &roomFallback{ordered: pl.diskGiB, local: roomStorageLocalGiB, pl: lpl, body: local}
 }
 
@@ -1068,13 +1077,14 @@ func (b *broker) roomStorageTick(ctx context.Context, missing map[string]bool) m
 // turns it off. Saved in sandbox-storage.json: no restart, no config write.
 func (b *broker) storageRoomFallbackSwitch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		On     *bool    `json:"on"`
 		Guests []string `json:"guests"`
 	}
 	if !readVMBody(w, r, &req, false) {
 		return
 	}
-	if req.Guests == nil {
-		writeErr(w, 400, "invalid_guests", "guests is required: [] turns the sandbox fallback off")
+	if req.On == nil && req.Guests == nil {
+		writeErr(w, 400, "invalid_guests", "send on (the sandbox switch), guests (who may take it; [] is none), or both")
 		return
 	}
 	for _, g := range req.Guests {
@@ -1091,17 +1101,31 @@ func (b *broker) storageRoomFallbackSwitch(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 503, "storage_state_not_loaded", roomStorageFile+" did not read at start; fix it and restart the broker")
 		return
 	}
-	guests := slices.Clone(req.Guests)
-	slices.Sort(guests)
-	guests = slices.Compact(guests)
-	prev := st.roomGuests
-	st.roomGuests = guests
+	prevOn, prev := st.roomOn, st.roomGuests
+	on, guests := prevOn, prev
+	if req.On != nil {
+		on = *req.On
+	}
+	if req.Guests != nil {
+		guests = slices.Clone(req.Guests)
+		slices.Sort(guests)
+		guests = slices.Compact(guests)
+	}
+	st.roomOn, st.roomGuests = on, guests
 	if err := s.saveRoomStorageLocked(); err != nil {
-		st.roomGuests = prev
+		st.roomOn, st.roomGuests = prevOn, prev
 		log.Printf("sandboxes: %s not saved: %v", roomStorageFile, err)
 		writeErr(w, 500, "state_not_saved", "the switch could not be recorded")
 		return
 	}
-	log.Printf("sandboxes: Hippius fallback guests %v (were %v)", guests, prev)
-	writeJSON(w, 200, map[string]any{"fallback_guests": guests, "fallback_on": st.buckets.FallbackOn})
+	log.Printf("sandboxes: Hippius sandbox switch on %v, guests %v (were %v, %v)", on, guests, prevOn, prev)
+	if on && !prevOn {
+		// The loop reads the signer, master key and balance only for a switch
+		// that is on: read them now, not at the next tick.
+		select {
+		case st.kick <- struct{}{}:
+		default:
+		}
+	}
+	writeJSON(w, 200, map[string]any{"on": on, "fallback_guests": append([]string{}, guests...), "vm_fallback_on": st.buckets.FallbackOn})
 }
