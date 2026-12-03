@@ -67,6 +67,8 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 
 **Gate:** Fred, 3 Dec, "review yourself, progress both items". My review (`REVIEW-self-r3.1.md`, PASS-WITH-FIXES, F1 to F8 folded here) replaces the Reviewbot wait. Spock and Toby see r4. Phase 2 starts with specs and the bench only: no production change, no image build.
 
+**Direction, 3 Dec 05:13Z (Toby, Core 20846, about this mission):** "build on top of the existing as simple as that". So the desktop in the ready rooms is the EXISTING cathedral-desktop image (the API's live desktop, 20f01a75, now on chi-ur and nc-sealed-4). The only image change is a CMD-only `pool` variant, `desktop-up --foreground --vnc-auth none`: same layers; the live image is untouched. It is needed because pool starts run the image's own CMD (exact digest plus argv allowlist, ab709 spec), and the live CMD opens a public tunnel and asks for a VNC password. Steps 3 and 4 (the Sway/Omarchy bench and Fred's S pick) become optional background. Step 6 becomes "publish the pool variant" (Toby's or Fred's yes). Instant comes from 2a, 2b and 2c as built (#943 to #947, cathedral-pool #180).
+
 | # | Step | Owner | Gate |
 |---|---|---|---|
 | 1 | Done: claim stack merged, ready rooms on (broker roll 2, 2 Dec), M1 measured (25 of 25 under 1 s at 25 at once). #903 and #904 stay unbuilt (M1: the claim marker is on tmpfs; the first-command delta is not claim-specific) | me, Toby | done |
