@@ -462,9 +462,9 @@ func keepOne(s *nativeIdemStore, guest, key string, at time.Time, body, receipt 
 	s.finish(e, 202, append([]byte(nil), body...), http.Header{"X-Room-Receipt": {string(receipt)}, "X-Broker-Hotel": {"a"}}, true, at)
 }
 
-// The TTL, and the per-guest cap applied by a load (a live store refuses at
-// the cap instead: TestNativeIdemStoreFullByCount): oldest first after a
-// load, and a segment goes once its successor is older than the TTL.
+// The TTL, live and after a load (a load keeps every answer within it, even
+// with a lower cap: the cap only refuses new keys), and a segment goes once
+// its successor is older than the TTL.
 func TestNativeIdemStoreTTLAndCap(t *testing.T) {
 	dir := t.TempDir()
 	cfg := nativeIdemConfig{TTLSeconds: 3600, MaxPerGuest: 3}
@@ -489,7 +489,7 @@ func TestNativeIdemStoreTTLAndCap(t *testing.T) {
 	if err := s.flush(t0); err != nil {
 		t.Fatal(err)
 	}
-	want(loadNativeIdemStore(cfg, dir, time.Now()), "loaded", time.Now(), all...)
+	want(loadNativeIdemStore(cfg, dir, time.Now()), "loaded", time.Now(), append([]string{"ga|/v1/sandboxes|k0", "ga|/v1/sandboxes|k1"}, all...)...)
 	later := t0.Add(61 * time.Minute)
 	want(s, "after the TTL", later)
 	want(loadNativeIdemStore(cfg, dir, later), "loaded after the TTL", later)
@@ -698,25 +698,24 @@ func TestNativeIdemStoreFullSparesInFlight(t *testing.T) {
 	}
 }
 
-// A load applies the byte bound in file order: a guest whose bound shrank
-// keeps its newest answers, and the newest stays even when it alone is over.
-func TestNativeIdemBytesCapOnLoad(t *testing.T) {
+// A load keeps what the live store admitted: with the same bound, answers
+// that crossed it (begin checks the bytes already held, finish keeps the
+// answer that crosses) all come back, so a restart never drops a live key.
+func TestNativeIdemLoadKeepsAdmittedAnswers(t *testing.T) {
 	dir := t.TempDir()
 	body := bytes.Repeat([]byte("x"), 1000)
 	one := answerSize(&nidemEntry{k: "ga|/v1/sandboxes|k0", fp: "f", body: body, header: http.Header{"X-Room-Receipt": {"r"}, "X-Broker-Hotel": {"a"}}})
-	s := newNativeIdemStore(nativeIdemConfig{}, dir)
-	keepN(s, "ga", 0, 4, time.Now(), body, []byte("r"))
+	cfg := nativeIdemConfig{MaxBytesPerGuest: 2*one + one/2}
+	s := newNativeIdemStore(cfg, dir)
+	keepN(s, "ga", 0, 4, time.Now(), body, []byte("r")) // k0, k1, k2 admitted (k2 crosses), k3 refused
 	if err := s.flush(time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	st := loadNativeIdemStore(nativeIdemConfig{MaxBytesPerGuest: 2*one + one/2}, dir, time.Now())
-	for k, want := range map[string]bool{"ga|/v1/sandboxes|k0": false, "ga|/v1/sandboxes|k1": false, "ga|/v1/sandboxes|k2": true, "ga|/v1/sandboxes|k3": true} {
-		if st.has(k, time.Now()) != want {
-			t.Fatalf("loaded: %s held %v, want %v", k, !want, want)
+	st := loadNativeIdemStore(cfg, dir, time.Now())
+	for k, want := range map[string]bool{"ga|/v1/sandboxes|k0": true, "ga|/v1/sandboxes|k1": true, "ga|/v1/sandboxes|k2": true, "ga|/v1/sandboxes|k3": false} {
+		if st.has(k, time.Now()) != want || s.has(k, time.Now()) != want {
+			t.Fatalf("%s: loaded %v, live %v, want %v", k, st.has(k, time.Now()), s.has(k, time.Now()), want)
 		}
-	}
-	if st.bytes["ga"] != 2*one {
-		t.Fatalf("ga holds %d bytes, want %d", st.bytes["ga"], 2*one)
 	}
 }
 
@@ -752,8 +751,8 @@ func TestNativeIdemBytesPerEntry(t *testing.T) {
 	}
 }
 
-// A load applies the TTL and the caps in file order across segments: an
-// answer evicted before a restart does not come back, and an older
+// A load keeps every answer within the TTL across segments, even under a
+// lowered cap (it never drops a key the live store admitted), and an older
 // segment's answers past the TTL are not read back.
 func TestNativeIdemLoadAppliesCaps(t *testing.T) {
 	dir := t.TempDir()
@@ -782,8 +781,8 @@ func TestNativeIdemLoadAppliesCaps(t *testing.T) {
 		return out
 	}
 	now := time.Now()
-	if got := fmt.Sprint(held(loadNativeIdemStore(cfg, dir, now), now)); got != "[k2 k3 k4]" || fmt.Sprint(held(s, now)) != "[k0 k1 k2 k3 k4]" {
-		t.Fatalf("loaded %s, live %v; want [k2 k3 k4] loaded, all five live", got, held(s, now))
+	if got := fmt.Sprint(held(loadNativeIdemStore(cfg, dir, now), now)); got != "[k0 k1 k2 k3 k4]" || got != fmt.Sprint(held(s, now)) {
+		t.Fatalf("loaded %s, live %v; want all five both", got, held(s, now))
 	}
 	past := t0.Add(61 * time.Minute) // the first segment's answers are past the TTL
 	if got := fmt.Sprint(held(loadNativeIdemStore(cfg, dir, past), past)); got != "[k3 k4]" {

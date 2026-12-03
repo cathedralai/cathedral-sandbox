@@ -871,7 +871,7 @@ code is native_idem.go; TestNativeIdemScale measures it at 1M answers.
   expired answers go first, then a create with a new key answers 503
   `idempotency_store_full` (Retry-After 60), so a live key is never dropped.
   A held key still replays and a create without a key is unaffected. A load
-  that finds a lowered bound keeps the newest answers.
+  keeps every answer within the TTL, so a restart never drops a live key.
   A create in flight is never evicted. A new segment starts every TTL/24 and
   is deleted once the next one is older than the TTL.
 - If the state dir cannot be written, the writer retries with backoff (1 s

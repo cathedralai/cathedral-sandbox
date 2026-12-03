@@ -45,9 +45,9 @@ package main
 //     the batch and writes it about once a second. A save never takes s.mu,
 //     so a create never waits for one. A new segment starts every TTL/24 (or
 //     at 256 MB), and a segment is deleted once the next one started more
-//     than a TTL ago: nothing is ever rewritten. A load applies the TTL and
-//     both caps in file order, as the live store did, so an answer evicted
-//     before a restart stays evicted.
+//     than a TTL ago: nothing is ever rewritten. A load keeps every answer
+//     within the TTL (the live store admitted each one, and the bounds only
+//     refuse new keys), so a restart never drops a live key.
 //   - A start reads the segments in the background (openNativeIdemStore):
 //     every route serves at once, and until the read ends a keyed create the
 //     store would take answers 503 idempotency_store_loading, Retry-After 2.
@@ -228,7 +228,7 @@ func (s *nativeIdemStore) isLoaded() bool {
 }
 
 // load reads the answers on disk still within the TTL at now, in file order,
-// through insertKeptLocked: both caps apply as they did live. It holds s.mu
+// through insertKeptLocked: every answer within the TTL is kept, as the live store admitted it. It holds s.mu
 // for one chunk of answers at a time, and closes s.loaded when it ends. A
 // line that does not parse (a write cut by a crash) is skipped; appends
 // always go to a new segment after a start.
@@ -249,7 +249,7 @@ func (s *nativeIdemStore) load(now time.Time) {
 			if old := s.m[e.k]; old != nil && old.elem == nil {
 				continue // a create in flight is newer than any line (none starts before the load ends)
 			}
-			s.insertKeptLocked(e, true) // a load applies both bounds as evictions (the config may have shrunk them)
+			s.insertKeptLocked(e) // a load keeps every answer within the TTL: the live store admitted them, and a bound only refuses new keys
 		}
 		s.mu.Unlock()
 		chunk = chunk[:0]
@@ -334,12 +334,10 @@ func (s *nativeIdemStore) segments() ([]nidemSegment, error) {
 	return out, nil
 }
 
-// insertKeptLocked adds kept answer e as its guest's newest and evicts the
-// guest's oldest answers past either cap when evict (a load; live answers are
-// refused at begin instead). The newest stays even when it alone
-// is over max_bytes_per_guest. Creates in flight are in no list, so this never
-// evicts one. Caller holds s.mu.
-func (s *nativeIdemStore) insertKeptLocked(e *nidemEntry, evict bool) {
+// insertKeptLocked adds kept answer e as its guest's newest. It evicts
+// nothing: both bounds refuse new keys at begin, so a kept answer is never
+// dropped before its TTL, live or after a load. Caller holds s.mu.
+func (s *nativeIdemStore) insertKeptLocked(e *nidemEntry) {
 	if old := s.m[e.k]; old != nil && old != e && old.elem != nil {
 		s.removeLocked(old)
 	}
@@ -352,9 +350,6 @@ func (s *nativeIdemStore) insertKeptLocked(e *nidemEntry, evict bool) {
 	e.size = answerSize(e)
 	e.elem = l.PushBack(e)
 	s.bytes[e.guest] += e.size
-	for l.Len() > 1 && evict && (l.Len() > s.max || s.bytes[e.guest] > s.maxBytes) {
-		s.removeLocked(l.Front().Value.(*nidemEntry))
-	}
 }
 
 // answerSize is what max_bytes_per_guest counts of kept answer e: its body,
@@ -455,7 +450,7 @@ func (s *nativeIdemStore) finish(e *nidemEntry, status int, body []byte, header 
 	}
 	s.mu.Lock()
 	if kept {
-		s.insertKeptLocked(e, false) // both bounds are checked at begin: a live answer is never dropped for them
+		s.insertKeptLocked(e) // both bounds are checked at begin: a live answer is never dropped for them
 	} else if s.m[e.k] == e {
 		delete(s.m, e.k)
 	}
