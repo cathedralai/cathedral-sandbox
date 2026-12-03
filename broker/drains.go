@@ -38,7 +38,9 @@ func (b *broker) noteConfigDrainLocked(h *hotel) {
 	if b.drains == nil {
 		b.drains = map[string]drainRecord{}
 	}
-	if d := h.cfgDrain(); d == h.fileDrain { // the hold's forced drain is not saved here
+	// A drain anchor (lend.go) needs its record at start even when the PATCH
+	// matches the file: loadConfigLends trusts an anchor only with one.
+	if d := h.cfgDrain(); d == h.fileDrain && h.drainLaunchID() == "" { // the hold's forced drain is not saved here
 		delete(b.drains, h.cfg.ID) // back to what the file says: nothing to keep
 	} else {
 		b.drains[h.cfg.ID] = drainRecord{Drain: d, ConfigDrain: h.fileDrain}

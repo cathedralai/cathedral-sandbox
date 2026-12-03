@@ -75,6 +75,11 @@ type hotelConfig struct {
 	// needs a different one (a new launch). Set by PATCH {"lend": true}.
 	LentFrom     string `json:"lent_from,omitempty"`
 	LentReportID string `json:"lent_report_id,omitempty"`
+	// DrainLaunchID: the REPORT_ID a fresh attestation showed right after the
+	// drain was applied on this lent hotel, or "unknown" (lend.go). The
+	// reclaim needs the drain set since, and another REPORT_ID. Set by
+	// PATCH {"drain": true} on a lent hotel; cleared by un-drain.
+	DrainLaunchID string `json:"drain_launch_id,omitempty"`
 	// ReservationGeneration: bumped by every change of ReservedFor or
 	// ReservationRef; a PATCH with expect_generation is fenced by it.
 	// ReservationRef: the caller's name for the reservation (an order id).
@@ -608,6 +613,9 @@ type hotel struct {
 	// never seen empty in between (pin_only.go occupancyKnown). Guarded by
 	// broker.mu.
 	lostPending int
+	// lostCreateUntil: until when a create sent here with no usable answer may
+	// still start a room (UnixNano; lend.go noteLostCreate).
+	lostCreateUntil atomic.Int64
 	// guardedLost: of those, the attempts that were guarded (pin_only, held or
 	// quarantined) when sent. They keep the hotel guarded until reapOrphans
 	// installs the record, in the same b.mu hold (pin_only.go).
@@ -898,7 +906,7 @@ func loadBroker(path string) (*broker, error) {
 		if r := h.cfg.ReservedFor; r != "" && b.guests[r] == nil {
 			return nil, fmt.Errorf("config: hotel %q is reserved_for unknown guest %q", h.cfg.ID, r)
 		}
-		if h.cfg.LentFrom != "" || h.cfg.LentReportID != "" {
+		if h.cfg.LentFrom != "" || h.cfg.LentReportID != "" || h.cfg.DrainLaunchID != "" {
 			return nil, fmt.Errorf("config: hotel %q: lent_from and lent_report_id are set by PATCH {\"lend\": true} and kept in state_dir, not in the config file", h.cfg.ID)
 		}
 		if h.cfg.ReservationGeneration != 0 || h.cfg.ReservationRef != "" {
@@ -1191,6 +1199,19 @@ type answerRead struct {
 // never a cut-off body to parse. The release it returns gives the reserved
 // bytes back; the caller calls it once it no longer holds the body.
 func (h *hotel) doHeadersMax(ctx context.Context, base, method, path string, query url.Values, body []byte, timeout time.Duration, extra http.Header, lim answerRead) (int, http.Header, []byte, func(), error) {
+	sent := time.Now()
+	var reached bool // client.Do was called: a refusal before it sent nothing (errHotelBusy, errCreateDeadline)
+	status, hdr, out, release, err := h.doHeadersMaxSend(ctx, base, method, path, query, body, timeout, extra, lim, &reached)
+	if method == "POST" && path == "/v1/sandboxes" && reached && (err != nil || status < 200 || status >= 500 || (status < 300 && !hasRoomID(out))) {
+		// The one choke point of every room start (a create, a pool create,
+		// a probe): a create with no usable answer may still start its room,
+		// whoever sent it and whatever forgets it (lend.go noteLostCreate).
+		h.noteLostCreate(sent.Add(hotelCreateTimeout + lostMargin))
+	}
+	return status, hdr, out, release, err
+}
+
+func (h *hotel) doHeadersMaxSend(ctx context.Context, base, method, path string, query url.Values, body []byte, timeout time.Duration, extra http.Header, lim answerRead, reached *bool) (int, http.Header, []byte, func(), error) {
 	noop := func() {}
 	if err := trialHotelCall(h.cfg.ID, method, path); err != nil {
 		return 0, nil, nil, noop, err
@@ -1234,6 +1255,7 @@ func (h *hotel) doHeadersMax(ctx context.Context, base, method, path string, que
 		copy.Jar = nil
 		client = &copy
 	}
+	*reached = true
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, nil, noop, err
@@ -1637,6 +1659,20 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		tDispatch := time.Now()
 		rm := &room{h: h, guest: g.cfg.ID, state: stCreating, since: tDispatch, diskGiB: pl.diskGiB}
 		b.mu.Lock()
+		if h.drain() && h.lentFrom() != "" {
+			// Drained while this create waited for its slot. A lent hotel's
+			// reclaim counts on a drain that starts no room (lend.go): place
+			// the create again.
+			h.queued--
+			g.queued--
+			h.holdDisk(pl, -1)
+			b.mu.Unlock()
+			<-h.sem
+			if pl.fresh != nil {
+				return finish(freshUnavailable(pl.fresh))
+			}
+			continue
+		}
 		h.queued--
 		g.queued--
 		h.creating++
@@ -4344,4 +4380,13 @@ func guestImageFault(body []byte) bool {
 		}
 	}
 	return false
+}
+
+// hasRoomID reports whether a create answer names the room it started: the
+// only 2xx answer that leaves no create uncertain (lend.go).
+func hasRoomID(out []byte) bool {
+	var doc struct {
+		ID string `json:"id"`
+	}
+	return json.Unmarshal(out, &doc) == nil && doc.ID != ""
 }

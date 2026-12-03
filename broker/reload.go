@@ -213,7 +213,7 @@ func parseConfigFile(raw []byte) (config, []*hotel, map[string]*guestState, map[
 		if rf := h.cfg.ReservedFor; rf != "" && guests[rf] == nil {
 			return c, nil, nil, nil, fmt.Errorf("config: hotel %q is reserved_for unknown guest %q", h.cfg.ID, rf)
 		}
-		if h.cfg.LentFrom != "" || h.cfg.LentReportID != "" {
+		if h.cfg.LentFrom != "" || h.cfg.LentReportID != "" || h.cfg.DrainLaunchID != "" {
 			return c, nil, nil, nil, fmt.Errorf("config: hotel %q: lent_from and lent_report_id are set by PATCH {\"lend\": true} and kept in state_dir, not in the config file", h.cfg.ID)
 		}
 		if h.cfg.ReservationGeneration != 0 || h.cfg.ReservationRef != "" {
@@ -438,6 +438,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		b.admissionListsChangedLocked(sum.MeasurementsGone > 0)
 	}
 
+	drainKept := false
 	for _, hc := range nc.Hotels {
 		o, ok := oldHotels[hc.ID]
 		if !ok || o.Drain == hc.Drain {
@@ -447,6 +448,28 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		if h == nil || h.runtime {
 			continue
 		}
+		// A drain the file changed anchors no reclaim (lend.go). The cleared
+		// anchor must be on disk before the hotel can reopen: a stale one
+		// would anchor a later drain. If it cannot be written, the hotel
+		// stays as it is (drained, anchored) and the file's value is kept as
+		// the saved drain, as after a PATCH; PATCH the drain to change it.
+		h.cfgMu.Lock()
+		old := h.cfg.DrainLaunchID
+		h.cfg.DrainLaunchID = ""
+		h.cfgMu.Unlock()
+		if old != "" {
+			if err := b.saveConfigLendsLocked(); err != nil {
+				h.cfgMu.Lock()
+				h.cfg.DrainLaunchID = old
+				keep := h.cfg.Drain
+				h.cfgMu.Unlock()
+				log.Printf("config reload: hotel %s: drain_launch_id not cleared (%v); the hotel keeps drain=%v until a PATCH changes it", hc.ID, err, keep)
+				h.fileDrain = hc.Drain
+				b.noteConfigDrainLocked(h)
+				drainKept = true
+				continue
+			}
+		}
 		h.cfgMu.Lock()
 		h.cfg.Drain = hc.Drain
 		h.cfgMu.Unlock()
@@ -454,7 +477,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		delete(b.drains, hc.ID) // the file wins over a saved PATCH
 		sum.HotelsDrainChanged = append(sum.HotelsDrainChanged, hc.ID)
 	}
-	if len(sum.HotelsDrainChanged) > 0 {
+	if len(sum.HotelsDrainChanged) > 0 || drainKept {
 		if err := b.saveConfigDrainsLocked(); err != nil {
 			log.Printf("config reload: drains not saved: %v; a restart reads the file's drain", err)
 		}
@@ -525,6 +548,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		}
 		if e, ok := b.lendsOnDisk[h.cfg.ID]; ok { // a lent hotel back in the file keeps its lend
 			h.cfg.LentFrom, h.cfg.LentReportID, h.cfg.ReservedFor, h.cfg.PinOnly = e.LentFrom, e.LentReportID, "", false
+			h.cfg.DrainLaunchID = "" // the hotel left the file: its drain is not known to have held
 			delete(b.lendsOnDisk, h.cfg.ID)
 		}
 	}
