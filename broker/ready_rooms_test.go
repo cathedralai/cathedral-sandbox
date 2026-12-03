@@ -1572,7 +1572,10 @@ func TestShareKeepsTheReserve(t *testing.T) {
 // A claimed room keeps deny_all (design 5): a network change or an expose
 // answers 409 ready_room_network_fixed, on the compat and the native routes,
 // and never reaches the hotel. A cold room's network change goes on as today.
-func TestClaimedRoomRefusesNetworkAndExpose(t *testing.T) {
+// Spec 2a (Fred, 3 Dec: egress off only on the customer's request): a claimed
+// room's network changes like any room's, on both doors; expose stays
+// refused with 409 ready_room_network_fixed (Toby).
+func TestClaimedRoomTakesNetworkChangesAndRefusesExpose(t *testing.T) {
 	cc := newClaimChain(t, []string{"a"}, 1, nil)
 	claimed := cc.create(context.Background(), "key1", "K1", claimCreateBody("a"))
 	if claimed.status != 201 || cc.claimsOn("a") != 1 {
@@ -1590,18 +1593,23 @@ func TestClaimedRoomRefusesNetworkAndExpose(t *testing.T) {
 		{"PUT", "/v1/sandboxes/" + bid + "/network", false, allow},
 		{"POST", "/v1/sandboxes/" + bid + "/network", false, allow},
 		{"PATCH", "/v1/sandboxes/" + bid + "/network", false, allow},
-		{"POST", "/v1/sandboxes/" + bid + "/expose", false, map[string]any{"port": 8080}},
 	} {
-		if r := cc.call("key1", c.method, c.path, c.compat, c.body); r.status != 409 || r.code() != "ready_room_network_fixed" {
-			t.Fatalf("%s %s: %d %s, want 409 ready_room_network_fixed", c.method, c.path, r.status, r.body)
+		if r := cc.call("key1", c.method, c.path, c.compat, c.body); r.status != 200 {
+			t.Fatalf("%s %s: %d %s, want the change passed to the hotel", c.method, c.path, r.status, r.body)
 		}
 	}
 	n := 0
 	for _, p := range []string{"PUT", "POST", "PATCH"} {
-		n += cc.fronts["a"].seen(p+" /v1/sandboxes/"+hid+"/network") + cc.fronts["a"].seen(p+" /v1/sandboxes/"+hid+"/expose")
+		n += cc.fronts["a"].seen(p + " /v1/sandboxes/" + hid + "/network")
 	}
-	if n != 0 {
-		t.Fatalf("%d network or expose calls reached the hotel for the claimed room", n)
+	if n != 4 {
+		t.Fatalf("%d network calls reached the hotel for the claimed room, want 4", n)
+	}
+	if r := cc.call("key1", "POST", "/v1/sandboxes/"+bid+"/expose", false, map[string]any{"port": 8080}); r.status != 409 || r.code() != "ready_room_network_fixed" {
+		t.Fatalf("expose: %d %s, want 409 ready_room_network_fixed", r.status, r.body)
+	}
+	if n := cc.fronts["a"].seen("POST /v1/sandboxes/" + hid + "/expose"); n != 0 {
+		t.Fatalf("%d expose calls reached the hotel for the claimed room", n)
 	}
 	if r := cc.call("key1", "GET", "/v1/sandboxes/"+bid+"/network", false, nil); r.code() == "ready_room_network_fixed" {
 		t.Fatalf("a GET of the claimed room's network was refused: %d %s", r.status, r.body)

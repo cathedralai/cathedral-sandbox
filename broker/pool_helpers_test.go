@@ -57,6 +57,18 @@ type fakePoolHotel struct {
 	n       int
 	rooms   map[string]*fakePoolRoom
 	calls   []fakePoolCall
+
+	// Spec 2a knobs. The network route: networkFail answers every change
+	// 503; networkDelay waits before answering; networkMode is what a change
+	// answers it applied ("": the mode asked for). poolStart: /room/health
+	// says pool_start 1. noStartCommand: a create with start is signed with
+	// no start_command.
+	networkFail    bool
+	networkDelay   time.Duration
+	networkMode    string
+	poolStart      bool
+	noStartCommand bool
+
 	// Knobs.
 	signNoPool    bool          // sign creates without "pool": true (the front withholds it)
 	signOtherKey  bool          // sign creates with a key the binding does not name
@@ -155,13 +167,18 @@ func (f *fakePoolHotel) addRoomBody(id string, body []byte, receipts ...string) 
 	defer f.mu.Unlock()
 	var doc struct {
 		Image string `json:"image"`
+		Start string `json:"start"`
 	}
 	_ = json.Unmarshal(body, &doc)
 	r := &fakePoolRoom{id: id, labels: map[string]string{poolLabel: "1", guestLabel: poolGuestID}, expires: time.Now().Add(4 * time.Hour)}
 	for _, kind := range receipts {
 		switch kind {
 		case "pool", "create":
-			r.receipts = append(r.receipts, f.receipt(f.priv, f.createStatement(id, doc.Image, kind == "pool", body)))
+			st := f.createStatement(id, doc.Image, kind == "pool", body)
+			if doc.Start != "" && !f.noStartCommand {
+				st["start_command"] = []string{"desktop-supervise"} // as the POST route signs it
+			}
+			r.receipts = append(r.receipts, f.receipt(f.priv, st))
 		case "pool-other-image":
 			other := poolKey{image: "alpine:3.20", resources: map[string]any{"vcpu": 1, "memory_gib": 4, "disk_gib": 10}}
 			r.receipts = append(r.receipts, f.receipt(f.priv, f.createStatement(id, other.image, true, poolCreateBody(other))))
@@ -263,7 +280,11 @@ func (f *fakePoolHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.diskPct != nil {
 			live["room_data_used_pct"] = *f.diskPct
 		}
-		reply(200, map[string]any{"slots": f.slots, "sandboxes_running": len(f.rooms), "live": live})
+		health := map[string]any{"slots": f.slots, "sandboxes_running": len(f.rooms), "live": live}
+		if f.poolStart {
+			health["pool_start"] = 1
+		}
+		reply(200, health)
 	case p == "/room/attestation":
 		if f.attestFail || f.healthFail {
 			reply(503, map[string]any{"error": "down"})
@@ -317,6 +338,7 @@ func (f *fakePoolHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Image  string            `json:"image"`
 			Labels map[string]string `json:"labels"`
 			TTL    int               `json:"ttl_seconds"`
+			Start  string            `json:"start"`
 		}
 		_ = json.Unmarshal(body, &doc)
 		f.n++
@@ -351,6 +373,10 @@ func (f *fakePoolHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.signOtherBind {
 			st["binding_sha256"] = strings.Repeat("ab", 32)
 		}
+		if doc.Start != "" && !f.noStartCommand {
+			// The front signs the argv the hotel ran (room_receipts.py fields).
+			st["start_command"] = []string{"desktop-supervise"}
+		}
 		rc := f.receipt(priv, st)
 		rm.receipts = append(rm.receipts, rc)
 		if f.createLost {
@@ -384,6 +410,36 @@ func (f *fakePoolHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			list = []json.RawMessage{}
 		}
 		reply(200, map[string]any{"sandbox_id": id, "binding_sha256": f.binding, "count": len(list), "room_head": head, "receipts": list})
+	case strings.HasPrefix(p, "/v1/sandboxes/") && strings.HasSuffix(p, "/network") && r.Method != "GET":
+		// The hotel's network switch (sandbox_server.py set_network), as the
+		// front forwards it.
+		id := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/sandboxes/"), "/network")
+		if d := f.networkDelay; d > 0 {
+			f.mu.Unlock()
+			time.Sleep(d)
+			f.mu.Lock()
+		}
+		if f.networkFail {
+			reply(503, map[string]any{"error": map[string]any{"code": "network_change_failed"}})
+			return
+		}
+		if f.rooms[id] == nil {
+			reply(404, map[string]any{"error": map[string]any{"code": "sandbox_not_found"}})
+			return
+		}
+		var doc struct {
+			Mode  string   `json:"mode"`
+			Allow []string `json:"allow"`
+		}
+		_ = json.Unmarshal(body, &doc)
+		mode := doc.Mode
+		if f.networkMode != "" {
+			mode = f.networkMode
+		}
+		if doc.Allow == nil {
+			doc.Allow = []string{}
+		}
+		reply(200, map[string]any{"sandbox_id": id, "network": map[string]any{"mode": mode, "allow": doc.Allow}})
 	case strings.HasPrefix(p, "/v1/sandboxes/") && r.Method == "DELETE":
 		if d := f.deleteDelay; d > 0 {
 			f.mu.Unlock()
