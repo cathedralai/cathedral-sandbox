@@ -107,6 +107,7 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
 
 ## 5. Decisions
 
+- **Decided:** network after claim. Fred, 3 Dec (Core 20813), verbatim: "On, unless they say off. Default mode shoild be on with no auto switch off". A claimed room gets egress ON by default, OFF only on the customer's request, and nothing switches it off on its own. This settles spec 2a option A (egress opened at the claim); 2a still has to say what the claim receipt proves once egress is open.
 - **Fred:**
   - S, F, O or V. **Status: S is Fred's focus ("lets first focus on sway", 2 Dec), confirmed on the hotel numbers (step 4).**
   - "build it";
@@ -120,7 +121,6 @@ Tags: [V] verified with file:line or a card; [M] measured; [E] estimate; [U] unv
   - whether the kit freeze (29 Nov) still holds, and the roll windows;
   - ready rooms per size;
   - go-live;
-  - network after claim (deny_all for life versus a desktop that browses and agents that call APIs);
   - native and console creates claim (2c).
 - **Toby (raised by the review):** every image update needs a hotel roll, because of the per-digest allowlist.
 
