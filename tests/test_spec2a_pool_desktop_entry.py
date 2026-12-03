@@ -5,7 +5,8 @@ desktop-up --foreground --vnc-auth none --web-listen 127.0.0.1: no tunnel, no VN
 localhost (cathedral-desktop pool/Dockerfile). A pool create with a
 start needs a ready probe; this entry's passes once /run/desktop/state reads ready, which the desktop's
 supervisor writes after the display, the page on 6080 and an RFB greeting on 5901 answer. The digest is
-a placeholder until the variant is published. The API's tunnel desktop entries stay as they are.
+the variant published from cathedral-desktop main e8821b0d (tag pool-e8821b0d...). The API's tunnel
+desktop entries stay as they are.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from tests.fake_docker_cli import FakeDocker, install
 SHIPPED = Path(__file__).resolve().parents[1] / "cathedral" / "start_commands.json"
 POOL_ARGV = ("desktop-up", "--foreground", "--vnc-auth", "none", "--web-listen", "127.0.0.1")
 TUNNEL_ARGV = ("desktop-up", "--tunnel", "--foreground")
+# cathedral-desktop :pool-e8821b0d8bb029b48ce6458b2d5c3cc677bb32a3, publish run 47067342595.
+POOL_DIGEST = "sha256:2bbb6194a63caba5448ff5d42bca369100aa77cc275725cef094cc4e53eca24c"
 PROBE = ("sh", "-c", "grep -qx ready /run/desktop/state")  # spec 2a r3 3.1
 TUNNEL_DIGESTS = {
     "sha256:d1a0e45cf1aeca6d1eb2ec0295296cd5db29c229284d80e88085065abcc8cbe9",
@@ -49,6 +52,7 @@ def test_the_pool_desktop_entry_names_the_spec_probe_with_a_bounded_timeout() ->
     entry = _pool_entry()
     assert entry.ready == ReadyProbe(argv=PROBE, timeout_seconds=30)
     assert entry.ready.timeout_seconds <= READY_TIMEOUT_MAX_SECONDS
+    assert entry.image_digest == POOL_DIGEST
     assert entry.image_digest not in TUNNEL_DIGESTS
 
 
