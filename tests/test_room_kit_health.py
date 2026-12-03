@@ -196,4 +196,7 @@ def test_health_advertises_the_guest_port_ws_version(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(health, "_cached", lambda path, parse: files[path.name])
     monkeypatch.setattr(health, "meminfo", lambda: {"MemTotal": 2**34, "MemAvailable": 2**33})  # no /proc off Linux
     health._live.update(containers=0, containers_at=1.0)
-    assert health.document()["guest_port_ws"] == 1
+    doc = health.document()
+    assert doc["guest_port_ws"] == 1
+    # Spec 2a: the broker sends a start key's pool create only where this is 1 or more.
+    assert doc["pool_start"] == 1

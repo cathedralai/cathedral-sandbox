@@ -223,6 +223,78 @@ def test_a_stored_room_this_build_refuses_does_not_take_the_others_down(table, t
     assert "10.214.0.6" in runner.scripts[0] and "10.214.0.7" not in runner.scripts[0]
 
 
+class FlakyDocker:
+    """A docker whose container list fails *failures* times, then answers (or never, with None)."""
+
+    def __init__(self, inner, failures):
+        self.inner, self.failures, self.lists = inner, failures, 0
+
+    def facts(self, cid):
+        return self.inner.facts(cid)
+
+    def running(self):
+        self.lists += 1
+        if self.failures is None or self.lists <= self.failures:
+            raise RuntimeError("docker GET /containers/json: connection refused")
+        return self.inner.running()
+
+
+def _stored_two_rooms(table):
+    table.fake.add("1" * 64, "10.214.0.6")
+    table.fake.add("2" * 64, "10.214.0.7", port="veth7")
+    table.put("1" * 64, "sbx_1", eg.Policy.parse(ALLOW))
+    table.put("2" * 64, "sbx_2", eg.Policy.parse({"mode": "internet"}))
+
+
+def test_a_failing_docker_list_at_load_is_retried_and_the_stored_policies_installed(table, tmp_path, monkeypatch) -> None:
+    """Spec 2a (AB#894): a docker list error at load is retried, never a reason to drop stored policies."""
+    monkeypatch.setattr(eg, "LOAD_LIST_PAUSE_SECONDS", 0.0)
+    _stored_two_rooms(table)
+    flaky = FlakyDocker(table.fake, failures=3)
+    runner = Runner()
+    again = eg.Table(eg.Rules("room-test", ["10.214.0.0/22"], 15353, 15080, 15443, run=runner), flaky,
+                     str(tmp_path / "state.json"))
+    again.load()
+    assert flaky.lists == 4
+    assert again.policy_of("10.214.0.6").document() == eg.Policy.parse(ALLOW).document()
+    assert again.policy_of("10.214.0.7").document() == eg.Policy.parse({"mode": "internet"}).document()
+    assert len(runner.scripts) == 1 and "10.214.0.6" in runner.scripts[0] and "10.214.0.7" in runner.scripts[0]
+
+
+def test_a_docker_list_that_never_answers_keeps_the_stored_policies_and_installs_nothing(table, tmp_path,
+                                                                                         monkeypatch) -> None:
+    """The daemon exits for systemd to restart it, with the state file as it was: nothing is dropped."""
+    monkeypatch.setattr(eg, "LOAD_LIST_PAUSE_SECONDS", 0.0)
+    monkeypatch.setattr(eg, "LOAD_LIST_TRIES", 5)
+    _stored_two_rooms(table)
+    state = tmp_path / "state.json"
+    before = state.read_bytes()
+    flaky = FlakyDocker(table.fake, failures=None)
+    runner = Runner()
+    again = eg.Table(eg.Rules("room-test", ["10.214.0.0/22"], 15353, 15080, 15443, run=runner), flaky, str(state))
+    with pytest.raises(RuntimeError, match="stored policies kept"):
+        again.load()
+    assert flaky.lists == 5
+    assert runner.scripts == [] and again.by_cid == {}
+    assert state.read_bytes() == before
+    # The restart, once docker answers, installs them.
+    restarted = eg.Table(eg.Rules("room-test", ["10.214.0.0/22"], 15353, 15080, 15443, run=Runner()), table.fake,
+                         str(state))
+    restarted.load()
+    assert restarted.policy_of("10.214.0.7").document() == eg.Policy.parse({"mode": "internet"}).document()
+
+
+def test_the_load_retry_waits_between_lists(table, tmp_path, monkeypatch) -> None:
+    pauses: list[float] = []
+    monkeypatch.setattr(eg.time, "sleep", pauses.append)
+    _stored_two_rooms(table)
+    flaky = FlakyDocker(table.fake, failures=2)
+    again = eg.Table(eg.Rules("room-test", ["10.214.0.0/22"], 15353, 15080, 15443, run=Runner()), flaky,
+                     str(tmp_path / "state.json"))
+    again.load()
+    assert pauses == [eg.LOAD_LIST_PAUSE_SECONDS] * 2 and eg.LOAD_LIST_PAUSE_SECONDS == 1.0 and eg.LOAD_LIST_TRIES == 60
+
+
 # ---------------------------------------------------------------- DNS
 
 def _query(name: str, qtype: int = 1, qid: int = 0x1234) -> bytes:
