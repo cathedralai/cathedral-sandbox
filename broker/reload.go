@@ -96,7 +96,7 @@ var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_m
 // guestLimitFields are the guest fields a reload applies one by one.
 var guestLimitFields = map[string]bool{"key_sha256": true, "next_key_sha256": true, "max_rooms": true,
 	"max_creates_per_minute": true, "default_sealed": true, "hotels": true, "policy": true,
-	"own_hosts_only": true, "pin_max_gib": true}
+	"own_hosts_only": true, "pin_max_gib": true, "native_idempotency": true}
 
 // reloadSummary is the reload answer: ids and counts only.
 type reloadSummary struct {
@@ -588,6 +588,9 @@ func applyGuestLimits(g *guestState, was, now guestLimits) bool {
 	}
 	if was.PinMaxGiB != now.PinMaxGiB {
 		g.limits.PinMaxGiB, changed = now.PinMaxGiB, true
+	}
+	if was.NativeIdempotency != now.NativeIdempotency {
+		g.limits.NativeIdempotency, changed = now.NativeIdempotency, true
 	}
 	return changed
 }

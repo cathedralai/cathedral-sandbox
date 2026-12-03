@@ -226,7 +226,7 @@ limits without a restart:
 | Route (operator key) | What it does |
 |---|---|
 | `GET /v1/broker/guests` | Every guest with its limits and active rooms. No key hashes. |
-| `PATCH /v1/broker/guests/<id>` | Sets `max_rooms`, `max_creates_per_minute`, `default_sealed`, `hotels`, `policy` (`"policy": null` removes it) and `own_hosts_only`. `max_rooms: 0` and `hotels: []` get 400: in config they mean 1,000 rooms and every non-miner hotel. A bad policy gets 400 `invalid_policy`. |
+| `PATCH /v1/broker/guests/<id>` | Sets `max_rooms`, `max_creates_per_minute`, `default_sealed`, `hotels`, `policy` (`"policy": null` removes it) `own_hosts_only`, `ready_rooms` and `native_idempotency`. `max_rooms: 0` and `hotels: []` get 400: in config they mean 1,000 rooms and every non-miner hotel. A bad policy gets 400 `invalid_policy`. |
 
 A runtime change stays in memory. A restart goes back to the config file.
 A PATCH of a self-serve guest gets 409 `self_serve_guest` (below).
@@ -855,6 +855,67 @@ native create runs on the same replay runner as compat creates:
   today's native create: `Idempotency-Key` is ignored and a retry can make
   a second room.
 
+**Idempotency-Key for other guests (`native_idempotency`).** Off by default:
+a guest without it, and without `ready_rooms`, keeps today's native create,
+which ignores the key. Turn it on per guest in the config
+(`"native_idempotency": true`) or with
+`PATCH /v1/broker/guests/<id> {"native_idempotency": true}` (runtime only).
+With `ready_rooms` also on, the ready-room rules above apply instead. The
+code is native_idem.go; TestNativeIdemScale measures it at 1M answers.
+
+- Send one random key (a UUID) per create, and the same key and body on a
+  retry. Within the TTL (default 24 hours) the same key and body get the
+  first answer (status, body, `X-Room-*`, hotel and tier headers), live and
+  after a restart, and never a second room. A key is per guest and per door:
+  another guest's key, or the same key at the compat door, is another key.
+  A fixed key reused for new creates gets the old answer.
+- Another body under a held key answers 422 `idempotency_key_reused`.
+- A retry while the first create is in flight waits for it and gets its
+  answer.
+- Only the answer of a create that ran is kept: a 2xx, or 409
+  `deleted_during_create` (your own delete by label removed the room). Any
+  other answer left no room, so the key is free and a retry runs again (a
+  4xx, 429, 5xx, `Retry-After`, 499).
+- Caller gone: as without a key. The room is deleted and not billed, and the
+  retry makes a new room. A retry that was waiting on that create runs its
+  own.
+- `count` is at most 1000 with a key (400 `invalid_count` above); the 202 is
+  kept whole.
+- A key held when the switch is turned off still replays; new keys go back
+  to today's create.
+- Not covered: a broker restart while a keyed create is in flight forgets
+  the key, so a retry after it can make a second room. Answers kept in the
+  last second before a crash (not a stop) are lost the same way. Label your
+  rooms and use `DELETE /v1/sandboxes?label=k=v` to find and remove one.
+- The store: `state_dir/native-idempotency/seg-<start>.jsonl`, one line per
+  kept answer, appended about once a second by its own writer, never in
+  `client-state.json` and never under the compat lock. Config
+  `"native_idempotency_store": {"ttl_seconds": 86400, "max_per_guest":
+  100000, "max_bytes_per_guest": 268435456}`: answers older than the TTL go
+  (also at load). `max_per_guest` and `max_bytes_per_guest` (body, headers,
+  keys; default 256 MiB) both refuse, never evict: at either, the guest's
+  expired answers go first, then a create with a new key answers 503
+  `idempotency_store_full` (Retry-After 60), so a live key is never dropped.
+  A held key still replays and a create without a key is unaffected. A load
+  keeps every answer within the TTL, so a restart never drops a live key.
+  A create in flight is never evicted. A new segment starts every TTL/24 and
+  is deleted once the next one is older than the TTL.
+- If the state dir cannot be written, the writer retries with backoff (1 s
+  doubling to 30 s) and answers pile up in memory. At `max_pending_bytes`
+  (default 64 MiB, whole broker) a create with a new key answers 503
+  `idempotency_store_unwritable` (Retry-After 30), because a key lost at a
+  restart could make a second room. Held keys still replay; unkeyed creates
+  and guests without the switch are unaffected. Nothing is dropped. The
+  broker logs once when this opens and once when a write succeeds again.
+- A start does not wait for the store: the answers on disk load in the
+  background (about 12 s for 1.1M answers on an Apple M4). Until then a
+  keyed create for a guest with the switch on answers 503
+  `idempotency_store_loading` (Retry-After 2); creates without a key, and
+  guests without the switch, are unaffected.
+- Rollback: set `native_idempotency` back to false for the guest (config
+  edit and reload, or PATCH). Held keys still replay until the TTL; the
+  files in `state_dir/native-idempotency/` can be deleted after.
+
 ## Room terminals
 
 Room terminal routes (`/v1/sandboxes/<id>/terminals` and below) reach a hotel
@@ -1131,7 +1192,9 @@ Each create answer has `X-Broker-Hotel`, `X-Broker-Queue-Ms`,
   answers (48 hours), deleted-room tombstones, room end records (24 hours),
   images, and guest→hotel→room mappings in `state_dir/client-state.json` (mode 0600). After a restart, a repeated create with
   the same key returns the first answer (compat creates, and native creates
-  of a guest with `ready_rooms`; see "Ready rooms on native creates"), a
+  of a guest with `ready_rooms`; see "Ready rooms on native creates"; native
+  creates of a guest with `native_idempotency` keep theirs in
+  `state_dir/native-idempotency/`), a
   room keeps its client id, and
   `GET /v1/hotels/<id>/receipts` still filters correctly for each guest
   (the room→guest mapping is persisted, so a reload does not expose another

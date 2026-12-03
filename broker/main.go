@@ -183,6 +183,8 @@ type config struct {
 	Hotels         []hotelConfig `json:"hotels"`
 	Guests         []guestConfig `json:"guests"`
 	InsecureCookie bool          `json:"insecure_cookie"` // true only for plain-HTTP local tests
+	// NativeIdemStore bounds the native idempotency store (native_idem.go).
+	NativeIdemStore nativeIdemConfig `json:"native_idempotency_store,omitempty"`
 	// MaxExecSeconds is the longest exec the broker accepts (default 14,400).
 	// Keep it at or below the hotels' CATHEDRAL_SANDBOX_EXEC_TIMEOUT_MAX.
 	MaxExecSeconds int `json:"max_exec_seconds"`
@@ -710,6 +712,10 @@ type broker struct {
 	// per broker, from the config file or a join (admission.go).
 	requireAttestationNoted sync.Once
 
+	// Native create Idempotency-Key answers of guests with
+	// native_idempotency (native_idem.go); never under compat.mu.
+	nidem *nativeIdemStore
+
 	// Durable client state (state.go).
 	savedUUIDs map[string]string // broker room id -> client id, from the state file
 	dirty      atomic.Bool
@@ -835,6 +841,7 @@ func loadBroker(path string) (*broker, error) {
 	}
 	b := &broker{cfgPath: path, cfg: c, alerts: alerts, guests: map[string]*guestState{}, byKey: map[string]*guestState{}, byUUID: map[string]*room{}, compat: newCompat(), answers: newAnswerPool(), nexec: newNativeExecs(), shares: map[string]*liveShare{}, started: time.Now()}
 	b.freshEnforcement = freshGuestEnforcementFor(c)
+	b.nidem = openNativeIdemStore(c.NativeIdemStore, c.StateDir) // reads its answers in the background
 	for _, gc := range c.Guests {
 		if gc.EscapeFreshGuest != nil && !b.freshEnforcement.complete() {
 			log.Printf("guest %s: escape_fresh_guest configured, but escape_fresh_measurements is empty: no fresh guest kit is known, not advertised (AB#683)", gc.ID)
@@ -2228,6 +2235,10 @@ func (b *broker) handleCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 		writeErr(w, 400, "bad_body", "cannot read body")
 		return
 	}
+	if b.nativeIdemFirst(g, r) {
+		b.nativeIdemCreate(w, r, g, raw, tRecv) // a key held by the native idempotency store (native_idem.go)
+		return
+	}
 	if b.nativeReplays(g, r) {
 		// A keyed create on the native door's replay (spec 2c section 2,
 		// native_claim.go): the runner owns the key, and its owner runs
@@ -2235,6 +2246,10 @@ func (b *broker) handleCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 		b.idemRun(w, r, g, raw, true, idemDoorNative, func(w http.ResponseWriter, body []byte, rq *claimRequest) {
 			b.createNative(w, r, g, body, rq, true, tRecv)
 		})
+		return
+	}
+	if b.nativeIdemOn(g, r) {
+		b.nativeIdemCreate(w, r, g, raw, tRecv) // a guest with native_idempotency on (native_idem.go)
 		return
 	}
 	b.createNative(w, r, g, raw, b.nativeUnkeyedRequest(g, r, raw), false, tRecv)

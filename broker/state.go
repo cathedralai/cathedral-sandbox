@@ -61,6 +61,10 @@ func (b *broker) saveLoop(ctx context.Context) {
 	if b.cfg.StateDir == "" {
 		return
 	}
+	// The native idempotency store saves in its own goroutine and never
+	// under compat.mu (native_idem.go); its last batch is written at stop.
+	nidemDone := b.nidem.start(ctx)
+	defer func() { <-nidemDone }()
 	t := time.NewTicker(stateSaveEvery)
 	defer t.Stop()
 	for {
