@@ -585,7 +585,9 @@ func headerNames(h http.Header) string {
 // Test 8. A create that breaks one rule goes cold with today's answer, for a
 // guest with ready_rooms on as for one without (g2, the control): the same
 // status, document and header names, no claim, the ready room left ready,
-// and the counter names the rule.
+// and the counter names the rule. A field whose own check refuses the
+// create before admission (workspace, placement, tunables in
+// this rig) gets today's refusal and is not counted.
 func TestNativeIneligibleColdByteForByte(t *testing.T) {
 	cc := newClaimChain(t, []string{"a"}, 1, nil)
 	ctx := context.Background()
@@ -596,6 +598,13 @@ func TestNativeIneligibleColdByteForByte(t *testing.T) {
 	}{
 		{"field env", "fields", "", nativeBodyWith(map[string]any{"env": map[string]string{"A": "b"}}), nil},
 		{"field entrypoint", "fields", "", nativeBodyWith(map[string]any{"entrypoint": []string{"sleep", "1"}}), nil},
+		{"field user", "fields", "", nativeBodyWith(map[string]any{"user": "1000"}), nil},
+		{"field workdir", "fields", "", nativeBodyWith(map[string]any{"workdir": "/srv"}), nil},
+		{"field registry_auth", "fields", "", nativeBodyWith(map[string]any{"registry_auth": map[string]string{"username": "u", "password": "p"}}), nil},
+		{"field workspace", "", "", nativeBodyWith(map[string]any{"workspace": "ws-none"}), nil},
+		{"field snapshot_id", "fields", "", nativeBodyWith(map[string]any{"snapshot_id": "a.snap-none"}), nil},
+		{"field placement", "", "", nativeBodyWith(map[string]any{"placement": "any"}), nil},
+		{"field tunables", "", "", nativeBodyWith(map[string]any{"tunables": map[string]any{}}), nil},
 		{"header create bytes", "header", "", nativeBody("a"), []string{returnCreateHeader, "1"}},
 		{"header owner signature", "header", "", nativeBody("a"), []string{"X-Cathedral-Owner-Signature", "sig", "X-Cathedral-Owner-Timestamp", "1"}},
 		{"network internet", "network", "", nativeBodyWith(map[string]any{"network": "internet"}), nil},
@@ -613,13 +622,15 @@ func TestNativeIneligibleColdByteForByte(t *testing.T) {
 	for _, c := range cases {
 		got := cc.native(ctx, "key1", c.idem, c.body, c.hdr...)
 		control := cc.native(ctx, "key2", c.idem, c.body, c.hdr...)
-		if got.status != control.status || got.status != 202 || !reflect.DeepEqual(shapeOf(docOf(got)), shapeOf(docOf(control))) || headerNames(got.hdr) != headerNames(control.hdr) {
+		if got.status != control.status || !reflect.DeepEqual(shapeOf(docOf(got)), shapeOf(docOf(control))) || headerNames(got.hdr) != headerNames(control.hdr) {
 			t.Fatalf("%s: flagged %d %v %s; control %d %v %s; want the same cold answer", c.name, got.status, got.hdr, got.body, control.status, control.hdr, control.body)
 		}
 		if cc.claimsOn("a") != 0 || cc.counts("a").ready != ready || docOf(got)["run_id"] != nil {
 			t.Fatalf("%s: %d claims, %d ready (want %d): a create that breaks a rule claimed", c.name, cc.claimsOn("a"), cc.counts("a").ready, ready)
 		}
-		want[c.rule]++
+		if c.rule != "" { // "": refused before admission, so never counted
+			want[c.rule]++
+		}
 	}
 	cold := cc.wouldOf("g1")["cold"].(map[string]any)
 	for rule, n := range want {
