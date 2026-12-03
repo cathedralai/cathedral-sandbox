@@ -595,7 +595,10 @@ func receiptErr(w http.ResponseWriter, err error) {
 // hostCancel asks the host to close generation gen and answers its close
 // record's stopped_at. Idempotent on the host: a repeat returns the same record.
 func (s *vmStore) hostCancel(ctx context.Context, h vmHostConfig, id string, gen uint64) (int64, *vmCallErr) {
-	doc, cerr := s.call(ctx, h, vmCancelCallTimeout, nil, "cancel", id, strconv.FormatUint(gen, 10))
+	doc, out, cerr := s.callOut(ctx, h, vmCancelCallTimeout, nil, "cancel", id, strconv.FormatUint(gen, 10))
+	if cerr != nil && cerr.code == "vm_host_refused" && vmHostNotFound(out) {
+		return s.hostCloseAfterDelete(ctx, h, id, gen, cerr)
+	}
 	if cerr != nil {
 		if cerr.code == "stale_authorization" { // exit 3: not a staleness question for cancel
 			cerr = &vmCallErr{502, "vm_host_refused", "the VM host refused to cancel this generation", false}
@@ -612,6 +615,31 @@ func (s *vmStore) hostCancel(ctx context.Context, h vmHostConfig, id string, gen
 		return 0, &vmCallErr{502, "vm_host_bad_answer", "the host's cancel answer has no stopped_at", false}
 	}
 	return at, nil
+}
+
+// hostCloseAfterDelete answers the close of generation gen when the host's
+// cancel found no VM: the VM was deleted on the host already (2 Dec: a trial
+// broker deleted a pool VM, and every later delete stopped at this cancel). A
+// host delete keeps the VM's history (vm-ctl history works after delete), so
+// a close on record there is the record a repeated cancel would have
+// answered. Anything else keeps the cancel's refusal; a history call whose
+// outcome is unknown answers that instead.
+func (s *vmStore) hostCloseAfterDelete(ctx context.Context, h vmHostConfig, id string, gen uint64, refused *vmCallErr) (int64, *vmCallErr) {
+	doc, cerr := s.call(ctx, h, vmHistoryCallTimeout, nil, "history", id, strconv.FormatUint(gen, 10))
+	if cerr != nil {
+		log.Printf("vms: host %s: %s generation %d: cancel found no VM; history answered %s", h.ID, id, gen, cerr.code)
+		if cerr.unknown {
+			return 0, cerr
+		}
+		return 0, refused
+	}
+	hl, err := parseHostHistory(doc, id, gen)
+	if err != nil {
+		log.Printf("vms: host %s: %s generation %d: cancel found no VM; history not usable: %v", h.ID, id, gen, err)
+		return 0, refused
+	}
+	log.Printf("vms: host %s: %s generation %d: already deleted on the host; its close at %d is taken from the host history", h.ID, id, gen, hl.StoppedAt)
+	return hl.StoppedAt, nil
 }
 
 // finishClose finishes a close the host has confirmed: B1 receipt, vms.json,
@@ -1203,6 +1231,21 @@ func (b *broker) getVMRun(w http.ResponseWriter, r *http.Request, id, genText st
 		doc["claimed_at"], doc["pool_account"] = claim.At, claim.From
 	}
 	writeJSON(w, 200, doc)
+}
+
+// vmHostNotFound: the host's answer is vm-ctl's not_found (exit 5, no such
+// VM directory). Only this code is read from the answer.
+func vmHostNotFound(out []byte) bool {
+	line := bytes.TrimSpace(out)
+	if i := bytes.LastIndexByte(line, '\n'); i >= 0 {
+		line = line[i+1:]
+	}
+	var doc map[string]any
+	if json.Unmarshal(line, &doc) != nil {
+		return false
+	}
+	c, _ := doc["error"].(string)
+	return c == "not_found"
 }
 
 // vmRefusalCode reads the code of a host exit 3 that is a history refusal.
