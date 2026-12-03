@@ -46,8 +46,35 @@ SEALED_DATA_STATUS = Path(os.environ.get("ROOM_SEALED_DATA_STATUS", "/run/sealed
 GUEST_PORT_WS_VERSION = 1
 # Version of pool creates with a start this hotel serves (spec 2a, AB#894): the front
 # takes start "image" on a pool create and the API waits on the entry's ready probe.
-# The broker sends a start key's pool create only to a hotel that says 1 or more.
+# The broker sends a start key's pool create only to a hotel that says 1 or more, so it is
+# sent only when the installed API serves it (pool_start_version).
 POOL_START_VERSION = 1
+# The installed API: the tarball room-kit/versions.lock pins, not this kit (room_receipts.py imports it too).
+CATHEDRAL_SRC = os.environ.get("ROOM_CATHEDRAL_SRC", "/opt/pool-room/src")
+# Only a loader under that tree counts: with none there, Python would find any other cathedral on its path.
+_POOL_START_CHECK = ("import sys, pathlib; sys.path.insert(0, sys.argv[1]); import cathedral.start_commands as s; "
+                     "assert pathlib.Path(s.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]).resolve()); "
+                     "print(int(any(getattr(e, 'ready', None) for e in s.load_start_commands().entries)))")
+_pool_start: dict = {}  # (src, COMMIT mtime) -> a settled answer; a failed check is not kept
+_pool_start_now = {"value": 0}  # what document() reports; pool_start_loop sets it
+
+
+def pool_start_version(src: str | None = None) -> int:
+    """POOL_START_VERSION when the installed API's start-command loader reads ready probes and its
+    allowlist has an entry with one (#946 and an entry like #953's), else 0. An older API (af6bf3f)
+    refuses those creates. Checked in a child process. A clean answer, 1 or 0, is kept per installed
+    commit; a failed check (timeout, exit status, wrong tree) answers 0 and is retried next time."""
+    src = src or CATHEDRAL_SRC
+    try:
+        key = (src, Path(src, "COMMIT").stat().st_mtime)
+    except OSError:
+        key = (src, None)
+    if key not in _pool_start:
+        rc, out = run([sys.executable, "-I", "-c", _POOL_START_CHECK, src], timeout=30)
+        if rc != 0 or out not in ("0", "1"):
+            return 0
+        _pool_start[key] = POOL_START_VERSION if out == "1" else 0
+    return _pool_start[key]
 
 
 def run(argv: list[str], timeout: float = 60) -> tuple[int, str]:
@@ -136,6 +163,17 @@ def images_loop() -> None:
         time.sleep(60)
 
 
+def pool_start_loop(stop: threading.Event | None = None) -> None:
+    """Check the installed API at start, then every 60 s. document() only reads the result, so a slow
+    check never holds the health document. Tests pass an Event and set it at teardown (#325)."""
+    stop = stop if stop is not None else threading.Event()
+    while not stop.is_set():
+        value = pool_start_version()
+        with _lock:
+            _pool_start_now["value"] = value
+        stop.wait(60)
+
+
 def meminfo() -> dict[str, int]:
     out = {}
     for line in Path("/proc/meminfo").read_text().splitlines():
@@ -180,6 +218,7 @@ def document() -> dict:
     size = _cached(ETC / "size.json", json.loads)
     with _lock:
         live = dict(_live)
+        pool_start = _pool_start_now["value"]
     if live["containers_at"] is None:
         rc, out = run(DOCKER + ["ps", "-q"])
         live["containers"] = len(out.split()) if rc == 0 else None
@@ -198,7 +237,7 @@ def document() -> dict:
         "runtime": "runsc" if probe.get("default_runtime") == "runsc" else probe.get("default_runtime"),
         "kernel_isolation": probe.get("kernel_isolation"),
         "guest_port_ws": GUEST_PORT_WS_VERSION,
-        "pool_start": POOL_START_VERSION,
+        "pool_start": pool_start,
         "isolation_probe": probe,
         "machine": {
             "cpu_model": machine["cpu"]["model"], "threads": machine["cpu"]["threads"],
@@ -287,6 +326,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> int:
     if "--once" in sys.argv:
         _probe.update(isolation_probe())
+        _pool_start_now["value"] = pool_start_version()
         print(json.dumps(document(), indent=2, sort_keys=True))
         return 0
     Handler.key = load_key()
@@ -294,6 +334,7 @@ def main() -> int:
     threading.Thread(target=cpu_loop, daemon=True).start()
     threading.Thread(target=containers_loop, daemon=True).start()
     threading.Thread(target=images_loop, daemon=True).start()
+    threading.Thread(target=pool_start_loop, daemon=True).start()
     threading.Thread(target=doc_loop, daemon=True).start()
     port = int(os.environ.get("ROOM_HEALTH_PORT", "18091"))
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
