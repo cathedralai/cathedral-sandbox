@@ -80,7 +80,7 @@ def fake(tmp_path, monkeypatch) -> FakeDocker:
 
 
 @pytest.fixture
-def provider(fake):  # noqa: ARG001
+def provider(fake):
     p = DockerGuestProvider()
     try:
         yield p
