@@ -121,6 +121,7 @@ The switch commit changes one catalog line: `room-1x4` (1 vCPU, 4 GiB, 10 GiB di
 - [ ] One day of the would-claim counter shows no outside `room-1x4` template creates.
 - [ ] Every hotel that can take a cold `room-1x4` create carries the #953 allowlist entry for 2bbb6194 (a hotel roll pinned to a main at or after #953). A hotel without it answers every cold `room-1x4` create 400 `start_command_not_allowed`.
 - [ ] Only hotels meant to hold desktop ready rooms say `pool_start` in health: a start key's pool create goes only there (broker/pool.go `poolStartOK`). Read every hotel's health before the PUT.
+- [ ] chi-ur is a config-file hotel (in `hotels` of config.json). The load checks `prewarm_catalog_hotels` against the hotels known at that point (broker/main.go `loadBroker`), before runtime-added hotels are read from `state_dir/hotels.json` (`loadRuntimeHotels`); a runtime-added chi-ur there fails the load, and the swap's `-trial` refuses it.
 - [ ] Disk: the restart pre-pulls every live catalog image, now the desktop image too, onto every hotel in `prewarm_catalog_hotels` (broker/prewarm.go; the disk guard skips a pull at the prefetch line). Spock reads each listed hotel's scratch and room-data % first.
 
 ### 1. Config file, applied by the swap-2 restart
