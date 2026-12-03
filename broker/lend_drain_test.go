@@ -535,3 +535,29 @@ func TestCreateAnswerWithNoRoomIDKeepsTheDrainAnchorUnknown(t *testing.T) {
 		t.Fatalf("drain after a 202 with no room id: %v", doc)
 	}
 }
+
+// A create refused before it was sent (every data connection busy) never
+// reached the hotel: it opens no uncertainty window, and an idle lent hotel
+// anchors its drain at once (Codex P2 on 137fcb2f).
+func TestCreateRefusedBeforeTheSendLeavesTheDrainAnchorKnown(t *testing.T) {
+	tc := lendChain(t)
+	lend(t, tc, "nc")
+	hn := tc.b.hotelByID("nc")
+	hn.conns.wait = 20 * time.Millisecond
+	for i := 0; i < cap(hn.conns.slots); i++ {
+		hn.conns.slots <- struct{}{}
+	}
+	g := tc.b.guestFromKey(keyedRequest("key1"))
+	if _, err := tc.b.probeCreate(context.Background(), hn, g, "alpine:3.20"); err == nil {
+		t.Fatal("the create was meant to be refused")
+	}
+	if n := hn.conns.refused.Load(); n == 0 {
+		t.Fatal("no errHotelBusy refusal happened")
+	}
+	for len(hn.conns.slots) > 0 {
+		<-hn.conns.slots
+	}
+	if doc := setDrain(t, tc, "nc", true); doc["drain_launch_id"] != launchID(0x11) {
+		t.Fatalf("drain after a create refused before the send: %v", doc)
+	}
+}

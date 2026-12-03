@@ -1172,8 +1172,9 @@ type answerRead struct {
 // bytes back; the caller calls it once it no longer holds the body.
 func (h *hotel) doHeadersMax(ctx context.Context, base, method, path string, query url.Values, body []byte, timeout time.Duration, extra http.Header, lim answerRead) (int, http.Header, []byte, func(), error) {
 	sent := time.Now()
-	status, hdr, out, release, err := h.doHeadersMaxSend(ctx, base, method, path, query, body, timeout, extra, lim)
-	if method == "POST" && path == "/v1/sandboxes" && (err != nil || status < 200 || status >= 500 || (status < 300 && !hasRoomID(out))) {
+	var reached bool // client.Do was called: a refusal before it sent nothing (errHotelBusy, errCreateDeadline)
+	status, hdr, out, release, err := h.doHeadersMaxSend(ctx, base, method, path, query, body, timeout, extra, lim, &reached)
+	if method == "POST" && path == "/v1/sandboxes" && reached && (err != nil || status < 200 || status >= 500 || (status < 300 && !hasRoomID(out))) {
 		// The one choke point of every room start (a create, a pool create,
 		// a probe): a create with no usable answer may still start its room,
 		// whoever sent it and whatever forgets it (lend.go noteLostCreate).
@@ -1182,7 +1183,7 @@ func (h *hotel) doHeadersMax(ctx context.Context, base, method, path string, que
 	return status, hdr, out, release, err
 }
 
-func (h *hotel) doHeadersMaxSend(ctx context.Context, base, method, path string, query url.Values, body []byte, timeout time.Duration, extra http.Header, lim answerRead) (int, http.Header, []byte, func(), error) {
+func (h *hotel) doHeadersMaxSend(ctx context.Context, base, method, path string, query url.Values, body []byte, timeout time.Duration, extra http.Header, lim answerRead, reached *bool) (int, http.Header, []byte, func(), error) {
 	noop := func() {}
 	if err := trialHotelCall(h.cfg.ID, method, path); err != nil {
 		return 0, nil, nil, noop, err
@@ -1226,6 +1227,7 @@ func (h *hotel) doHeadersMaxSend(ctx context.Context, base, method, path string,
 		copy.Jar = nil
 		client = &copy
 	}
+	*reached = true
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, nil, noop, err
