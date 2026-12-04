@@ -257,6 +257,10 @@ type config struct {
 	// secret stays out of this file. Both or neither; neither: no room token verifies.
 	RoomTokenKeyID      string `json:"room_token_key_id,omitempty"`
 	RoomTokenSecretFile string `json:"room_token_secret_file,omitempty"`
+	// RoomTokenEnabled lets a room token stand in for its room's guest key on that
+	// room's command routes (room_token_route.go). Off by default; on needs the
+	// key id and secret file above.
+	RoomTokenEnabled bool `json:"room_token_enabled,omitempty"`
 	// MinerHotkeyCaps is the operator-approved maximum number of joined hotels
 	// per miner hotkey. Miner joins without an entry are refused.
 	MinerHotkeyCaps map[string]int `json:"miner_hotkey_caps,omitempty"`
@@ -4110,6 +4114,14 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(p, "/v1/") {
 		g := b.guestFromKey(r)
 		if g == nil {
+			// A console room token on one room's command routes (room_token_route.go).
+			if tg, rest := b.roomTokenGuest(r); tg != nil {
+				if refuseDedicatedHeader(w, r) {
+					return
+				}
+				b.handleRoom(w, r, tg, rest)
+				return
+			}
 			if isCompat(r) {
 				compatErr(w, 401, "unauthorized", "missing or unknown Bearer key", 0)
 				return

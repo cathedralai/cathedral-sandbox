@@ -300,6 +300,14 @@ and is the same value as the API's `SESSION_GRANT_ROOM_TOKEN_SECRET`; the
 broker reads it at start only, so a change needs a restart. Neither set: no
 room token verifies. `room_token.go` has the wire format and the checks.
 
+`room_token_enabled` (default off, needs the two above) lets a valid room
+token stand in for its room's guest key on that one room's command routes:
+`POST /v1/sandboxes/<room>/exec`, `POST .../execs`, and `GET` or `DELETE
+.../execs/<id>`. The request then runs as the room's guest would send it,
+with every room check. Any other route or room, an expired, unsigned or
+unknown-kid token, a compat client, or the switch off gets the unknown key's
+401. `room_token_route.go`.
+
 ### Meter routes (AB#890)
 
 `meter_key_sha256` is the SHA-256 of a narrow key for an external meter (the
