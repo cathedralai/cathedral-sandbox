@@ -98,9 +98,12 @@ def _digest(templates: list[dict]) -> str:
     """The documented line format (broker/catalog_digest.go), computed independently."""
     def b(v: bool) -> str:
         return "true" if v else "false"
+    def extra(t: dict) -> str:
+        # Spec 2a (AB#894): start and default_network join the line only when set.
+        return "".join(f"\t{k}={t[k]}" for k in ("start", "default_network") if k in t)
     text = "".join(
         f"{t['name']}\t{t['image']}\t{b(t['live'])}\t{t['sealed']}\t{b(t.get('sealed_only', False))}\t"
-        f"{t['resources']['cpu']}\t{t['resources']['memory_gib']}\t{t['disk_gib']}\n" for t in templates)
+        f"{t['resources']['cpu']}\t{t['resources']['memory_gib']}\t{t['disk_gib']}{extra(t)}\n" for t in templates)
     return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -306,6 +309,37 @@ def test_readback_with_any_create_field_changed_is_refused(tmp_path, repos, fiel
     f.write_text(json.dumps(_catalog(rolled)))
     r = _run("readback", op, f)
     assert r.returncode == 1 and "REFUSE" in r.stdout
+
+
+def test_readback_with_start_and_default_network_matches_the_broker_line(tmp_path, repos):
+    """Spec 2a: a template with start or default_network recomputes as the broker does."""
+    up, op = repos
+    templates = [dict(TEMPLATES[0], start="image", default_network="internet"), dict(TEMPLATES[1], start="image")]
+    _commit_digest(up, _digest(templates))
+    f = tmp_path / "catalog.json"
+    f.write_text(json.dumps(_catalog(templates)))
+    r = _run("readback", op, f)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("field,value", [("start", "image"), ("default_network", "internet")])
+def test_readback_with_a_new_start_or_default_network_is_refused(tmp_path, repos, field, value):
+    """Main pins a catalog without the field; a broker showing it is another catalog."""
+    up, op = repos
+    _commit_digest(up, _digest(TEMPLATES))
+    f = tmp_path / "catalog.json"
+    f.write_text(json.dumps(_catalog([dict(TEMPLATES[0], **{field: value}), TEMPLATES[1]])))
+    r = _run("readback", op, f)
+    assert r.returncode == 1 and "REFUSE" in r.stdout
+
+
+@pytest.mark.parametrize("value", ["", 1, None])
+def test_readback_with_a_bad_start_is_refused(tmp_path, repos, value):
+    up, op = repos
+    _commit_digest(up, _digest(TEMPLATES))
+    f = tmp_path / "catalog.json"
+    f.write_text(json.dumps(_catalog([dict(TEMPLATES[0], start=value), TEMPLATES[1]])))
+    assert _run("readback", op, f).returncode == 1
 
 
 @pytest.mark.parametrize("text", ["not json", "{}", json.dumps({"templates": [{"name": "x"}]}),

@@ -61,6 +61,9 @@ func TestCatalogDigestChangesWithEveryCreateField(t *testing.T) {
 		"memory":      func(c *catalogTemplate) { c.MemoryGiB++ },
 		"disk":        func(c *catalogTemplate) { c.DiskGiB++ },
 		"name":        func(c *catalogTemplate) { c.Name += "-x" },
+		// spec 2a: they decide what a create gets, so they are in the digest.
+		"start":           func(c *catalogTemplate) { c.Start = "image" },
+		"default_network": func(c *catalogTemplate) { c.DefaultNetwork = "internet" },
 	}
 	for field, mutate := range mutations {
 		ts := append([]catalogTemplate(nil), catalogTemplates...)
@@ -95,6 +98,10 @@ func TestCatalogDigestRecomputesFromCatalogResponse(t *testing.T) {
 				CPU       int `json:"cpu"`
 				MemoryGiB int `json:"memory_gib"`
 			} `json:"resources"`
+
+			// spec 2a: shown only when set.
+			Start          string `json:"start"`
+			DefaultNetwork string `json:"default_network"`
 		} `json:"templates"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
@@ -103,7 +110,8 @@ func TestCatalogDigestRecomputesFromCatalogResponse(t *testing.T) {
 	ts := make([]catalogTemplate, 0, len(resp.Templates))
 	for _, v := range resp.Templates {
 		ts = append(ts, catalogTemplate{Name: v.Name, Image: v.Image, Live: v.Live, Sealed: sealedOffer(v.Sealed),
-			SealedOnly: v.SealedOnly, CPU: v.Resources.CPU, MemoryGiB: v.Resources.MemoryGiB, DiskGiB: v.DiskGiB})
+			SealedOnly: v.SealedOnly, CPU: v.Resources.CPU, MemoryGiB: v.Resources.MemoryGiB, DiskGiB: v.DiskGiB,
+			Start: v.Start, DefaultNetwork: v.DefaultNetwork})
 	}
 	if got := catalogDigestOf(ts); got != catalogDigest() {
 		t.Fatalf("digest from the catalog response %s, compiled %s", got, catalogDigest())

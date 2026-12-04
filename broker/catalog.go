@@ -54,6 +54,14 @@ type catalogTemplate struct {
 	// SealedOnly is true for LFM. Creates always go to the sealed pool.
 	// If Sealed is not ready, every create is refused.
 	SealedOnly bool
+	// Start is the hotel create's start: "image" runs the image's
+	// ENTRYPOINT and CMD when the hotel's per-digest allowlist names them
+	// (spec 2a). "" sends no start, so the room runs sleep infinity.
+	Start string
+	// DefaultNetwork is the network a create that names neither network
+	// nor network_allow gets (spec 2a 3.4). "" keeps the fail-closed
+	// deny_all.
+	DefaultNetwork string
 }
 
 // LFM3-1.7B image. llama.cpp b11960, Q4_K_M GGUF. Published from #488
@@ -189,6 +197,14 @@ func (t catalogTemplate) catalogView() map[string]any {
 		view["sealed_only"] = true
 		view["hardware_class"] = sealedHardwareClass
 	}
+	// Only when set, as sealed_only: the catalog of a template without them
+	// reads as it always did, and the digest readback stays the same.
+	if t.Start != "" {
+		view["start"] = t.Start
+	}
+	if t.DefaultNetwork != "" {
+		view["default_network"] = t.DefaultNetwork
+	}
 	return view
 }
 
@@ -270,6 +286,14 @@ func applyCatalogTemplate(req map[string]any) *apiErr {
 	}
 	if t.SealedOnly {
 		req["sealed"] = true
+	}
+	if t.Start != "" {
+		req["start"] = t.Start
+	}
+	// A create that names no network gets the template's default; one that
+	// names any network, or an allow list, keeps its own (spec 2a 3.4).
+	if t.DefaultNetwork != "" && req["network"] == nil && req["network_allow"] == nil {
+		req["network"] = t.DefaultNetwork
 	}
 	delete(req, "template")
 	return nil

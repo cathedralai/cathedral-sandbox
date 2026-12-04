@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Download the pinned inputs of the VM bundle build and check each sha256.
 
-Writes one directory per group under --out (host/, ovmf/, go/, python/), with the files of
+Writes one directory per group under --out (host/, ovmf/, go/, python/, guest/), with the files of
 scripts/vm_bundle_build_inputs.json by their "group". A file whose bytes do not match its pin
 is deleted and the run fails. Nothing is executed.
 
@@ -21,7 +21,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 SCHEMA = "cathedral.vm.bundle-build-inputs/v1"
-GROUPS = ("host", "ovmf", "go", "python")
+GROUPS = ("host", "ovmf", "go", "python", "guest")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~%-]{0,200}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 LIMIT = 512 << 20

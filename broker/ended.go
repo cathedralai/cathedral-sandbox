@@ -391,10 +391,11 @@ func (b *broker) minerExitLost(h *hotel, rm *room) bool {
 	return false
 }
 
-// noteListed keeps what a hotel list says about rm for its end record.
-// Caller holds b.mu.
-func (rm *room) noteListed(labels map[string]string, expiresAt, endReason string) {
+// noteListed keeps what a hotel list says about rm for its end record, and
+// its listed state for the pool (spec 2a, bug 2). Caller holds b.mu.
+func (rm *room) noteListed(labels map[string]string, expiresAt, state, endReason string) {
 	rm.labels = labels
+	rm.listedState = state
 	if expiresAt != rm.expiresRaw {
 		rm.expiresRaw = expiresAt
 		rm.expiresAt = time.Time{}

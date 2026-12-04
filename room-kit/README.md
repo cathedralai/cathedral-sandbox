@@ -644,6 +644,17 @@ daemon keeps the values and adds them to requests outside the room.
   `secrets.key`, root only, mode 0600). Sealed hotels set
   `ROOM_SECRETS_PERSIST=0`: values stay in SNP guest memory and a reboot
   loses them.
+- Runtime mode (G4): `ROOM_SECRETS_PERSIST=0` with `ROOM_SECRETS_RUNTIME=1`
+  also writes one plain file, `secrets.json` (mode 0600), in the egress
+  unit's systemd runtime directory `/run/pool-room-egress-secrets` (0700,
+  `RuntimeDirectoryPreserve=restart`). A crash or restart of the egress
+  unit keeps the values; a stop of the unit, of the docker unit, or of the
+  guest removes them. The start refuses unless `RUNTIME_DIRECTORY` is set,
+  it is on tmpfs, and no swap is on. An old kit ignores the name and stays
+  memory only. Sealed builds take it from `SEALED_ROOM_SECRETS_RUNTIME`
+  (default 0).
+- Every persisting store saves a put or a delete before it is visible; a
+  failed save answers 500 `secret_store_failed` and changes nothing.
 - Receipts sign the policy with the credential references (host, header
   name, secret name). No log line, answer or receipt has a value.
 

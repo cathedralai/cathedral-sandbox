@@ -154,7 +154,7 @@ jobs:
           . /etc/os-release
           [ "$VERSION_CODENAME" = resolute ] || { echo "runner is $PRETTY_NAME; the pinned mmdebstrap is for resolute" >&2; exit 1; }
       - name: Fetch the pinned inputs (each sha256 is checked)
-        run: python3 -I scripts/fetch_vm_bundle_inputs.py --out "$RUNNER_TEMP/inputs" --group host --group ovmf --group go --group python
+        run: python3 -I scripts/fetch_vm_bundle_inputs.py --out "$RUNNER_TEMP/inputs" --group host --group ovmf --group go --group python --group guest
       - name: Install mmdebstrap, Go, python-zstandard, the firmware and sev-snp-measure
         run: |
           sudo -n dpkg -i "$RUNNER_TEMP"/inputs/host/mmdebstrap_1.5.7-3_all.deb
@@ -211,6 +211,7 @@ jobs:
           VM_BUNDLE_BASE_LOCK=$GITHUB_WORKSPACE/room-kit/vm/locks/base-root.packages.lock
           VM_BUNDLE_KERNEL_LOCK=$GITHUB_WORKSPACE/room-kit/vm/locks/kernel.packages.lock
           VM_BUNDLE_TOOLS=$RUNNER_TEMP/tools
+          VM_BUNDLE_GUEST_INPUTS=$RUNNER_TEMP/inputs/guest
           VM_BUNDLE_APT_CACHE=$RUNNER_TEMP/apt-cache
           SOURCE_DATE_EPOCH=$epoch
           VM_BUNDLE_OVMF=$RUNNER_TEMP/ovmf/usr/share/ovmf/OVMF.amdsev.fd

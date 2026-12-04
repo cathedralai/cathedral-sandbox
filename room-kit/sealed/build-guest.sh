@@ -152,6 +152,11 @@ if [ "$DATA_GIB" != 0 ]; then
   DATA_WS=/srv/sealed-data/workspaces
 fi
 
+# G4: egress secrets kept across an egress restart, in the egress unit's tmpfs runtime
+# directory (room_egress.py). Off by default until its activation checks pass on the test
+# hotel (hold, revoke and restore; the start limit); part of the measured room.env.
+[[ "${SEALED_ROOM_SECRETS_RUNTIME:-0}" =~ ^[01]$ ]] || { echo "SEALED_ROOM_SECRETS_RUNTIME must be 0 or 1" >&2; exit 1; }
+
 # Synced volumes (AB#789, docs/SEALED_DATA_VOLUME.md): SEALED_ROOM_VOLUMES=1 turns on the
 # guest volume agent. The switch, the registry and gateway origins and the registry keys are
 # in the measured room.env, so a guest only trusts the registry its measurement names. 0 or
@@ -455,6 +460,7 @@ ROOM_NET_BRIDGE_PREFIX=rmnet
 ROOM_RECEIPTS=1
 ROOM_RECEIPTS_LISTEN=\${SEALED_LINK_GUEST_IP:?}:18090
 ROOM_SECRETS_PERSIST=0
+ROOM_SECRETS_RUNTIME=${SEALED_ROOM_SECRETS_RUNTIME:-0}
 ROOM_SECRETS_PER_OWNER=4096
 ROOM_WORKSPACES=${SEALED_ROOM_WORKSPACES:-0}
 ROOM_WORKSPACES_SOURCE=$DATA_WS

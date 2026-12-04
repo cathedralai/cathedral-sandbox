@@ -121,7 +121,20 @@ RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
 # credential, cathedral/sandbox_api.py, AB#1109) and a50e5323 (#895, signed VM bundle list, cathedral/vm_bundles.py,
 # AB#1033). These are the only changes to cathedral/ and pyproject.toml since 98dac64; the hotel batch roll needs both.
 # Same make-dist.sh; af6bf3f builds to the same sha twice.
-CATHEDRAL_COMMIT=af6bf3f
-CATHEDRAL_TARBALL=dist/cathedral-af6bf3f.tar.gz
-CATHEDRAL_TARBALL_SHA256=71ba8f3d51cd70c81c27d91d8a20a822b782d03884de5d234c0317245f614f17
+# Pinned 2026-12-03 to 0a3ef4d: main after #946 (pool creates with an allowlisted start and a ready probe,
+# cathedral/sandbox_guest.py and cathedral/start_commands.py, spec 2a PR C, AB#894) and #953 (start_commands.json
+# row for the pool desktop 2bbb6194, cathedral-desktop :pool-e8821b0d, with its ready probe, AB#894). The kit
+# installs no other copy of start_commands.json, so hotels allow 2bbb6194 only once this pin is sealed, and
+# /room/health says pool_start 1 only from an API like this one (room_health.pool_start_version).
+# These are the only changes to cathedral/ and pyproject.toml since af6bf3f. Same make-dist.sh; af6bf3f still
+# rebuilds to its pinned 71ba8f3d..., and 0a3ef4d builds to the same sha twice.
+# Pinned 2026-12-04 to f95c109: 0a3ef4d plus one start_commands.json row, the Sway pool desktop 5807abd7
+# (cathedral-desktop :pool-sway-b857953c, publish run 47277787208, AB#894), with spec 2a's ready probe. The
+# TigerVNC pool row 2bbb6194 and the tunnel rows stay. That row is the only change to cathedral/ and
+# pyproject.toml since 0a3ef4d, so hotels allow 5807abd7 only once a guest build seals this pin. Same
+# make-dist.sh; f95c109 builds to the same sha twice (on the staging host, which also rebuilds 0a3ef4d to
+# its pinned 99e05133...).
+CATHEDRAL_COMMIT=f95c109
+CATHEDRAL_TARBALL=dist/cathedral-f95c109.tar.gz
+CATHEDRAL_TARBALL_SHA256=404780096295845e7aa7394f08ee649be40caba95d12fedd7b05ff46481e4b1e
 PROBE_IMAGE=alpine:3.20

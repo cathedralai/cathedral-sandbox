@@ -111,7 +111,21 @@ type idemEntry struct {
 	// out of the map before done closes, so it is never saved; it is set
 	// only for the requests blocked on it, which need its headers.
 	claim *claimAnswer
+	// door is the door of the request that made the entry: idemDoorNative,
+	// or "" for compat (and for every entry an older binary saved). Both
+	// doors share one replay key per guest and Idempotency-Key, so a hit
+	// from the other door answers 422 (spec 2c section 2). fingerprint is
+	// the native request's body fingerprint (nativeFingerprintOf); a native
+	// hit with another body answers 422. header is the native answer's
+	// replayed headers (replayHeaders). All three are set only on the
+	// native door: compat entries stay as they were.
+	door        string
+	fingerprint string
+	header      http.Header
 }
+
+// idemDoorNative is the door of a native create in the replay cache.
+const idemDoorNative = "native"
 
 func newCompat() *compatState {
 	return &compatState{images: map[string]*compatImage{}, idem: map[string]*idemEntry{}, execs: map[string]*compatExec{}, tombs: map[string]compatTomb{}}
@@ -174,6 +188,12 @@ type capture struct {
 func (c *capture) Header() http.Header         { return c.hdr }
 func (c *capture) WriteHeader(s int)           { c.status = s }
 func (c *capture) Write(p []byte) (int, error) { return c.buf.Write(p) }
+
+// compatPortSocket reports whether a compat room request is a WebSocket on
+// the guest port socket (ports/<p>/ws), which `ctcli desktop` opens.
+func compatPortSocket(r *http.Request, tail string) bool {
+	return isWebSocketUpgrade(r) && guestPortWSTail(tail)
+}
 
 func (b *broker) roomByUUID(g *guestState, id string) *room {
 	b.mu.Lock()
@@ -377,6 +397,25 @@ func (b *broker) compatIdemLimit(w http.ResponseWriter, r *http.Request, g *gues
 // exactly today's steps.
 func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestState, limit int64, create bool, fn func(http.ResponseWriter, []byte, *claimRequest)) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, limit))
+	b.idemRun(w, r, g, body, create, "", fn)
+}
+
+// idemRun is compatIdemRun over a body already read, for door ("" compat,
+// or idemDoorNative). The native door (spec 2c section 2) is a create only:
+// a keyed native create of a guest with ready_rooms on (handleCreate). It
+// differs from compat in five places, and compat is unchanged:
+//   - its request record carries the native fingerprint, salted by door
+//     (nativeFingerprintOf), so a claim outcome of one door answers 422 to
+//     the other;
+//   - a client key that starts with auto: goes cold (no request record)
+//     rather than 400;
+//   - its entry carries its door, fingerprint and replayed headers, and a
+//     hit from the other door, or a native hit with another body, answers
+//     422 in the requester's envelope;
+//   - a 499 is not kept (its create runs under WithoutCancel anyway);
+//   - its errors use the native envelope.
+func (b *broker) idemRun(w http.ResponseWriter, r *http.Request, g *guestState, body []byte, create bool, door string, fn func(http.ResponseWriter, []byte, *claimRequest)) {
+	native := door == idemDoorNative
 	key := r.Header.Get("Idempotency-Key")
 	var rq *claimRequest
 	if create {
@@ -386,8 +425,16 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 		// The prefix marks the broker's own keys, and recovery keeps no
 		// outcome for them: after a restart a retry under such a client key
 		// would find no claim outcome and could claim a second room.
-		compatErr(w, 400, "invalid_idempotency_key", "an Idempotency-Key may not start with "+claimAutoKeyPrefix+"; send this create with another key", 0)
-		return
+		if !native {
+			compatErr(w, 400, "invalid_idempotency_key", "an Idempotency-Key may not start with "+claimAutoKeyPrefix+"; send this create with another key", 0)
+			return
+		}
+		// Native (spec 2c rule 8): the create goes cold, so it never has a
+		// claim outcome to lose; its cold answer is kept as any other.
+		rq = nil
+	}
+	if native && rq != nil {
+		rq.native, rq.fingerprint = true, nativeFingerprintOf(body)
 	}
 	if key == "" {
 		fn(w, body, rq)
@@ -408,6 +455,9 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 		if rq != nil {
 			return rq.fingerprint
 		}
+		if native {
+			return nativeFingerprintOf(body)
+		}
 		return claimFingerprintOf(body)
 	}
 	if claimKey {
@@ -417,7 +467,7 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 		// guest with ready_rooms on waits: a guest without it keeps today's
 		// steps (work order PR 5, "Must not change").
 		if (rq != nil || b.readyRoomsOn(g)) && !b.claimRecordsRead() {
-			compatErr(w, 503, "sold_out", "ready rooms are sold out for a moment while the broker reads its claim records; retry shortly", 1)
+			doorErr(w, native, 503, "sold_out", "ready rooms are sold out for a moment while the broker reads its claim records; retry shortly", 1)
 			return
 		}
 		// A claim outcome for the key comes before today's replay cache. A
@@ -427,7 +477,7 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 		// replacement (item 6) sets that history aside, so a written outcome
 		// would add nothing (claim_recovery.go, unknown).
 		if a := b.pool.claimOutcome(k); a != nil {
-			writeClaimReplay(w, a, fingerprint())
+			writeClaimReplayDoor(w, a, fingerprint(), native)
 			return
 		}
 		afterClaimLook()
@@ -443,20 +493,31 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 			// this look and the new entry below are one step against it.
 			if a := b.pool.claimOutcome(k); a != nil {
 				b.compat.mu.Unlock()
-				writeClaimReplay(w, a, fingerprint())
+				writeClaimReplayDoor(w, a, fingerprint(), native)
 				return
 			}
 		}
 		e = &idemEntry{done: make(chan struct{}), at: time.Now()}
+		if native {
+			e.door, e.fingerprint = door, fingerprint()
+		}
 		b.compat.idem[k] = e
 		b.compat.mu.Unlock()
+		if native {
+			defer b.endEntryOnPanic(k, e)
+		}
 		c := &capture{hdr: http.Header{}, status: 200}
 		fn(c, body, rq)
 		if rq != nil && rq.answer != nil {
 			b.publishClaimAnswer(k, e, rq.answer) // never in today's replay cache
 		} else {
 			e.status, e.body = c.status, c.buf.Bytes()
-			if c.status == 429 || c.status >= 500 || c.hdr.Get("Retry-After") != "" { // a retry may run it again
+			if native {
+				e.header = replayHeaders(c.hdr)
+			}
+			// A retry may run it again. Native also drops a 499: its keyed
+			// create outlives the caller, so a 499 is never its outcome.
+			if c.status == 429 || c.status >= 500 || c.hdr.Get("Retry-After") != "" || (native && c.status == 499) {
 				b.compat.mu.Lock()
 				delete(b.compat.idem, k)
 				b.compat.mu.Unlock()
@@ -469,6 +530,13 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 		}
 	} else {
 		b.compat.mu.Unlock()
+		// The door and the native fingerprint are the entry's from its
+		// start, so another door or body is refused without the wait.
+		// Compat on compat has no body check, as before.
+		if e.door != door || (native && e.fingerprint != fingerprint()) {
+			writeKeyReusedDoor(w, native)
+			return
+		}
 		beforeIdemWait()
 		select {
 		case <-e.done:
@@ -481,14 +549,70 @@ func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestS
 			// headers included, or 422 for another body, on the path or off
 			// it (a count other than 1 is another body).
 			if fingerprint() != a.fingerprint {
-				writeKeyReused(w)
+				writeKeyReusedDoor(w, native)
 				return
 			}
 			setClaimHeaders(w.Header(), a)
+		} else {
+			for kk, v := range e.header {
+				w.Header()[kk] = append([]string(nil), v...)
+			}
 		}
 	}
 	w.WriteHeader(e.status)
 	_, _ = w.Write(e.body)
+}
+
+// endEntryOnPanic ends native owner entry e of replay key k when its create
+// panics: an entry still running is never saved or swept, so without this
+// the key would wait in flight until a restart and every retry with it. The
+// entry leaves the map, its waiters get a 500 (not kept), and the panic goes
+// on to the server's recovery.
+func (b *broker) endEntryOnPanic(k string, e *idemEntry) {
+	p := recover()
+	if p == nil {
+		return
+	}
+	b.compat.mu.Lock()
+	if b.compat.idem[k] == e {
+		delete(b.compat.idem, k)
+	}
+	b.compat.mu.Unlock()
+	select {
+	case <-e.done:
+	default:
+		e.status, e.body = 500, []byte(`{"error":{"code":"internal_error","message":"the create failed inside the broker; retry"}}`+"\n")
+		close(e.done)
+	}
+	panic(p)
+}
+
+// replayHeaders is the part of a native create answer's headers a replay
+// carries (spec 2c section 2): the receipt headers (X-Room-*), the hotel and
+// the placement tier, and Retry-After for the waiters of an answer that is
+// not kept. Per-request timings and anything else are not kept.
+func replayHeaders(src http.Header) http.Header {
+	out := http.Header{}
+	copyRoomHeaders(out, src)
+	for _, k := range []string{"X-Broker-Hotel", "X-Broker-Placement-Tier", "Retry-After"} {
+		if v := src.Values(k); len(v) > 0 {
+			out[k] = append([]string(nil), v...)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// doorErr writes an error in the envelope of the request's door: the native
+// {"error": {"code", "message"}} with Retry-After, or compatErr's.
+func doorErr(w http.ResponseWriter, native bool, status int, code, msg string, retryAfter int) {
+	if native {
+		writeLimitErr(w, &apiErr{status, code, msg}, retryAfter)
+		return
+	}
+	compatErr(w, status, code, msg, retryAfter)
 }
 
 // compatMaxCount bounds count on one compat create (AB#865). The call is
@@ -633,6 +757,12 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 	native["resources"] = res
 	if env, ok := req["env"].(map[string]any); ok && len(env) > 0 {
 		native["env"] = env // the hotel checks the names; the room needs them to run the task
+	}
+	// A template's start, or the client's (spec 2a): the hotel checks it
+	// against its per-digest allowlist. The native path passes it through
+	// already; compat builds the body field by field and dropped it.
+	if s, ok := req["start"]; ok && s != nil {
+		native["start"] = s
 	}
 	net, nerr := compatNetwork(req["network"], req["network_allow"])
 	if nerr != nil {
@@ -905,10 +1035,25 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 				"gone_at": rec.GoneAt.UTC().Format(time.RFC3339Nano)})
 			return
 		}
+		// A port socket on an ended room answers the native 410, as on the
+		// native route (handleRoom's writeGone), so a viewer stops retrying.
+		if rec := b.endedByUUID(g.cfg.ID, id); rec != nil && compatPortSocket(r, tail) && b.writeGone(w, g, rec.ID) {
+			return
+		}
 		compatErr(w, 404, "sandbox_not_found", "no sandbox "+id, 0)
 		return
 	}
 	bid := rm.id
+	// The guest port socket (ctcli desktop): the capture in the default branch
+	// cannot hijack, so it goes to handleRoom with the real writer, which
+	// enters the room itself. Native gates, pump, 5 s recheck and revoke; its
+	// refusals come in the native error format (spec 2b r2, P1).
+	if compatPortSocket(r, tail) {
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = "/v1/sandboxes/" + bid + "/" + tail
+		b.handleRoom(w, r2, g, bid+"/"+tail)
+		return
+	}
 	// A background command's poll checks the room's revocation itself
 	// (compatExecPoll): a result finished before the revoke stays readable.
 	if strings.HasPrefix(tail, "execs/") {
@@ -1018,7 +1163,7 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 			writeJSON(w, 200, doc)
 		})
 	case tail == "network" && (r.Method == "PUT" || r.Method == "POST" || r.Method == "PATCH"):
-		if b.networkFixedRefusal(w, rm, "network", r.Method) { // a claimed room keeps deny_all (ready_rooms.go)
+		if b.networkFixedRefusal(w, rm, "network", r.Method) { // expose only, since spec 2a (ready_rooms.go)
 			return
 		}
 		b.compatSetNetwork(w, r, rm, id)

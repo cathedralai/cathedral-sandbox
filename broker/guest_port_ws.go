@@ -7,9 +7,12 @@ package main
 import (
 	"context"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,7 +33,47 @@ const (
 	// guestPortWSRecheck is how often a live socket re-checks that its room
 	// still exists and runs.
 	guestPortWSRecheck = 5 * time.Second
+	// guestPortSocketsPerHotel caps one guest's live port sockets on one hotel,
+	// every kind together (native raw, compat raw, and the viewer in P2), so no
+	// guest fills a hotel's 256 (spec 2b r3, 3.1). No per-guest override: the
+	// only user, the API's guest, peaked at 4 open (30 Nov to 2 Dec); every 429
+	// is logged so the need for one shows.
+	guestPortSocketsPerHotel = 32
 )
+
+// portSocketKey is one guest on one hotel.
+type portSocketKey struct{ guest, hotel string }
+
+// takePortSocket takes one of the guest's port socket slots on the hotel, or
+// reports false at the cap. release gives it back once; it is safe to call
+// more than once. The count lives in memory only: live sockets end with the
+// process.
+func (b *broker) takePortSocket(guest, hotel string) (release func(), limit int, ok bool) {
+	limit = b.portSocketCap
+	if limit <= 0 {
+		limit = guestPortSocketsPerHotel
+	}
+	k := portSocketKey{guest, hotel}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.portSockets[k] >= limit {
+		return nil, limit, false
+	}
+	if b.portSockets == nil {
+		b.portSockets = map[portSocketKey]int{}
+	}
+	b.portSockets[k]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.portSockets[k]--; b.portSockets[k] <= 0 {
+				delete(b.portSockets, k)
+			}
+		})
+	}, limit, true
+}
 
 // guestPortWSVersion turns a health field into a version: absent or below 1 is 0.
 func guestPortWSVersion(v *int) int32 {
@@ -52,9 +95,10 @@ func (b *broker) portSocketRoomLive(h *hotel, hid string) bool {
 	return rm != nil && rm.state == stRunning
 }
 
-// proxyGuestPortWS passes a room port WebSocket to the hotel. hid is the
-// hotel's room id, bid the guest-facing id, tail ports/<port>/ws.
-func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hotel, hid, bid, tail string) {
+// proxyGuestPortWS passes a room port WebSocket to the hotel. guest is the
+// caller's guest id, hid the hotel's room id, bid the guest-facing id, tail
+// ports/<port>/ws. Native, compat and (in P2) viewer sockets all come here.
+func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hotel, guest, hid, bid, tail string) {
 	// Fail closed: only a hotel that advertised the capability in its last good
 	// /room/health is dialed. Unknown, absent or not yet heard from is unsupported.
 	if h.guestPortWS.Load() < guestPortWSVersion1 {
@@ -76,6 +120,19 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 		writeErr(w, 502, "hotel_unreachable", "hotel "+h.cfg.ID+" did not answer")
 		return
 	}
+	// The cap per guest per hotel, before any hotel byte. The slot is held
+	// until this function returns: after the pump ends, or on any refusal
+	// below. The handshake runs on its own context, so a client that leaves
+	// mid-handshake holds it at most the handshake timeout.
+	release, limit, ok := b.takePortSocket(guest, h.cfg.ID)
+	if !ok {
+		log.Printf("port socket: guest %s at its cap of %d on hotel %s: 429 port_sockets_guest_limit", guest, limit, h.cfg.ID)
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, 429, "port_sockets_guest_limit",
+			"this account has "+strconv.Itoa(limit)+" port sockets open on this sandbox's hotel; close one and retry")
+		return
+	}
+	defer release()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -112,7 +169,11 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 			req.Header[k] = v
 		}
 	}
-	timer := time.AfterFunc(terminalWSHandshakeTimeout, cancel)
+	handshakeTimeout := b.portWSHandshake
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = terminalWSHandshakeTimeout
+	}
+	timer := time.AfterFunc(handshakeTimeout, cancel)
 	resp, err := client.Do(req)
 	timer.Stop()
 	if err != nil {

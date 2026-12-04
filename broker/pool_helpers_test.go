@@ -32,6 +32,11 @@ type fakePoolRoom struct {
 	labels   map[string]string
 	expires  time.Time
 	receipts [][]byte // this room's receipts in the front's current chain
+	// state and endReason are what the room list says ("" state: running),
+	// as sandbox_guest.py lists a room whose container ended: "failed" and
+	// why.
+	state     string
+	endReason string
 }
 
 // fakePoolCall is one request the fake got.
@@ -52,6 +57,18 @@ type fakePoolHotel struct {
 	n       int
 	rooms   map[string]*fakePoolRoom
 	calls   []fakePoolCall
+
+	// Spec 2a knobs. The network route: networkFail answers every change
+	// 503; networkDelay waits before answering; networkMode is what a change
+	// answers it applied ("": the mode asked for). poolStart: /room/health
+	// says pool_start 1. noStartCommand: a create with start is signed with
+	// no start_command.
+	networkFail    bool
+	networkDelay   time.Duration
+	networkMode    string
+	poolStart      bool
+	noStartCommand bool
+
 	// Knobs.
 	signNoPool    bool          // sign creates without "pool": true (the front withholds it)
 	signOtherKey  bool          // sign creates with a key the binding does not name
@@ -74,6 +91,10 @@ type fakePoolHotel struct {
 	coldImages    map[string]bool // a prefetch of one of these answers 502: the image stays cold
 	readFail      bool
 	prefetchGate  chan struct{} // non-nil: a prefetch waits for it
+
+	// signOtherRequest: the create receipt's customer_request_sha256 is not
+	// the hash of the body received.
+	signOtherRequest bool
 }
 
 func newFakePoolHotel(t *testing.T) *fakePoolHotel {
@@ -115,12 +136,15 @@ func (f *fakePoolHotel) receipt(priv ed25519.PrivateKey, st map[string]any) []by
 	return raw
 }
 
-// createStatement is the statement of a create receipt of room id.
-func (f *fakePoolHotel) createStatement(id, image string, pool bool) map[string]any {
+// createStatement is the statement of a create receipt of room id whose
+// request body was body: the front signs the body's sha256 as
+// customer_request_sha256 (room_receipts.py fields).
+func (f *fakePoolHotel) createStatement(id, image string, pool bool, body []byte) map[string]any {
+	req := sha256.Sum256(body)
 	st := map[string]any{"schema": sealedReceiptSchema, "binding_sha256": f.binding, "hotel": "miner", "action": "create",
 		"target": "POST /v1/sandboxes", "sandbox_id": id, "image": image, "status": 201,
 		"network_policy": map[string]any{"mode": "deny_all", "allow": []string{}}, "room_sequence": 1,
-		"room_previous_receipt_sha256": nil, "issued_at": time.Now().Unix()}
+		"room_previous_receipt_sha256": nil, "issued_at": time.Now().Unix(), "customer_request_sha256": hex.EncodeToString(req[:])}
 	if pool {
 		st["pool"] = true
 	}
@@ -128,20 +152,36 @@ func (f *fakePoolHotel) createStatement(id, image string, pool bool) map[string]
 }
 
 // addRoom puts a pool-labelled room on the hotel, as one left from before
-// a broker restart. receipts: "pool" (its receipt 1), "claim" (a claim
-// after it), "create" (a create not signed pool), "pool-other-image" (a pool
-// receipt 1 of an image that is no key). None: the front's chain holds
-// nothing for it.
+// a broker restart. receipts: "pool" (its receipt 1, the node-22 pool
+// create), "claim" (a claim after it), "create" (a create not signed pool),
+// "pool-other-image" (a pool receipt 1 of an image that is no key). None:
+// the front's chain holds nothing for it.
 func (f *fakePoolHotel) addRoom(id string, receipts ...string) {
+	f.addRoomBody(id, poolCreateBody(testPoolKey("node-22")), receipts...)
+}
+
+// addRoomBody is addRoom with "pool" and "create" signed for create body
+// body, as the front signs the body it received.
+func (f *fakePoolHotel) addRoomBody(id string, body []byte, receipts ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	var doc struct {
+		Image string `json:"image"`
+		Start string `json:"start"`
+	}
+	_ = json.Unmarshal(body, &doc)
 	r := &fakePoolRoom{id: id, labels: map[string]string{poolLabel: "1", guestLabel: poolGuestID}, expires: time.Now().Add(4 * time.Hour)}
 	for _, kind := range receipts {
 		switch kind {
 		case "pool", "create":
-			r.receipts = append(r.receipts, f.receipt(f.priv, f.createStatement(id, nodeImage(), kind == "pool")))
+			st := f.createStatement(id, doc.Image, kind == "pool", body)
+			if doc.Start != "" && !f.noStartCommand {
+				st["start_command"] = []string{"desktop-supervise"} // as the POST route signs it
+			}
+			r.receipts = append(r.receipts, f.receipt(f.priv, st))
 		case "pool-other-image":
-			r.receipts = append(r.receipts, f.receipt(f.priv, f.createStatement(id, "alpine:3.20", true)))
+			other := poolKey{image: "alpine:3.20", resources: map[string]any{"vcpu": 1, "memory_gib": 4, "disk_gib": 10}}
+			r.receipts = append(r.receipts, f.receipt(f.priv, f.createStatement(id, other.image, true, poolCreateBody(other))))
 		case "claim":
 			prev := sha256.Sum256(r.receipts[len(r.receipts)-1])
 			r.receipts = append(r.receipts, f.receipt(f.priv, map[string]any{"schema": sealedReceiptSchema, "binding_sha256": f.binding,
@@ -155,6 +195,28 @@ func (f *fakePoolHotel) addRoom(id string, receipts ...string) {
 func nodeImage() string {
 	t, _ := templateByName("node-22")
 	return t.Image
+}
+
+// testPoolKey is the pool key of catalog template name, as loadReadyRooms
+// makes it.
+func testPoolKey(name string) poolKey {
+	t, ok := templateByName(name)
+	if !ok {
+		panic("no template " + name)
+	}
+	k := poolKey{name: t.Name, image: t.Image, resources: t.resources(), diskGiB: t.DiskGiB}
+	k.bodySHA = poolBodySHA(k)
+	return k
+}
+
+// setListed sets what the room list says about room id: its state ("":
+// running) and end_reason.
+func (f *fakePoolHotel) setListed(id, state, endReason string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r := f.rooms[id]; r != nil {
+		r.state, r.endReason = state, endReason
+	}
 }
 
 func (f *fakePoolHotel) callsOf(method, prefix string) []fakePoolCall {
@@ -218,7 +280,11 @@ func (f *fakePoolHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.diskPct != nil {
 			live["room_data_used_pct"] = *f.diskPct
 		}
-		reply(200, map[string]any{"slots": f.slots, "sandboxes_running": len(f.rooms), "live": live})
+		health := map[string]any{"slots": f.slots, "sandboxes_running": len(f.rooms), "live": live}
+		if f.poolStart {
+			health["pool_start"] = 1
+		}
+		reply(200, health)
 	case p == "/room/attestation":
 		if f.attestFail || f.healthFail {
 			reply(503, map[string]any{"error": "down"})
@@ -253,8 +319,16 @@ func (f *fakePoolHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		list := []map[string]any{}
 		for _, id := range ids {
 			rm := f.rooms[id]
-			list = append(list, map[string]any{"id": id, "state": "running", "labels": rm.labels,
-				"resources": map[string]any{"vcpu": 1, "memory_gib": 4, "disk_gib": 10}, "expires_at": rm.expires.UTC().Format(time.RFC3339)})
+			state := rm.state
+			if state == "" {
+				state = "running"
+			}
+			doc := map[string]any{"id": id, "state": state, "labels": rm.labels,
+				"resources": map[string]any{"vcpu": 1, "memory_gib": 4, "disk_gib": 10}, "expires_at": rm.expires.UTC().Format(time.RFC3339)}
+			if rm.endReason != "" {
+				doc["end_reason"] = rm.endReason
+			}
+			list = append(list, doc)
 		}
 		reply(200, map[string]any{"sandboxes": list})
 	case p == "/v1/sandboxes" && r.Method == "POST" && f.createFail:
@@ -264,6 +338,7 @@ func (f *fakePoolHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Image  string            `json:"image"`
 			Labels map[string]string `json:"labels"`
 			TTL    int               `json:"ttl_seconds"`
+			Start  string            `json:"start"`
 		}
 		_ = json.Unmarshal(body, &doc)
 		f.n++
@@ -290,9 +365,17 @@ func (f *fakePoolHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.signOtherKey {
 			_, priv, _ = ed25519.GenerateKey(rand.Reader)
 		}
-		st := f.createStatement(named, doc.Image, !f.signNoPool)
+		signed := body
+		if f.signOtherRequest {
+			signed = append(append([]byte(nil), body...), ' ')
+		}
+		st := f.createStatement(named, doc.Image, !f.signNoPool, signed)
 		if f.signOtherBind {
 			st["binding_sha256"] = strings.Repeat("ab", 32)
+		}
+		if doc.Start != "" && !f.noStartCommand {
+			// The front signs the argv the hotel ran (room_receipts.py fields).
+			st["start_command"] = []string{"desktop-supervise"}
 		}
 		rc := f.receipt(priv, st)
 		rm.receipts = append(rm.receipts, rc)
@@ -327,6 +410,36 @@ func (f *fakePoolHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			list = []json.RawMessage{}
 		}
 		reply(200, map[string]any{"sandbox_id": id, "binding_sha256": f.binding, "count": len(list), "room_head": head, "receipts": list})
+	case strings.HasPrefix(p, "/v1/sandboxes/") && strings.HasSuffix(p, "/network") && r.Method != "GET":
+		// The hotel's network switch (sandbox_server.py set_network), as the
+		// front forwards it.
+		id := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/sandboxes/"), "/network")
+		if d := f.networkDelay; d > 0 {
+			f.mu.Unlock()
+			time.Sleep(d)
+			f.mu.Lock()
+		}
+		if f.networkFail {
+			reply(503, map[string]any{"error": map[string]any{"code": "network_change_failed"}})
+			return
+		}
+		if f.rooms[id] == nil {
+			reply(404, map[string]any{"error": map[string]any{"code": "sandbox_not_found"}})
+			return
+		}
+		var doc struct {
+			Mode  string   `json:"mode"`
+			Allow []string `json:"allow"`
+		}
+		_ = json.Unmarshal(body, &doc)
+		mode := doc.Mode
+		if f.networkMode != "" {
+			mode = f.networkMode
+		}
+		if doc.Allow == nil {
+			doc.Allow = []string{}
+		}
+		reply(200, map[string]any{"sandbox_id": id, "network": map[string]any{"mode": mode, "allow": doc.Allow}})
 	case strings.HasPrefix(p, "/v1/sandboxes/") && r.Method == "DELETE":
 		if d := f.deleteDelay; d > 0 {
 			f.mu.Unlock()
