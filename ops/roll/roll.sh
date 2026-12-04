@@ -131,6 +131,8 @@ rooms() {
   # hotel API ("no guest ip or key file"). Only the broker's restart guard can prove such a hotel empty
   # (guard_rooms); the broker's hotel document (rooms_in_use) is not enough: it leaves out rooms the
   # guard counts (rooms the API holds, failed and unknown lists, unreaped batches).
+  # A guest-TLS hotel can also still hold a host key file while its guest already serves only
+  # /room/attestation on the plain port: it answers 403 https_required. That is the same case.
   local r
   r=$(ssh -n "${SSHO[@]}" "root@$HOST" "$STAGE/post_hotel.sh $D /v1/sandboxes GET < /dev/null" 2>/dev/null | python3 -I -c '
 import base64, json, sys
@@ -140,7 +142,11 @@ try:
         print("nokey")
     else:
         b = json.loads(base64.b64decode(d["body_b64"]))
-        print(len(b.get("sandboxes", [])) if d["status"] == 200 else "?")
+        err = b.get("error") if isinstance(b, dict) else None
+        if d["status"] == 403 and isinstance(err, dict) and err.get("code") == "https_required":
+            print("nokey")
+        else:
+            print(len(b.get("sandboxes", [])) if d["status"] == 200 else "?")
 except Exception:
     print("?")')
   [ "$r" = nokey ] && r=$(guard_rooms)
