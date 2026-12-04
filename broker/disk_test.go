@@ -457,3 +457,242 @@ func TestDiskAdmitByUseConfigChecked(t *testing.T) {
 		}
 	}
 }
+
+// disk_full on the capacity rows follows the placer's diskFits for the smallest
+// room (the base disk), and is null with no reading (a reader says unknown). Live
+// shapes: budget hotels with disk_extra_gib 0 are never full; admit-by-use hotels
+// are full at or over their line.
+func TestCapacityRowsSayDiskFullFromTheAdmissionRule(t *testing.T) {
+	tc := newChain(t)
+	setAdmitByUse(tc, "a", 86, pctp(50)) // under its line: takes rooms
+	setAdmitByUse(tc, "b", 86, pctp(90)) // over its line: refuses every room
+	setAdmitByUse(tc, "c", 80, nil)      // no reading yet
+	status, doc := tc.call(t, "key1", "GET", "/v1/broker/capacity", nil)
+	if status != 200 {
+		t.Fatalf("capacity: %d %v", status, doc)
+	}
+	read := func(doc map[string]any) map[string]any {
+		got := map[string]any{}
+		for _, x := range doc["hotels"].([]any) {
+			d := x.(map[string]any)
+			v, ok := d["disk_full"]
+			if !ok {
+				t.Fatalf("hotel %v has no disk_full key", d["id"])
+			}
+			got[d["id"].(string)] = v
+		}
+		return got
+	}
+	got := read(doc)
+	if got["a"] != false || got["b"] != true || got["c"] != nil {
+		t.Fatalf("disk_full a=%v b=%v c=%v, want false true nil", got["a"], got["b"], got["c"])
+	}
+	// Reserved and escape hotels: disk_extra_gib 0 with a reading is NOT full.
+	setHotel(tc, "a", func(h *hotel) {
+		h.cfg.DiskAdmitUsedPct, h.cfg.DiskExtraGiB, h.roomsUnchecked, h.roomDataPct = nil, intp(0), false, pctp(95)
+	})
+	_, doc = tc.call(t, "key1", "GET", "/v1/broker/capacity", nil)
+	if got := read(doc); got["a"] != false {
+		t.Fatalf("disk_full a=%v for disk_extra_gib 0 with a reading, want false", got["a"])
+	}
+}
+
+// AB#1150: free_rooms on the capacity reads follows the placer's diskFits for the
+// smallest room (the base disk). A hotel whose disk refuses even that reports 0;
+// a hotel under its line, a budget hotel (any disk_extra_gib, even 0), or one
+// with no room_data_used_pct reading yet reports what it did before.
+func capacityFree(t *testing.T, tc *testChain) (map[string]int, int) {
+	t.Helper()
+	status, doc := tc.call(t, "key1", "GET", "/v1/broker/capacity", nil)
+	if status != 200 {
+		t.Fatalf("capacity: %d %v", status, doc)
+	}
+	free := map[string]int{}
+	for _, x := range doc["hotels"].([]any) {
+		d := x.(map[string]any)
+		free[d["id"].(string)] = int(d["free_rooms"].(float64))
+	}
+	total := 0
+	for _, c := range doc["classes"].(map[string]any) {
+		total += int(c.(map[string]any)["free_rooms"].(float64))
+	}
+	return free, total
+}
+
+// Live shapes: reserved and escape hotels have disk_extra_gib 0, the shared sealed
+// hotels admit by use at 86 percent, the chi-sealed one at 80, a signer has no disk
+// config at all. Only a hotel at or over its admit line is full.
+func TestCapacityFreeRoomsIsZeroOnlyWhereDiskRefusesABaseRoom(t *testing.T) {
+	tc := newChain(t)
+	base, baseTotal := capacityFree(t, tc)
+	for _, id := range []string{"a", "b", "c"} {
+		if base[id] == 0 {
+			t.Fatalf("baseline free rooms %v, want rooms on every hotel", base)
+		}
+	}
+	setDiskBudget(tc, "a", intp(0)) // extra 0 with a reading: NOT full
+	setHotel(tc, "a", func(h *hotel) { h.roomDataPct = pctp(95) })
+	setAdmitByUse(tc, "b", 86, pctp(90))                           // over its line: full
+	setHotel(tc, "c", func(h *hotel) { h.roomDataPct = pctp(95) }) // no disk config at all
+	got, total := capacityFree(t, tc)
+	if got["a"] != base["a"] || got["b"] != 0 || got["c"] != base["c"] {
+		t.Fatalf("free rooms a=%d b=%d c=%d, want %d 0 %d", got["a"], got["b"], got["c"], base["a"], base["c"])
+	}
+	if want := baseTotal - base["b"]; total != want {
+		t.Fatalf("class total %d, want %d (b's rooms out)", total, want)
+	}
+	setAdmitByUse(tc, "b", 86, pctp(50)) // under its line: unchanged
+	if got, _ := capacityFree(t, tc); got["b"] != base["b"] {
+		t.Fatalf("free rooms b=%d at 50 percent of an 86 line, want %d", got["b"], base["b"])
+	}
+	setAdmitByUse(tc, "b", 86, nil) // no reading: today's count
+	if got, _ := capacityFree(t, tc); got["b"] != base["b"] {
+		t.Fatalf("free rooms b=%d with no reading, want today's %d", got["b"], base["b"])
+	}
+	setAdmitByUse(tc, "b", 80, pctp(80)) // chi-sealed shape, at its line
+	if got, _ := capacityFree(t, tc); got["b"] != 0 {
+		t.Fatalf("free rooms b=%d at its 80 line, want 0", got["b"])
+	}
+}
+
+// The placer keeps its own disk rule: a budget-0 hotel still reports its free rooms,
+// takes a base room, and refuses a big one as disk_sold_out.
+func TestBudgetZeroHotelKeepsFreeRoomsAndTakesBaseRooms(t *testing.T) {
+	tc := newChain(t)
+	base, _ := capacityFree(t, tc)
+	setDiskBudget(tc, "b", intp(0))
+	setHotel(tc, "b", func(h *hotel) { h.roomDataPct = pctp(95) })
+	if got, _ := capacityFree(t, tc); got["b"] != base["b"] {
+		t.Fatalf("free rooms b=%d, want %d", got["b"], base["b"])
+	}
+	onB := map[string]any{"hotels": []string{"b"}}
+	if id := tc.room(t, "key1", diskBody(10, onB)); !strings.HasPrefix(id, "b.") {
+		t.Fatalf("a 10 GiB room landed on %q, want b", id)
+	}
+	wantDiskRefused(t, tc, diskBody(50, onB))
+}
+
+// AB#1156: rooms above 50 GiB on a disk-admit hotel with scratch_gib.
+func setScratch(tc *testChain, id string, gib int) {
+	setHotel(tc, id, func(h *hotel) { h.cfg.ScratchGiB = &gib })
+}
+
+func bigFree(tc *testChain, id string) (free int, ok bool, held int) {
+	setHotel(tc, id, func(h *hotel) { free, ok = h.bigRoomFree(); held = h.bigDiskHeld() })
+	return
+}
+
+func TestBigRoomNeedsItsWholeDiskUnderTheAdmitLine(t *testing.T) {
+	tc := newChain(t)
+	onB := map[string]any{"hotels": []string{"b"}}
+	// nc-sealed-2 on 3 Dec: 300 GiB scratch at 70.2%, line 86: 47 GiB left.
+	setAdmitByUse(tc, "b", 86, pctp(70.2))
+	setScratch(tc, "b", 300)
+	if free, ok, _ := bigFree(tc, "b"); !ok || free != 47 {
+		t.Fatalf("big_room_free_gib %d %v, want 47", free, ok)
+	}
+	wantDiskRefused(t, tc, diskBody(100, onB))
+	tc.room(t, "key1", diskBody(50, onB)) // the default disk keeps the admit-by-use rule
+	tc.room(t, "key1", diskBody(50, onB))
+
+	// nc-sealed-4 on 3 Dec: 150 GiB scratch at 10.6%: 113 GiB left, one 100 GiB room.
+	setAdmitByUse(tc, "b", 86, pctp(10.6))
+	setScratch(tc, "b", 150)
+	tc.room(t, "key1", diskBody(100, onB))
+	if free, _, held := bigFree(tc, "b"); held != 100 || free != 13 {
+		t.Fatalf("after one 100 GiB room: free %d held %d, want 13 and 100", free, held)
+	}
+	wantDiskRefused(t, tc, diskBody(100, onB))
+	wantDiskRefused(t, tc, diskBody(150, onB))
+	tc.room(t, "key1", diskBody(50, onB))
+}
+
+func TestBigRoomGoesToTheHotelWhoseScratchFitsIt(t *testing.T) {
+	tc := newChain(t)
+	setAdmitByUse(tc, "a", 86, pctp(70.2))
+	setScratch(tc, "a", 300)
+	setAdmitByUse(tc, "b", 86, pctp(69.4))
+	setScratch(tc, "b", 300)
+	setAdmitByUse(tc, "c", 86, pctp(10.6))
+	setScratch(tc, "c", 150)
+	if id := tc.room(t, "key1", diskBody(100, nil)); !strings.HasPrefix(id, "c.") {
+		t.Fatalf("100 GiB room %q, want it on c (the only scratch with 100 GiB left)", id)
+	}
+	wantDiskRefused(t, tc, diskBody(100, nil))
+}
+
+func TestBigRoomWithoutScratchIsAdmittedByUseAsBefore(t *testing.T) {
+	tc := newChain(t)
+	onB := map[string]any{"hotels": []string{"b"}}
+	setAdmitByUse(tc, "b", 86, pctp(70.2))
+	tc.room(t, "key1", diskBody(150, onB))
+	if _, ok, held := bigFree(tc, "b"); ok || held != 150 {
+		t.Fatalf("no scratch_gib: ok %v held %d, want false and 150", ok, held)
+	}
+}
+
+func TestBigRoomDiskComesBackWhenTheRoomGoes(t *testing.T) {
+	tc := newChain(t)
+	onB := map[string]any{"hotels": []string{"b"}}
+	setAdmitByUse(tc, "b", 86, pctp(10.6))
+	setScratch(tc, "b", 150)
+	id := tc.room(t, "key1", diskBody(100, onB))
+	wantDiskRefused(t, tc, diskBody(100, onB))
+	if status, doc := tc.call(t, "key1", "DELETE", "/v1/sandboxes/"+id, nil); status != 204 {
+		t.Fatalf("delete: %d %v", status, doc)
+	}
+	setHotel(tc, "b", func(h *hotel) {
+		for _, rm := range h.rooms {
+			rm.vanished = time.Now().Add(-time.Minute)
+		}
+	})
+	tc.b.syncHotel(context.Background(), tc.b.hotelByID("b"))
+	if _, _, held := bigFree(tc, "b"); held != 0 {
+		t.Fatalf("after delete: held %d, want 0", held)
+	}
+	setHotel(tc, "b", func(h *hotel) { h.roomDataPct = pctp(10.6) }) // the sync read the fake's health, which has no reading
+	tc.room(t, "key1", diskBody(100, onB))
+}
+
+func TestBigRoomFailedCreateGivesItsDiskBack(t *testing.T) {
+	tc := newChain(t)
+	onB := map[string]any{"hotels": []string{"b"}}
+	setAdmitByUse(tc, "b", 86, pctp(10.6))
+	setScratch(tc, "b", 150)
+	tc.hotels["b"].mu.Lock()
+	tc.hotels["b"].createFail = 503
+	tc.hotels["b"].mu.Unlock()
+	if status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", diskBody(100, onB)); status != 503 {
+		t.Fatalf("failing hotel: got %d %v", status, doc)
+	}
+	if _, _, held := bigFree(tc, "b"); held != 0 {
+		t.Fatalf("after a failed create: held %d, want 0", held)
+	}
+}
+
+func TestScratchConfigChecked(t *testing.T) {
+	for _, bad := range []int{0, -1, 1<<20 + 1} {
+		if checkDiskConfig(hotelConfig{ScratchGiB: &bad}) == nil {
+			t.Fatalf("scratch_gib %d accepted", bad)
+		}
+	}
+	ok := 300
+	if err := checkDiskConfig(hotelConfig{ScratchGiB: &ok}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// After a broker start h.rooms is empty until the first room list answers,
+// so the big rooms already on the hotel would not count: a big room waits
+// for that list, a room of the default disk does not.
+func TestBigRoomWaitsForTheFirstRoomListAfterAStart(t *testing.T) {
+	tc := newChain(t)
+	onB := map[string]any{"hotels": []string{"b"}}
+	setAdmitByUse(tc, "b", 86, pctp(10))
+	setScratch(tc, "b", 600)
+	setHotel(tc, "b", func(h *hotel) { h.roomsUnchecked = true })
+	wantDiskRefused(t, tc, diskBody(150, onB))
+	tc.room(t, "key1", diskBody(50, onB))
+	setHotel(tc, "b", func(h *hotel) { h.roomsUnchecked = false })
+	tc.room(t, "key1", diskBody(150, onB))
+}

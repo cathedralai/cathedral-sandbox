@@ -20,8 +20,10 @@ const (
 	resizeName  = "usr/lib/cathedral/resize2fs"
 	attestName  = "usr/lib/cathedral/cathedral-vm-attest"
 	vmToolName  = "usr/lib/cathedral/cathedral-vm"
+	storageName = "usr/lib/cathedral/cathedral-storage"
 	attestAs    = "cathedral-attest"
 	vmToolAs    = "cathedral-vm"
+	storageAs   = "cathedral-storage"
 	newRootPath = "" // vmroot's default, /newroot
 )
 
@@ -45,15 +47,16 @@ func newRootAdapter(m manifest) rootAdapter {
 		}
 		*dst = vmroot.Tool{Path: t.Path, SHA256: t.SHA256}
 	}
-	// The two tools the customer runs are bound from the initrd, which is measured. Their pins must
+	// The three tools the customer runs are bound from the initrd, which is measured. Their pins must
 	// still be in the manifest, so a closure that drops one is refused here.
-	for _, name := range []string{attestName, vmToolName} {
+	for _, name := range []string{attestName, vmToolName, storageName} {
 		if _, ok := m.Executables[name]; !ok {
 			a.err = errors.New("initrd manifest pins no " + name)
 			return a
 		}
 	}
-	a.binds = []vmroot.Bind{{Source: "/" + attestName, Name: attestAs}, {Source: "/" + vmToolName, Name: vmToolAs}}
+	a.binds = []vmroot.Bind{{Source: "/" + attestName, Name: attestAs}, {Source: "/" + vmToolName, Name: vmToolAs},
+		{Source: "/" + storageName, Name: storageAs}}
 	return a
 }
 
@@ -80,8 +83,9 @@ func (a rootAdapter) FirstBoot(ctx context.Context, fsArea *os.File, base Base, 
 		Verity: a.verity, Resize2fs: a.resize, FS: fsArea,
 		Base: vmroot.Base{File: base.File, DiskBytes: base.DiskBytes, DataBytes: base.DataBytes, RootHash: base.RootHash},
 		Tree: vmroot.TreeOptions{
-			Identity: vmroot.Identity{VMID: id.VMID, IdentitySHA256: id.SHA256Hex(), SSHPublicKey: id.SSHPublicKey},
-			Random:   rand.Reader, Cut: cut,
+			Identity: vmroot.Identity{VMID: id.VMID, IdentitySHA256: id.SHA256Hex(), SSHPublicKey: id.SSHPublicKey,
+				AwaitsAssignment: id.Version == 2},
+			Random: rand.Reader, Cut: cut,
 		},
 	})
 	if err != nil {
@@ -93,9 +97,10 @@ func (a rootAdapter) FirstBoot(ctx context.Context, fsArea *os.File, base Base, 
 	return rec.Key, nil
 }
 
-// Start is step 5: mount, then the runtime binds, network file and cloud-init marker, then ready (the
-// status record) and switch_root. vmroot calls ready first and moves nothing unless it returns nil.
-func (a rootAdapter) Start(ctx context.Context, fsArea *os.File, link []byte, ready func() error) error {
+// Start is step 5: mount, then the runtime binds, network file and cloud-init marker (and for a v2
+// identity the assign-wait runtime files), then ready (the status record) and switch_root. vmroot
+// calls ready first and moves nothing unless it returns nil.
+func (a rootAdapter) Start(ctx context.Context, fsArea *os.File, link []byte, id vmidentity.Identity, ready func() error) error {
 	if a.err != nil {
 		return a.err
 	}
@@ -106,7 +111,11 @@ func (a rootAdapter) Start(ctx context.Context, fsArea *os.File, link []byte, re
 	if err != nil {
 		return err
 	}
-	if err := m.Finish(vmroot.FinishConfig{Link: link, KernelRelease: a.release, Tools: a.binds}); err != nil {
+	cfg := vmroot.FinishConfig{Link: link, KernelRelease: a.release, Tools: a.binds}
+	if id.Version == 2 {
+		cfg.AssignIdentity = id.Raw
+	}
+	if err := m.Finish(cfg); err != nil {
 		return err
 	}
 	return m.SwitchRoot(ready)

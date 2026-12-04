@@ -5,7 +5,8 @@
     "linux-source-7.0.0_7.0.0-44.44_all.deb": {
       "group": "kernel",
       "sha256": "1ebe9c770567b8b45e81d490c4af8aa2ccb0e21433c80b94c43423a358447a03",
-      "url": "https://launchpad.net/ubuntu/+archive/primary/+files/linux-source-7.0.0_7.0.0-44.44_all.deb"
+      "url": "https://launchpad.net/ubuntu/+archive/primary/+files/linux-source-7.0.0_7.0.0-44.44_all.deb",
+      "mirrors": ["http://archive.ubuntu.com/ubuntu/pool/main/l/linux/linux-source-7.0.0_7.0.0-44.44_all.deb"]
     },
     "bc_1.07.1-4build1_amd64.deb": {
       "group": "kernel-host",

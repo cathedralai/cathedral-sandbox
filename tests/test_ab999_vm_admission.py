@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import shlex
+import re
 import shutil
 import subprocess
 import sys
@@ -42,6 +43,9 @@ with open(path + ".log", "a") as log:
 verb = args[0]
 unit = args[-1]
 u = state.setdefault(unit, {"active": False, "enabled": False})
+if verb == "show" and u.get("show_sleep"):
+    import time
+    time.sleep(u["show_sleep"])
 if verb == "start": u["active"] = True
 elif verb == "stop": u["active"] = False
 elif verb == "enable":
@@ -51,9 +55,14 @@ elif verb == "disable":
     u["enabled"] = False
     if "--now" in sys.argv: u["active"] = False
 elif verb == "show":
-    act = "active" if u["active"] else "inactive"
+    act = u.get("active_state") or ("active" if u["active"] else "inactive")
     if "--value" in sys.argv: print(act)
-    else: print(f"ActiveState={act}\nUnitFileState={'enabled' if u['enabled'] else 'disabled'}")
+    else:
+        print(f"ActiveState={act}")
+        if not u.get("no_unit_file_state"):
+            # An explicitly empty file_state is printed empty: systemd does that for a unit with no file.
+            print(f"UnitFileState={u['file_state'] if 'file_state' in u else ('enabled' if u['enabled'] else 'disabled')}")
+        if not u.get("no_cgroup"): print(f"ControlGroup={u.get('cgroup', '')}")
 json.dump(state, open(path, "w"))
 '''
 FAKE_LOG = '#!/bin/sh\necho "$(basename "$0") $*" >> "$FAKE_STATE.tools"\n'
@@ -111,15 +120,22 @@ class Host:
         self.env.pop("SSH_ORIGINAL_COMMAND", None)
         self.facts()
 
-    def facts(self, mem_total_gib=512, mem_avail_gib=None, threads=64, asids=16, current=0):
+    def facts(self, mem_total_gib=512, mem_avail_gib=None, threads=64, asids=16, current=0, usable_gib=None):
         p = self.root / "proc"
         p.mkdir(exist_ok=True)
         avail = mem_total_gib if mem_avail_gib is None else mem_avail_gib
         (p / "meminfo").write_text(f"MemTotal:       {mem_total_gib * 1048576} kB\nMemFree:        1 kB\n"
                                    f"MemAvailable:   {avail * 1048576} kB\n")
+        # The guest guard reads free pages outside CMA (snp_model): no CMA and no zone min here, so
+        # usable now is usable_gib, by default MemAvailable.
+        free = (avail if usable_gib is None else usable_gib) * 262144
+        (p / "zoneinfo").write_text(f"Node 0, zone   Normal\n  pages free     {free}\n        min      0\n"
+                                    f"        managed  {mem_total_gib * 262144}\n        nr_free_pages {free}\n"
+                                    "        nr_free_cma 0\n        cma      0\n")
         (p / "cpuinfo").write_text("".join(f"processor\t: {i}\nmodel name\t: x\n\n" for i in range(threads)))
         cg = self.root / "sys" / "fs" / "cgroup"
         cg.mkdir(parents=True, exist_ok=True)
+        (cg / "cgroup.controllers").write_text("cpu memory misc\n")  # the unified hierarchy
         (cg / "misc.capacity").write_text(f"sev 0\nsev_es {asids}\n")
         if current is None:
             (cg / "misc.current").unlink(missing_ok=True)
@@ -129,6 +145,13 @@ class Host:
     def switch_on(self):
         (self.root / "etc" / "cathedral").mkdir(parents=True, exist_ok=True)
         (self.root / "etc" / "cathedral" / "snp-vm-host.json").write_text('{"bundles": []}\n')
+
+    def declare_extra_guests(self, *entries, raw: str | None = None):
+        """The host file with extra_snp_guests, where vm_capacity.py reads it (VM_CAPACITY_ROOT)."""
+        d = self.root / "etc" / "cathedral"
+        d.mkdir(parents=True, exist_ok=True)
+        text = json.dumps({"bundles": [], "extra_snp_guests": list(entries)}) if raw is None else raw
+        (d / "snp-vm-host.json").write_text(text)
 
     def set_unit(self, unit: str, active: bool, enabled: bool | None = None):
         state = json.loads(self.state.read_text()) if self.state.exists() else {}
@@ -163,10 +186,16 @@ class Host:
         self.set_unit(f"room-sealed-{name}-escape.service", active)
         return self.units / f"room-sealed-{name}-escape.service"
 
-    def vm(self, name, vcpus=2, mem=4, disk=20, alloc_mib=None, active=False, enabled=None):
-        """A VM directory as vm_ctl.py create writes it (vm.env), optionally with a sparse root.raw."""
+    def vm(self, name, vcpus=2, mem=4, disk=20, alloc_mib=None, active=False, enabled=None, proven_stopped=False):
+        """A VM directory as vm_ctl.py create writes it (vm.env), optionally with a sparse root.raw.
+
+        A VM holds its memory, vCPUs and ASID unless it is proven stopped. By default this one has a
+        run without a close record, so it holds whatever its unit says; proven_stopped=True is a VM
+        with a closed (or no) run, which holds only while its unit is enabled, active or not empty."""
         d = self.vms / name
         d.mkdir(parents=True)
+        if not proven_stopped:
+            (d / ".run-open").write_text("")
         (d / "vm.env").write_text("".join(f"{k}='{v}'\n" for k, v in {
             "VM_NAME": name, "VM_DIR": d, "VM_VCPUS": vcpus, "VM_MEM_GIB": mem, "VM_DISK_GIB": disk,
             "VM_SSH_PORT": 22000 + len(list(self.vms.iterdir())), "VM_SLOT": 0}.items()))
@@ -230,6 +259,9 @@ def cap(host, monkeypatch):
     mod = load_capacity()
     monkeypatch.setattr(mod, "GUEST_OVERHEAD_MIB", 1024)
     monkeypatch.setattr(mod, "VM_MIN_HOST_FREE_GIB", 0)
+    monkeypatch.setattr(mod, "ASID_LOOK_WAIT", 0)
+    # vm_ctl.py's history reader, as the ledger sees it: Host.vm marks a VM whose last run has no close.
+    monkeypatch.setattr(mod, "launch_unresolved", lambda name: (host.vms / name / ".run-open").exists())
     mod.avail = {}  # device -> bytes; the default device gets 10 TiB
     real_device = mod.device_of
     mod.fs_mounts = {}  # path prefix -> fake device, for tests with two file systems
@@ -435,6 +467,25 @@ def test_memory_live_start_uses_mem_available(host, cap):
     assert refused(cap, cap.check_start, "vm1") == "memory"
 
 
+def test_memory_live_start_warn_only_ignores_usable_memory(host, cap):
+    # The guest guard is warn only by default: a low usable reading does not refuse a start.
+    host.vm("vm1", mem=8)
+    host.facts(mem_total_gib=512, mem_avail_gib=512, usable_gib=8)
+    cap.check_start("vm1")
+
+
+def test_memory_live_start_enforced_uses_usable_memory_not_mem_available(host, cap):
+    enforce = host.root / "etc" / "cathedral" / "snp-guest-guard.enforce"
+    enforce.parent.mkdir(parents=True, exist_ok=True)
+    enforce.write_text("")
+    host.vm("vm1", mem=8)
+    host.facts(mem_total_gib=512, usable_gib=8 + 1 + 32)
+    cap.check_start("vm1")
+    # MemAvailable counts the KHO scratch: plenty of it does not help a start.
+    host.facts(mem_total_gib=512, mem_avail_gib=512, usable_gib=8 + 1 + 31)
+    assert refused(cap, cap.check_start, "vm1") == "memory"
+
+
 def test_a_repeated_start_of_a_running_vm_is_not_checked_again(host, cap):
     host.vm("vm1", mem=8, active=True)
     host.facts(mem_total_gib=512, mem_avail_gib=1, current=16)  # full: the running VM is part of it
@@ -508,7 +559,8 @@ def test_sixteen_asid_host_takes_kits_plus_vms_up_to_sixteen(host, cap):
     host.facts(mem_total_gib=4096, threads=384, asids=16, current=14)
     cap.check_start("vm0")  # 14 in use + 1 kept for gamma + this VM = 16
     host.facts(mem_total_gib=4096, threads=384, asids=16, current=15)
-    assert refused(cap, cap.check_start, "vm0") == "asid"
+    # 15 in use, and only 2 running kits and 12 other VMs could own one.
+    assert refused(cap, cap.check_start, "vm0") == "asid_unaccounted"
 
 
 def test_live_asids_count_stopped_kits_and_vms_mid_start(host, cap):
@@ -517,25 +569,25 @@ def test_live_asids_count_stopped_kits_and_vms_mid_start(host, cap):
     host.kit("beta", active=True)
     host.kit("gamma", active=False)  # keeps its ASID while stopped
     for i in range(12):
-        host.vm(f"vm{i}", mem=1, vcpus=1, active=False, enabled=i < 11)  # 11 started, QEMU not yet counted
-    host.vm("vm12", mem=1, vcpus=1)
-    # max(misc.current 2, 2 kits + 11 enabled VMs) + 1 stopped kit + this VM = 15 <= 16.
+        # 11 started (enabled, QEMU not yet counted in misc.current); vm11 is proven stopped.
+        host.vm(f"vm{i}", mem=1, vcpus=1, active=False, enabled=i < 11, proven_stopped=True)
+    host.vm("vm12", mem=1, vcpus=1, proven_stopped=True)
+    # 3 kits + 11 enabled VMs + this VM = 15 <= 16; the stopped vm11 holds none.
     cap.check_start("vm12")
     host.set_unit("cathedral-vm-vm11.service", active=False, enabled=True)
-    host.vm("vm13", mem=1, vcpus=1)
-    # 2 + 12 + 1 + 1 = 16: still fits; one more enabled VM does not.
+    host.vm("vm13", mem=1, vcpus=1, proven_stopped=True)
+    # 3 + 12 + 1 = 16: still fits; one more VM that holds does not.
     cap.check_start("vm13")
     host.set_unit("cathedral-vm-vm12.service", active=True)
     assert refused(cap, cap.check_start, "vm13") == "asid"
-    # misc.current is the floor even when the units look idle (another guest on the chip).
-    host.facts(asids=16, current=15)
+    # misc.current is checked against who can own an ASID: with every VM proven stopped only the
+    # two running kits can, so a third in use belongs to nothing the ledger counts.
     for i in range(13):
         host.set_unit(f"cathedral-vm-vm{i}.service", active=False, enabled=False)
-    assert refused(cap, cap.check_start, "vm13") == "asid"
-    host.facts(asids=16, current=14)
+    host.facts(asids=16, current=3)
+    assert refused(cap, cap.check_start, "vm13") == "asid_unaccounted"
+    host.facts(asids=16, current=2)
     cap.check_start("vm13")
-    host.facts(asids=16, current=None)
-    assert refused(cap, cap.check_start, "vm13") == "asid"
 
 
 def test_vcpus_are_threads_less_four(host, cap):
@@ -585,6 +637,21 @@ def test_a_returned_launch_journal_alone_is_not_a_custom_guest_host(host, cap):
     (d / "host-journal.jsonl").write_text("{}\n")
     (host.root / "srv" / "sealed-hotel-x-owner.pub").write_bytes(b"\0" * 32)  # a file, not a kit dir
     cap.refuse_custom_guest_host()
+
+
+def test_the_ledger_shows_a_returned_launchs_folder_until_the_wipe(host, cap):
+    """Q5: the folder waits 72 h after the return; its bytes are listed against their file system."""
+    d = host.root / "srv" / "custom-guest" / "hotel-x" / "cg-0123456789ab"
+    (d / "disks").mkdir(parents=True)
+    (d / "disks" / "data.raw").write_bytes(os.urandom(1 << 20))
+    (d / "disks" / "escape").symlink_to(host.tmp)  # never followed
+    out = cap.report()
+    [folder] = out["custom_guest_folders"]
+    assert (folder["hotel"], folder["launch"]) == ("hotel-x", "cg-0123456789ab") and folder["bytes"] >= 1 << 20
+    [fs] = [f for f in out["filesystems"] if f["custom_guest_mib"]]
+    assert fs["custom_guest_mib"] == folder["bytes"] // (1 << 20)
+    shutil.rmtree(d)
+    assert cap.report()["custom_guest_folders"] == []
 
 
 # ---------------------------------------------------------------- install-sealed.sh assess step
@@ -840,6 +907,8 @@ def test_install_sealed_runs_the_ledger_after_its_own_checks_and_before_the_buil
     text = (SEALED / "install-sealed.sh").read_text()
     block = text.index("# Customer VMs on this host")
     assert text.index("only ${MEM_FREE_GIB} GiB RAM available") < block
+    assert text.index('check-kit-memory "$ENV_FILE"); then') < block
+    assert text.index('elif [ -e "${VM_CAPACITY_ROOT:-}/etc/cathedral/snp-guest-guard.enforce" ]; then\n  exit 1') < block
     assert block < text.index("# ---------------------------------------------------------------- 2. host packages")
     assert block < text.index('"$KIT/sealed/build-guest.sh" "$ENV_FILE"')
     block = _assess_block()
@@ -1019,7 +1088,8 @@ def test_start_refusal_writes_no_start_line_and_leaves_the_unit_disabled(host):
     assert [e["event"] for e in lines] == ["tracked_from", "start"]
 
 
-def test_two_creates_race_for_the_last_room_and_one_wins(host):
+def test_two_creates_fit_beside_each_other_and_the_second_start_is_refused(host, cap):
+    """A VM that never started holds no memory, so the creates do not compete for it; the starts do."""
     host.switch_on()
     host.facts(mem_total_gib=35)  # one 1 GiB VM with its overhead fits, two do not
     results = {}
@@ -1032,9 +1102,13 @@ def test_two_creates_race_for_the_last_room_and_one_wins(host):
         t.start()
     for t in threads:
         t.join()
-    codes = sorted(code for code, _ in results.values())
-    assert codes == [0, 5], results
-    assert [out["resource"] for code, out in results.values() if code == 5] == ["memory"]
+    assert sorted(code for code, _ in results.values()) == [0, 0], results
+    # Their history holds no start, their units are disabled and empty: neither holds compute.
+    led = cap.snapshot(states=True)
+    assert [(v.name, v.holds) for v in led.vms] == [("vm0", False), ("vm1", False)]
+    cap.check_start("vm0")
+    host.set_unit("cathedral-vm-vm0.service", active=False, enabled=True)  # vm0's start enabled its unit
+    assert refused(cap, cap.check_start, "vm1") == "memory"
 
 
 def test_create_waits_for_a_kit_assess_and_counts_its_record(host):
@@ -1110,9 +1184,17 @@ def test_capacity_read_reports_the_ledger_and_checks_the_broker_maxima(host):
     assert code == 1 and bad["broker_check"]["over"] == ["max_disk_gib"], bad
 
 
-def test_capacity_is_not_a_broker_command(host):
+def test_capacity_is_a_broker_command(host):
+    """Pool eviction (broker/vm_pool_evict.go) sends exactly `capacity`, no arguments."""
     code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "capacity"})
+    assert code in (0, 1) and "error" not in out and "host" in out, out
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "vm-ctl.sh capacity"})
+    assert code in (0, 1) and "error" not in out, out
+    # Shell metacharacters and unknown flags stay refused.
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "capacity; id"})
     assert code == 2 and out["error"] == "invalid_command"
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "capacity --nope"})
+    assert code != 0 and "error" in out
 
 
 def test_the_credit_cutoff_never_loads_the_ledger(host):
@@ -1140,3 +1222,580 @@ def test_the_credit_cutoff_never_loads_the_ledger(host):
     code, out = run("create", "vm2", "--vcpus", "1", "--mem-gib", "1", "--disk-gib", "4", "--ssh-key-file",
                     str(host.tmp / "id.pub"), "--ssh-port", "22002")
     assert code == 1 and "broken on purpose" in out["detail"], out
+
+
+# ---------------------------------------------------------------- a proven-stopped VM holds no compute
+
+
+def _holds(cap, name):
+    return next(v.holds for v in cap.snapshot(states=True).vms if v.name == name)
+
+
+def test_a_proven_stopped_vm_holds_its_disk_not_its_compute(host, cap):
+    # A kit, the reserve and one 8 GiB VM leave room for exactly one more 8 GiB VM.
+    host.facts(mem_total_gib=32 + (64 + 1) + (8 + 1) * 2, threads=8 + 4 + 4, asids=3)
+    host.kit("alpha", vcpus=8, mem=64)
+    host.vm("vm1", vcpus=2, mem=8, enabled=True, proven_stopped=True)  # started: it holds
+    host.vm("vm2", vcpus=2, mem=8, disk=40, alloc_mib=1, proven_stopped=True)  # stopped, proven
+    assert (_holds(cap, "vm1"), _holds(cap, "vm2")) == (True, False)
+    # vm2 does not count: a new VM of its size fits beside it, and vm2 itself can start.
+    cap.check_create(2, 8, 4, host.vms / "vm3")
+    cap.check_start("vm2")
+    # Its disk still counts: the file system has room for its growth and nothing more.
+    cap.avail[cap.device_of(host.vms)] = 40 * GIB
+    assert refused(cap, cap.check_create, 1, 1, 4, host.vms / "vm3") == "disk"
+    cap.avail.clear()
+    # Once vm2 holds (its start enabled the unit) the same create is refused on each compute rule.
+    host.set_unit("cathedral-vm-vm2.service", active=False, enabled=True)
+    assert refused(cap, cap.check_create, 2, 8, 4, host.vms / "vm3") == "memory"
+    host.facts(mem_total_gib=512, threads=8 + 4 + 4, asids=3)
+    assert refused(cap, cap.check_create, 2, 8, 4, host.vms / "vm3") == "asid"
+    host.facts(mem_total_gib=512, threads=8 + 4 + 4, asids=16)
+    assert refused(cap, cap.check_create, 2, 8, 4, host.vms / "vm3") == "vcpu"
+    report = {v["name"]: v["holds_compute"] for v in cap.report()["vms"]}
+    assert report == {"vm1": True, "vm2": True}
+    assert cap.report()["commit"] == {"mem_mib": (32 + 65 + 9 + 9) * 1024, "vcpus": 12, "asids": 3}
+
+
+@pytest.mark.parametrize("why", ["enabled", "active", "process_left", "no_unit_file_state", "no_control_group",
+                                 "systemd_silent", "run_open", "no_history_reader", "history_reader_fails",
+                                 "control_group_unreadable", "not_cgroup_v2", "group_without_events",
+                                 "group_is_a_link", "populated_unreadable", "unknown_active_state",
+                                 "unknown_file_state", "deactivating"])
+def test_everything_short_of_proof_holds(host, cap, monkeypatch, why):
+    host.vm("vm1", proven_stopped=True)
+    assert _holds(cap, "vm1") is False
+    unit = "cathedral-vm-vm1.service"
+
+    def patch(**fields):
+        state = json.loads(host.state.read_text())
+        state[unit].update(fields)
+        host.state.write_text(json.dumps(state))
+
+    if why == "enabled":
+        host.set_unit(unit, active=False, enabled=True)
+    elif why == "active":
+        host.set_unit(unit, active=True, enabled=False)
+    elif why in ("process_left", "group_without_events", "group_is_a_link", "populated_unreadable"):
+        base = host.root / "sys" / "fs" / "cgroup"
+        group = base / "system.slice" / unit
+        if why == "group_is_a_link":
+            (base / "elsewhere").mkdir()
+            (base / "elsewhere" / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+            (base / "system.slice").mkdir()
+            group.symlink_to(base / "elsewhere")
+        else:
+            group.mkdir(parents=True)
+        if why == "process_left":  # inactive, and a QEMU (or a child of it) has not exited yet
+            (group / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        elif why == "populated_unreadable":
+            (group / "cgroup.events").write_text("frozen 0\n")
+        patch(cgroup="/system.slice/" + unit)
+    elif why == "not_cgroup_v2":  # another layout: this file cannot tell, so it does not guess
+        (host.root / "sys" / "fs" / "cgroup" / "cgroup.controllers").unlink()
+    elif why == "unknown_active_state":
+        patch(active_state="maintenance")
+    elif why == "unknown_file_state":
+        patch(file_state="something-new")
+    elif why == "deactivating":
+        patch(active_state="deactivating")
+    elif why == "no_unit_file_state":
+        patch(no_unit_file_state=True)
+    elif why == "no_control_group":
+        patch(no_cgroup=True)
+    elif why == "systemd_silent":
+        monkeypatch.setattr(cap, "unit_props", lambda unit: None)
+    elif why == "run_open":
+        (host.vms / "vm1" / ".run-open").write_text("")
+    elif why == "no_history_reader":  # vm_capacity.py on its own, as a kit install runs it
+        monkeypatch.setattr(cap, "launch_unresolved", None)
+    elif why == "history_reader_fails":
+        monkeypatch.setattr(cap, "launch_unresolved", lambda name: 1 / 0)
+    elif why == "control_group_unreadable":
+        patch(cgroup="/system.slice/../../etc")
+    assert _holds(cap, "vm1") is True
+
+
+def test_an_emptied_control_group_frees_the_vm(host, cap):
+    host.vm("vm1", proven_stopped=True)
+    unit = "cathedral-vm-vm1.service"
+    group = host.root / "sys" / "fs" / "cgroup" / "system.slice" / unit
+    group.mkdir(parents=True)
+    (group / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+    state = json.loads(host.state.read_text())
+    state[unit]["cgroup"] = "/system.slice/" + unit
+    host.state.write_text(json.dumps(state))
+    assert _holds(cap, "vm1") is True
+    (group / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+    assert _holds(cap, "vm1") is False
+    (group / "cgroup.events").unlink()  # the group is there without its interface: not known
+    assert _holds(cap, "vm1") is True
+    group.rmdir()  # systemd removed the group, under a hierarchy that is there
+    assert _holds(cap, "vm1") is False
+    for file_state in ("static", "masked", ""):  # states boot does not start: still proven stopped
+        state[unit]["file_state"] = file_state
+        host.state.write_text(json.dumps(state))
+        assert _holds(cap, "vm1") is False, file_state
+
+
+def test_two_starts_in_a_row_cannot_both_pass_on_memory_the_first_has_not_taken(host, cap):
+    host.facts(mem_total_gib=32 + (8 + 1), mem_avail_gib=512)  # MemAvailable is no help: nothing allocated yet
+    host.vm("vm1", mem=8, proven_stopped=True)
+    host.vm("vm2", mem=8, proven_stopped=True)
+    cap.check_start("vm1")
+    host.set_unit("cathedral-vm-vm1.service", active=False, enabled=True)  # enabled, QEMU not up
+    assert refused(cap, cap.check_start, "vm2") == "memory"
+    cap.check_start("vm1")  # the VM that holds the room is not counted against itself
+
+
+def test_start_is_refused_on_vcpus_and_on_asids_alone(host, cap):
+    host.facts(threads=4 + 4, asids=16)
+    host.vm("vm1", vcpus=4, enabled=True, proven_stopped=True)
+    host.vm("vm2", vcpus=1, proven_stopped=True)
+    assert refused(cap, cap.check_start, "vm2") == "vcpu"
+    host.facts(threads=64, asids=1)
+    assert refused(cap, cap.check_start, "vm2") == "asid"
+    host.facts(threads=64, asids=2, current=1)
+    cap.check_start("vm2")
+
+
+def test_an_asid_a_stopped_guest_has_not_given_back_refuses_the_start(host, cap):
+    # A stopped kit keeps a slot in the commit and owns none: it must not hide a retained ASID.
+    host.facts(asids=2, current=1)
+    host.kit("alpha", active=False)
+    host.vm("vm1", proven_stopped=True)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+    host.facts(asids=2, current=0)
+    cap.check_start("vm1")
+    (host.root / "sys" / "fs" / "cgroup" / "misc.current").unlink()
+    assert refused(cap, cap.check_start, "vm1") == "asid"
+
+
+def test_a_kit_roll_at_its_size_passes_on_a_host_over_the_vcpu_and_asid_limits(host, cap):
+    host.facts(threads=8, asids=1)  # the limit is 4 vCPUs and 1 ASID
+    env = host.kit("alpha", vcpus=8)
+    host.vm("vm1", vcpus=2, enabled=True, proven_stopped=True)
+    cap.assess_kit(str(env))  # like for like: already over, not made worse
+    # A larger replacement (its env copy, as install-sealed.sh passes it) raises the commit.
+    bigger = host.kit_env("alpha", sealed_dir=host.tmp / "replacement", vcpus=9)
+    assert refused(cap, cap.assess_kit, str(bigger)) == "vcpu"
+    assert refused(cap, cap.assess_kit, str(host.kit_env("beta", vcpus=1))) == "asid"
+    host.facts(threads=64, asids=1)
+    assert refused(cap, cap.assess_kit, str(host.kit_env("beta", vcpus=1))) == "asid"
+    host.facts(threads=64, asids=16)
+    cap.assess_kit(str(host.kit_env("beta", vcpus=1)))
+
+
+def test_the_history_reader_counts_a_started_run_without_its_close(host):
+    """vm_ctl.py's launch_unresolved, through the report: authorize is not a start, a start is."""
+    host.switch_on()
+    assert host.create("vm1")[0] == 0
+    hist = host.vms / ".history" / "vm1.jsonl"
+
+    def holds():
+        code, out = host.ctl("capacity")
+        assert code == 0, out
+        return next(v["holds_compute"] for v in out["vms"] if v["name"] == "vm1")
+
+    assert holds() is False  # tracked_from only: it never ran
+    start = {"event": "start", "generation": 3, "wall_us": 1, "mono_ns": 1, "synced": True, "boot_id": None,
+             "maxerror_us": None, "boot_ns": None}
+    created = hist.read_text()
+    hist.write_text(created + json.dumps(start) + "\n")
+    assert holds() is True
+    hist.write_text(created + json.dumps(start) + "\n"
+                    + json.dumps({**start, "event": "close", "stopped_at": 2, "reason": "stopped"}) + "\n")
+    assert holds() is False
+    hist.write_text(created + "not json\n")
+    assert holds() is True
+    hist.unlink()
+    assert holds() is True
+
+
+def _count_current_reads(cap, monkeypatch, on_read):
+    """Call on_read(n) just before the n-th read of misc.current made by the ASID check (n from 1).
+    The ledger's own read in host_facts, once per snapshot, is not counted."""
+    real, reads = cap.read_text, []
+    real_facts = cap.host_facts
+
+    def host_facts():
+        reads.append("facts")
+        try:
+            return real_facts()
+        finally:
+            reads.pop()
+
+    def read_text(rel):
+        if rel.endswith("misc.current") and "facts" not in reads:
+            reads.append("check")
+            on_read(reads.count("check"))
+        return real(rel)
+
+    monkeypatch.setattr(cap, "host_facts", host_facts)
+    monkeypatch.setattr(cap, "read_text", read_text)
+    return lambda: reads.count("check")
+
+
+def test_a_kit_that_starts_between_the_unit_read_and_the_counter_is_not_an_unaccounted_asid(host, cap, monkeypatch):
+    host.facts(asids=4, current=1)
+    host.kit("alpha", active=False)  # an escape slot its supervisor is about to start
+    host.vm("vm1", proven_stopped=True)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"  # really stopped: nothing can own it
+    kit_unit = "room-sealed-alpha.service"
+
+    def on_read(n):
+        if n == 1:  # after the unit states were read: the kit started and its QEMU took the ASID
+            host.set_unit(kit_unit, active=True)
+
+    looks = _count_current_reads(cap, monkeypatch, on_read)
+    cap.check_start("vm1")
+    assert looks() == 2  # the first look did not add up; the second, afresh, did
+
+
+def test_a_kit_that_ran_for_a_moment_is_looked_at_again_not_refused(host, cap, monkeypatch):
+    # It started after the units were read, owned the ASID the counter showed, and stopped again.
+    host.facts(asids=4, current=1)
+    host.kit("alpha", active=False)
+    host.vm("vm1", proven_stopped=True)
+
+    def on_read(n):
+        if n == 2:
+            host.facts(asids=4, current=0)  # by the second look the counter has caught up
+
+    looks = _count_current_reads(cap, monkeypatch, on_read)
+    cap.check_start("vm1")
+    assert looks() == 2
+
+
+def test_an_asid_mismatch_that_stays_is_refused_after_three_looks(host, cap, monkeypatch):
+    host.facts(asids=4, current=2)
+    host.kit("alpha", active=True)
+    host.vm("vm1", proven_stopped=True)
+    looks = _count_current_reads(cap, monkeypatch, lambda n: None)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+    assert looks() == 3
+
+
+def test_a_kit_install_in_flight_can_own_an_asid_before_its_unit_is_read(host, cap):
+    # assess-kit recorded the kit; install-sealed.sh then writes and starts its unit outside the lock.
+    host.facts(asids=4, current=1)
+    host.record("beta")
+    host.vm("vm1", proven_stopped=True)
+    assert [(k.name, k.unit) for k in cap.snapshot(states=True).kits] == [("beta", None)]
+    cap.check_start("vm1")
+    host.facts(asids=4, current=2)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+
+
+# ---------------------------------------------------------------- extra SNP guests (host file)
+
+MINER = "cathedral-sn94-miner-guest.service"
+
+
+def test_frankfurt_a_declared_miner_guest_owns_its_asid_and_the_start_goes_through(host, cap):
+    # 2 Dec 07:26Z: 5 running kits and the SN94 miner guest held 6 of 9 SNP ASIDs. The miner is not
+    # a room-sealed unit, so the ledger counted 5 owners and refused every VM start.
+    host.facts(asids=9, current=6)
+    for name in ("nc-sealed", "nc-sealed-2", "nc-sealed-3", "nc-sealed-4", "nc-signer-1"):
+        host.kit(name, mem=8, vcpus=4, active=True)
+    host.set_unit(MINER, active=True)
+    host.vm("vm1", proven_stopped=True)
+    with pytest.raises(cap.CapacityRefusal) as e:
+        cap.check_start("vm1")
+    assert e.value.resource == "asid_unaccounted"
+    assert "6 SNP ASIDs are in use and the ledger counts 5 " in e.value.detail
+    host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
+    cap.check_start("vm1")  # 5 kits + the miner + this VM = 7 of 9
+    assert cap.asid_owners(cap.snapshot(states=True), "vm1") == 6
+
+
+def test_a_declared_extra_guest_holds_its_room_while_enabled_or_active(host, cap):
+    host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
+    host.vm("vm1", proven_stopped=True)
+    host.facts(asids=1, current=0)
+    # Disabled and inactive: counts nothing.
+    host.set_unit(MINER, active=False, enabled=False)
+    led = cap.snapshot(states=True)
+    assert (led.asid_commit(), led.cpu_commit(), led.held_extras()) == (0, 0, [])
+    cap.check_start("vm1")  # only this VM's ASID
+    # Enabled but stopped (a maintenance stop): it keeps its room, as a stopped kit does.
+    host.set_unit(MINER, active=False, enabled=True)
+    led = cap.snapshot(states=True)
+    assert (led.asid_commit(), led.cpu_commit(), led.mem_commit_kib()) == (1, 4, (32 + 8 + 1) * (1 << 20))
+    assert refused(cap, cap.check_start, "vm1") == "asid"  # the miner + this VM = 2 of 1
+    host.facts(asids=2, current=0)
+    cap.check_start("vm1")
+    # It owns no ASID while stopped: one still in use stays unaccounted.
+    host.facts(asids=2, current=1)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+    # Active, enabled or not: it holds its room and owns its ASID.
+    for enabled in (True, False):
+        host.set_unit(MINER, active=True, enabled=enabled)
+        host.facts(asids=1, current=1)
+        assert refused(cap, cap.check_start, "vm1") == "asid"
+        host.facts(asids=2, current=1)
+        cap.check_start("vm1")
+
+
+def test_a_declared_guest_in_an_unknown_state_keeps_its_room_and_owns_no_asid(host, cap):
+    host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
+    host.vm("vm1", proven_stopped=True)
+    state = json.loads(host.state.read_text())
+    state[MINER] = {"active": True, "enabled": True, "active_state": "maintenance"}  # not a state systemd prints
+    host.state.write_text(json.dumps(state))
+    host.facts(asids=1, current=0)
+    assert refused(cap, cap.check_start, "vm1") == "asid"  # counted in the commit
+    host.facts(asids=2, current=1)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"  # but never an owner
+    host.facts(asids=2, current=0)
+    cap.check_start("vm1")
+
+
+def test_an_undeclared_extra_guest_is_still_refused_beside_a_declared_one(host, cap):
+    host.facts(asids=8, current=3)  # the kit, the declared miner and one guest nobody declared
+    host.kit("alpha", active=True)
+    host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
+    host.set_unit(MINER, active=True)
+    host.set_unit("other-snp-guest.service", active=True)  # runs, but the host file does not name it
+    host.vm("vm1", proven_stopped=True)
+    assert refused(cap, cap.check_start, "vm1") == "asid_unaccounted"
+    host.facts(asids=8, current=2)
+    cap.check_start("vm1")
+
+
+@pytest.mark.parametrize("raw", [
+    {"unit": "miner", "mem_gib": 8, "vcpus": 4},  # not a .service
+    {"unit": "Miner.service", "mem_gib": 8, "vcpus": 4},
+    {"unit": "../miner.service", "mem_gib": 8, "vcpus": 4},
+    {"unit": "room-sealed-alpha.service", "mem_gib": 8, "vcpus": 4},  # a kit unit, counted already
+    {"unit": "room-sealed-other.service", "mem_gib": 8, "vcpus": 4},
+    {"unit": "cathedral-vm-vm1.service", "mem_gib": 8, "vcpus": 4},  # a VM unit
+    {"unit": MINER, "mem_gib": 0, "vcpus": 4},
+    {"unit": MINER, "mem_gib": 8, "vcpus": -1},
+    {"unit": MINER, "mem_gib": "8", "vcpus": 4},
+    {"unit": MINER, "mem_gib": 8.0, "vcpus": 4},
+    {"unit": MINER, "mem_gib": 8, "vcpus": True},
+    {"unit": MINER, "mem_gib": 8},
+    {"unit": MINER, "mem_gib": 8, "vcpus": 4, "note": "x"},
+    "duplicate",
+    "not a list",
+    "not JSON",
+])
+def test_a_bad_extra_guest_entry_refuses_every_create_start_and_kit_install(host, cap, raw):
+    env = host.kit("alpha", active=True)
+    host.vm("vm1", proven_stopped=True)
+    host.facts(asids=16, current=1)
+    good = {"unit": MINER, "mem_gib": 8, "vcpus": 4}
+    if raw == "duplicate":
+        host.declare_extra_guests(good, good)
+    elif raw == "not a list":
+        host.declare_extra_guests(raw=json.dumps({"bundles": [], "extra_snp_guests": good}))
+    elif raw == "not JSON":
+        host.declare_extra_guests(raw='{"bundles": [],')
+    else:
+        host.declare_extra_guests(good if raw["unit"] != MINER else {**good, "unit": "spare.service"}, raw)
+    assert refused(cap, cap.check_create, 1, 1, 4, host.vms / "vm2") == "kit_unaccounted"
+    assert refused(cap, cap.check_start, "vm1") == "kit_unaccounted"
+    assert refused(cap, cap.assess_kit, str(env)) == "kit_unaccounted"
+    assert [b["record"] for b in cap.report()["unaccounted"]] == [
+        f"{host.root / 'etc' / 'cathedral' / 'snp-vm-host.json'} extra_snp_guests"]
+    host.declare_extra_guests(good)
+    cap.check_start("vm1")
+
+
+def test_no_host_file_or_no_key_declares_no_extra_guest(host, cap):
+    host.vm("vm1", proven_stopped=True)
+    assert cap.extra_guests() == ([], [])
+    host.switch_on()  # {"bundles": []}
+    assert cap.extra_guests() == ([], [])
+    cap.check_start("vm1")
+
+
+def test_memory_and_vcpus_include_a_declared_extra_guest_while_it_runs(host, cap):
+    # Room for exactly the reserve, the miner (8 GiB + overhead) and one 4 GiB VM; 4 + 2 vCPUs.
+    host.facts(mem_total_gib=32 + (8 + 1) + (4 + 1), threads=4 + 4 + 2, asids=16)
+    host.declare_extra_guests({"unit": MINER, "mem_gib": 8, "vcpus": 4})
+    host.set_unit(MINER, active=True)
+    cap.check_create(2, 4, 4, host.vms / "vm1")
+    assert refused(cap, cap.check_create, 2, 5, 4, host.vms / "vm1") == "memory"
+    assert refused(cap, cap.check_create, 3, 4, 4, host.vms / "vm1") == "vcpu"
+    out = cap.report()
+    assert out["extra_snp_guests"] == [{"unit": MINER, "vcpus": 4, "mem_gib": 8, "active": True,
+                                        "holds_compute": True}]
+    assert out["commit"] == {"mem_mib": (32 + 9) * 1024, "vcpus": 4, "asids": 1}
+    # VM share: 10 - 4 - 4 vCPUs; 46 - 32 - 9 GiB; 16 - 1 ASIDs.
+    assert (out["vm_share"]["vcpus"], out["vm_share"]["mem_gib"], out["vm_share"]["asids"]) == (2, 5, 15)
+    host.set_unit(MINER, active=False, enabled=False)  # stopped and disabled: its memory and vCPUs are free
+    cap.check_create(6, 13, 4, host.vms / "vm1")
+    assert cap.report()["commit"] == {"mem_mib": 32 * 1024, "vcpus": 0, "asids": 0}
+
+
+def test_the_kit_assess_command_line_reads_vm_history_so_stopped_vms_do_not_block_a_roll(host):
+    """install-sealed.sh runs vm_capacity.py on its own. Without the history reader every VM held, and
+    never-started VMs, which a create now admits freely, refused a roll of a kit at its size."""
+    host.switch_on()
+    host.facts(mem_total_gib=32 + (16 + 1) + (4 + 1))  # the reserve, the kit, and room for one VM
+    env = host.kit("alpha", mem=16, scratch=1)
+    for i in range(2):  # two VMs that never started: they hold disk only
+        assert host.create(f"vm{i}", port=str(22001 + i), mem="4")[0] == 0
+    run = lambda: subprocess.run([sys.executable, "-I", str(KIT / "vm_capacity.py"), "assess-kit", str(env)],  # noqa: E731
+                                 capture_output=True, text=True, env=host.env, timeout=60)
+    p = run()
+    assert p.returncode == 0, p.stdout + p.stderr
+    # One of them starts (its unit is enabled): it holds, and with a second one the kit no longer fits.
+    host.set_unit("cathedral-vm-vm0.service", active=False, enabled=True)
+    assert run().returncode == 0
+    host.set_unit("cathedral-vm-vm1.service", active=False, enabled=True)
+    p = run()
+    assert p.returncode != 0 and "memory" in p.stdout + p.stderr, p.stdout + p.stderr
+
+
+# ---------------------------------------------------------------- terminal evidence for the broker's catch-up
+
+
+def _event(kind, generation, **extra):
+    return json.dumps({"event": kind, "generation": generation, "wall_us": 1, "mono_ns": 1, "synced": True,
+                       "boot_id": None, "maxerror_us": None, "boot_ns": None, **extra}) + "\n"
+
+
+def _evidence(host, *words, code=0):
+    got, out = host.ctl("terminal-evidence", *words)
+    assert got == code, out
+    return out
+
+
+def test_terminal_evidence_says_a_run_is_over_only_with_every_proof(host):
+    host.switch_on()
+    assert host.create("vm1")[0] == 0
+    hist = host.vms / ".history" / "vm1.jsonl"
+    created, unit = hist.read_text(), "cathedral-vm-vm1.service"
+    [e] = _evidence(host, "vm1", "1")["evidence"]
+    assert e == {"vm": "vm1", "generation": 1, "unit_active": False, "unit_enabled": False, "processes": False,
+                 "history_known": True, "started": False, "closed": False, "stopped_at": None,
+                 "close_reason": None, "terminal": False}
+    # Started, not closed: not over.
+    hist.write_text(created + _event("start", 1))
+    [e] = _evidence(host, "vm1", "1")["evidence"]
+    assert (e["started"], e["closed"], e["terminal"]) == (True, False, False)
+    # Closed, unit disabled and inactive, no process: over.
+    closed = created + _event("start", 1) + _event("close", 1, stopped_at=1900000000, reason="stopped")
+    hist.write_text(closed)
+    [e] = _evidence(host, "vm1", "1")["evidence"]
+    assert (e["closed"], e["stopped_at"], e["close_reason"], e["terminal"]) == (True, 1900000000, "stopped", True)
+    # The close is of generation 1 only.
+    [e2] = _evidence(host, "vm1", "2")["evidence"]
+    assert (e2["closed"], e2["terminal"]) == (False, False)
+
+    def patch(**fields):
+        state = json.loads(host.state.read_text())
+        state.setdefault(unit, {"active": False, "enabled": False}).update(fields)
+        host.state.write_text(json.dumps(state))
+
+    # Each missing proof, one at a time, takes the verdict away and is shown as it is.
+    for fields, key, shown in [({"enabled": True}, "unit_enabled", True), ({"active": True}, "unit_active", True),
+                               ({"no_unit_file_state": True}, "unit_enabled", None),
+                               ({"no_cgroup": True}, "processes", None),
+                               ({"active_state": "maintenance"}, "unit_active", None)]:
+        before = host.state.read_text()
+        patch(**fields)
+        [e] = _evidence(host, "vm1", "1")["evidence"]
+        assert (e[key], e["closed"], e["terminal"]) == (shown, True, False), fields
+        host.state.write_text(before)
+    group = host.root / "sys" / "fs" / "cgroup" / "system.slice" / unit
+    group.mkdir(parents=True)
+    (group / "cgroup.events").write_text("populated 1\n")
+    patch(cgroup="/system.slice/" + unit)
+    [e] = _evidence(host, "vm1", "1")["evidence"]
+    assert (e["processes"], e["terminal"]) == (True, False)
+    (group / "cgroup.events").write_text("populated 0\n")
+    assert _evidence(host, "vm1", "1")["evidence"][0]["terminal"] is True
+    # A run from before this history began is not vouched for, even with a close line for it.
+    older = json.dumps({"event": "tracked_from", "generation": 5}) + "\n" + _event("close", 3, stopped_at=9, reason="stopped")
+    hist.write_text(older)
+    [e] = _evidence(host, "vm1", "3")["evidence"]
+    assert (e["history_known"], e["closed"], e["terminal"]) == (False, None, False)
+    # A history that cannot be trusted proves nothing.
+    hist.write_text(closed + "not json\n")
+    [e] = _evidence(host, "vm1", "1")["evidence"]
+    assert (e["history_known"], e["closed"], e["started"], e["terminal"]) == (False, None, None, False)
+
+
+def test_terminal_evidence_answers_for_a_deleted_vm_and_for_many_runs_at_once(host):
+    host.switch_on()
+    for i in (1, 2):
+        assert host.create(f"vm{i}", port=str(22000 + i))[0] == 0
+    h1 = host.vms / ".history" / "vm1.jsonl"
+    h1.write_text(h1.read_text() + _event("start", 1) + _event("close", 1, stopped_at=7, reason="enforced"))
+    shutil.rmtree(host.vms / "vm1")  # deleted: the history stays
+    out = _evidence(host, "vm1", "1", "vm2", "1", "gone", "4")
+    assert [(e["vm"], e["generation"], e["terminal"], e["history_known"]) for e in out["evidence"]] == [
+        ("vm1", 1, True, True), ("vm2", 1, False, True), ("gone", 4, False, False)]
+    assert out["evidence"][0]["close_reason"] == "enforced" and out["history"] == "v2"
+
+
+def test_terminal_evidence_refuses_a_malformed_or_oversized_request(host):
+    host.switch_on()
+    for words in [(), ("vm1",), ("vm1", "1", "vm2"), ("vm1", "0"), ("vm1", "x"), ("Bad_Name", "1"),
+                  ("vm1", "1", "vm1", "1"), ("--generation", "1"), ("vm1:1", "1"),
+                  tuple(w for i in range(21) for w in (f"vm{i}", "1"))]:
+        code, out = host.ctl("terminal-evidence", *words)
+        assert code == 2 and "evidence" not in out, (words, out)
+    # The largest request the broker sends fits its 512-character command line.
+    words = [w for i in range(20) for w in (f"vm-{i:012x}", "123456")]
+    assert len("terminal-evidence " + " ".join(words)) <= 512
+    assert re.fullmatch(r"[A-Za-z0-9 ._-]{1,512}", "terminal-evidence " + " ".join(words))
+    code, out = host.ctl("terminal-evidence", *words)
+    assert code == 0 and len(out["evidence"]) == 20
+
+
+def test_terminal_evidence_is_callable_by_the_broker_and_an_old_run_is_not_terminal_while_a_newer_one_runs(host):
+    host.switch_on()
+    assert host.create("vm1")[0] == 0
+    hist = host.vms / ".history" / "vm1.jsonl"
+    hist.write_text(hist.read_text() + _event("start", 1) + _event("close", 1, stopped_at=7, reason="stopped"))
+    # The broker's path: the forced command, checked against the command allowlist.
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "terminal-evidence vm1 1"})
+    assert code == 0 and out["evidence"][0]["terminal"] is True, out
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "terminal-evidence vm1:1"})
+    assert code != 0 and "evidence" not in out
+    # Generation 2 starts: generation 1 has its close, and the VM is not "over".
+    hist.write_text(hist.read_text() + _event("start", 2))
+    host.set_unit("cathedral-vm-vm1.service", active=True, enabled=True)
+    code, out = host.ctl("--from-broker", extra={"SSH_ORIGINAL_COMMAND": "terminal-evidence vm1 1 vm1 2"})
+    assert code == 0
+    assert [(e["generation"], e["closed"], e["terminal"]) for e in out["evidence"]] == [(1, True, False), (2, False, False)]
+
+
+def test_terminal_evidence_out_of_time_reports_unknown_for_every_run_and_still_answers(host):
+    host.switch_on()
+    for i in (1, 2):
+        assert host.create(f"vm{i}", port=str(22000 + i))[0] == 0
+        h = host.vms / ".history" / f"vm{i}.jsonl"
+        h.write_text(h.read_text() + _event("start", 1) + _event("close", 1, stopped_at=7, reason="stopped"))
+    assert [e["terminal"] for e in _evidence(host, "vm1", "1", "vm2", "1")["evidence"]] == [True, True]
+    code, out = host.ctl("terminal-evidence", "vm1", "1", "vm2", "1", extra={"VM_TERMINAL_EVIDENCE_BUDGET": "0"})
+    assert code == 0, out
+    for e in out["evidence"]:
+        assert (e["unit_active"], e["unit_enabled"], e["processes"], e["history_known"], e["terminal"]) == (
+            None, None, None, False, False), e
+
+
+def test_terminal_evidence_keeps_one_deadline_across_a_slow_systemd_read(host):
+    """A unit read that outlasts the budget is cut off at the budget, and the runs after it are
+    answered as unknown at once: the whole answer does not run on past its time."""
+    host.switch_on()
+    for i in (1, 2, 3):
+        assert host.create(f"vm{i}", port=str(22000 + i))[0] == 0
+        h = host.vms / ".history" / f"vm{i}.jsonl"
+        h.write_text(h.read_text() + _event("start", 1) + _event("close", 1, stopped_at=7, reason="stopped"))
+    state = json.loads(host.state.read_text())
+    state.setdefault("cathedral-vm-vm1.service", {"active": False, "enabled": False})["show_sleep"] = 30
+    host.state.write_text(json.dumps(state))
+    began = time.monotonic()
+    code, out = host.ctl("terminal-evidence", "vm1", "1", "vm2", "1", "vm3", "1", extra={"VM_TERMINAL_EVIDENCE_BUDGET": "3"})
+    took = time.monotonic() - began
+    assert code == 0, out
+    assert took < 12, f"the batch ran {took:.1f} s on a 3 s budget"
+    assert [e["terminal"] for e in out["evidence"]] == [False, False, False]
+    assert out["evidence"][0]["unit_active"] is None  # the slow one: cut off, not known
+    assert out["evidence"][2]["history_known"] is False  # out of time by then: its history was not read

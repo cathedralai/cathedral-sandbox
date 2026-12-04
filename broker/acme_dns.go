@@ -275,6 +275,9 @@ func (st *acmeDNSState) setTXT(ctx context.Context, c *acmeDNSConfig, name strin
 // cf makes one Cloudflare API call. Errors name the method and status only:
 // a provider body can carry account details.
 func (st *acmeDNSState) cf(ctx context.Context, token, method, u string, body, out any) error {
+	if trialMode.Load() {
+		return trialRefuse("cloudflare", method, "dns_records") // the URL names the zone: not logged
+	}
 	var rd io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)

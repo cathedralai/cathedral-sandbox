@@ -34,8 +34,8 @@ type Root interface {
 	FirstBoot(ctx context.Context, fsArea *os.File, base Base, id vmidentity.Identity, cut func(string) error) ([32]byte, error)
 	// Start is step 5 (vmroot Mount, Finish, SwitchRoot): it calls ready,
 	// which writes the status record, before anything moves, and does not
-	// return on success.
-	Start(ctx context.Context, fsArea *os.File, link []byte, ready func() error) error
+	// return on success. A v2 id adds the assign-wait runtime files.
+	Start(ctx context.Context, fsArea *os.File, link []byte, id vmidentity.Identity, ready func() error) error
 }
 
 // Base is the read-only base disk and the identity's pin on it.
@@ -103,7 +103,8 @@ func boot(ctx context.Context, p platform) error {
 	if err != nil {
 		return fmt.Errorf("cmdline: %w", err)
 	}
-	id, err := vmidentity.Check(identityRaw, line)
+	// v1 exactly as before; v2 (premade VMs) only for an identity the measured cmdline names.
+	id, err := vmidentity.CheckV1OrV2(identityRaw, line)
 	if err != nil {
 		return err
 	}
@@ -173,7 +174,7 @@ func boot(ctx context.Context, p platform) error {
 
 	// Step 5: the root, the status record, switch_root.
 	p.Log("vm-init: root disk " + out.State.String() + ", meta ready; starting the root")
-	return p.Root().Start(ctx, out.FSArea, link, func() error {
+	return p.Root().Start(ctx, out.FSArea, link, id, func() error {
 		if err := writeStatus(); err != nil {
 			return fmt.Errorf("status: %w", err)
 		}

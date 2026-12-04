@@ -138,6 +138,25 @@ A dedicated build measured with CATHEDRAL_OWNER_GATE=open (AB#962) and no key
 in fw_cfg serves with no gate; its binding says tenancy "dedicated" and
 "owner_gate": "open".
 
+Premade VM slot signer (ROOM_VM_SIGNER=1, sealed shared non-miner hotels only;
+AB 1033). Two bearer routes:
+  POST /room/vm-slot-key  {"slot_id"}: a new Ed25519 slot key, made in memory,
+                          and a cathedral.vm.slot-key/v1 statement signed by the
+                          receipt key. The same slot id gets the same bytes.
+  POST /room/vm-assign    {"slot_id", "identity_b64", "assignment_id",
+                          "authorized_keys_b64"}: the slot key signs its one
+                          assignment (cathedral.vm.assignment/v1), then the slot
+                          drops it; the answer is {proof_b64, proof_sha256}, a
+                          cathedral.vm.slot-proof/v1 that verifies offline. The
+                          same four inputs get the same bytes; others get 409.
+Slots live in this process only: after a restart every slot is 404. The front
+checks its own launch first, with the verifier's rule, and refuses to sign on
+a debug or migration policy, a debug build, a miner or a dedicated hotel.
+Abuse: the bearer is the host's fw_cfg key, so the operator holds it: it is
+an abuse gate only. The operator can burn a slot or fill the table, but cannot
+get a signed assignment for its own key onto a VM the broker hands out.
+Flag off: the binding is byte for byte what it was, and both routes answer 403.
+
 Canonical JSON: sort_keys, separators (",", ":"), ensure_ascii=False, UTF-8.
 Verify offline with verify_receipts.py.
 """
@@ -148,10 +167,12 @@ import datetime
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
 import os
 import re
 import select
+import selectors
 import shutil
 import socket
 import socketserver
@@ -401,6 +422,39 @@ MARK_API_ROUTE = re.compile(r"^/v1/sandboxes/[^/]+/sealed-mark$")
 MARK_TIMEOUT_SECONDS = 30
 INTERNAL_API_ROUTES = (EXEC_API_ROUTE, ENV_API_ROUTE, MARK_API_ROUTE)
 
+# Premade sealed VMs (AB 1033, VM GA spec r5 3.3 to 3.5): the slot signer. The layouts are the shared vectors'
+# (scripts/vm_slot_proof_ref.py, tests/fixtures/vm_slot_proof_v1.json) and internal/vmassign/slotproof.go's; keep
+# the three in step.
+VM_SLOT_KEY_ROUTE = "/room/vm-slot-key"
+VM_ASSIGN_ROUTE = "/room/vm-assign"
+VM_SIGNER_ROUTES = (VM_SLOT_KEY_ROUTE, VM_ASSIGN_ROUTE)
+VM_SLOT_KEY_SCHEMA = "cathedral.vm.slot-key/v1"
+VM_SLOT_KEY_PURPOSE = "cathedral vm slot key v1"
+VM_ASSIGNMENT_STATEMENT_SCHEMA = "cathedral.vm.assignment-statement/v1"
+VM_ASSIGNMENT_STATEMENT_PURPOSE = "cathedral vm assignment v1"
+VM_SLOT_PROOF_SCHEMA = "cathedral.vm.slot-proof/v1"
+VM_SLOT_PROOF_MAX = 32768
+VM_SLOT_PROOF_DEPTH = 6  # objects, counting the proof as 1 (vm_slot_proof_ref.SLOT_PROOF_DEPTH)
+# verify_receipts.sealed_policy_problem's messages, as the reason a 403 vm_signer_refused names.
+VM_SIGNER_POLICY_REASONS = {
+    "guest policy allows debug": "debug_policy",
+    "guest policy allows a migration agent (bit 18)": "migration_agent",
+    "debug build: the host can log in to this guest": "debug_build",
+}
+VM_SLOT_ID_RE = re.compile(r"slot-[0-9a-f]{12}")
+VM_ASSIGNMENT_ID_RE = re.compile(r"[0-9a-f]{32}")
+VM_SLOT_KEY_FIELDS = frozenset({"slot_id"})
+VM_ASSIGN_FIELDS = frozenset({"slot_id", "identity_b64", "assignment_id", "authorized_keys_b64"})
+# Request bounds, checked before the body is read. An assign carries base64 of the largest identity
+# (16384 bytes, vm_measure.DOC_MAX: 21848 characters) and of the largest key file (8192 bytes: 10924).
+VM_SIGNER_MAX_BYTES = {VM_SLOT_KEY_ROUTE: 1024, VM_ASSIGN_ROUTE: 40960}
+# Slots are in process memory only and never evicted: a front restart empties the table (as ESCAPE_FRESH_MAX).
+# An open slot holds a private key, and a pool needs about 30. Memory estimate: about 8 KB per assigned slot with
+# one login key and about 45 KB with an 8192-byte key file, so 4096 slots take about 32 MB, and about 185 MB at
+# worst. Full: 503 vm_slot_table_full until the front restarts.
+VM_SLOTS_OPEN_MAX = 256
+VM_SLOTS_MAX = 4096
+
 
 class PlantError(ValueError):
     """The plant ciphertext did not open. The message never names the nonce."""
@@ -424,24 +478,26 @@ class ReleaseProofRefused(Exception):
         super().__init__(code)
 
 
+def _unique_members(pairs):
+    """json.loads object_pairs_hook: a member named twice is refused, never last-one-wins."""
+    doc = {}
+    for key, value in pairs:
+        if key in doc:
+            raise ValueError("duplicate member")
+        doc[key] = value
+    return doc
+
+
 def release_proof_request(body: bytes) -> tuple[str, dict]:
     """Strict, bounded challenge framing. The guest cannot authenticate the RS HMAC.
 
     The separate release service must authenticate it and enforce expiry again
     when consuming the proof. No caller field becomes a receipt field directly.
     """
-    def unique(pairs):
-        doc = {}
-        for key, value in pairs:
-            if key in doc:
-                raise ValueError("duplicate member")
-            doc[key] = value
-        return doc
-
     try:
         if not body or len(body) > RELEASE_PROOF_MAX_BYTES:
             raise ValueError
-        doc = json.loads(body, object_pairs_hook=unique)
+        doc = json.loads(body, object_pairs_hook=_unique_members)
         if not isinstance(doc, dict) or set(doc) != {"sandbox_id", "challenge"}:
             raise ValueError
         room, challenge = doc["sandbox_id"], doc["challenge"]
@@ -1561,6 +1617,11 @@ def guest_ingress_wanted() -> bool:
     return os.environ.get("ROOM_GUEST_INGRESS") == "1"
 
 
+def vm_signer_wanted() -> bool:
+    """ROOM_VM_SIGNER=1 (premade VM slot signer, AB 1033). Unset or any other value: off."""
+    return os.environ.get("ROOM_VM_SIGNER") == "1"
+
+
 class GuestIngress:
     """The per-boot TLS key for customer Preview URLs (AB#422). Memory only.
 
@@ -1737,6 +1798,265 @@ def _replace_private_file(directory: str, path: str, data: bytes, mode: int) -> 
         raise
 
 
+# ---------------------------------------------------------------- premade VM slot signer (AB 1033)
+
+def _kit_module(name: str):
+    """A kit module the signer reuses: beside this file (install.sh puts it there with ROOM_VM_SIGNER=1) or, in a
+    kit checkout, in vm/. Loaded only with the signer on, so a front without these files never needs them."""
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    here = os.path.dirname(os.path.abspath(__file__))
+    for directory in (here, os.path.join(here, "vm")):
+        path = os.path.join(directory, name + ".py")
+        if os.path.isfile(path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module  # vm_mailbox's own "import vm_measure" then finds this one
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                raise
+            return module
+    raise ImportError(f"{name}.py is not beside the receipts front")
+
+
+def vm_slot_key_statement(hotel: str, binding_sha256: str, slot_id: str, public_key_hex: str) -> dict:
+    """What the receipt key signs for a new slot key (vm_slot_proof_ref.slot_key_statement)."""
+    return {"assignment_public_key": public_key_hex, "binding_sha256": binding_sha256, "hotel": hotel,
+            "purpose": VM_SLOT_KEY_PURPOSE, "schema": VM_SLOT_KEY_SCHEMA, "slot_id": slot_id}
+
+
+def vm_assignment_statement(hotel: str, binding_sha256: str, slot_id: str, assignment_sha256: str,
+                            identity_sha256: str) -> dict:
+    """What the receipt key signs for the one assignment of a slot (vm_slot_proof_ref.assignment_statement)."""
+    return {"assignment_sha256": assignment_sha256, "binding_sha256": binding_sha256, "hotel": hotel,
+            "identity_sha256": identity_sha256, "purpose": VM_ASSIGNMENT_STATEMENT_PURPOSE,
+            "schema": VM_ASSIGNMENT_STATEMENT_SCHEMA, "slot_id": slot_id}
+
+
+def vm_slot_proof_bytes(vm, assignment_raw: bytes, assignment_signature: bytes, assignment_statement: dict,
+                        attestation: dict, slot_key_statement: dict) -> bytes:
+    """The canonical slot proof (vm_slot_proof_ref.slot_proof_document). vm is vm_measure, whose canonical form is
+    the proof's grammar: printable ASCII, and only strings, integers and objects."""
+    return vm.canonical({
+        "assignment_b64": b64(assignment_raw),
+        "assignment_signature_b64": b64(assignment_signature),
+        "assignment_statement": assignment_statement,
+        "attestation": {"binding": attestation["binding"], "binding_sha256": attestation["binding_sha256"],
+                        "report_b64": attestation["report_b64"]},
+        "schema": VM_SLOT_PROOF_SCHEMA,
+        "slot_key_statement": slot_key_statement,
+    })
+
+
+def _proof_shape_ok(value, depth: int) -> bool:
+    """The slot proof grammar (vm_slot_proof_ref._check_shape, slotproof.go): objects at most depth deep, counting
+    the proof as 1, holding strings, objects and integers that fit a signed 64-bit value."""
+    if type(value) is dict:
+        return depth >= 1 and all(_proof_shape_ok(item, depth - 1) for item in value.values())
+    if type(value) is int:
+        return -(1 << 63) <= value < (1 << 63)
+    return type(value) is str
+
+
+class VmSignerRefused(Exception):
+    """A slot key or assign request refused. The message never names a key."""
+
+    def __init__(self, status: int, code: str, message: str, reason: str | None = None):
+        super().__init__(code)
+        self.status, self.code, self.message, self.reason = status, code, message, reason
+
+    def document(self) -> dict:
+        error = {"code": self.code, "message": self.message}
+        if self.reason is not None:
+            error["reason"] = self.reason
+        return {"error": error}
+
+
+def vm_signer_request(body: bytes, fields: frozenset, code: str) -> dict:
+    """Strict framing of a slot key or assign body: exactly these members, each a string in its one form."""
+    try:
+        doc = json.loads(body, object_pairs_hook=_unique_members)
+        if not isinstance(doc, dict) or set(doc) != fields or not all(type(doc[name]) is str for name in fields):
+            raise ValueError
+        if not VM_SLOT_ID_RE.fullmatch(doc["slot_id"]):
+            raise ValueError
+        if "assignment_id" in doc and not VM_ASSIGNMENT_ID_RE.fullmatch(doc["assignment_id"]):
+            raise ValueError
+        for name in ("identity_b64", "authorized_keys_b64"):
+            if name in doc and not _canonical_b64(doc[name]):
+                raise ValueError
+    except (ValueError, TypeError, RecursionError):
+        raise VmSignerRefused(400, code, "the body is exactly " + ", ".join(sorted(fields))
+                              + ": slot-<12 hex>, 32 hex, and non-empty canonical base64") from None
+    return doc
+
+
+class VmSlot:
+    """One slot: its key until its one assignment is signed, then only the answers it gave."""
+    __slots__ = ("public_key_hex", "key", "key_statement", "key_answer", "state", "inputs_sha256", "assign_answer")
+
+    def __init__(self, public_key_hex: str, key, key_statement: dict, key_answer: bytes):
+        self.public_key_hex = public_key_hex
+        self.key = key
+        self.key_statement = key_statement
+        self.key_answer = key_answer
+        self.state = "open"  # then "assigned", or "spent" when a sign failed after the slot key signed
+        self.inputs_sha256: str | None = None
+        self.assign_answer: bytes | None = None
+
+
+class VmSigner:
+    """The premade VM slot signer (ROOM_VM_SIGNER=1). Memory only: a new front process has no slots.
+
+    A slot key is made here, in memory, and is never written, exported or derived. It signs exactly one
+    assignment, and then the slot drops its reference: no Python reference to the key remains. That is all
+    this code can show. CPython does not zero memory, and nobody can observe erasure (VM GA spec r5 3.1).
+    Its lock is never held with the ledger lock, and nothing under it waits on the network or the disk.
+    """
+
+    def __init__(self, ledger: "Ledger", new_key=Ed25519PrivateKey.generate):
+        self.ledger = ledger
+        self._new_key = new_key
+        self.lock = threading.Lock()
+        self.slots: dict[str, VmSlot] = {}
+        self.open = 0
+        self.vm = self.mailbox = None
+        self.refused: VmSignerRefused | None = None
+        try:
+            self._start()
+        except VmSignerRefused as exc:
+            self.refused = exc
+
+    def __repr__(self) -> str:
+        return f"VmSigner(slots={len(self.slots)}, open={self.open}, refused={self.refused and self.refused.reason})"
+
+    @staticmethod
+    def _refuse(reason: str, message: str) -> None:
+        raise VmSignerRefused(403, "vm_signer_refused", message, reason)
+
+    def _start(self) -> None:
+        """The self-check, once per process: the binding and the report do not change while it runs."""
+        ledger = self.ledger
+        if not ledger.sealed:
+            self._refuse("not_sealed", "a level 1 hotel has no SNP report to bind a slot key")
+        try:
+            rule = _kit_module("verify_receipts").sealed_policy_problem
+            self.vm = _kit_module("vm_measure")
+            self.mailbox = _kit_module("vm_mailbox")
+        except (ImportError, AttributeError) as exc:
+            self._refuse("kit_modules_missing", f"the signer's kit modules did not load ({type(exc).__name__})")
+        # The verifier's rule (verify_receipts.py verify_attestation), on this front's own launch.
+        problem = rule(int.from_bytes(ledger.report[0x08:0x10], "little"), ledger.binding.get("kernel_cmdline") or "")
+        if problem is not None:
+            self._refuse(VM_SIGNER_POLICY_REASONS.get(problem, "launch_policy"), problem)
+        if ledger.miner is not None:
+            self._refuse("miner_hotel", "a miner hotel does not sign VM slots")
+        if ledger.binding.get("tenancy") != "shared":
+            self._refuse("tenancy", "only a shared hotel signs VM slots: a dedicated machine signs for no other customer")
+        # Every proof carries the binding whole, so the binding must fit the proof's grammar. A dry proof with an
+        # empty assignment checks it: printable ASCII, the value types, depth and size.
+        placeholder = {"signature_b64": b64(bytes(64))}
+        try:
+            dry = vm_slot_proof_bytes(self.vm, b"", bytes(64), placeholder, ledger.attestation(), placeholder)
+            fits = len(dry) <= VM_SLOT_PROOF_MAX and _proof_shape_ok(json.loads(dry), VM_SLOT_PROOF_DEPTH)
+        except self.vm.Refusal:
+            fits = False
+        if not fits:
+            self._refuse("binding_shape", "this hotel's binding does not fit the slot proof "
+                                          "(printable ASCII strings, 64-bit integers and objects only)")
+
+    def _signed(self, statement: dict) -> dict:
+        """The statement and the receipt key's signature over its canonical bytes, as plant_key_document."""
+        return {**statement, "signature_b64": b64(self.ledger.key.sign(self.vm.canonical(statement)))}
+
+    def slot_key(self, slot_id: str) -> bytes:
+        """POST /room/vm-slot-key: a new slot key and its signed statement. A known slot id gets the bytes it got."""
+        ledger = self.ledger
+        with self.lock:
+            slot = self.slots.get(slot_id)
+            if slot is not None:
+                return slot.key_answer
+            if self.open >= VM_SLOTS_OPEN_MAX or len(self.slots) >= VM_SLOTS_MAX:
+                raise VmSignerRefused(503, "vm_slot_table_full", "this front holds all the slots it may until it restarts")
+            key = None
+            try:
+                key = self._new_key()
+                public_key_hex = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+                statement = self._signed(vm_slot_key_statement(ledger.hotel, ledger.binding_sha256, slot_id,
+                                                               public_key_hex))
+            except Exception:  # noqa: BLE001 no slot without its statement
+                key = None
+                traceback.print_exc()
+                raise VmSignerRefused(500, "vm_sign_failed", "the slot key statement could not be signed") from None
+            answer = canonical({"public_key": public_key_hex, "slot_key_statement": statement})
+            self.slots[slot_id] = VmSlot(public_key_hex, key, statement, answer)
+            self.open += 1
+            return answer
+
+    def assign(self, request: dict) -> bytes:
+        """POST /room/vm-assign: the slot key signs its one assignment, then the slot drops it.
+
+        Refused before the sign, the slot stays open. The same four inputs again get the same bytes.
+        """
+        ledger, vm, mailbox = self.ledger, self.vm, self.mailbox
+        inputs_sha256 = sha(canonical(request))
+        with self.lock:
+            slot = self.slots.get(request["slot_id"])
+            if slot is None:
+                raise VmSignerRefused(404, "slot_unknown", "this front process made no such slot")
+            if slot.state == "assigned" and hmac.compare_digest(slot.inputs_sha256, inputs_sha256):
+                return slot.assign_answer
+            if slot.state != "open":
+                raise VmSignerRefused(409, "already_assigned", "this slot's key has signed its one assignment")
+            identity_raw = base64.b64decode(request["identity_b64"])
+            keys_raw = base64.b64decode(request["authorized_keys_b64"])
+            try:
+                identity = vm.parse_identity_v2(identity_raw)
+            except vm.Refusal:
+                raise VmSignerRefused(400, "vm_assign_identity_invalid", "identity_b64 is not a v2 identity") from None
+            if identity["assignment_public_key"] != slot.public_key_hex:
+                raise VmSignerRefused(400, "vm_assign_identity_other_slot", "the identity names another slot's key")
+            try:
+                assignment = mailbox.assignment_document(identity_raw, request["assignment_id"], keys_raw)
+            except mailbox.Refusal:
+                raise VmSignerRefused(400, "vm_assign_keys_invalid",
+                                      "authorized_keys_b64 is not one canonical key file the guest takes") from None
+            statement = vm_assignment_statement(ledger.hotel, ledger.binding_sha256, request["slot_id"],
+                                                sha(assignment), sha(identity_raw))
+            attestation = ledger.attestation()
+            # Signatures are always 64 bytes, so placeholders give the proof's exact size before anything signs.
+            placeholder = {**statement, "signature_b64": b64(bytes(64))}
+            if len(vm_slot_proof_bytes(vm, assignment, bytes(64), placeholder, attestation,
+                                       slot.key_statement)) > VM_SLOT_PROOF_MAX:
+                raise VmSignerRefused(400, "vm_assign_too_large", f"the slot proof would pass {VM_SLOT_PROOF_MAX} bytes")
+            try:
+                signed_statement = self._signed(statement)
+            except Exception:  # noqa: BLE001 the slot key has not signed: the slot stays open
+                traceback.print_exc()
+                raise VmSignerRefused(500, "vm_sign_failed", "the assignment statement could not be signed") from None
+            # The one sign that cannot be undone. From here the slot is spent whatever happens, and it keeps no key.
+            key, slot.key = slot.key, None
+            slot.state = "spent"
+            self.open -= 1
+            try:
+                signature = key.sign(mailbox.assignment_message(assignment))
+                key = None
+                proof = vm_slot_proof_bytes(vm, assignment, signature, signed_statement, attestation,
+                                            slot.key_statement)
+            except Exception:  # noqa: BLE001 a spent slot never answers a proof
+                traceback.print_exc()
+                raise VmSignerRefused(500, "vm_sign_failed", "the assignment could not be signed; the slot is spent") from None
+            finally:
+                key = None
+            slot.inputs_sha256 = inputs_sha256
+            slot.assign_answer = canonical({"proof_b64": b64(proof), "proof_sha256": sha(proof)})
+            slot.state = "assigned"
+            return slot.assign_answer
+
+
 class Ledger:
     """The receipt key, the binding and the chain of this boot."""
 
@@ -1753,6 +2073,8 @@ class Ledger:
         self.sealed_env = SealedEnv() if secrets is not None else None
         # In-room report call (AB#1001): set by main() on a sealed dedicated hotel, else None.
         self.room_reports: "RoomReports | None" = None
+        # Premade VM slot signer (AB 1033): set by main() with ROOM_VM_SIGNER=1 on a sealed hotel, else None.
+        self.vm_signer: "VmSigner | None" = None
         # Raw Ed25519 owner key on a dedicated sealed machine, else None (no gate).
         self.owner_key: bytes | None = None
         # AB#963: hex sha256 of the one create this machine was launched for, else None.
@@ -3305,7 +3627,15 @@ class _RoomReportHandler(BaseHTTPRequestHandler):
         if not isinstance(raw, str) or not HEX64.fullmatch(raw):
             return self.reply(400, {"error": "report_data_hex must be 128 hex characters (64 bytes)"})
         status, answer, headers = self.server.reports.report(self.server.room, bytes.fromhex(raw))
-        self.reply(status, answer, headers)
+        if status != 410:
+            return self.reply(status, answer, headers)
+        # Gone: the listener closes only after this answer is written. close() ends every accepted
+        # connection, this one included, so a close that ran first cut the answer after its headers.
+        self.close_connection = True
+        try:
+            self.reply(status, answer, headers)
+        finally:
+            threading.Thread(target=self.server.reports.close, args=(self.server.room,), daemon=True).start()
 
 
 class RoomReports:
@@ -3531,8 +3861,7 @@ class RoomReports:
         return None, incarnation, receipt
 
     def _gone(self, room: str) -> tuple[int, dict, dict]:
-        # The answer goes out on this connection first; the listener closes from another thread.
-        threading.Thread(target=self.close, args=(room,), daemon=True).start()
+        # No close here: the handler closes the listener after it has written this answer (do_POST).
         return 410, {"error": "room_gone"}, {}
 
 
@@ -3682,6 +4011,9 @@ def snapshot_record(out: bytes, room: str) -> dict | None:
 CLAIM_ROUTE = re.compile("^" + ROOM + r"/claim$")
 DENY_ALL = {"mode": "deny_all", "allow": []}  # the network a pool room is made with, in the form the broker sends
 POOL_CREATE_KEYS = frozenset({"image", "resources", "network", "labels", "ttl_seconds"})
+# Spec 2a (AB#894): a pool create may also carry start, only as "image": the image's allowlisted start
+# command, which the API runs and waits on (its ready probe) before it answers. Receipt 1 names it.
+POOL_CREATE_OPTIONAL_KEYS = frozenset({"start"})
 # A claim is let in only this long before the room's own limit, so the API's clean-up of a room past its
 # limit (which acts a while after it) cannot reach a claimed room. The lifetime call waits at most CLAIM_WAIT.
 POOL_CLAIM_MARGIN_SECONDS = 300
@@ -3837,8 +4169,10 @@ EXEC_RESULT_ROUTE = re.compile("^" + ROOM + r"/exec/result$")
 # and signs terminal_session_close at the end with the byte count and sha256 of each direction, counted as the
 # front wrote them to the other side's socket.
 TERMINAL_WS_ROUTE = re.compile("^" + ROOM + r"/terminals/(?P<tid>[^/]+)/ws$")
+PORT_WS_ROUTE = re.compile("^" + ROOM + r"/ports/(?P<port>[0-9]+)/ws$")
 WS_FORWARD_HEADERS = ("Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol",
                       "X-Cathedral-Access-Ticket")
+PORT_WS_FORWARD_HEADERS = WS_FORWARD_HEADERS + ("X-Guest-Target",)
 WS_SWITCH_HEADERS = ("Sec-WebSocket-Accept", "Sec-WebSocket-Protocol")
 # The hotel PTY socket closes after 600 s with nothing from the caller (PTY_WS_IDLE_SECONDS in
 # cathedral/sandbox_server.py, AB#405). The front is the backstop: 30 s later, so the hotel's own 1000 "idle"
@@ -4073,6 +4407,185 @@ def parse_expires_at(value, now: float) -> float | None:
         return None
     epoch = moment.timestamp()
     return epoch if now < epoch <= now + EXPIRES_MAX_SECONDS else None
+
+
+# The port WebSocket over the guest-TLS line (miner hotels) is passed by ONE thread that owns both sockets.
+# Why not the two-thread pump the plain line uses: an ssl.SSLSocket keeps one SSL object for reads and writes,
+# and it is not safe for one thread to recv() while another send()s on it (a TLS read can need a write, a write
+# can need a read, and both touch the same record state). Why not select() on blocking sockets: select() sees the
+# kernel socket, but the SSL layer may already hold decrypted bytes it read ahead, so a silent peer would strand
+# them until more bytes arrive. So: non-blocking sockets, select(), pending() drained before every wait,
+# SSLWantRead / SSLWantWrite honoured, and a bounded buffer each way (a full buffer stops reading the other side,
+# which is the back pressure).
+PORT_WS_TLS_BUF_MAX = 256 << 10
+PORT_WS_TLS_CHUNK = 64 << 10
+# After one side ends, the bytes already read for the other side get this long to go out before both close.
+PORT_WS_TLS_FLUSH_SECONDS = 2.0
+# Backstop for a port socket's whole life, busy or not. The hotel API ends it at 2 hours itself
+# (PORT_WS_MAX_SESSION_SECONDS in cathedral/guest_port_ws.py); the front is 30 s later so the API's close comes first.
+PORT_WS_FRONT_MAX_SESSION_SECONDS = 2 * 60 * 60 + 30
+
+
+def pump_tls_ws(client: socket.socket, room: socket.socket, *, from_client: bytes = b"", from_room: bytes = b"",
+                sent=None, idle_seconds: float = WS_IDLE_SECONDS,
+                max_session_seconds: float = PORT_WS_FRONT_MAX_SESSION_SECONDS) -> str:
+    """Pass raw bytes between a client socket (TLS or plain) and the room socket from ONE thread.
+
+    *from_client* are bytes already read from the client (past the handshake), *from_room* bytes already read from
+    the room. *sent(side, data)* is called as bytes go out: side "client" for bytes written to the room (they came
+    from the client), side "room" for bytes written to the client. Returns why it ended: "client_closed",
+    "room_closed", "idle" or "session_bound". Both sockets are shut down on return.
+    """
+    ssl_client = isinstance(client, ssl.SSLSocket)
+    client.setblocking(False)
+    room.setblocking(False)
+    to_room = bytearray(from_client)
+    to_client = bytearray(from_room)
+    started = last_moved = time.monotonic()
+    reason = None
+    ended_at = None  # when one side ended: the other direction's buffer gets a short time to flush
+    client_wants = {"read": False, "write": False}  # an SSL call is waiting on this socket direction
+    # epoll/poll, never select(): select() raises ValueError for any descriptor number of 1024 or more, and a
+    # busy front (every room stream and exec holds descriptors) is well past that. Registered masks are kept
+    # in step with what each loop round wants.
+    sel = selectors.DefaultSelector()
+    registered: dict[int, int] = {}
+
+    def watch(sock, mask: int) -> None:
+        fd = sock.fileno()
+        if registered.get(fd) == mask:
+            return
+        if fd in registered:
+            sel.unregister(sock)
+            del registered[fd]
+        if mask:
+            sel.register(sock, mask)
+            registered[fd] = mask
+
+    def stop(why: str) -> None:
+        nonlocal reason, ended_at
+        if reason is None:
+            reason = why
+            ended_at = time.monotonic()
+
+    def read_some(sock, buf, why_ended: str) -> bool:
+        """Read what is ready into buf. True when bytes moved."""
+        moved = False
+        while len(buf) < PORT_WS_TLS_BUF_MAX:
+            try:
+                data = sock.recv(PORT_WS_TLS_CHUNK)
+            except (BlockingIOError, InterruptedError):
+                break
+            except ssl.SSLWantReadError:
+                if sock is client:
+                    client_wants["read"] = True
+                break
+            except ssl.SSLWantWriteError:
+                if sock is client:
+                    client_wants["write"] = True
+                break
+            except (ssl.SSLZeroReturnError, ssl.SSLEOFError):
+                stop(why_ended)
+                break
+            except (OSError, ValueError):
+                stop(why_ended)
+                break
+            if not data:
+                stop(why_ended)
+                break
+            buf += data
+            moved = True
+            if ssl_client and sock is client and client.pending() == 0:
+                break
+        return moved
+
+    def write_some(sock, buf, side: str) -> bool:
+        moved = False
+        while buf:
+            chunk = bytes(buf[:PORT_WS_TLS_CHUNK])
+            try:
+                n = sock.send(chunk)
+            except (BlockingIOError, InterruptedError):
+                break
+            except ssl.SSLWantWriteError:
+                if sock is client:
+                    client_wants["write"] = True
+                break
+            except ssl.SSLWantReadError:
+                if sock is client:
+                    client_wants["read"] = True
+                break
+            except (OSError, ValueError):
+                # A hard send error (reset, broken pipe): this socket takes nothing more. Drop what was queued
+                # for it, or select() keeps reporting it writable and the flush wait becomes a busy loop.
+                stop("client_closed" if sock is client else "room_closed")
+                buf.clear()
+                break
+            if n <= 0:
+                break
+            del buf[:n]
+            moved = True
+            if sent is not None:
+                sent(side, chunk[:n])
+        return moved
+
+    try:
+        while True:
+            now = time.monotonic()
+            if reason is None:
+                if now - started >= max_session_seconds:
+                    stop("session_bound")
+                elif now - last_moved >= idle_seconds:
+                    stop("idle")
+            if reason is not None:
+                # Let what was already read for the surviving side go out, briefly, then close both.
+                done = (not to_room and not to_client) or now - ended_at >= PORT_WS_TLS_FLUSH_SECONDS
+                if reason in ("idle", "session_bound"):
+                    done = True
+                if done:
+                    break
+            client_wants["read"] = client_wants["write"] = False
+            moved = False
+            if reason is None:
+                # SSL read-ahead first: pending() bytes never show up in select().
+                moved |= read_some(client, to_room, "client_closed")
+                moved |= read_some(room, to_client, "room_closed")
+            moved |= write_some(room, to_room, "client")
+            moved |= write_some(client, to_client, "room")
+            if moved:
+                last_moved = time.monotonic()
+                continue  # more may be ready: go round before waiting
+            if ssl_client and client.pending() and reason is None and len(to_room) < PORT_WS_TLS_BUF_MAX:
+                continue
+            want_client = want_room = 0
+            if reason is None:
+                if len(to_room) < PORT_WS_TLS_BUF_MAX:
+                    want_client |= selectors.EVENT_READ
+                if len(to_client) < PORT_WS_TLS_BUF_MAX:
+                    want_room |= selectors.EVENT_READ
+            if client_wants["read"]:
+                want_client |= selectors.EVENT_READ
+            if to_room:
+                want_room |= selectors.EVENT_WRITE
+            if to_client or client_wants["write"]:
+                want_client |= selectors.EVENT_WRITE
+            limits = [max_session_seconds - (now - started), idle_seconds - (now - last_moved), 1.0]
+            if ended_at is not None:
+                limits.append(PORT_WS_TLS_FLUSH_SECONDS - (now - ended_at))
+            try:
+                watch(client, want_client)
+                watch(room, want_room)
+                sel.select(max(min(limits), 0.01))
+            except (OSError, ValueError):
+                stop("client_closed")
+    finally:
+        sel.close()
+        for sock in (room, client):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except (OSError, ValueError):
+                pass
+    return reason or "room_closed"
 
 
 def wants_websocket(headers) -> bool:
@@ -4350,6 +4863,9 @@ class Handler(BaseHTTPRequestHandler):
             if length > RELEASE_PROOF_MAX_BYTES:
                 self.close_connection = True
                 return self.reply(413, b'{"error":"release_proof_too_large"}')
+        if path in VM_SIGNER_ROUTES:
+            # Reads its own bounded body; never forwarded to the room API.
+            return self.handle_vm_signer(path)
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else (b"" if self.command in ("POST", "PUT", "PATCH") else None)
         # Same path form as cathedral/sandbox_server.dispatch (urlparse): a
@@ -4470,6 +4986,9 @@ class Handler(BaseHTTPRequestHandler):
         m = TERMINAL_WS_ROUTE.match(path)
         if m and self.command == "GET" and wants_websocket(self.headers):
             return self.handle_terminal_ws(ledger, m["id"], m["tid"], forward_path)
+        m = PORT_WS_ROUTE.match(path)
+        if m and self.command == "GET" and wants_websocket(self.headers):
+            return self.handle_port_ws(ledger, m["id"], m["port"], forward_path)
         if any(route.match(p) for route in INTERNAL_API_ROUTES for p in (path, unquote(path))):
             # The room API's sealed exec route runs an exec that leaves no history or log, and
             # its env-sealed route sets a room's env from an envelope this front opened; neither
@@ -4742,6 +5261,145 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
             self.release_turn()
 
+    def client_bytes_read_ahead(self) -> bytes:
+        """Bytes the buffered request reader already took past the handshake, without waiting for more."""
+        self.connection.setblocking(False)
+        try:
+            return self.rfile.read1(PORT_WS_TLS_CHUNK) or b""
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return b""
+        except (OSError, ValueError):
+            return b""
+
+    def handle_port_ws(self, ledger: "Ledger", room: str, port: str, forward_path: str):
+        """A guest port WebSocket: signed open, raw bytes both ways, signed close (like port_http auth)."""
+        self.close_connection = True
+        if not self.authorized():
+            return self.reply(401, b'{"error":"unauthorized"}')
+        base = {"target": f"GET {forward_path}", "sandbox_id": room, "port": port,
+                "customer_request_sha256": sha(b""), "command_sha256": None, "image": None, "image_digest": None}
+        lines = [f"GET {forward_path} HTTP/1.1", f"Host: 127.0.0.1:{self.server.api_port}", "Upgrade: websocket",
+                 "Connection: Upgrade", "Authorization: Bearer " + self.server.api_key.decode()]
+        for name in PORT_WS_FORWARD_HEADERS:
+            lines += [f"{name}: {v}" for v in self.headers.get_all(name, []) if not set(v) & {"\r", "\n"}]
+        if self.turn is not None:
+            self.turn.called = True
+        up = None
+        try:
+            up = socket.create_connection(("127.0.0.1", self.server.api_port), timeout=30)
+            up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            status, head, rest = read_ws_answer(up)
+        except (OSError, ValueError, UnicodeEncodeError):
+            if up is not None:
+                up.close()
+            up, status, head, rest = None, 502, {}, WS_NO_ANSWER
+            if self.turn is not None:
+                self.turn.lost = True
+        if status != 101:
+            if up is not None:
+                up.close()
+            extra = {}
+            try:
+                extra["X-Room-Receipt"] = base64.urlsafe_b64encode(canonical(ledger.sign({
+                    **base, "action": "port_session_open", "status": status, "result_sha256": sha(rest)}))).decode()
+            except Exception as exc:  # noqa: BLE001
+                traceback.print_exc()
+                extra["X-Room-Receipt-Error"] = type(exc).__name__
+            return self.reply(status, rest, extra, head.get("content-type", "application/json"))
+        session = uuid.uuid4().hex
+        try:
+            opened = ledger.sign({**base, "action": "port_session_open", "status": 101,
+                                  "result_sha256": sha(b""), "session_id": session})
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            up.close()
+            return self.reply(503, b'{"error":{"code":"receipt_failed","message":"the port session was not opened"}}')
+        self.close_connection = True
+        reply = ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade"]
+        reply += [f"{k}: {head[k.lower()]}" for k in WS_SWITCH_HEADERS if k.lower() in head]
+        reply.append("X-Room-Receipt: " + base64.urlsafe_b64encode(canonical(opened)).decode())
+        started = time.monotonic()
+        streams = {"client": [0, hashlib.sha256()], "room": [0, hashlib.sha256()]}
+        ended: list[str] = []
+
+        def send(sock: socket.socket, side: str, data: bytes) -> None:
+            view = memoryview(data)
+            while view:
+                n = sock.send(view)
+                streams[side][0] += n
+                streams[side][1].update(view[:n])
+                view = view[n:]
+
+        def end(reason: str) -> None:
+            if not ended:
+                ended.append(reason)
+            for sock in (up, self.connection):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def from_client() -> None:
+            while True:
+                try:
+                    data = self.rfile.read1(65536)
+                except TimeoutError:
+                    return end("idle")
+                except (OSError, ValueError):
+                    return end("client_closed")
+                if not data:
+                    return end("client_closed")
+                try:
+                    send(up, "client", data)
+                except OSError:
+                    return end("room_closed")
+
+        reader = None
+        try:
+            self.wfile.write(("\r\n".join(reply) + "\r\n\r\n").encode("latin-1"))
+            if isinstance(self.connection, ssl.SSLSocket):
+                # The guest-TLS line: one thread owns both sockets (see pump_tls_ws).
+                def count(side: str, data: bytes) -> None:
+                    streams[side][0] += len(data)
+                    streams[side][1].update(data)
+
+                end(pump_tls_ws(self.connection, up, from_client=self.client_bytes_read_ahead(), from_room=rest,
+                                sent=count, idle_seconds=WS_IDLE_SECONDS,
+                                max_session_seconds=PORT_WS_FRONT_MAX_SESSION_SECONDS))
+                return
+            self.connection.settimeout(WS_IDLE_SECONDS)
+            up.settimeout(None)
+            reader = threading.Thread(target=from_client, daemon=True, name="room-port-ws")
+            reader.start()
+            data = rest
+            while True:
+                if data:
+                    try:
+                        send(self.connection, "room", data)
+                    except OSError:
+                        end("client_closed")
+                        break
+                data = up.recv(65536)
+                if not data:
+                    end("room_closed")
+                    break
+        except OSError:
+            end("room_closed")
+        finally:
+            end("room_closed")
+            if reader is not None:
+                reader.join(5)
+            up.close()
+            try:
+                ledger.sign({**base, "action": "port_session_close", "status": None, "result_sha256": None,
+                             "session_id": session, "session_open_receipt_sha256": opened["receipt_sha256"],
+                             "close_reason": ended[0], "duration_ms": int((time.monotonic() - started) * 1000),
+                             "client_bytes": streams["client"][0], "client_sha256": streams["client"][1].hexdigest(),
+                             "room_bytes": streams["room"][0], "room_sha256": streams["room"][1].hexdigest()})
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+            self.release_turn()
+
     def handle_exec_result(self, room: str):
         """GET: a kept exec's answer (running, or the signed answer as it was) by handle. DELETE: drop it."""
         q = parse_qs(urlsplit(self.path).query)
@@ -4906,16 +5564,19 @@ class Handler(BaseHTTPRequestHandler):
         return None, {"serial": True}
 
     def pool_create_check(self, doc: dict, labels: dict) -> tuple[tuple[str, str] | None, dict | None]:
-        """The rules of a pre-made room's create. The room runs nothing at create but the machine's own main process."""
-        invalid = ("pool_create_invalid", "a pool create has an image, resources, the deny_all network, labels and "
-                                          "ttl_seconds, and nothing else")
+        """The rules of a pre-made room's create. The room runs the machine's own main process, or with
+        start "image" its allowlisted start command (spec 2a)."""
+        invalid = ("pool_create_invalid", "a pool create has an image, resources, the deny_all network, labels, "
+                                          "ttl_seconds and optionally start \"image\", and nothing else")
         if labels[POOL_LABEL] != "1" or type(labels[POOL_LABEL]) is not str:
             return ("reserved_label_invalid", f"{POOL_LABEL} must be the string 1"), None
         if self.headers.get_all("Idempotency-Key") is not None:
             return ("idempotency_key_refused", "a pool room is made without an Idempotency-Key"), None
-        if SANDBOX_LINK_LABEL in labels or not set(doc) <= POOL_CREATE_KEYS:
+        if SANDBOX_LINK_LABEL in labels or not set(doc) <= POOL_CREATE_KEYS | POOL_CREATE_OPTIONAL_KEYS:
             return invalid, None
-        if not set(doc) == POOL_CREATE_KEYS:
+        if not set(doc) >= POOL_CREATE_KEYS:
+            return invalid, None
+        if "start" in doc and doc["start"] != "image":
             return invalid, None
         image, resources, ttl = doc["image"], doc["resources"], doc["ttl_seconds"]
         if not isinstance(image, str) or not image or not isinstance(resources, dict) or not resources:
@@ -4978,6 +5639,45 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001 signing failure never returns a successful proof
             return self.reply(503, b'{"error":"release_proof_failed"}')
         return self.reply(200, canonical({"receipt": receipt}))
+
+    def handle_vm_signer(self, path: str):
+        """POST /room/vm-slot-key and POST /room/vm-assign (AB 1033). Refused in this order: method, bearer,
+        setting and self-check, length (before the body is read), framing, the slot, then the content.
+        No receipt: the slot proof is signed by the same receipt key and carries the attestation."""
+        def early(status: int, body: bytes, headers: dict | None = None):
+            # The body is unread, so the connection cannot carry another request.
+            self.close_connection = True
+            return self.reply(status, body, headers)
+
+        if self.command != "POST":
+            return early(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
+        if not self.authorized():
+            return early(401, b'{"error":"unauthorized"}')
+        signer = self.server.ledger.vm_signer
+        if signer is None:
+            return early(403, canonical({"error": {"code": "vm_signer_disabled",
+                                                   "message": "this hotel does not sign VM slots (ROOM_VM_SIGNER)"}}))
+        if signer.refused is not None:
+            return early(403, canonical(signer.refused.document()))
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+                raise ValueError
+            length = int(lengths[0])
+        except ValueError:
+            return early(411, b'{"error":"length_required"}')
+        if length > VM_SIGNER_MAX_BYTES[path]:
+            return early(413, canonical({"error": {"code": "vm_signer_request_too_large",
+                                                   "message": f"at most {VM_SIGNER_MAX_BYTES[path]} bytes"}}))
+        body = self.rfile.read(length)
+        try:
+            if path == VM_SLOT_KEY_ROUTE:
+                answer = signer.slot_key(vm_signer_request(body, VM_SLOT_KEY_FIELDS, "vm_slot_key_request_invalid")["slot_id"])
+            else:
+                answer = signer.assign(vm_signer_request(body, VM_ASSIGN_FIELDS, "vm_assign_request_invalid"))
+        except VmSignerRefused as exc:
+            return self.reply(exc.status, canonical(exc.document()))
+        return self.reply(200, answer)
 
     def handle_attest(self, ledger: "Ledger", body: bytes | None):
         """POST /room/attest {"report_data_hex": <128 hex>, "escape_claims_b64"?}: a fresh SNP report.
@@ -6039,6 +6739,16 @@ def start_volumes(ledger, env):
     return volumes
 
 
+def console_line(msg: str) -> None:
+    """One line to stderr and to the console: the guest serial port, the one log the host operator can read."""
+    print(msg, file=sys.stderr, flush=True)
+    try:
+        with open("/dev/console", "w") as console:
+            console.write(msg + "\n")
+    except OSError:
+        pass
+
+
 def main() -> int:
     env = os.environ
     host, port = env["ROOM_RECEIPTS_LISTEN"].rsplit(":", 1)
@@ -6061,14 +6771,7 @@ def main() -> int:
                         ingress=ingress)
     except OwnerBindingError as exc:
         # Fail closed: nothing listens, so the broker sees the hotel down.
-        # The console is the guest serial port, the one log the host operator can read.
-        msg = f"room-receipts: REFUSING TO SERVE (dedicated owner check): {exc}"
-        print(msg, file=sys.stderr, flush=True)
-        try:
-            with open("/dev/console", "w") as console:
-                console.write(msg + "\n")
-        except OSError:
-            pass
+        console_line(f"room-receipts: REFUSING TO SERVE (dedicated owner check): {exc}")
         return 2
     if ledger.sealed:
         print(f"room-receipts: binding {ledger.binding_sha256} measurement {ledger.binding['measurement']} "
@@ -6112,6 +6815,18 @@ def main() -> int:
                                               int(env.get("ROOM_ATTEST_PER_MINUTE", "30")))
         else:
             print("room-receipts: ROOM_IN_ROOM_ATTEST=1 ignored: level 1 has no SNP report", flush=True)
+    if vm_signer_wanted():
+        if ledger.sealed:
+            ledger.vm_signer = VmSigner(ledger)
+            refused = ledger.vm_signer.refused
+            if refused is None:
+                print(f"room-receipts: VM slot signer on: POST {VM_SLOT_KEY_ROUTE} and {VM_ASSIGN_ROUTE}, "
+                      "slots in memory only", flush=True)
+            else:
+                # The hotel keeps serving rooms; both routes answer 403 vm_signer_refused with this reason.
+                console_line(f"room-receipts: VM slot signer REFUSED ({refused.reason}): {refused.message}")
+        else:
+            print("room-receipts: ROOM_VM_SIGNER=1 ignored: level 1 has no SNP report to bind a slot key", flush=True)
     if miner is None:
         srv = Server((host, int(port)), *args, look_seconds=look or None, **reaper)
         srv.volumes = volumes

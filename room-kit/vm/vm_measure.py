@@ -43,13 +43,20 @@ from pathlib import Path
 # ---- constants ----------------------------------------------------------------
 
 IDENTITY_SCHEMA = "cathedral.vm.identity/v1"
+# Identity v2 (AB 1033, premade VMs): it names one assignment public key and carries no SSH key. It
+# is never an SSH key and never a login key. Layouts and vectors: PR 842.
+IDENTITY_SCHEMA_V2 = "cathedral.vm.identity/v2"
 BUNDLE_SCHEMA = "cathedral.vm.bundle/v1"
 # Own domain (spec r2 6.3, Q3): a VM report never reads as a dedicated owner launch,
 # whose domains are cathedral-dedicated-v1\0 and -v2\0 (room_receipts.py:257-261).
 HOST_DATA_DOMAIN = b"cathedral-vm-v1\0"
+# A v2 identity has its own domain, so a v1 and a v2 report can never be confused.
+HOST_DATA_DOMAIN_V2 = b"cathedral-vm-v2\0"
 
 IDENTITY_FIELDS = frozenset({"version", "schema", "vm_id", "salt_hex", "ssh_public_key",
                              "base_root_verity", "base_root_data_bytes"})
+IDENTITY_FIELDS_V2 = frozenset({"version", "schema", "vm_id", "salt_hex", "assignment_public_key",
+                                "base_root_verity", "base_root_data_bytes"})
 # Measured inputs: hashed into the launch measurement by OVMF (kernel-hashes=on).
 MEASURED_FILES = ("OVMF.amdsev.fd", "vmlinuz", "initrd.cpio.zst")
 # Every file a bundle holds. base-root.raw is bound by its verity root hash in the
@@ -136,6 +143,9 @@ KERNEL_RELEASE_RE = re.compile(r"\d+\.\d+\.\d+-\d+-[a-z0-9]+")
 INITRD_VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SNAPSHOT_RE = re.compile(r"\d{8}T\d{6}Z")  # packages_lock.py SNAPSHOT_ID
 DOC_MAX = 16384
+# Objects nest at most this deep, the document itself counting as 1 (slot-proof addendum grammar,
+# the same limit as the Go reference). Checked on the bytes before any recursive parse.
+NESTING_MAX = 6
 FILE_MAX = 64 * 1024 ** 3
 
 
@@ -171,8 +181,34 @@ def canonical(doc: dict) -> bytes:
     return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("ascii")
 
 
+def _nesting_ok(raw: bytes) -> bool:
+    """True when no brace or bracket opens deeper than NESTING_MAX, outside strings. Iterative, so no
+    input can exhaust the stack: json.loads and _check_value both recurse, and a document nested
+    near the interpreter's limit raised RecursionError out of canonical()."""
+    depth = 0
+    in_string = escaped = False
+    for byte in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:
+                escaped = True
+            elif byte == 0x22:
+                in_string = False
+        elif byte == 0x22:
+            in_string = True
+        elif byte in (0x7B, 0x5B):
+            depth += 1
+            if depth > NESTING_MAX:
+                return False
+        elif byte in (0x7D, 0x5D):
+            depth -= 1
+    return True
+
+
 def parse_document(raw: bytes, label: str) -> dict:
     need(type(raw) is bytes and 0 < len(raw) <= DOC_MAX, f"{label}: must be 1 to {DOC_MAX} bytes")
+    need(_nesting_ok(raw), f"{label}: nested too deep")
     try:
         doc = json.loads(raw.decode("ascii"))
     except (UnicodeError, ValueError, RecursionError) as exc:
@@ -248,8 +284,53 @@ def parse_identity(raw: bytes) -> dict:
     return doc
 
 
+def identity_document_v2(vm_id: str, assignment_public_key: str, base_root_verity: str,
+                         base_root_data_bytes: int, salt_hex: str | None = None) -> bytes:
+    """Identity v2 bytes: the same fields as v1 with the assignment key (64 hex) in place of the SSH key."""
+    doc = {"version": 2, "schema": IDENTITY_SCHEMA_V2, "vm_id": vm_id,
+           "salt_hex": secrets.token_hex(16) if salt_hex is None else salt_hex,
+           "assignment_public_key": assignment_public_key,
+           "base_root_verity": base_root_verity, "base_root_data_bytes": base_root_data_bytes}
+    raw = canonical(doc)
+    parse_identity_v2(raw)
+    return raw
+
+
+def parse_identity_v2(raw: bytes) -> dict:
+    """Exactly a v2 identity. parse_identity stays v1 only, so every caller that has not been taught
+    v2 (launch, verify_vm, the host's create) still refuses it instead of reading a missing SSH key."""
+    doc = parse_document(raw, "identity")
+    _fields(doc, IDENTITY_FIELDS_V2, "identity")
+    need(type(doc["version"]) is int and doc["version"] == 2 and doc["schema"] == IDENTITY_SCHEMA_V2,
+         "identity: unsupported version or schema")
+    _match(VM_ID_RE, doc["vm_id"], "identity vm_id")
+    _match(HEX32_RE, doc["salt_hex"], "identity salt_hex")
+    # 32 raw bytes as lowercase hex: not an OpenSSH key line, so it cannot be read as a login key.
+    _match(HEX64_RE, doc["assignment_public_key"], "identity assignment_public_key")
+    _verity_fields(doc, "identity")
+    return doc
+
+
+def parse_identity_v1_or_v2(raw: bytes) -> dict:
+    """A v1 identity exactly as parse_identity takes it, else a v2 one, else parse_identity's own
+    refusal. Only the host's create and launcher (pool VMs, AB 1033) call it; every other caller
+    stays v1."""
+    try:
+        return parse_identity(raw)
+    except Refusal as v1_refusal:
+        try:
+            return parse_identity_v2(raw)
+        except Refusal:
+            raise v1_refusal from None
+
+
 def identity_sha256(raw: bytes) -> str:
     parse_identity(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def identity_sha256_v2(raw: bytes) -> str:
+    parse_identity_v2(raw)
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -285,6 +366,12 @@ def host_data(identity_raw: bytes) -> bytes:
     """32 raw bytes. QEMU takes them as base64 (host-data=), a report shows them as hex."""
     parse_identity(identity_raw)
     return hashlib.sha256(HOST_DATA_DOMAIN + hashlib.sha256(identity_raw).digest()).digest()
+
+
+def host_data_v2(identity_raw: bytes) -> bytes:
+    """HOST_DATA for a v2 identity: sha256(b"cathedral-vm-v2\\0" || sha256(identity))."""
+    parse_identity_v2(identity_raw)
+    return hashlib.sha256(HOST_DATA_DOMAIN_V2 + hashlib.sha256(identity_raw).digest()).digest()
 
 
 # ---- bundle manifest (spec r2 6.1) ----------------------------------------------
@@ -435,15 +522,16 @@ def expected_measurement(bundle: Path, manifest: dict, line: str, vcpus: int, to
 
 
 def launch_values(bundle: Path, identity_raw: bytes, vcpus: int, cpu_family: str,
-                  tool: str | None = None) -> dict:
-    """What create computes and status returns (spec r2 6.3), the broker passes through."""
+                  tool: str | None = None, v2: bool = False) -> dict:
+    """What create computes and status returns (spec r2 6.3), the broker passes through. v2 is a
+    pool VM's identity (create --pool): the same cmdline, HOST_DATA v2."""
     manifest, raw = read_manifest(bundle)
     need(cpu_family in CPU_MODELS, "cpu_family: genoa or turin")
     need(manifest["cpu_family"] == cpu_family, "cpu_family: the bundle is built for another CPU family")
     _int(vcpus, 1, VCPUS_MAX, "vcpus")
-    identity_hex = identity_sha256(identity_raw)
+    identity_hex = (identity_sha256_v2 if v2 else identity_sha256)(identity_raw)
     line = cmdline(manifest["cmdline_template"], identity_hex)
-    hd = host_data(identity_raw)
+    hd = (host_data_v2 if v2 else host_data)(identity_raw)
     return {"bundle": hashlib.sha256(raw).hexdigest(), "identity_sha256": identity_hex, "cmdline": line,
             "host_data": hd.hex(), "host_data_b64": base64.b64encode(hd).decode(),
             "vcpus": vcpus, "cpu_family": cpu_family, "cpu_model": manifest["cpu_model"],

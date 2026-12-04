@@ -37,8 +37,11 @@ TLS to port 443 with certificate checks. The room never holds the value. The
 proxy reads the value for each request, so a new value takes effect at once.
 Values are kept by (owner hash, name) in SecretStore: in memory, and on a
 normal hotel also in an AES-GCM file with a key that only root reads. With
-ROOM_SECRETS_PERSIST=0 (sealed hotels) nothing goes to disk. No answer, log
-line or error message carries a value.
+ROOM_SECRETS_PERSIST=0 (sealed hotels) nothing goes to disk. With
+ROOM_SECRETS_PERSIST=0 and ROOM_SECRETS_RUNTIME=1 (G4) the values are also in
+one plain file in the egress unit's systemd runtime directory, on tmpfs in
+guest memory, so an egress restart keeps them and a stop of the unit or the
+guest ends them. No answer, log line or error message carries a value.
 
 Control socket (HTTP over a Unix socket, group of the API user):
   PUT    /rooms/<container_id>  {"sandbox_id": str, "policy": {"mode", "allow", "credentials"?}, "owner"?: hash}
@@ -59,6 +62,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import grp
 import hashlib
 import http.client
@@ -295,7 +299,9 @@ def parse_credentials(raw, policy: "Policy") -> tuple[tuple[str, str, str], ...]
         if not policy.allows_name(host):
             raise ValueError(f"credential host {host} is not in the allowlist")
         header = entry["header"].lower() if isinstance(entry["header"], str) else ""
-        if not HEADER_NAME.match(header) or header in FORBIDDEN_HEADERS or header.startswith("proxy-"):
+        # Compared with "_" read as "-": add_credential drops the room's header under that spelling too.
+        folded = header.replace("_", "-")
+        if not HEADER_NAME.fullmatch(header) or folded in FORBIDDEN_HEADERS or folded.startswith("proxy-"):
             raise ValueError("credential header is not allowed")
         secret = entry["secret"]
         if not isinstance(secret, str) or not SECRET_NAME.match(secret):
@@ -327,6 +333,62 @@ def valid_secret_value(value) -> bool:
             and all(c == "\t" or " " <= c <= "~" for c in value))
 
 
+# G4: runtime mode keeps the store in the egress unit's systemd runtime
+# directory (RuntimeDirectory=, install.sh). systemd keeps it across a
+# restart of the unit and removes it when the unit stops.
+RUNTIME_SECRETS_DIR = "pool-room-egress-secrets"
+RUNTIME_SECRETS_FILE = "secrets.json"
+TMPFS_MAGIC = 0x01021994
+
+
+def statfs_type(path: str) -> int:
+    """The file system magic of *path* (Linux statfs f_type, the first field on x86_64 and arm64)."""
+    import ctypes
+    import ctypes.util
+
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+    buf = ctypes.create_string_buffer(512)
+    if libc.statfs(os.fsencode(path), buf) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), path)
+    return struct.unpack_from("l", buf.raw, 0)[0]
+
+
+def swap_devices(swaps: str = "/proc/swaps") -> list[str]:
+    """The swap areas the kernel lists; none when the kernel has no swap support."""
+    try:
+        with open(swaps) as f:
+            lines = f.read().splitlines()[1:]
+    except FileNotFoundError:
+        return []
+    return [line.split()[0] for line in lines if line.strip()]
+
+
+def runtime_secret_path(environ=os.environ, swaps: str = "/proc/swaps", fs_type=statfs_type) -> str:
+    """Runtime mode's file, after the start checks. Raises RuntimeError with the reason before any file
+    is touched: a value may only ever be written to guest memory that no disk backs."""
+    directory = (environ.get("RUNTIME_DIRECTORY") or "").split(":")[0]
+    if not directory:
+        raise RuntimeError("RUNTIME_DIRECTORY is not set: the egress unit needs RuntimeDirectory=")
+    if fs_type(directory) != TMPFS_MAGIC:
+        raise RuntimeError(f"{directory} is not on tmpfs")
+    if swap_devices(swaps):
+        raise RuntimeError("swap is on, so guest memory could reach a disk")
+    return os.path.join(directory, RUNTIME_SECRETS_FILE)
+
+
+def remove_runtime_leftovers(environ=os.environ, run_root: str = "/run") -> None:
+    """Outside runtime mode, no runtime file may stay: remove one a runtime-mode start left behind."""
+    own = (environ.get("RUNTIME_DIRECTORY") or "").split(":")[0]
+    for directory in dict.fromkeys(d for d in (own, os.path.join(run_root, RUNTIME_SECRETS_DIR)) if d):
+        for name in (RUNTIME_SECRETS_FILE, RUNTIME_SECRETS_FILE + ".tmp"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(directory, name))
+        if directory != own:
+            with contextlib.suppress(OSError):
+                os.rmdir(directory)
+
+
 class SecretStore:
     """Secret values by (owner hash, name).
 
@@ -334,18 +396,33 @@ class SecretStore:
     With *path*, the store is also an AES-256-GCM file. The key file is made
     once (32 random bytes, mode 0600, root). The owner hash and the name are
     the associated data, so a value cannot move to another owner or name.
+    With *plain_path* (runtime mode, G4) it is one plain JSON file on tmpfs:
+    a key would sit beside it in the same guest memory, which already holds
+    the values in this process.
+
+    A put or delete saves the new map first and publishes it after, under the
+    lock: a failed save raises and leaves memory and file on the old state.
     """
 
-    def __init__(self, path: str | None = None, key_path: str | None = None):
+    def __init__(self, path: str | None = None, key_path: str | None = None, *, plain_path: str | None = None):
+        if path and plain_path:
+            raise ValueError("one store file only")
         self.lock = threading.Lock()
         self.values: dict[tuple[str, str], tuple[str, float]] = {}
         self.path = path
+        self.plain_path = plain_path
         self.aead = None
         if path:
             from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
             self.aead = AESGCM(self._key(key_path or path + ".key"))
             self._load()
+        if plain_path:
+            self._load_plain()
+
+    @property
+    def persisting(self) -> bool:
+        return bool(self.path or self.plain_path)
 
     @staticmethod
     def _key(key_path: str) -> bytes:
@@ -378,28 +455,62 @@ class SecretStore:
                 continue
             self.values[(owner, name)] = (value, float(e.get("updated_at") or 0))
 
-    def _save(self) -> None:
+    def _load_plain(self) -> None:
+        """Runtime mode: absent is empty (no put was ever acknowledged); unreadable refuses the start."""
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.plain_path + ".tmp")  # a save cut short is never read
+        try:
+            with open(self.plain_path) as f:
+                entries = json.load(f)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"the runtime secret file could not be read ({type(exc).__name__})") from None
+        values: dict[tuple[str, str], tuple[str, float]] = {}
+        for e in entries if isinstance(entries, list) else [None]:
+            if not (isinstance(e, dict) and isinstance(e.get("owner"), str) and isinstance(e.get("name"), str)
+                    and valid_secret_value(e.get("value")) and isinstance(e.get("updated_at"), (int, float))
+                    and not isinstance(e.get("updated_at"), bool)):
+                raise RuntimeError("the runtime secret file has an entry this kit cannot read")
+            values[(e["owner"], e["name"])] = (e["value"], float(e["updated_at"]))
+        self.values = values
+
+    def _save(self, values: dict[tuple[str, str], tuple[str, float]]) -> None:
+        if self.plain_path:
+            self._write(self.plain_path, [{"owner": owner, "name": name, "value": value, "updated_at": updated}
+                                          for (owner, name), (value, updated) in sorted(values.items())])
+            return
         if not self.path:
             return
         entries = []
-        for (owner, name), (value, updated) in sorted(self.values.items()):
+        for (owner, name), (value, updated) in sorted(values.items()):
             nonce = os.urandom(12)
             ct = self.aead.encrypt(nonce, value.encode(), f"{owner}/{name}".encode())
             entries.append({"owner": owner, "name": name, "updated_at": updated,
                             "nonce": base64.b64encode(nonce).decode(), "ct": base64.b64encode(ct).decode()})
-        tmp = self.path + ".tmp"
+        self._write(self.path, entries)
+
+    @staticmethod
+    def _write(path: str, entries: list) -> None:
+        tmp = path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(entries, f)
-        os.replace(tmp, self.path)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(entries, f)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
     def put(self, owner: str, name: str, value: str) -> float:
         with self.lock:
             if (owner, name) not in self.values and sum(1 for o, _ in self.values if o == owner) >= SECRETS_PER_OWNER:
                 raise OverflowError("secret_limit")
             now = time.time()
-            self.values[(owner, name)] = (value, now)
-            self._save()
+            values = {**self.values, (owner, name): (value, now)}
+            self._save(values)
+            self.values = values
             return now
 
     def get(self, owner: str, name: str) -> str | None:
@@ -408,10 +519,14 @@ class SecretStore:
         return hit[0] if hit else None
 
     def delete(self, owner: str, name: str) -> bool:
+        """True when memory held the name. A persisting store saves either way, so a file that still
+        holds a name memory lacks is rewritten without it."""
         with self.lock:
-            found = self.values.pop((owner, name), None) is not None
-            if found:
-                self._save()
+            found = (owner, name) in self.values
+            values = {k: v for k, v in self.values.items() if k != (owner, name)}
+            if found or self.persisting:
+                self._save(values)
+            self.values = values
             return found
 
     def names(self, owner: str) -> list[tuple[str, float]]:
@@ -626,6 +741,14 @@ class Docker:
 
 # ---------------------------------------------------------------- state
 
+# Spec 2a (AB#894): at load, the docker list that keeps stored policies off
+# gone rooms is asked this many times, this far apart, before the daemon gives
+# up. A list error never drops the stored policies: the daemon exits with the
+# state file as it was, and systemd (Restart=always) starts it again.
+LOAD_LIST_TRIES = 60
+LOAD_LIST_PAUSE_SECONDS = 1.0
+
+
 class Table:
     """Rooms by address and by container. One lock for every change."""
 
@@ -638,28 +761,57 @@ class Table:
 
     def load(self) -> None:
         rooms: list[Room] = []
+        stored: list = []
         if self.state_path and os.path.exists(self.state_path):
             try:
                 with open(self.state_path) as f:
-                    for d in json.load(f):
-                        rooms.append(Room(d["container_id"], d["sandbox_id"], d["ip"], d["mac"], d.get("port"),
-                                          Policy.parse(d["policy"]), d.get("applied_at", time.time()),
-                                          d.get("owner", "")))
-            except (OSError, ValueError, KeyError) as exc:
+                    stored = json.load(f)
+                if not isinstance(stored, list):
+                    raise ValueError("state is not a list")
+            except (OSError, ValueError) as exc:
                 print(f"room-egress: state not loaded: {exc}", file=sys.stderr, flush=True)
-                rooms = []
+                stored = []
+        for d in stored:
+            # One room at a time: a room whose stored policy this build refuses
+            # loses its network alone (no policy, no traffic), not every room
+            # on the hotel.
+            try:
+                rooms.append(Room(d["container_id"], d["sandbox_id"], d["ip"], d["mac"], d.get("port"),
+                                  Policy.parse(d["policy"]), d.get("applied_at", time.time()),
+                                  d.get("owner", "")))
+            except (ValueError, KeyError, TypeError) as exc:
+                room = d.get("sandbox_id") if isinstance(d, dict) else None
+                print(f"room-egress: room {room} not loaded: {exc}", file=sys.stderr, flush=True)
         if rooms:
             # After a room daemon restart the old rooms are gone; their
             # addresses must not carry a policy to new rooms.
-            try:
-                running = self.docker.running()
-                rooms = [r for r in rooms if r.container_id in running]
-            except (RuntimeError, subprocess.SubprocessError, OSError, ValueError):
-                rooms = []
+            running = self._running_at_load()
+            rooms = [r for r in rooms if r.container_id in running]
         with self.lock:
             self.rules.install(rooms)
             self.by_ip = {r.ip: r for r in rooms}
             self.by_cid = {r.container_id: r for r in rooms}
+
+    def _running_at_load(self) -> set[str]:
+        """The running containers, asked until docker answers (spec 2a, AB#894).
+
+        Nothing is installed and nothing is served until then, so no room gets a
+        policy it should not have, and the API cannot open a new room. A docker
+        restart restarts this daemon too (PartOf), so the list can fail at load
+        while docker comes back. Before, one failure dropped every stored policy
+        for good: the next save wrote the table without them."""
+        last: BaseException | None = None
+        for attempt in range(LOAD_LIST_TRIES):
+            try:
+                return self.docker.running()
+            except (RuntimeError, subprocess.SubprocessError, OSError, ValueError) as exc:
+                last = exc
+                if attempt == 0:
+                    print(f"room-egress: docker list failed at load, retrying: {exc}", file=sys.stderr, flush=True)
+            if attempt + 1 < LOAD_LIST_TRIES:
+                time.sleep(LOAD_LIST_PAUSE_SECONDS)
+        raise RuntimeError(f"docker list failed {LOAD_LIST_TRIES} times at load ({last}); "
+                           "stored policies kept, exiting for a restart")
 
     def save(self) -> None:
         if not self.state_path:
@@ -959,6 +1111,66 @@ async def resolve_ipv4(name: str, port: int) -> list[str]:
 HOP_HEADERS = frozenset({b"connection", b"keep-alive", b"proxy-connection", b"proxy-authorization", b"te", b"upgrade"})
 
 
+_HEAD_CONTROL = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
+_HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+CREDENTIAL_METHODS = frozenset({b"GET", b"HEAD", b"POST", b"PUT", b"PATCH", b"DELETE", b"OPTIONS"})
+
+
+def credential_head_refusal(head: bytes, name: str) -> str | None:
+    """Why this request head must not get a credential, or None.
+
+    A request that gets a credential must be plain, so that this proxy and
+    the upstream read the same head: CRLF line ends only, no control bytes,
+    no folded lines, token header names, one Host equal to the bound name,
+    an origin-form target, a known method."""
+    if not head.endswith(b"\r\n\r\n"):
+        return "malformed request head"
+    body = head[:-4]
+    if _HEAD_CONTROL.search(body.replace(b"\r\n", b"")):
+        return "control byte in request head"
+    lines = body.split(b"\r\n")
+    parts = lines[0].split(b" ")
+    if len(parts) != 3:
+        return "malformed request line"
+    if parts[0] not in CREDENTIAL_METHODS:
+        return "method not allowed with a credential"
+    if not parts[1].startswith(b"/") or parts[1].startswith(b"//"):
+        return "path must start with a single /"
+    if parts[2] not in (b"HTTP/1.1", b"HTTP/1.0"):
+        return "HTTP version must be 1.1 or 1.0"
+    hosts, lengths, encodings, expects = [], [], [], []
+    for ln in lines[1:]:
+        if not ln or ln[:1] in (b" ", b"\t") or b":" not in ln:
+            return "malformed header line"
+        key, value = ln.split(b":", 1)
+        if not _HEADER_NAME.fullmatch(key):
+            return "malformed header name"
+        key, value = key.lower(), value.strip(b" \t")
+        if key == b"host":
+            hosts.append(value.decode("ascii", "replace").lower())
+        elif key == b"content-length":
+            lengths.append(value)
+        elif key == b"transfer-encoding":
+            encodings.append(value.lower())
+        elif key == b"expect":
+            expects.append(value.lower())
+    if name.endswith(".") or len(hosts) != 1 or hosts[0] not in (name, name + ":80"):
+        return "Host header must name the bound host once"
+    # One body framing that every server reads the same way.
+    if len(lengths) > 1 or (lengths and not lengths[0].isdigit()):
+        return "Content-Length must be one number"
+    if encodings and (lengths or encodings != [b"chunked"] or parts[2] != b"HTTP/1.1"):
+        return "Transfer-Encoding must be chunked alone, on HTTP/1.1, without Content-Length"
+    if expects and expects != [b"100-continue"]:
+        return "Expect must be 100-continue"
+    return None
+
+
+def _header_key(name: bytes) -> bytes:
+    # Some servers read "_" as "-" in a header name, so X_Api_Key can reach them as X-Api-Key.
+    return name.strip().lower().replace(b"_", b"-")
+
+
 def add_credential(head: bytes, header: str, value: str) -> bytes:
     """The request head with *header* set to *value*.
 
@@ -966,8 +1178,8 @@ def add_credential(head: bytes, header: str, value: str) -> bytes:
     upstream closes after one answer (Connection: close), so the next request
     on the connection cannot go up without the credential check."""
     lines = head[:-4].split(b"\r\n") if head.endswith(b"\r\n\r\n") else head.split(b"\r\n")
-    drop = HOP_HEADERS | {header.encode()}
-    kept = [lines[0]] + [ln for ln in lines[1:] if ln and ln.split(b":", 1)[0].strip().lower() not in drop]
+    drop = {_header_key(h) for h in HOP_HEADERS} | {_header_key(header.encode())}
+    kept = [lines[0]] + [ln for ln in lines[1:] if ln and _header_key(ln.split(b":", 1)[0]) not in drop]
     kept += [header.encode() + b": " + value.encode(), b"Connection: close"]
     return b"\r\n".join(kept) + b"\r\n\r\n"
 
@@ -1060,6 +1272,10 @@ class Proxy:
                 value = self.secrets.get(self.table.owner_of(ip), secret) if self.secrets else None
                 if value is None:
                     writer.write(http_error(502, "Bad Gateway", f"credential {secret} is not set on this hotel"))
+                    return
+                refusal = credential_head_refusal(first, name)
+                if refusal is not None:
+                    writer.write(http_error(400, "Bad Request", refusal))
                     return
                 first = add_credential(first, header, value)
                 up_port = self.tls_port
@@ -1176,7 +1392,16 @@ class Control(BaseHTTPRequestHandler):
         except OverflowError:
             return self.reply(409, {"error": {"code": "secret_limit",
                                               "message": f"at most {SECRETS_PER_OWNER} secrets for each owner"}})
+        except OSError as exc:
+            return self.secret_store_failed(exc)
         return self.reply(200, {"name": name, "updated_at": iso(updated)})
+
+    def secret_store_failed(self, exc: OSError):
+        # The store kept its old state; the caller retries. The type name only: a path is no secret, but
+        # nothing from the store goes out.
+        print(f"room-egress: secret store save failed ({type(exc).__name__})", file=sys.stderr, flush=True)
+        return self.reply(500, {"error": {"code": "secret_store_failed",
+                                          "message": "the secret store could not save; nothing changed, try again"}})
 
     def do_PUT(self):
         sp = self.secret_path()
@@ -1205,7 +1430,11 @@ class Control(BaseHTTPRequestHandler):
     def do_DELETE(self):
         sp = self.secret_path()
         if sp and sp[1]:
-            if not self.server.secrets.delete(*sp):
+            try:
+                found = self.server.secrets.delete(*sp)
+            except OSError as exc:
+                return self.secret_store_failed(exc)
+            if not found:
                 return self.reply(404, {"error": {"code": "secret_not_found", "message": "no such secret"}})
             return self.reply(200, {"deleted": True})
         m = re.fullmatch(r"/rooms/([0-9a-f]{12,64})", self.path)
@@ -1294,6 +1523,19 @@ async def serve(table: Table, proxy: Proxy, resolver: Resolver, gateways: list[s
             print(f"room-egress: reconcile failed: {exc}", file=sys.stderr, flush=True)
 
 
+def open_secret_store(persist: bool, runtime: bool, state_dir: str, environ=os.environ,
+                      swaps: str = "/proc/swaps", fs_type=statfs_type, run_root: str = "/run") -> SecretStore:
+    """The store the config asks for. RuntimeError, before any secret file is touched, when runtime mode
+    is asked for and its checks fail, or when it is asked for beside an on-disk store."""
+    if runtime:
+        if persist:
+            raise RuntimeError("ROOM_SECRETS_RUNTIME=1 needs ROOM_SECRETS_PERSIST=0")
+        return SecretStore(plain_path=runtime_secret_path(environ, swaps, fs_type))
+    remove_runtime_leftovers(environ, run_root)
+    return SecretStore(os.path.join(state_dir, "secrets.json") if persist else None,
+                       os.path.join(state_dir, "secrets.key"))
+
+
 def main() -> int:
     env = read_env(os.environ.get("ROOM_ENV", "/etc/pool-room/room.env"))
     ports = (int(os.environ.get("ROOM_EGRESS_DNS_PORT", DNS_PORT_DEFAULT)),
@@ -1309,13 +1551,18 @@ def main() -> int:
     table = Table(rules, docker, os.path.join(run_dir, "state.json"),
                   on_change=lambda room: proxy_box and proxy_box[0].recheck(room))
     table.load()
-    # Secrets (#304). ROOM_SECRETS_PERSIST=0 (sealed hotels): memory only.
+    # Secrets (#304). ROOM_SECRETS_PERSIST=0 (sealed hotels): memory only, or with ROOM_SECRETS_RUNTIME=1
+    # (G4) also the runtime directory's file. An old kit ignores ROOM_SECRETS_RUNTIME and stays memory only.
     state_dir = os.environ.get("ROOM_EGRESS_STATE_DIR", "/var/lib/pool-room-egress")
     persist = env.get("ROOM_SECRETS_PERSIST", "1") != "0"
+    runtime = env.get("ROOM_SECRETS_RUNTIME", "0") == "1"
     global SECRETS_PER_OWNER
     SECRETS_PER_OWNER = secrets_per_owner(env)
-    secrets = SecretStore(os.path.join(state_dir, "secrets.json") if persist else None,
-                          os.path.join(state_dir, "secrets.key"))
+    try:
+        secrets = open_secret_store(persist, runtime, state_dir)
+    except RuntimeError as exc:
+        print(f"room-egress: not starting: {exc}", file=sys.stderr, flush=True)
+        return 1
     proxy = Proxy(table, secrets=secrets)
     proxy_box.append(proxy)
     resolver = Resolver(table, env.get("ROOM_DNS", "1.1.1.1").split())

@@ -99,6 +99,15 @@ if [ "$GUEST_INGRESS" = 1 ] && [ -n "${SEALED_INGRESS_ZONE:-}" ]; then
   fi
 fi
 # <<< guest ingress
+
+# Premade VM slot signer (AB 1033): SEALED_ROOM_VM_SIGNER=1 turns on the front's POST /room/vm-slot-key
+# and /room/vm-assign. Shared, non-miner hotels only: the front refuses to sign anywhere else. It adds
+# one line to the measured room.env, only when on: unset or 0 leaves room.env byte for byte as before.
+VM_SIGNER=${SEALED_ROOM_VM_SIGNER:-0}
+case "$VM_SIGNER" in 0|1) ;; *) echo "SEALED_ROOM_VM_SIGNER must be 0 or 1" >&2; exit 1 ;; esac
+if [ "$VM_SIGNER" = 1 ] && { [ "$TENANCY" != shared ] || [ "$MINER" != 0 ]; }; then
+  echo "SEALED_ROOM_VM_SIGNER=1 needs a shared, non-miner hotel" >&2; exit 1
+fi
 # Hotel vCPU quota (AB#857): "pool" (the overcommitted CPU pool, default), "slots"
 # (one vCPU per slot) or a whole number, never below one vCPU per slot (size.py).
 # A number lets every slot hold a 2 vCPU room where the pool is smaller than 2 x slots.
@@ -106,6 +115,11 @@ fi
 case "${SEALED_ROOM_QUOTA_VCPU:-pool}" in
   pool|slots) ;;
   *[!0-9]*|0*|"") echo "SEALED_ROOM_QUOTA_VCPU must be pool, slots or a whole number of vCPUs" >&2; exit 1 ;;
+esac
+# Image cleanup idle minutes (AB#894): an image used or pulled within this many minutes stays.
+# Set, it is written into the measured room.env; unset writes nothing and install.sh keeps 60.
+case "${SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN:-60}" in
+  *[!0-9]*|0*|"") echo "SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN must be a whole number of minutes, 1 or more" >&2; exit 1 ;;
 esac
 
 # Docker Hub mirrors for the guest's dockerd (daemon.json registry-mirrors, AB#854). Part of
@@ -137,6 +151,11 @@ if [ "$DATA_GIB" != 0 ]; then
   [ "${SEALED_ROOM_WORKSPACES:-0}" = 1 ] || { echo "SEALED_DATA_GIB > 0 needs SEALED_ROOM_WORKSPACES=1: the data disk holds workspaces only" >&2; exit 1; }
   DATA_WS=/srv/sealed-data/workspaces
 fi
+
+# G4: egress secrets kept across an egress restart, in the egress unit's tmpfs runtime
+# directory (room_egress.py). Off by default until its activation checks pass on the test
+# hotel (hold, revoke and restore; the start limit); part of the measured room.env.
+[[ "${SEALED_ROOM_SECRETS_RUNTIME:-0}" =~ ^[01]$ ]] || { echo "SEALED_ROOM_SECRETS_RUNTIME must be 0 or 1" >&2; exit 1; }
 
 # Synced volumes (AB#789, docs/SEALED_DATA_VOLUME.md): SEALED_ROOM_VOLUMES=1 turns on the
 # guest volume agent. The switch, the registry and gateway origins and the registry keys are
@@ -441,6 +460,7 @@ ROOM_NET_BRIDGE_PREFIX=rmnet
 ROOM_RECEIPTS=1
 ROOM_RECEIPTS_LISTEN=\${SEALED_LINK_GUEST_IP:?}:18090
 ROOM_SECRETS_PERSIST=0
+ROOM_SECRETS_RUNTIME=${SEALED_ROOM_SECRETS_RUNTIME:-0}
 ROOM_SECRETS_PER_OWNER=4096
 ROOM_WORKSPACES=${SEALED_ROOM_WORKSPACES:-0}
 ROOM_WORKSPACES_SOURCE=$DATA_WS
@@ -458,6 +478,17 @@ EOF
 # AB#1001: the in-room report call is on for dedicated images only. It sits outside the
 # measured dedicated TUN block above, whose output is pinned by its own tests.
 [ "$TENANCY" != dedicated ] || echo "ROOM_IN_ROOM_ATTEST=1" >> "$R/opt/room-kit/room.env"
+# AB#894: appended, never in the heredoc above. A shared, non-miner guest starts image cleanup
+# below the broker's 80% pool stop (broker/pool.go poolDiskFullPct) and its customer admit line
+# (disk_admit_used_pct), so idle images make room before either stops a create. Dedicated and
+# miner guests keep install.sh's 85/70: a dedicated host is a customer's machine.
+if [ "$TENANCY" = shared ] && [ "$MINER" = 0 ]; then
+  printf '%s\n' ROOM_IMAGE_GC_HIGH_PCT=75 ROOM_IMAGE_GC_LOW_PCT=60 >> "$R/opt/room-kit/room.env"
+fi
+# Any class: set, it overrides install.sh's 60; unset leaves room.env byte for byte.
+[ -z "${SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN:-}" ] || echo "ROOM_IMAGE_GC_MIN_IDLE_MIN=$SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN" >> "$R/opt/room-kit/room.env"
+# AB 1033: appended, never in the heredoc above, so a build with the signer off measures as before.
+[ "$VM_SIGNER" != 1 ] || echo "ROOM_VM_SIGNER=1" >> "$R/opt/room-kit/room.env"
 if [ -n "$VOLUME_ENV" ]; then
   { echo "# Synced volumes (AB#789): install.sh fetches the pinned restic and the receipts front runs the"
     echo "# guest volume agent against this registry and gateway, trusting only these registry keys."

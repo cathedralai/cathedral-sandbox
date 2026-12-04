@@ -107,7 +107,25 @@ type idemEntry struct {
 	status int
 	body   []byte
 	at     time.Time
+	// claim: the entry ended with a claim outcome (claim_record.go). It is
+	// out of the map before done closes, so it is never saved; it is set
+	// only for the requests blocked on it, which need its headers.
+	claim *claimAnswer
+	// door is the door of the request that made the entry: idemDoorNative,
+	// or "" for compat (and for every entry an older binary saved). Both
+	// doors share one replay key per guest and Idempotency-Key, so a hit
+	// from the other door answers 422 (spec 2c section 2). fingerprint is
+	// the native request's body fingerprint (nativeFingerprintOf); a native
+	// hit with another body answers 422. header is the native answer's
+	// replayed headers (replayHeaders). All three are set only on the
+	// native door: compat entries stay as they were.
+	door        string
+	fingerprint string
+	header      http.Header
 }
+
+// idemDoorNative is the door of a native create in the replay cache.
+const idemDoorNative = "native"
 
 func newCompat() *compatState {
 	return &compatState{images: map[string]*compatImage{}, idem: map[string]*idemEntry{}, execs: map[string]*compatExec{}, tombs: map[string]compatTomb{}}
@@ -115,7 +133,19 @@ func newCompat() *compatState {
 
 // compatErr writes an error in both envelopes: the hotel one and the client one.
 func compatErr(w http.ResponseWriter, status int, code, msg string, retryAfter int) {
+	compatErrReason(w, status, code, msg, retryAfter, nil)
+}
+
+// compatErrReason is compatErr with the broker's reason counts of a create no
+// hotel took (images.go noRoomReason: matching, down, draining, resting,
+// list_silent, pending_admission, full). The native answer has always carried
+// them; without them a compat 503 says "down or draining" for hotels that
+// were only resting after a failed create (2 Dec 2026, ready-room M1).
+func compatErrReason(w http.ResponseWriter, status int, code, msg string, retryAfter int, reason map[string]int) {
 	detail := map[string]any{"error": code, "message": msg}
+	if reason != nil {
+		detail["reason"] = reason
+	}
 	if retryAfter > 0 {
 		detail["retry_after_s"] = retryAfter
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
@@ -158,6 +188,12 @@ type capture struct {
 func (c *capture) Header() http.Header         { return c.hdr }
 func (c *capture) WriteHeader(s int)           { c.status = s }
 func (c *capture) Write(p []byte) (int, error) { return c.buf.Write(p) }
+
+// compatPortSocket reports whether a compat room request is a WebSocket on
+// the guest port socket (ports/<p>/ws), which `ctcli desktop` opens.
+func compatPortSocket(r *http.Request, tail string) bool {
+	return isWebSocketUpgrade(r) && guestPortWSTail(tail)
+}
 
 func (b *broker) roomByUUID(g *guestState, id string) *room {
 	b.mu.Lock()
@@ -249,7 +285,7 @@ func (b *broker) serveCompat(w http.ResponseWriter, r *http.Request, g *guestSta
 			compatErr(w, 400, "escape_fresh_refused", "a fresh create (X-Escape-Fresh) is made on the native create, not the compat API", 0)
 			return
 		}
-		b.compatIdem(w, r, g, func(w http.ResponseWriter, body []byte) { b.compatCreate(w, r, g, body) })
+		b.compatIdemRun(w, r, g, 1<<20, true, func(w http.ResponseWriter, body []byte, rq *claimRequest) { b.compatCreate(w, r, g, body, rq) })
 	case p == "/v1/sandboxes" && r.Method == "GET":
 		b.compatList(w, r, g)
 	case p == "/v1/quota" && r.Method == "GET":
@@ -350,43 +386,233 @@ func (b *broker) compatIdem(w http.ResponseWriter, r *http.Request, g *guestStat
 // exec start passes a body handleRoom already read whole (up to 256 MiB), as
 // the sync exec route does; cutting it at 1 MiB would refuse a large stdin.
 func (b *broker) compatIdemLimit(w http.ResponseWriter, r *http.Request, g *guestState, limit int64, fn func(http.ResponseWriter, []byte)) {
+	b.compatIdemRun(w, r, g, limit, false, func(w http.ResponseWriter, body []byte, _ *claimRequest) { fn(w, body) })
+}
+
+// compatIdemRun is compatIdemLimit. create: the route is the compat create,
+// whose requests on the phase 2 path carry a claim request record (rq) and
+// follow the claim-path outcome rule (claim_record.go). A keyed compat create
+// off the path (rq nil) also looks at the claim map; a key with no claim
+// outcome then takes exactly today's steps. Every other request takes
+// exactly today's steps.
+func (b *broker) compatIdemRun(w http.ResponseWriter, r *http.Request, g *guestState, limit int64, create bool, fn func(http.ResponseWriter, []byte, *claimRequest)) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, limit))
+	b.idemRun(w, r, g, body, create, "", fn)
+}
+
+// idemRun is compatIdemRun over a body already read, for door ("" compat,
+// or idemDoorNative). The native door (spec 2c section 2) is a create only:
+// a keyed native create of a guest with ready_rooms on (handleCreate). It
+// differs from compat in five places, and compat is unchanged:
+//   - its request record carries the native fingerprint, salted by door
+//     (nativeFingerprintOf), so a claim outcome of one door answers 422 to
+//     the other;
+//   - a client key that starts with auto: goes cold (no request record)
+//     rather than 400;
+//   - its entry carries its door, fingerprint and replayed headers, and a
+//     hit from the other door, or a native hit with another body, answers
+//     422 in the requester's envelope;
+//   - a 499 is not kept (its create runs under WithoutCancel anyway);
+//   - its errors use the native envelope.
+func (b *broker) idemRun(w http.ResponseWriter, r *http.Request, g *guestState, body []byte, create bool, door string, fn func(http.ResponseWriter, []byte, *claimRequest)) {
+	native := door == idemDoorNative
 	key := r.Header.Get("Idempotency-Key")
+	var rq *claimRequest
+	if create {
+		rq = b.claimRequestOf(g, key, body)
+	}
+	if rq != nil && strings.HasPrefix(key, claimAutoKeyPrefix) {
+		// The prefix marks the broker's own keys, and recovery keeps no
+		// outcome for them: after a restart a retry under such a client key
+		// would find no claim outcome and could claim a second room.
+		if !native {
+			compatErr(w, 400, "invalid_idempotency_key", "an Idempotency-Key may not start with "+claimAutoKeyPrefix+"; send this create with another key", 0)
+			return
+		}
+		// Native (spec 2c rule 8): the create goes cold, so it never has a
+		// claim outcome to lose; its cold answer is kept as any other.
+		rq = nil
+	}
+	if native && rq != nil {
+		rq.native, rq.fingerprint = true, nativeFingerprintOf(body)
+	}
 	if key == "" {
-		fn(w, body)
+		fn(w, body, rq)
 		return
 	}
 	k := g.cfg.ID + "|" + r.URL.Path + "|" + key
+	// claimKey: the key may hold a claim outcome, so the claim map is looked
+	// at whether or not this request is on the phase 2 path. A key that won a
+	// claim stays that claim's key when its retry is off the path: the guest's
+	// ready_rooms turned off (the rollback), or a body whose count is not 1.
+	// Without the look such a retry would find no replay entry (the claim's
+	// answer is never in today's cache) and make a second room under the key.
+	claimKey := create && b.pool != nil
+	// fingerprint is the request's body fingerprint, compared with a claim
+	// outcome's to answer 422 for another body: the request record's, or
+	// computed the same way off the path. Only a hit computes it.
+	fingerprint := func() string {
+		if rq != nil {
+			return rq.fingerprint
+		}
+		if native {
+			return nativeFingerprintOf(body)
+		}
+		return claimFingerprintOf(body)
+	}
+	if claimKey {
+		// The key's claim outcome may be in a claim journal not read yet (it
+		// could not be opened at start; the pool tries again): without it the
+		// key could buy a second room. Nothing runs until it is read. Only a
+		// guest with ready_rooms on waits: a guest without it keeps today's
+		// steps (work order PR 5, "Must not change").
+		if (rq != nil || b.readyRoomsOn(g)) && !b.claimRecordsRead() {
+			doorErr(w, native, 503, "sold_out", "ready rooms are sold out for a moment while the broker reads its claim records; retry shortly", 1)
+			return
+		}
+		// A claim outcome for the key comes before today's replay cache. A
+		// 409 request_outcome_unknown here writes no outcome record (design
+		// 2.6 as amended 2 Dec): recovery rebuilds it at every start from the
+		// unchanged records of a read-only incomplete journal, and journal
+		// replacement (item 6) sets that history aside, so a written outcome
+		// would add nothing (claim_recovery.go, unknown).
+		if a := b.pool.claimOutcome(k); a != nil {
+			writeClaimReplayDoor(w, a, fingerprint(), native)
+			return
+		}
+		afterClaimLook()
+	}
 	b.compat.mu.Lock()
 	e := b.compat.idem[k]
 	if e == nil {
+		if claimKey {
+			// Look again before becoming the key's owner: an owner that
+			// published a claim outcome since the first look has removed
+			// its entry, and this request must replay that outcome, not
+			// claim again or create cold. Publication holds b.compat.mu, so
+			// this look and the new entry below are one step against it.
+			if a := b.pool.claimOutcome(k); a != nil {
+				b.compat.mu.Unlock()
+				writeClaimReplayDoor(w, a, fingerprint(), native)
+				return
+			}
+		}
 		e = &idemEntry{done: make(chan struct{}), at: time.Now()}
+		if native {
+			e.door, e.fingerprint = door, fingerprint()
+		}
 		b.compat.idem[k] = e
 		b.compat.mu.Unlock()
-		c := &capture{hdr: http.Header{}, status: 200}
-		fn(c, body)
-		e.status, e.body = c.status, c.buf.Bytes()
-		if c.status == 429 || c.status >= 500 || c.hdr.Get("Retry-After") != "" { // a retry may run it again
-			b.compat.mu.Lock()
-			delete(b.compat.idem, k)
-			b.compat.mu.Unlock()
+		if native {
+			defer b.endEntryOnPanic(k, e)
 		}
-		close(e.done)
-		b.markDirty()
+		c := &capture{hdr: http.Header{}, status: 200}
+		fn(c, body, rq)
+		if rq != nil && rq.answer != nil {
+			b.publishClaimAnswer(k, e, rq.answer) // never in today's replay cache
+		} else {
+			e.status, e.body = c.status, c.buf.Bytes()
+			if native {
+				e.header = replayHeaders(c.hdr)
+			}
+			// A retry may run it again. Native also drops a 499: its keyed
+			// create outlives the caller, so a 499 is never its outcome.
+			if c.status == 429 || c.status >= 500 || c.hdr.Get("Retry-After") != "" || (native && c.status == 499) {
+				b.compat.mu.Lock()
+				delete(b.compat.idem, k)
+				b.compat.mu.Unlock()
+			}
+			close(e.done)
+			b.markDirty()
+		}
 		for kk, v := range c.hdr {
 			w.Header()[kk] = v
 		}
 	} else {
 		b.compat.mu.Unlock()
+		// The door and the native fingerprint are the entry's from its
+		// start, so another door or body is refused without the wait.
+		// Compat on compat has no body check, as before.
+		if e.door != door || (native && e.fingerprint != fingerprint()) {
+			writeKeyReusedDoor(w, native)
+			return
+		}
+		beforeIdemWait()
 		select {
 		case <-e.done:
 		case <-r.Context().Done():
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if a := e.claim; a != nil {
+			// The owner's answer was a claim outcome: the whole answer,
+			// headers included, or 422 for another body, on the path or off
+			// it (a count other than 1 is another body).
+			if fingerprint() != a.fingerprint {
+				writeKeyReusedDoor(w, native)
+				return
+			}
+			setClaimHeaders(w.Header(), a)
+		} else {
+			for kk, v := range e.header {
+				w.Header()[kk] = append([]string(nil), v...)
+			}
+		}
 	}
 	w.WriteHeader(e.status)
 	_, _ = w.Write(e.body)
+}
+
+// endEntryOnPanic ends native owner entry e of replay key k when its create
+// panics: an entry still running is never saved or swept, so without this
+// the key would wait in flight until a restart and every retry with it. The
+// entry leaves the map, its waiters get a 500 (not kept), and the panic goes
+// on to the server's recovery.
+func (b *broker) endEntryOnPanic(k string, e *idemEntry) {
+	p := recover()
+	if p == nil {
+		return
+	}
+	b.compat.mu.Lock()
+	if b.compat.idem[k] == e {
+		delete(b.compat.idem, k)
+	}
+	b.compat.mu.Unlock()
+	select {
+	case <-e.done:
+	default:
+		e.status, e.body = 500, []byte(`{"error":{"code":"internal_error","message":"the create failed inside the broker; retry"}}`+"\n")
+		close(e.done)
+	}
+	panic(p)
+}
+
+// replayHeaders is the part of a native create answer's headers a replay
+// carries (spec 2c section 2): the receipt headers (X-Room-*), the hotel and
+// the placement tier, and Retry-After for the waiters of an answer that is
+// not kept. Per-request timings and anything else are not kept.
+func replayHeaders(src http.Header) http.Header {
+	out := http.Header{}
+	copyRoomHeaders(out, src)
+	for _, k := range []string{"X-Broker-Hotel", "X-Broker-Placement-Tier", "Retry-After"} {
+		if v := src.Values(k); len(v) > 0 {
+			out[k] = append([]string(nil), v...)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// doorErr writes an error in the envelope of the request's door: the native
+// {"error": {"code", "message"}} with Retry-After, or compatErr's.
+func doorErr(w http.ResponseWriter, native bool, status int, code, msg string, retryAfter int) {
+	if native {
+		writeLimitErr(w, &apiErr{status, code, msg}, retryAfter)
+		return
+	}
+	compatErr(w, status, code, msg, retryAfter)
 }
 
 // compatMaxCount bounds count on one compat create (AB#865). The call is
@@ -448,13 +674,16 @@ func (b *broker) compatCreateBatch(w http.ResponseWriter, results []createResult
 		out := results[0]
 		code, msg := compatCreateErr(out)
 		ra, _ := strconv.Atoi(out.header.Get("Retry-After"))
-		compatErr(w, out.status, code, msg, ra)
+		reason, _ := out.doc["reason"].(map[string]int)
+		compatErrReason(w, out.status, code, msg, ra, reason)
 		return
 	}
 	writeJSON(w, 201, map[string]any{"sandboxes": rooms, "count": len(rooms), "errors": errs})
 }
 
-func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestState, raw []byte) {
+// compatCreate answers a compat create. rq: the request record of a create
+// on the phase 2 path (claim_record.go), nil off it.
+func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestState, raw []byte, rq *claimRequest) {
 	tRecv := time.Now()
 	var req map[string]any
 	if json.Unmarshal(raw, &req) != nil {
@@ -529,6 +758,12 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 	if env, ok := req["env"].(map[string]any); ok && len(env) > 0 {
 		native["env"] = env // the hotel checks the names; the room needs them to run the task
 	}
+	// A template's start, or the client's (spec 2a): the hotel checks it
+	// against its per-digest allowlist. The native path passes it through
+	// already; compat builds the body field by field and dropped it.
+	if s, ok := req["start"]; ok && s != nil {
+		native["start"] = s
+	}
 	net, nerr := compatNetwork(req["network"], req["network_allow"])
 	if nerr != nil {
 		compatErr(w, 400, nerr.code, nerr.msg, 0)
@@ -581,11 +816,35 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 		b.compatCreateBatch(w, b.createMany(r.Context(), g, native, count, tRecv, pl))
 		return
 	}
+	if rq != nil && b.claimsOpen() {
+		// The claim path (ready_rooms.go). Its reservation owner holds the
+		// reservation admitCreate took; when the claim path gives up it
+		// transfers it to createMany below, which releases it as today.
+		own := &claimReservation{b: b, g: g}
+		if b.readyClaim != nil {
+			// A test's claim path (PR 5's tests hand over a claim win
+			// directly). Production leaves readyClaim nil.
+			switch res := b.readyClaim(r.Context(), g, req, native, pl); {
+			case res.win != nil:
+				b.answerClaimWin(w, g, rq, res.win, own, tRecv)
+				return
+			case res.end != nil:
+				own.release()
+				compatErr(w, res.end.status, res.end.code, res.end.msg, 0)
+				return
+			}
+		} else if k := b.readyKeyOf(req, native); k != nil {
+			if b.claimReady(r.Context(), w, g, rq, req, native, k, pl, tRecv, own) {
+				return
+			}
+		}
+	}
 	out := b.createMany(r.Context(), g, native, 1, tRecv, pl)[0]
 	if out.status != 202 {
 		code, msg := compatCreateErr(out)
 		ra, _ := strconv.Atoi(out.header.Get("Retry-After"))
-		compatErr(w, out.status, code, msg, ra)
+		reason, _ := out.doc["reason"].(map[string]int)
+		compatErrReason(w, out.status, code, msg, ra, reason)
 		return
 	}
 	bid, _ := out.doc["id"].(string)
@@ -597,6 +856,8 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 	}
 	b.mu.Unlock()
 	copyRoomHeaders(w.Header(), out.header) // the signed receipt, when the hotel has one
+	// The hotel that took it, as on a native create.
+	w.Header().Set("X-Broker-Hotel", out.header.Get("X-Broker-Hotel"))
 	view := compatView(out.doc, u)
 	if t, _ := out.doc["placement_tier"].(string); t != "" { // a guest policy placed it (capacity.go)
 		w.Header().Set("X-Broker-Placement-Tier", t)
@@ -741,6 +1002,14 @@ func (b *broker) compatQuota(w http.ResponseWriter, r *http.Request, g *guestSta
 func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestState, rest string) {
 	id, tail, _ := strings.Cut(rest, "/")
 	rm := b.roomByUUID(g, id)
+	if rm == nil && strings.HasPrefix(tail, "execs/") {
+		// A claimed room a revoke removed: the results its commands finished
+		// before the revoke stay readable (claims_revoke.go).
+		if bid := b.revokedRoomOfRun(g, id); bid != "" {
+			b.compatExecPoll(w, r, bid, id, strings.TrimPrefix(tail, "execs/"))
+			return
+		}
+	}
 	if rm == nil {
 		b.compat.mu.Lock()
 		t, dead := b.compat.tombs[id]
@@ -766,13 +1035,55 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 				"gone_at": rec.GoneAt.UTC().Format(time.RFC3339Nano)})
 			return
 		}
+		// A port socket on an ended room answers the native 410, as on the
+		// native route (handleRoom's writeGone), so a viewer stops retrying.
+		if rec := b.endedByUUID(g.cfg.ID, id); rec != nil && compatPortSocket(r, tail) && b.writeGone(w, g, rec.ID) {
+			return
+		}
 		compatErr(w, 404, "sandbox_not_found", "no sandbox "+id, 0)
 		return
 	}
 	bid := rm.id
+	// The guest port socket (ctcli desktop): the capture in the default branch
+	// cannot hijack, so it goes to handleRoom with the real writer, which
+	// enters the room itself. Native gates, pump, 5 s recheck and revoke; its
+	// refusals come in the native error format (spec 2b r2, P1).
+	if compatPortSocket(r, tail) {
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = "/v1/sandboxes/" + bid + "/" + tail
+		b.handleRoom(w, r2, g, bid+"/"+tail)
+		return
+	}
+	// A background command's poll checks the room's revocation itself
+	// (compatExecPoll): a result finished before the revoke stays readable.
+	if strings.HasPrefix(tail, "execs/") {
+		b.compatExecPoll(w, r, bid, id, strings.TrimPrefix(tail, "execs/"))
+		return
+	}
+	// Every room route enters the room (claims_revoke.go); a claimed room's
+	// delete is its revoke. Other rooms: today's path.
+	del := tail == "" && r.Method == "DELETE"
+	ectx, leave, refusal := b.enterRoom(r.Context(), rm, del)
+	defer leave()
+	if refusal != nil {
+		compatErr(w, refusal.status, refusal.code, refusal.msg, 0)
+		return
+	}
+	r = r.WithContext(ectx)
+	b.mu.Lock()
+	claimed := rm.mapping != nil
+	b.mu.Unlock()
+	if del && claimed {
+		b.compatRevoke(w, r, rm, id)
+		return
+	}
 	switch {
 	case tail == "" && r.Method == "GET":
 		status, _, out, err := rm.h.do(r.Context(), "GET", "/v1/sandboxes/"+url.PathEscape(rm.hid), nil, nil, 30*time.Second)
+		if claimed && b.fenced(rm, answeredAt(err)) {
+			compatErr(w, 409, "sandbox_deleting", "this sandbox is being deleted", 0)
+			return
+		}
 		if err != nil {
 			compatHotelErr(w, err, "the hotel did not answer")
 			return
@@ -798,6 +1109,7 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		}
 		doc["hotel"] = rm.h.cfg.ID
 		doc["isolation"] = isolationDoc(rm.h, doc)
+		b.claimedView(doc, rm) // a claimed room: the customer's labels and the win time
 		writeJSON(w, 200, compatView(doc, id))
 	case tail == "" && r.Method == "DELETE":
 		c := &capture{hdr: http.Header{}, status: 200}
@@ -827,6 +1139,10 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 				return
 			}
 			status, hdr, doc, herr := b.hotelExecH(r.Context(), rm, body, timeout)
+			if claimed && b.fenced(rm, answeredAt(herr)) {
+				compatErr(w, 409, "sandbox_deleting", "this sandbox is being deleted", 0)
+				return
+			}
 			if herr != nil {
 				compatHotelErr(w, herr, "the hotel did not answer")
 				return
@@ -847,23 +1163,39 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 			writeJSON(w, 200, doc)
 		})
 	case tail == "network" && (r.Method == "PUT" || r.Method == "POST" || r.Method == "PATCH"):
+		if b.networkFixedRefusal(w, rm, "network", r.Method) { // expose only, since spec 2a (ready_rooms.go)
+			return
+		}
 		b.compatSetNetwork(w, r, rm, id)
 	case tail == "execs" && r.Method == "POST":
 		b.compatIdem(w, r, g, func(w http.ResponseWriter, raw []byte) { b.compatExecStart(w, g, rm, id, raw) })
-	case strings.HasPrefix(tail, "execs/"):
-		b.compatExecPoll(w, r, id, strings.TrimPrefix(tail, "execs/"))
+	// The file routes write their own answers: on a claimed room each is
+	// written only if it was complete before a revoke (claims_revoke.go).
 	case tail == "files" && r.Method == "PUT":
-		b.compatPutFile(w, r, rm)
+		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatPutFile(w, r, rm) })
 	case tail == "files" && r.Method == "GET":
-		b.compatGetFile(w, r, rm)
+		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatGetFile(w, r, rm) })
 	case tail == "tar" && r.Method == "PUT":
-		b.compatPutTar(w, r, rm)
+		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatPutTar(w, r, rm) })
 	case tail == "tar" && r.Method == "GET":
-		b.compatGetTar(w, r, rm)
+		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatGetTar(w, r, rm) })
 	case tail == "stat" && r.Method == "GET":
-		b.compatStat(w, r, rm)
+		b.fenceAnswer(w, rm, claimed, true, func(w http.ResponseWriter) { b.compatStat(w, r, rm) })
 	case tail == "lifetime" && (r.Method == "POST" || r.Method == "PATCH"):
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+		// A claimed room's lifetime change takes the room's turn first and
+		// holds it until its answer (claims_deadline.go).
+		var life *claimLifetime
+		if claimed {
+			l, err := b.beginLifetime(r.Context(), rm)
+			if err != nil {
+				e := b.lifetimeRefusal(rm)
+				compatErr(w, e.status, e.code, e.msg, 0)
+				return
+			}
+			life = l
+			defer life.end()
+		}
 		var req map[string]any
 		_ = json.Unmarshal(raw, &req)
 		ttl := 3600.0
@@ -886,8 +1218,9 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		}
 		// A metered guest: the extension is a new admission, checked after
 		// the body is read and the hotel lookup is done, right before the
-		// heartbeat goes out (allowance.go).
-		maxTTL, e, retry := b.meteredExtension(g)
+		// heartbeat goes out (allowance.go), and the room's use must have
+		// been observed lately (list_silence.go).
+		maxTTL, e, retry := b.meteredLifetime(g, rm.id)
 		if e != nil {
 			compatErr(w, e.status, e.code, e.msg, retry)
 			return
@@ -895,8 +1228,20 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		if maxTTL > 0 && ttl > float64(maxTTL) {
 			ttl = float64(maxTTL)
 		}
+		hbTimeout := 30 * time.Second
+		if life != nil {
+			life.grant(int(ttl)) // written and awaited before the call
+			hbTimeout = claimLifetimeTimeout
+		}
 		hb, _ := json.Marshal(map[string]any{"ttl_seconds": int(ttl)})
-		status, hdr, out, err := rm.h.do(r.Context(), "POST", "/v1/sandboxes/"+url.PathEscape(rm.hid)+"/heartbeat", nil, hb, 30*time.Second)
+		status, hdr, out, err := rm.h.do(r.Context(), "POST", "/v1/sandboxes/"+url.PathEscape(rm.hid)+"/heartbeat", nil, hb, hbTimeout)
+		if life != nil {
+			life.answered(status, out, err)
+		}
+		if claimed && b.fenced(rm, answeredAt(err)) {
+			compatErr(w, 409, "sandbox_deleting", "this sandbox is being deleted", 0)
+			return
+		}
 		if err != nil {
 			compatHotelErr(w, err, "the hotel did not answer")
 			return
@@ -1031,15 +1376,25 @@ func (b *broker) compatExecStart(w http.ResponseWriter, g *guestState, rm *room,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ex := &compatExec{ID: newUUID(), room: roomUUID, guest: g.cfg.ID, done: make(chan struct{}), cancel: cancel, state: "running"}
+	// On a claimed room the worker is registered until it ends, so a revoke
+	// cancels it (claims_revoke.go).
+	leave, ok := b.registerRoomCall(rm.id, true, cancel)
+	if !ok {
+		cancel()
+	}
 	b.compat.mu.Lock()
 	b.compat.pruneExecsLocked(time.Now())
 	b.compat.execs[ex.ID] = ex
 	b.compat.mu.Unlock()
 	go func() {
 		defer close(ex.done)
+		defer leave()
 		status, doc, herr := b.hotelExec(ctx, rm, body, timeout)
 		b.compat.mu.Lock()
 		defer b.compat.mu.Unlock()
+		if ex.state == execCancelledByDelete { // a revoke ended it: the hotel's answer is dropped
+			return
+		}
 		ex.doneAt = time.Now()
 		switch {
 		case ex.state == "killed":
@@ -1063,7 +1418,9 @@ func (b *broker) compatExecStart(w http.ResponseWriter, g *guestState, rm *room,
 	writeJSON(w, 202, map[string]any{"exec_id": ex.ID, "state": "running"})
 }
 
-func (b *broker) compatExecPoll(w http.ResponseWriter, r *http.Request, roomUUID, execID string) {
+// compatExecPoll answers GET (optionally waiting) and DELETE of background
+// command execID of room roomUUID; bid is the room's broker id.
+func (b *broker) compatExecPoll(w http.ResponseWriter, r *http.Request, bid, roomUUID, execID string) {
 	b.compat.mu.Lock()
 	ex := b.compat.execs[execID]
 	b.compat.mu.Unlock()
@@ -1088,7 +1445,15 @@ func (b *broker) compatExecPoll(w http.ResponseWriter, r *http.Request, roomUUID
 		case <-ex.done:
 		case <-time.After(time.Duration(wait) * time.Second):
 		case <-r.Context().Done():
+		case <-b.stopping(): // answer with the state as it is; the caller polls again
 		}
+	}
+	b.compat.mu.Lock()
+	state, doneAt := ex.state, ex.doneAt
+	b.compat.mu.Unlock()
+	if b.revokedExecView(bid, ex.guest, state, doneAt) {
+		writeCancelledExec(w, ex.ID) // a revoked claimed room (claims_revoke.go)
+		return
 	}
 	b.compat.mu.Lock()
 	out := map[string]any{"exec_id": ex.ID, "state": ex.state}

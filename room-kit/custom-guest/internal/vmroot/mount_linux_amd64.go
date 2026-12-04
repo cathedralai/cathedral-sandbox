@@ -178,6 +178,8 @@ type FinishConfig struct {
 	Link          []byte
 	KernelRelease string // the module tree in the initrd at /usr/lib/modules/<release>
 	Tools         []Bind
+	// AssignIdentity is a v2 VM's identity bytes (WriteAssignRuntime); nil for v1, which adds nothing.
+	AssignIdentity []byte
 }
 
 const runtimeMountOptions = "mode=0755,size=20%,nr_inodes=800k"
@@ -250,7 +252,7 @@ func (m *Mounted) Finish(cfg FinishConfig) error {
 	// Modules: /usr/lib/modules/<release> of the initrd, read-only, at the same path in the root.
 	// The root's /lib is a link to usr/lib on a usrmerged Ubuntu, so one path serves both.
 	dir := "usr/lib/modules/" + cfg.KernelRelease
-	if err := root.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirAllMode(root, dir, 0o755); err != nil {
 		return err
 	}
 	modules, err := plainDirectory(root, dir)
@@ -279,7 +281,7 @@ func (m *Mounted) Finish(cfg FinishConfig) error {
 	if err := WriteNetwork(runRoot, cfg.Link); err != nil {
 		return err
 	}
-	if err := runRoot.MkdirAll("cathedral/bin", 0o755); err != nil {
+	if err := mkdirAllMode(runRoot, "cathedral/bin", 0o755); err != nil {
 		return err
 	}
 	for _, tool := range cfg.Tools {
@@ -291,13 +293,17 @@ func (m *Mounted) Finish(cfg FinishConfig) error {
 			return fmt.Errorf("bind %s: %w", tool.Name, err)
 		}
 	}
+	if cfg.AssignIdentity != nil {
+		return WriteAssignRuntime(runRoot, cfg.AssignIdentity)
+	}
 	return nil
 }
 
 // SwitchRoot moves the kernel mounts into the root, makes it the root and executes /sbin/init.
 // It copies bootstate.(*ReadyRoot).Exec (runtime_linux_amd64.go:177-233), with the dedicated
 // token replaced by ready: a function that returns nil only when the disk package has read the
-// meta as ready. Nothing moves before it returns nil. It never returns on success.
+// meta as ready, and with /proc and /sys made read-write before they move. Nothing is remounted
+// or moved before ready returns nil. It never returns on success.
 func (m *Mounted) SwitchRoot(ready func() error) error {
 	if ready == nil {
 		return errors.New("switch_root needs a ready check")
@@ -333,6 +339,15 @@ func (m *Mounted) SwitchRoot(ready func() error) error {
 		return err
 	}
 	defer base.Close()
+	// bootstate.PrepareKernelViews mounts /proc and /sys read-only for the init's own stages, and a
+	// move keeps a mount's flags. The customer's systemd keeps the API mounts it finds and needs
+	// both writable: each unit's OOMScoreAdjust=, udev's uevent writes, networkd's sysctls. A plain
+	// remount (not MS_BIND) clears the superblock's read-only flag as well as the mount's.
+	for _, name := range []string{"/sys", "/proc"} {
+		if err := syscall.Mount("", name, "", syscall.MS_REMOUNT|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, ""); err != nil {
+			return fmt.Errorf("remount %s read-write: %w", name, err)
+		}
+	}
 	// proc moves last: descriptorPath itself uses procfs in the old root.
 	for i, name := range []string{"dev", "sys", "proc"} {
 		if err := syscall.Mount("/"+name, descriptorPath(targets[i]), "", syscall.MS_MOVE, ""); err != nil {
@@ -356,5 +371,8 @@ func (m *Mounted) SwitchRoot(ready func() error) error {
 	}
 	base.Close()
 	root.Close()
+	// The init's own stages run under bootstate.PrepareKernelViews' umask 0077. The root's init
+	// starts with the usual one.
+	syscall.Umask(0o022)
 	return syscall.Exec("/sbin/init", []string{"/sbin/init"}, []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "TERM=linux"})
 }

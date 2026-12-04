@@ -97,11 +97,14 @@ type placement struct {
 	// noLent: a workspace create. A lent hotel is destroyed at reclaim, so it
 	// never holds a workspace (lend.go).
 	noLent bool
+	// hippius: a Hippius fallback room (room_storage.go), base local disk;
+	// it may use the hotel's hippius_admit_used_pct (disk.go diskFitsPlaced).
+	hippius bool
 	// ownHostsOnly: "own_hosts_only": true. No miner hotel (isMinerHotel)
 	// matches, whatever the guest policy says, so no retry, fallback or
 	// queue move can reach one either.
 	ownHostsOnly bool
-	// preferChipID / requireChipID (URnetwork Q10): soft (or hard) match on
+	// preferChipID / requireChipID (dedicated customer Q10): soft (or hard) match on
 	// the hotel's admitted SNP CHIP_ID (128 hex).
 	preferChipID  string
 	requireChipID bool
@@ -233,7 +236,7 @@ func (b *broker) noRoomReason(pl placement) createResult {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
-	var matching, down, draining, resting, pending, full, free, capped int
+	var matching, down, draining, silent, resting, pending, full, free, capped int
 	mb := b.minerBudgetNow()
 	for _, h := range b.hotelList() {
 		if !pl.allows(h) {
@@ -245,6 +248,8 @@ func (b *broker) noRoomReason(pl placement) createResult {
 			down++
 		case h.drain():
 			draining++
+		case h.listSilent:
+			silent++ // its room list does not answer (list_silence.go)
 		case now.Before(h.backoffUntil):
 			resting++
 		case !b.admitted(h, now) || b.awaitsRoomCheck(h) || !b.freshAttestOK(h, now):
@@ -258,8 +263,8 @@ func (b *broker) noRoomReason(pl placement) createResult {
 			full++
 		}
 	}
-	unavailable := down + draining + resting + pending
-	reason := map[string]int{"matching": matching, "down": down, "draining": draining, "resting": resting,
+	unavailable := down + draining + silent + resting + pending
+	reason := map[string]int{"matching": matching, "down": down, "draining": draining, "list_silent": silent, "resting": resting,
 		"pending_admission": pending, "full": full}
 	if capped > 0 {
 		reason["miner_capped"] = capped
@@ -281,6 +286,9 @@ func (b *broker) noRoomReason(pl placement) createResult {
 		return answer(503, "hotels_not_admitted", "the selected hotels have not passed admission (health and attestation) yet; retry later")
 	}
 	if unavailable > 0 && full == 0 {
+		if silent > 0 {
+			return answer(503, "hotels_unavailable", "selected hotels are down, draining or not listing their rooms; retry later")
+		}
 		return answer(503, "hotels_unavailable", "selected hotels are down or draining; retry later")
 	}
 	if unavailable > 0 {
@@ -640,14 +648,16 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 			continue
 		}
 		free := b.freeFor(h)
-		if now := time.Now(); free < 0 || !h.ok || h.drain() || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
+		now := time.Now()
+		if free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
 			free = 0
 		}
 		labels := h.labels()
 		if labels == nil {
 			labels = map[string]string{}
 		}
-		row := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "up": h.ok, "drain": h.drain(), "free_rooms": free, "down_since": downSince(h)}
+		row := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent, "free_rooms": free, "down_since": downSince(h)}
+		addHotelState(row, h, now) // retry_after.go
 		if h.pinOnly() {
 			row["pin_only"] = true // listed for its owner; takes only marked dedicated creates (pin_only.go)
 		}
@@ -812,11 +822,14 @@ func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*
 }
 
 // roomSnapshot: POST /v1/sandboxes/<room>/snapshot goes to the room's hotel.
-func (b *broker) roomSnapshot(w http.ResponseWriter, r *http.Request, g *guestState, h *hotel, hid string, body []byte) {
+// sid is the hotel's id of the snapshot a 2xx answer names, "" if none: a
+// claimed room's answer the fence withholds deletes it (claims_revoke.go).
+// ctx is the hotel call's context (handleRoom says why it is not r's).
+func (b *broker) roomSnapshot(w http.ResponseWriter, r *http.Request, ctx context.Context, g *guestState, h *hotel, hid string, body []byte) (sid string) {
 	payload := map[string]any{}
 	if len(body) > 0 && json.Unmarshal(body, &payload) != nil {
 		writeErr(w, 400, "invalid_json", "request body is not JSON")
-		return
+		return ""
 	}
 	labels, _ := payload["labels"].(map[string]any)
 	if labels == nil {
@@ -828,22 +841,26 @@ func (b *broker) roomSnapshot(w http.ResponseWriter, r *http.Request, g *guestSt
 		payload["name"] = snapshotName(g, name)
 	}
 	out, _ := json.Marshal(payload)
-	status, hdr, resp, err := h.do(r.Context(), "POST", "/v1/sandboxes/"+url.PathEscape(hid)+"/snapshot", nil, out, 10*time.Minute)
+	status, hdr, resp, err := h.do(ctx, "POST", "/v1/sandboxes/"+url.PathEscape(hid)+"/snapshot", nil, out, 10*time.Minute)
 	if err != nil {
 		writeHotelErr(w, h, err)
-		return
+		return ""
 	}
 	// The machine's signed receipt travels in X-Room-* headers, as on every other room route.
 	copyRoomHeaders(w.Header(), hdr)
 	var doc map[string]any
 	if json.Unmarshal(resp, &doc) != nil {
 		writeRaw(w, status, resp)
-		return
+		return ""
 	}
 	if res, ok := doc["result"].(map[string]any); ok {
+		if s, _ := res["snapshot_id"].(string); s != "" && status/100 == 2 {
+			sid = s
+		}
 		guestSnapshot(g, h, res)
 	}
 	writeJSON(w, status, doc)
+	return sid
 }
 
 func writeRaw(w http.ResponseWriter, status int, body []byte) {

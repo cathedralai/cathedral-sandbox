@@ -11,7 +11,12 @@ Steps (each one verify-before-act; a rerun resumes from the journal):
   abort       holding -> approved   (only while the kit never stopped)
   boot        held|stopped -> booting -> running (or stopped, boot_failed)
   stop        running -> stopping -> stopped
-  return      held|stopped -> returning -> returned (R0 to R15)
+  return      held|stopped -> returning -> returned (R0 to R15; the owner's folder is wiped now only on a
+              waiver sent after the stop, else by `wipe`)
+  wipe        returned: remove the owner's launch folder once the API allows it (72 h after the stop, Q5)
+  sweep       the operator timers (ops/custom-guest/systemd): --what reconcile (every minute) or wipe (every
+              15 min) over every unfinished launch of the hotel; no --launch-id; alerts are OPS-ALERT lines
+  check       read only, for a heartbeat: overdue wipes, the timers, and the sweeper's OPS-ALERT lines
   resume      rerun the open step of this launch (R15 of an open return whatever the API says)
   reconcile   read both journals, systemd and the record; project exits; watch the hold; alert
   cancel      requested|staged|measured|approved -> cancelled (staged files deleted)
@@ -33,6 +38,8 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import contextlib
+import fcntl
 import hashlib
 import http.client
 import json
@@ -54,7 +61,8 @@ ADMIN_KEY_FILE = os.path.expanduser(os.environ.get("CG_ADMIN_KEY_FILE", os.path.
 OPERATOR_KEY_FILE = os.path.expanduser(os.environ.get("CG_OPERATOR_KEY_FILE", os.path.join(HOME, "operator-key")))
 PLATFORM_GUEST = os.environ.get("CG_PLATFORM_GUEST", "cathedral-customer-sealed")
 SSH = shlex.split(os.environ.get("CG_SSH", "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"))
-SCP = shlex.split(os.environ.get("CG_SCP", "scp -q -o BatchMode=yes -o StrictHostKeyChecking=yes"))
+# -O: the legacy protocol. Plain scp asks for the sftp subsystem, which the hotel's forced command refuses.
+SCP = shlex.split(os.environ.get("CG_SCP", "scp -q -O -o BatchMode=yes -o StrictHostKeyChecking=yes"))
 FENCE_WAIT = float(os.environ.get("CG_FENCE_WAIT", "1800"))
 H7_WAIT = float(os.environ.get("CG_H7_WAIT", "600"))
 ADMIT_WAIT = float(os.environ.get("CG_ADMIT_WAIT", "1800"))
@@ -65,7 +73,6 @@ ADMIN = "/api/admin/cathedral/dedicated/custom-guest"
 HOLD_PHASES = ("intent", "drained", "fenced", "inventoried", "kit_stopping", "kit_stopped", "kit_down_set", "baselined")
 HOST_DEADLINE = {"intake": 7200, "hold-baseline": 5400, "verify-disks": 5400, "return-kit": 5400, "measure": 1800,
                  "return-finish": 1800}
-NOTICE_SECONDS = 72 * 3600
 
 
 DETAIL_MAX = 300
@@ -99,6 +106,48 @@ class Transport(Exception):
 def utc(stamp: str) -> float:
     """Seconds since the epoch of a YYYY-MM-DDTHH:MM:SSZ stamp, whatever the local zone."""
     return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def wipe_pending(rec: dict) -> bool:
+    """Q5: the API allows the folder wipe (wipe_ok, on its clock), or a wipe already started; not yet done."""
+    return not rec.get("wiped_at") and (rec.get("wipe_ok") is True or bool(rec.get("wipe_started_at")))
+
+
+ALERT_TAG = "OPS-ALERT"
+
+
+def ops_alert(hotel: str, launch: str, text: str) -> None:
+    """One journal line per alert on the operator machine (systemd keeps the units' stderr), with a fixed tag a
+    heartbeat greps: `OPS-ALERT custom_guest hotel=<h> launch=<l> <alert>`."""
+    print(f"{ALERT_TAG} custom_guest hotel={hotel} launch={launch} {text}", file=sys.stderr, flush=True)
+
+
+LOCK_WAIT = float(os.environ.get("CG_OP_LOCK_WAIT", "120"))
+
+
+@contextlib.contextmanager
+def op_lock(hotel: str, wait: bool):
+    """One step of a hotel at a time on this machine: the sweeper's reconcile and wipe write the same journal as
+    the operator's steps. A step waits up to CG_OP_LOCK_WAIT s; the sweeper does not wait (yields False)."""
+    d = os.path.join(HOME, hotel)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(d, "op.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.time() + (LOCK_WAIT if wait else 0)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    if not wait:
+                        yield False
+                        return
+                    raise Blocked("custom_guest_lifecycle_busy", f"another custom-guest.sh step of {hotel} runs here")
+                time.sleep(0.5)
+        yield True
+    finally:
+        os.close(fd)
 
 
 def now_iso() -> str:
@@ -258,6 +307,35 @@ def settled_by_read(rec: dict, pending: dict, view: dict) -> bool:
     return out == 0 or (target_live(rec, pending.get("to"), view) and (bool(pending.get("bumps")) or out == 1))
 
 
+def host_conf_of(hotel: str) -> tuple[str, str, str]:
+    path = os.path.join(HOME, "hosts.conf")
+    try:
+        for line in open(path):
+            w = line.split("#", 1)[0].split()
+            if len(w) == 4 and w[0] == hotel:
+                return w[1], w[2], w[3]
+    except OSError:
+        pass
+    raise Blocked("custom_guest_hold_failed", f"{path} has no line for {hotel}")
+
+
+def host_call(hotel: str, phase: str, launch_args: list[str], data: dict | None = None, **opts: str) -> dict:
+    """One host phase over SSH. ``launch_args`` is ["--launch-id", L], or [] for `folders` (all launches)."""
+    target, repo, _ = host_conf_of(hotel)
+    argv = [f"{repo}/ops/custom-guest/custom-guest-host.sh", phase, "--hotel", hotel, *launch_args]
+    for k, v in opts.items():
+        argv += [f"--{k.replace('_', '-')}", str(v)]
+    try:
+        p = subprocess.run([*SSH, target, shlex.join(argv)], input=json.dumps(data or {}), capture_output=True,
+                           text=True, timeout=HOST_DEADLINE.get(phase, 900) + 120)
+    except subprocess.TimeoutExpired:
+        raise Transport(f"host phase {phase} gave no answer")
+    lines = [ln for ln in p.stdout.splitlines() if ln.startswith("RESULT ")]
+    if not lines:
+        raise Transport(f"host phase {phase} gave no result (exit {p.returncode}): {p.stderr.strip()[-300:]}")
+    return json.loads(lines[-1][len("RESULT "):])
+
+
 class Op:
     def __init__(self, hotel: str, launch: str, opts: argparse.Namespace):
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,58}", hotel) or not re.fullmatch(r"cg-[0-9a-f]{12}", launch):
@@ -319,30 +397,10 @@ class Op:
 
     # ---------------- host phases
     def host_conf(self) -> tuple[str, str, str]:
-        path = os.path.join(HOME, "hosts.conf")
-        try:
-            for line in open(path):
-                w = line.split("#", 1)[0].split()
-                if len(w) == 4 and w[0] == self.hotel:
-                    return w[1], w[2], w[3]
-        except OSError:
-            pass
-        raise Blocked("custom_guest_hold_failed", f"{path} has no line for {self.hotel}")
+        return host_conf_of(self.hotel)
 
     def host(self, phase: str, data: dict | None = None, **opts: str) -> dict:
-        target, repo, _ = self.host_conf()
-        argv = [f"{repo}/ops/custom-guest/custom-guest-host.sh", phase, "--hotel", self.hotel, "--launch-id", self.launch]
-        for k, v in opts.items():
-            argv += [f"--{k.replace('_', '-')}", str(v)]
-        try:
-            p = subprocess.run([*SSH, target, shlex.join(argv)], input=json.dumps(data or {}), capture_output=True,
-                               text=True, timeout=HOST_DEADLINE.get(phase, 900) + 120)
-        except subprocess.TimeoutExpired:
-            raise Transport(f"host phase {phase} gave no answer")
-        lines = [ln for ln in p.stdout.splitlines() if ln.startswith("RESULT ")]
-        if not lines:
-            raise Transport(f"host phase {phase} gave no result (exit {p.returncode}): {p.stderr.strip()[-300:]}")
-        return json.loads(lines[-1][len("RESULT "):])
+        return host_call(self.hotel, phase, ["--launch-id", self.launch], data, **opts)
 
     def host_ok(self, phase: str, data: dict | None = None, **opts: str) -> dict:
         """A host phase is idempotent: a lost answer is resolved by running it again."""
@@ -1108,25 +1166,12 @@ class Op:
         self.end(step, gen)
 
     # ================================================================ return (11.6)
-    def notice_ok(self, rec: dict) -> bool:
-        for r in reversed(rec.get("owner_requests") or []):
-            if r.get("action") == "return":
-                if r.get("waive_notice"):
-                    return True
-                break  # no waiver: the 72 h notice decides
-        if self.o.notice_sent_at:
-            t = utc(self.o.notice_sent_at)
-            return time.time() - t >= NOTICE_SECONDS
-        return False
-
     def step_return(self) -> None:
         step = "return"
         rec = self.record()
         if not self.open_step(step):
             if rec["state"] not in ("held", "stopped"):
                 raise Blocked("custom_guest_state_conflict", f"return needs held or stopped, the record is {rec['state']}")
-            if not self.notice_ok(rec):
-                raise Blocked("custom_guest_state_conflict", "no owner waiver and no notice 72 h old (--notice-sent-at)")
         self.begin(step)
         if self.record()["state"] == "returned":
             self.return_finish(step)
@@ -1191,9 +1236,70 @@ class Op:
     def return_finish(self, step: str) -> None:
         def done() -> bool:
             f = self.facts()
-            return f.get("marker") is None and not f.get("launch_dir") and f.get("custom_unit") is None
+            return f.get("marker") is None and f.get("custom_unit") is None
 
-        self.sub(step, "R15", done, lambda seq: self.host_ok("return-finish", {"record_state": self.record()["state"]}))
+        def r15(seq: int) -> None:
+            # An older host tool removes the owner's folder in return-finish, and its facts lack launch_dir_bytes.
+            # Running it would record that removal as a wipe that never waited (Q5): stop before it.
+            if "launch_dir_bytes" not in self.facts():
+                raise Blocked("custom_guest_hold_unsupported", "the host tool reports no launch_dir_bytes, so its "
+                              "return-finish would remove the owner's folder now: deploy the host tool first, then resume")
+            self.host_ok("return-finish", {"record_state": self.record()["state"]})
+
+        self.sub(step, "R15", done, r15)
+        # Q5: the kit is back; the owner's launch folder stays until the API allows the wipe. A waiver sent after
+        # the stop allows it now; otherwise `wipe` removes it 72 h after the stop. An API without wipe_ok keeps it.
+        if "wipe_ok" in self.record():
+            self.report_kept(step)
+        if wipe_pending(self.record()):
+            self.wipe_folder(step)
+
+    # ================================================================ wipe (Q5)
+    def wipe_call(self, to: str) -> None:
+        status, doc = self.api.call("POST", f"{ADMIN}/{self.launch}/wipe", {"to": to})
+        if status != 200:
+            raise Blocked(error_code(doc) or "custom_guest_wipe_failed",
+                          f"POST wipe {to}: {status} {str(doc.get('message', ''))[:200]}")
+
+    def report_kept(self, step: str) -> None:
+        """R15k: the record shows the folder's bytes on the host while it waits (they hold disk until the wipe)."""
+        def act(seq: int) -> None:
+            f = self.facts()  # no folder (an older script's R15 removed it): 0 bytes held
+            size = int(f.get("launch_dir_bytes") or 0) if f.get("launch_dir") else 0
+            status, doc = self.api.call("POST", f"{ADMIN}/{self.launch}/wipe", {"to": "kept", "launch_dir_bytes": size})
+            if status != 200:
+                raise Blocked(error_code(doc) or "custom_guest_wipe_failed",
+                              f"POST wipe kept: {status} {str(doc.get('message', ''))[:200]}")
+
+        self.sub(step, "R15k", lambda: self.record().get("launch_dir_bytes") is not None
+                 or bool(self.record().get("wiped_at")), act)
+
+    def wipe_folder(self, step: str) -> None:
+        """W1 ask the API (its clock decides), W2 remove the folder on the host, W3 record it. Each resumes."""
+        self.sub(step, "W1", lambda: self.record().get("wipe_started_at") is not None,
+                 lambda seq: self.wipe_call("started"))
+        self.sub(step, "W2", lambda: not self.facts().get("launch_dir"),
+                 lambda seq: self.host_ok("wipe", {"record_state": self.record()["state"]}))
+        self.sub(step, "W3", lambda: self.record().get("wiped_at") is not None, lambda seq: self.wipe_call("done"))
+
+    def step_wipe(self) -> bool:
+        """The sweeper: run by the operator's timer after each reconcile. Nothing to do until the API says so."""
+        rec = self.record()
+        if rec["state"] != "returned":
+            raise Blocked("custom_guest_state_conflict", f"wipe needs returned, the record is {rec['state']}")
+        if "wipe_ok" not in rec:
+            raise Blocked("custom_guest_notice_pending",
+                          "the API record has no wipe_ok (an API before the Q5 stop clock): deploy the API first")
+        if not rec.get("wiped_at") and (wipe_pending(rec) or rec.get("launch_dir_bytes") is None):
+            self.begin("wipe")
+            self.report_kept("wipe")  # a launch an older script returned: its bytes were never reported
+            if wipe_pending(self.record()):
+                self.wipe_folder("wipe")
+            self.end("wipe")
+            rec = self.record()
+        print(json.dumps({"ok": True, "state": rec["state"], "wiped_at": rec.get("wiped_at"),
+                          "wipe_due_at": rec.get("wipe_due_at")}))
+        return False
 
     # ================================================================ cancel, resume, reconcile
     def step_cancel(self) -> None:
@@ -1235,7 +1341,8 @@ class Op:
         # The options the step began with (--path, --dedicated-since, --h5-ok, ...) carry over unless given now.
         argv = (self.j.find(self.launch, step, "begin")[-1].get("detail") or {}).get("argv") or []
         try:
-            saved = parser().parse_args(argv)
+            # parse_known_args: a step begun by an older script may carry an option since removed (--notice-sent-at).
+            saved = parser().parse_known_args(argv)[0]
         except SystemExit:
             saved = None
         for k in RESUMED_OPTIONS:
@@ -1245,14 +1352,15 @@ class Op:
             return self.step_boot(bound=int(step.split("#", 1)[1]))
         return {"intake": self.step_intake, "measure": self.step_measure, "hold": self.step_hold,
                 "abort": self.step_abort, "stop": self.step_stop, "return": self.step_return,
-                "cancel": self.step_cancel}[kind]()
+                "cancel": self.step_cancel, "wipe": self.step_wipe}[kind]()
 
     def step_reconcile(self) -> int:
         """Reads only, and projects host facts forward into the record. Starts nothing (5.4)."""
         rec = self.record()
         if int(rec.get("journal_seq") or 0) > self.j.max_seq():
-            print(json.dumps({"ok": False, "error_code": "custom_guest_journal_behind",
-                              "detail": f"API journal_seq {rec.get('journal_seq')} > local {self.j.max_seq()}"}))
+            detail = f"API journal_seq {rec.get('journal_seq')} > local {self.j.max_seq()}"
+            ops_alert(self.hotel, self.launch, f"custom_guest_journal_behind: {detail} (the steps ran on another machine?)")
+            print(json.dumps({"ok": False, "error_code": "custom_guest_journal_behind", "detail": detail}))
             return 3
         alerts: list[str] = []
         f = self.facts()
@@ -1266,8 +1374,11 @@ class Op:
             if hold.get("launch") != self.launch or (want_down and hold.get("kit_down") is not True):
                 alerts.append(f"custom_guest_hold_lost: operator view shows {hold or None}; send "
                               f"fence {'kit_down' if want_down else 'fenced'} again")
-        if st == "returned" and (f.get("marker") or f.get("launch_dir")):
-            alerts.append("R15 open: the marker or the launch folder is still on the host; run resume")
+        if st == "returned" and f.get("marker"):
+            alerts.append("R15 open: the marker is still on the host; run resume")
+        if st == "returned" and rec.get("wipe_overdue") is True:
+            alerts.append(f"custom_guest_wipe_overdue: the API allowed the wipe and marks it overdue since "
+                          f"{rec.get('wipe_overdue_at')}; the folder holds {rec.get('launch_dir_bytes')} bytes; run wipe")
         for ev in ("sev_platform_changed", "kit_data_changed", "reboot_required"):
             if self.hj(f, ev):
                 alerts.append(f"host journal: {ev}")
@@ -1294,12 +1405,13 @@ class Op:
                 self.patch(seq, "running", "stopped", {"stop_reason": reason, "error_code": code})
                 self.j.write(self.launch, rec.get("generation"), "reconcile", "project", "done", {"reason": reason})
                 self.close_boots(int(rec.get("generation") or 0))
+        for a in alerts:
+            ops_alert(self.hotel, self.launch, a)
         print(json.dumps({"ok": not alerts, "state": self.record()["state"], "alerts": alerts}))
         return 2 if alerts else 0
 
 
-RESUMED_OPTIONS = ("toby_go", "path", "direct_guest", "order", "dedicated_since", "h5_ok", "h5_holder",
-                   "notice_sent_at", "reason")
+RESUMED_OPTIONS = ("toby_go", "path", "direct_guest", "order", "dedicated_since", "h5_ok", "h5_holder", "reason")
 
 
 def step_record_versions(hotel: str, where: list[str], commits: list[str]) -> None:
@@ -1310,10 +1422,137 @@ def step_record_versions(hotel: str, where: list[str], commits: list[str]) -> No
     print(json.dumps({"ok": True, "versions": dict(zip(where, commits))}))
 
 
+# ---------------------------------------------------------------- the sweeper (Q5) and its read-only check
+
+SWEEP_UNITS = ("cathedral-custom-guest-reconcile@{hotel}", "cathedral-custom-guest-wipe@{hotel}")
+
+
+def list_launches(hotel: str) -> list[dict]:
+    try:
+        status, doc = Http(API, ADMIN_KEY_FILE).call("GET", f"{ADMIN}?hotel={hotel}")
+    except Transport as e:
+        raise Blocked("custom_guest_journal_behind", f"the API did not answer: {e}")
+    if status != 200:
+        raise Blocked(error_code(doc) if status != 404 else "custom_guest_not_found", f"API list {status}")
+    items = doc if isinstance(doc, list) else doc.get("launches") or doc.get("items") or doc.get("records") or []
+    return [r for r in items if isinstance(r, dict) and isinstance(r.get("launch_id"), str)]
+
+
+def step_sweep(o: argparse.Namespace) -> int:
+    """The operator timers' entry (ops/custom-guest/systemd): reconcile every launch of the hotel that is not
+    finished (every minute), or wipe every returned launch whose folder is still there (every 15 min). Skips while
+    an operator step of the hotel holds the lock; every alert and every refusal is an OPS-ALERT journal line."""
+    with op_lock(o.hotel, wait=False) as got:
+        if not got:
+            print(json.dumps({"ok": True, "what": o.what, "skipped": "a custom-guest.sh step of this hotel runs"}))
+            return 0
+        try:
+            items = list_launches(o.hotel)
+        except Blocked as e:
+            ops_alert(o.hotel, "-", f"{e.code}: {e.detail}")
+            print(json.dumps({"ok": False, "error_code": e.code, "detail": e.detail}))
+            return 1
+        results = []
+        for r in items:
+            launch, st = r["launch_id"], r.get("state")
+            if st == "cancelled" or (st == "returned" and r.get("wiped_at")):
+                continue
+            if o.what == "wipe" and st != "returned":
+                continue
+            try:
+                op = Op(o.hotel, launch, o)
+                if o.what == "reconcile":
+                    rc = op.step_reconcile()
+                else:
+                    op.step_wipe()
+                    rc = 0
+            except (Blocked, Transport) as e:
+                code, detail = (e.code, e.detail) if isinstance(e, Blocked) else ("custom_guest_journal_behind", str(e))
+                ops_alert(o.hotel, launch, f"{code}: {detail}")
+                rc = 1
+            results.append({"launch_id": launch, "state": st, "rc": rc})
+        bad = any(x["rc"] for x in results)
+        print(json.dumps({"ok": not bad, "what": o.what, "launches": results}))
+        return 2 if bad else 0
+
+
+# Each unit prints one JSON line per run ({"ok": ..., "what": ...}); its timer period in minutes.
+SWEEP_PERIOD_MIN = {"reconcile": 1, "wipe": 15}
+JOURNAL_DENIED = ("insufficient permissions", "not seeing messages from other users", "permission denied")
+
+
+def step_check(o: argparse.Namespace) -> int:
+    """Read only, for a heartbeat: overdue wipes in the API, launch folders on the host that the API does not list,
+    the two timers (where systemd runs), and the sweeper units' journal in the last --since-min minutes (where
+    journald runs): its OPS-ALERT lines, and at least one run line per unit, so an unreadable journal cannot pass
+    as a quiet one. Sends nothing."""
+    found, notes = [], []
+    alert = lambda launch, what: found.append(f"{ALERT_TAG} custom_guest hotel={o.hotel} launch={launch} {what}")
+    listed: set[str] = set()
+    try:
+        for r in list_launches(o.hotel):
+            listed.add(r["launch_id"])
+            if r.get("wipe_overdue") is True:
+                alert(r["launch_id"], f"custom_guest_wipe_overdue: since {r.get('wipe_overdue_at')}, "
+                                      f"{r.get('launch_dir_bytes')} bytes on the host")
+    except Blocked as e:
+        alert("-", f"{e.code}: {e.detail}")
+    # A folder whose launch the API no longer lists (its hotel or owner scope unlisted) is swept by nothing.
+    try:
+        h = host_call(o.hotel, "folders", [])
+        if not h.get("ok"):
+            raise Blocked(h.get("error_code") or "custom_guest_hold_failed", str(h.get("detail", ""))[:300])
+        for f in h.get("folders") or []:
+            if f.get("launch_id") not in listed:
+                alert(f.get("launch_id"), f"custom_guest_folder_unlisted: {f.get('bytes')} bytes on the host and the "
+                                          "API does not list the launch, so no sweep wipes it: list the hotel and the "
+                                          "owner scope again, then let the wipe run")
+    except (Blocked, Transport) as e:
+        code, detail = (e.code, e.detail) if isinstance(e, Blocked) else ("custom_guest_host_unreadable", str(e))
+        alert("-", f"{code}: the host's launch folders were not read: {detail}")
+    units = [u.format(hotel=o.hotel) for u in SWEEP_UNITS]
+    if shutil.which("systemctl"):
+        for u in units:
+            r = subprocess.run(["systemctl", "is-active", f"{u}.timer"], capture_output=True, text=True)
+            if r.stdout.strip() != "active":
+                alert("-", f"custom_guest_sweeper_down: {u}.timer is {r.stdout.strip() or 'unknown'}")
+    else:
+        notes.append("no systemctl here: the timers were not checked (run this on the operator machine)")
+    if shutil.which("journalctl"):
+        for u in units:
+            what = u.split("@", 1)[0].rsplit("-", 1)[1]
+            r = subprocess.run(["journalctl", "--no-pager", "-o", "cat", "--since", f"-{o.since_min}min",
+                                "-u", f"{u}.service"], capture_output=True, text=True)
+            denied = [x for x in JOURNAL_DENIED if x in r.stderr.lower()]
+            if r.returncode != 0 or denied:
+                alert("-", f"custom_guest_journal_unreadable: journalctl -u {u}.service exit {r.returncode}"
+                           f"{', ' + denied[0] if denied else ''}: {one_line(r.stderr)[-200:]} (add the user to "
+                           "systemd-journal)")
+                continue
+            found.extend(ln for ln in r.stdout.splitlines() if ln.startswith(ALERT_TAG))
+            runs = 0
+            for ln in r.stdout.splitlines():
+                try:
+                    runs += json.loads(ln).get("what") == what
+                except (ValueError, AttributeError):
+                    pass
+            if o.since_min > SWEEP_PERIOD_MIN[what] and not runs:
+                alert("-", f"custom_guest_sweeper_silent: {u}.service wrote no run line in {o.since_min} min "
+                           f"(it runs every {SWEEP_PERIOD_MIN[what]} min)")
+            elif o.since_min <= SWEEP_PERIOD_MIN[what]:
+                notes.append(f"--since-min {o.since_min} is within {u}'s period: its runs were not counted")
+    else:
+        notes.append("no journalctl here: the sweeper's journal was not read")
+    for line in found:
+        print(line)
+    print(json.dumps({"ok": not found, "alerts": len(found), "notes": notes}))
+    return 2 if found else 0
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="custom-guest.sh", description=__doc__.splitlines()[0])
     ap.add_argument("step", choices=["fetch", "intake", "measure", "hold", "abort", "boot", "stop", "return", "resume",
-                                     "reconcile", "cancel", "record-versions"])
+                                     "reconcile", "cancel", "wipe", "sweep", "check", "record-versions"])
     ap.add_argument("--hotel", required=True)
     ap.add_argument("--launch-id")
     ap.add_argument("--toby-go", help="message ref of Toby's written go for a customer image (4.1)")
@@ -1323,8 +1562,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--dedicated-since", help="H5: time of the reservation change, YYYY-MM-DDTHH:MM:SSZ")
     ap.add_argument("--h5-ok", help="H5: message ref of Toby's OK for an earlier holder's leftovers")
     ap.add_argument("--h5-holder", help="H5: the earlier holder Toby's OK names")
-    ap.add_argument("--notice-sent-at", help="return: when the 72 h notice went out, YYYY-MM-DDTHH:MM:SSZ")
     ap.add_argument("--reason", help="abort: the error code to record")
+    ap.add_argument("--what", choices=["reconcile", "wipe"], default="reconcile", help="sweep: which pass to run")
+    ap.add_argument("--since-min", type=int, default=16, help="check: minutes of the sweeper's journal to read")
     ap.add_argument("--where", action="append", default=[])
     ap.add_argument("--commit", action="append", default=[])
     return ap
@@ -1336,15 +1576,22 @@ def main(argv: list[str]) -> int:
         if o.step == "record-versions":
             step_record_versions(o.hotel, o.where, o.commit)
             return 0
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,58}", o.hotel):
+            raise Blocked("custom_guest_request_invalid", "bad --hotel")
+        if o.step == "sweep":
+            return step_sweep(o)
+        if o.step == "check":
+            return step_check(o)
         if not o.launch_id:
             raise Blocked("custom_guest_request_invalid", "--launch-id is required")
-        op = Op(o.hotel, o.launch_id, o)
-        if o.step == "reconcile":
-            return op.step_reconcile()
-        printed = getattr(op, "step_" + o.step.replace("-", "_"))() is False
-        if o.step != "fetch" and not printed:
-            print(json.dumps({"ok": True, "state": op.record()["state"]}))
-        return 0
+        with op_lock(o.hotel, wait=True):
+            op = Op(o.hotel, o.launch_id, o)
+            if o.step == "reconcile":
+                return op.step_reconcile()
+            printed = getattr(op, "step_" + o.step.replace("-", "_"))() is False
+            if o.step != "fetch" and not printed:
+                print(json.dumps({"ok": True, "state": op.record()["state"]}))
+            return 0
     except Blocked as e:
         print(json.dumps({"ok": False, "error_code": e.code, "detail": e.detail}))
         return 1

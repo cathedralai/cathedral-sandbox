@@ -3,6 +3,11 @@
 The measured guest carries ``start_commands.json``. A create with
 ``start: "image"`` may start only when the image digest and its Docker
 ENTRYPOINT+CMD match an entry exactly.
+
+Spec 2a (AB#894): an entry may name a ready probe, ``"ready": {"argv": [...],
+"timeout_seconds": N}``. The API runs it in the room after the start and
+answers the create only once it passes. A pool create with a start needs one:
+a ready room must be ready when it is listed. An older loader ignores the key.
 """
 
 from __future__ import annotations
@@ -17,6 +22,9 @@ from typing import Any, Iterable
 from cathedral.sandbox_image_owners import IMAGE_ID_RE, normalize_image_id
 
 FORMAT_VERSION = 1
+# A ready probe's timeout, in seconds: a pool room's create holds a slot while
+# it waits.
+READY_TIMEOUT_MAX_SECONDS = 120
 START_COMMANDS_PATH = Path(__file__).with_name("start_commands.json")
 INSTALLED_START_COMMANDS_PATH = Path("/usr/share/cathedral/start_commands.json")
 
@@ -26,24 +34,37 @@ class StartCommandsError(ValueError):
 
 
 @dataclass(frozen=True)
+class ReadyProbe:
+    """A command run in the room until it exits 0, for at most timeout_seconds."""
+
+    argv: tuple[str, ...]
+    timeout_seconds: int
+
+
+@dataclass(frozen=True)
 class StartCommandEntry:
     image_digest: str
     argv: tuple[str, ...]
     note: str = ""
+    ready: ReadyProbe | None = None
 
 
 @dataclass(frozen=True)
 class StartCommandAllowlist:
     entries: tuple[StartCommandEntry, ...]
 
-    def allows(self, image_digest: str, argv: tuple[str, ...]) -> bool:
+    def entry_for(self, image_digest: str, argv: tuple[str, ...]) -> StartCommandEntry | None:
+        """The entry that lets *argv* start on *image_digest*, or None."""
         digest = normalize_image_id(image_digest)
         if digest is None:
-            return False
+            return None
         for entry in self.entries:
             if entry.image_digest == digest and entry.argv == argv:
-                return True
-        return False
+                return entry
+        return None
+
+    def allows(self, image_digest: str, argv: tuple[str, ...]) -> bool:
+        return self.entry_for(image_digest, argv) is not None
 
 
 def start_commands_path() -> Path:
@@ -86,6 +107,20 @@ def image_digest_for_allowlist(inspected: dict[str, Any]) -> str | None:
     return normalize_image_id(str(inspected.get("Id") or ""))
 
 
+def _parse_ready(raw: Any) -> ReadyProbe | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"argv", "timeout_seconds"}:
+        raise StartCommandsError("ready must be an object with exactly argv and timeout_seconds")
+    argv = raw["argv"]
+    if not isinstance(argv, list) or not argv or not all(isinstance(part, str) for part in argv):
+        raise StartCommandsError("ready.argv must be a non-empty list of strings")
+    timeout = raw["timeout_seconds"]
+    if type(timeout) is not int or not 1 <= timeout <= READY_TIMEOUT_MAX_SECONDS:
+        raise StartCommandsError(f"ready.timeout_seconds must be an integer from 1 to {READY_TIMEOUT_MAX_SECONDS}")
+    return ReadyProbe(argv=tuple(argv), timeout_seconds=timeout)
+
+
 def _parse_entries(raw: Any) -> list[StartCommandEntry]:
     if not isinstance(raw, list):
         raise StartCommandsError("entries must be a list")
@@ -107,6 +142,7 @@ def _parse_entries(raw: Any) -> list[StartCommandEntry]:
                 image_digest=digest.strip().lower(),
                 argv=tuple(argv_raw),
                 note=note or "",
+                ready=_parse_ready(item.get("ready")),
             )
         )
     return entries

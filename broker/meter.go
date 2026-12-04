@@ -117,6 +117,20 @@ func (b *broker) meterRooms(ctx context.Context, g *guestState) ([]map[string]an
 			}
 		}
 	}
+	// g's claimed rooms carry the pool's hotel labels (claims_state.go).
+	claimed, cerrs := b.claimedRoomDocs(ctx, g, url.Values{})
+	for hid, list := range claimed {
+		for _, s := range list {
+			if rm := meterRoom(hid, s); rm != nil {
+				rooms = append(rooms, rm)
+			}
+		}
+	}
+	for hid, e := range cerrs {
+		if _, ok := errs[hid]; !ok {
+			errs[hid] = e
+		}
+	}
 	sort.Slice(rooms, func(i, j int) bool { return rooms[i]["id"].(string) < rooms[j]["id"].(string) })
 	return rooms, errs
 }
@@ -216,6 +230,9 @@ func (b *broker) freezeAllRooms(ctx context.Context, g *guestState) freezeOutcom
 // success, else the hotel's error code (or "unavailable" when the hotel did
 // not answer).
 func freezeRoom(ctx context.Context, h *hotel, g *guestState, hid string) string {
+	if trialSkips("allowance freeze") {
+		return "unavailable"
+	}
 	status, _, body, err := h.doGuest(ctx, g, "POST", "/v1/sandboxes/"+url.PathEscape(hid)+"/freeze", nil, nil, 30*time.Second)
 	if err != nil {
 		return "unavailable"

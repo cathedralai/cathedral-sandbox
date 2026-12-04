@@ -401,8 +401,8 @@ def test_the_unit_exposes_every_path_the_launcher_reads(host, monkeypatch):  # n
     argv, opened = launcher_reads(monkeypatch, host.root / "vm1")
     assert {f"{d}/vm.env", f"{d}/vm-identity.json"} <= opened  # the P1 #2 inputs are read
     reads, writes = argv_paths(argv)
-    # The launcher's own code: ExecStart names it, python3 -I imports the two modules beside it.
-    code = {str(LAUNCHER.resolve()), str((KIT / "snp_qemu.py").resolve()), str((KIT / "vm_measure.py").resolve())}
+    # The launcher's own code: ExecStart names it, python3 -I imports the three modules beside it.
+    code = {str(LAUNCHER.resolve())} | {str((KIT / m).resolve()) for m in ("snp_qemu.py", "vm_measure.py", "vm_mailbox.py")}
     exposed = ro + rw
     for path in sorted((opened | code) - {os.path.realpath(host.config)}):
         assert under(path, exposed), f"the launcher reads {path}, which the unit hides"
@@ -433,12 +433,14 @@ def test_unit_confinement_and_restart_policy(host):  # noqa: F811
     assert props["NoNewPrivileges"] == ["yes"] and props["ProtectSystem"] == ["strict"]
     assert props["DevicePolicy"] == ["closed"]
     assert set(props["DeviceAllow"]) == {"/dev/kvm rw", "/dev/sev rw", "/dev/vhost-net rw", "/dev/net/tun rw"}
-    # Root steps run outside the sandbox with '+'; QEMU never does.
+    # Root steps run with '+' in the host's mount namespace (a '+' step alone keeps the unit's, live VM proof
+    # 28 Nov); QEMU never does.
+    host_ns = "/usr/bin/nsenter --mount=/proc/1/ns/mnt --"
     pre = props["ExecStartPre"]
-    assert all(p.startswith("+") for p in pre) and len(pre) == 6
+    assert all(p.startswith("+") and p.lstrip("+-").startswith(host_ns + " ") for p in pre) and len(pre) == 6
     assert any("check-paid vm1" in p for p in pre) and any("vm-net.sh up" in p for p in pre)
     # The pre-launch gates (8.3, #788): after the credit check, before the link comes up.
-    gates = [i for i, p in enumerate(pre) if p == f"+{KIT.resolve()}/vm-gates.sh check vm1"]
+    gates = [i for i, p in enumerate(pre) if p == f"+{host_ns} {KIT.resolve()}/vm-gates.sh check vm1"]
     paid = [i for i, p in enumerate(pre) if "check-paid vm1" in p]
     up = [i for i, p in enumerate(pre) if "vm-net.sh up" in p]
     assert len(gates) == 1 and paid[0] < gates[0] < up[0], pre

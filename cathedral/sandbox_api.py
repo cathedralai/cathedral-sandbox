@@ -408,7 +408,9 @@ def normalize_credentials(mode: str, allow: Sequence[str], credentials: object) 
         _require(isinstance(header, str) and _HEADER_NAME_RE.fullmatch(header) is not None, "invalid_credentials",
                  "credential header must be an HTTP header name")
         header = header.lower()
-        _require(header not in _FORBIDDEN_CREDENTIAL_HEADERS and not header.startswith("proxy-"),
+        # "_" read as "-", as the hotel proxy reads it when it drops the room's own header.
+        folded = header.replace("_", "-")
+        _require(folded not in _FORBIDDEN_CREDENTIAL_HEADERS and not folded.startswith("proxy-"),
                  "invalid_credentials", f"credential header {header} is not allowed")
         _require(host not in out, "invalid_credentials", f"one credential per host: {host}")
         out[host] = {"host": host, "header": header, "secret": validate_secret_name(entry["secret"])}
@@ -580,7 +582,7 @@ class CreateSandboxRequest:
     workspace: WorkspaceSpec | None = None
     # Per-room start-up tunables (cathedral/room_tunables.py). None: the room starts as before.
     tunables: Any = None
-    # URnetwork Q5: "tun" asks for CAP_NET_ADMIN + /dev/net/tun (dedicated hotels;
+    # Dedicated customer Q5: "tun" asks for CAP_NET_ADMIN + /dev/net/tun (dedicated hotels;
     # gated by ROOM_ALLOW_TUN=1 on the hotel). Default / None: ordinary networking.
     network_capability: str | None = None
 

@@ -121,7 +121,14 @@ def sock(root: Path, room: str = ROOM) -> str:
 def post(path: str, body, conn: UnixHTTPConnection | None = None):
     c = conn or UnixHTTPConnection(path)
     raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-    c.request("POST", "/v1/report", body=raw, headers={"Content-Type": "application/json"})
+    try:
+        c.request("POST", "/v1/report", body=raw, headers={"Content-Type": "application/json"})
+    except (BrokenPipeError, ConnectionResetError):
+        # The front refuses a body over ROOM_REPORT_BODY_MAX on its Content-Length alone: it writes
+        # the 413 and closes without reading the body, so the rest of this write can race that close.
+        # The answer is already in this socket; read it. Any other request still fails here.
+        if len(raw) <= rr.ROOM_REPORT_BODY_MAX:
+            raise
     r = c.getresponse()
     out = r.read()
     return r.status, dict(r.getheaders()), (json.loads(out) if out else None)
@@ -241,6 +248,28 @@ def test_api_404_is_gone(hotel) -> None:
     started(hotel)
     del api.states[ROOM]
     assert post(sock(root), {"report_data_hex": NONCE.hex()})[0] == 410
+
+
+def test_the_gone_answer_is_whole_before_the_listener_closes(hotel, monkeypatch) -> None:
+    # PR 865 CI: the listener's close used to start before the 410 was written, and its
+    # close_connections() could cut the answer after its headers (IncompleteRead, 0 of 21 bytes).
+    # A pause after the headers longer than serve_forever's 0.5 s poll makes that order certain.
+    _ledger, _reports, root, api, _tsm = hotel
+    started(hotel)
+    del api.states[ROOM]
+    end_headers = rr._RoomReportHandler.end_headers
+
+    def slow_end_headers(self) -> None:
+        end_headers(self)
+        time.sleep(0.8)
+
+    monkeypatch.setattr(rr._RoomReportHandler, "end_headers", slow_end_headers)
+    status, _h, doc = post(sock(root), {"report_data_hex": NONCE.hex()})
+    assert status == 410 and doc == {"error": "room_gone"}
+    deadline = time.monotonic() + 5
+    while os.path.exists(sock(root)) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not os.path.exists(sock(root))  # the listener still closes, after the answer
 
 
 @pytest.mark.parametrize("cause", ["reaping", "broken", "api_down", "frozen", "creating"])

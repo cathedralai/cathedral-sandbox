@@ -44,6 +44,8 @@ sudo ./vm-ctl.sh cancel vm1 <generation>    # close a run in any state (see Exec
 ./vm-ctl.sh history vm1 <generation>         # read only, works after delete
 sudo ./vm-ctl.sh rebundle vm1 --generation G --expect-revision N --op-id <32 hex> --to <B2>
 sudo ./vm-ctl.sh rewrap vm1 --generation G < answer.json   # the answer on stdin only
+sudo ./vm-ctl.sh create pool1 --vcpus 2 --mem-gib 4 --disk-gib 20 --ssh-port 22002 --pool --assignment-key <64 hex>
+sudo ./vm-ctl.sh assign pool1 --generation 1 < assign.json  # running pool VM: slot 4, then the ack
 sudo ./vm-ctl.sh delete vm1 --confirm vm1   # the only command that removes the disk
 sudo ./vm-ctl.sh capacity [--broker-max-vcpus N --broker-max-mem-gib N --broker-max-disk-gib N]
 ```
@@ -70,7 +72,9 @@ refusal by its exit code and `error` token together, per command.
 - `cathedral-vm-<name>.service` (spec r2 8.2, the dedicated unit's confinement): root
   steps (`+`) load KVM, wait for `/dev/kvm`, check `paid_through` and the start line,
   run the pre-launch gates (`vm-gates.sh check`), bring the link up with a tap the VM
-  user owns. `TemporaryFileSystem=/srv:ro` (and
+  user owns. Each runs through `nsenter --mount=/proc/1/ns/mnt`: a `+` step keeps the
+  unit's mount namespace, so without it `check-paid` sees no `authorization.json` and
+  refuses every start as `generation_closed`. `TemporaryFileSystem=/srv:ro` (and
   `$VM_ROOT` when it is elsewhere) hides every other VM and kit; `BindReadOnlyPaths`
   gives back the kit code, the bundle, `vm.env` and `vm-identity.json`, `BindPaths` the
   two disks and `run/`. `Restart=on-failure`, at most 5 starts in 15 min,
@@ -203,19 +207,32 @@ and `install-sealed.sh` behaves as before).
   removed. A roll that is not confirmed puts the volume back; it is then charged the larger of
   its own growth and the replacement's size while that install's record stays.
 - **VMs:** every `vm.env`, in any state.
+- **Extra SNP guests:** an SNP guest that is neither a kit nor a VM (the SN94 miner guest)
+  counts only when the host file declares it:
+  `"extra_snp_guests": [{"unit": "cathedral-sn94-miner-guest.service", "mem_gib": 8, "vcpus": 4}]`.
+  `unit` is a plain `.service` name (lowercase letters, digits, `.`, `_`, `-`), listed once, and
+  not a `room-sealed-` or `cathedral-vm-` unit; `mem_gib` and `vcpus` are positive integers, the
+  guest's QEMU `-m` and `-smp`; an entry holds exactly these three keys. A declared guest counts
+  its memory (plus the overhead), its vCPUs and one ASID in the commit while systemd says its
+  unit is enabled or active (an enabled guest stopped for maintenance keeps its room, as a stopped
+  kit does); only a unit proven disabled and inactive counts nothing; an unknown unit state keeps
+  its room. It owns an ASID in the live check only while its unit is active. An entry that does not parse, or a host file that is not JSON, refuses every create,
+  start and kit install (`kit_unaccounted`). A guest the file does not declare is never guessed:
+  its ASID still refuses every start (`asid_unaccounted`). The other VM tools ignore the key.
 - **create** (commit), exit 5 on the first resource that does not fit:
-  - `memory`: kits + VMs + this VM, each plus `VM_GUEST_OVERHEAD_MIB` (default 1024), plus a
-    32 GiB reserve, at most `MemTotal`;
+  - `memory`: kits + VMs + declared extra guests + this VM, each plus `VM_GUEST_OVERHEAD_MIB`
+    (default 1024), plus a 32 GiB reserve, at most `MemTotal`;
   - `disk`: on this VM's file system, `df` avail less the remaining growth of every sparse file on
     it (VM disks, kit `scratch.raw` and `data.raw`: full size less allocated) less this VM's full
     size, at least the reserve (the largest `SEALED_MIN_HOST_FREE_GIB` of a kit on that file
     system, and `VM_MIN_HOST_FREE_GIB`, default 64);
-  - `asid`: one per kit, running or not, one per VM, and this one, at most `misc.capacity sev_es`;
-  - `vcpu`: kits + VMs + this VM at most threads less 4.
+  - `asid`: one per kit, running or not, one per VM, one per declared extra guest, and this one,
+    at most `misc.capacity sev_es`;
+  - `vcpu`: kits + VMs + declared extra guests + this VM at most threads less 4.
 - **start** (live): `MemAvailable` at least the VM, its overhead and the reserve; the disk rule
-  without adding the VM again; ASIDs in use (`misc.current sev_es`, or the running kits and the
-  VMs that run or are enabled, whichever is more) plus one per stopped kit plus one, at most the
-  capacity. A start of a running VM is not checked again. The check runs before the history start
+  without adding the VM again; the commit rules above; and `misc.current sev_es` at most the
+  running kits, the active declared extra guests and the VMs that hold compute (else
+  `asid_unaccounted`: an ASID the ledger does not count). A start of a running VM is not checked again. The check runs before the history start
   line, so a refused start bills nothing.
 - **Custom-guest hosts:** create always refuses (resource `custom_guest_host`) on a host with
   `/etc/cathedral/custom-guest.allow`, a `custom-guest.hold` marker in a kit's `SEALED_DIR` or in
@@ -241,7 +258,7 @@ command="/opt/cathedral/room-kit/vm/vm-ctl.sh --from-broker",restrict ssh-ed2551
 it is split on spaces, never passed to a shell, and only the public
 subcommands are allowed. `create` takes the customer key on stdin (no
 `--ssh-key-file`) and the host's default bundle unless `--bundle` names another
-enabled one.
+enabled one. `capacity` is allowed with no arguments (the broker's pool eviction reads the ledger with it); the broker's maxima flags are for operators.
 
 ## Sealed VM bundle and launch values (AB#999, PR VM1a)
 
@@ -258,6 +275,18 @@ cmdline and HOST_DATA from the identity on every launch.
   writes the manifest. The reference build is `.github/workflows/vm-bundle-build.yml`:
   two lanes on fresh hosted runners, with the pinned static `mke2fs` and `veritysetup`,
   and a summary that publishes only when every file is byte-identical across the lanes.
+- **Base root pin (AB#1022):** `base_root_pin.json` fixes the base root, so a later bundle
+  (a kernel or init fix) shares it and a VM can `rebundle` to it (`base_root_differs`
+  otherwise). While it is `pinned`, both lanes build with its `source_date_epoch` instead of
+  the commit time, and the summary publishes only a base root whose bytes, lock, verity root
+  and data bytes are the pin's. The `bundle.env` step also fails when the snapshot, the base
+  lock or the base-root recipe is not the pin's: `recipe_sha256` covers the functions of
+  `build-bundle.sh` that build it, `BASE_PKGS`, the static tool inputs and mmdebstrap
+  (`scripts/vm_bundle_build_summary.py recipe` prints each input). The byte check is the gate;
+  the recipe check only fails earlier and names the input. The pin today is the base root of
+  run 47076220990, the first with upstream rclone v1.76.0 (noble's 1.60.1 sent x-amz-acl, which Hippius refuses; AB#1142). A new base root (new snapshot, lock or recipe) means a
+  new pin and a new first bundle: set `status` to `unpinned`, run the workflow, and commit
+  the pin that its summary prints.
 - **Identity:** `vm-identity.json` (schema `cathedral.vm.identity/v1`): `vm_id`, a random
   salt, the first-boot SSH key and the bundle's base root hash. Written once at create.
   `create`'s answer, `status` and `list` carry it as `identity_document`, the file's exact
@@ -350,6 +379,38 @@ yours, or open to others refuses (`pin_store_invalid`). R is never printed. Pinn
 with the same values is a no-op (`unchanged`); other values refuse `pin_exists` and leave
 the pin as it was. VM6 re-wrap reads R with `load_pin`.
 
+### A premade VM: v2 identity (AB 1033, VM GA spec r6 2.4, r5 3.9)
+
+The identity picks the path. A v1 identity takes the checks above, unchanged; a v1 identity
+with any flag below is refused (`identity_version`, exit 2). A v2 identity names a slot key
+and no SSH key, so `--create-key` and `pin` are refused for it (`identity_version`,
+`pin_v2`). Flags for v2:
+
+- `--slot-proof FILE`: the `cathedral.vm.slot-proof/v1` bytes you got at claim (required).
+- `--ssh-keys FILE`: your public keys, one per line (default `<--ssh-key>.pub`).
+- `--front-measurement HEX`: a front build you accept, from the published production list;
+  repeat for several (required: no list, no check).
+- `--front-ark-sha256 HEX` (default `--ark-sha256`), `--front-ark-crl FILE` (default
+  `--ark-crl` when the front runs on the VM's family, otherwise fetched live).
+
+| Check | Refusal code |
+|---|---|
+| the proof: canonical, exact fields, at most 32768 bytes and 6 objects deep | `slot_proof_invalid` |
+| both statements signed by the receipt key the front's binding names | `slot_proof_signature` |
+| the slot key statement names your identity's assignment key; the assignment and its statement name your VM and identity | `slot_proof_identity` |
+| the assignment is signed by that key | `assignment_signature` |
+| its `authorized_keys` equal your `--ssh-keys`, canonical, byte for byte | `assignment_keys_mismatch` |
+| the front: `verify_receipts.verify_attestation` with the AMD chain (binding, REPORT_DATA, no debug, no migration agent, no `cathedral.debug=1`, MEASUREMENT on your list, TCB floor of its generation), then current certificates and the CRL | `front_attestation` |
+| the guest names your assignment as installed in this launch | `assignment_not_installed` |
+| the live report: every v1 report check, with REPORT_DATA v2 = `sha512(b"cathedral-vm-report/v2\0" \|\| challenge \|\| sha256(host key blob) \|\| assignment sha256)` and HOST_DATA v2 | the v1 codes |
+| the ack: installed, your assignment, this SSH host key | `ack_invalid`, `ack_mismatch` |
+| the ack's report: every v1 report check over the ack REPORT_DATA | `ack_` plus the v1 code |
+| the ack's CHIP_ID and REPORT_ID equal the live report's (this launch) | `ack_chip_mismatch`, `ack_stale` |
+
+The last five rows check the answer of the one SSH connection; the rest run before it. The output names what it
+does not prove: a second instance of the same launch (keep the SSH host key it shows and
+refuse any other), disk freshness, erasure of the slot key, and what ran before the claim.
+
 ## Rebundle (AB#999, PR VM6 host side; spec r3 7.5 step 1)
 
 A VM moves to another bundle (a kernel fix) only with its customer: the new measurement
@@ -424,6 +485,30 @@ exit 2). It is written only while G is the current, open generation (`stale_gene
 `generation_closed`) and the unit is active, and only for the offer now in the offer slot:
 `no_rewrap_offer` or `rewrap_offer_changed`, exit 3. One `pwrite` of the answer slot, then
 `fsync`; the same answer again is not written again (`"written": false`).
+
+## Pool VMs: create --pool and assign (premade VMs, AB 1033; VM GA spec r6 2.1, 2.2)
+
+**`create --pool --assignment-key K`** makes a VM whose identity is v2: it names the slot's
+Ed25519 assignment key K (64 hex) and no SSH key (`--ssh-key-file` or a key on stdin:
+`invalid_option`). `launch.json` carries HOST_DATA v2. The keeper authorizes and starts it as any
+VM; its guest boots with no login key and waits (status `vm_state` `waiting`).
+
+**`assign <name> [--generation G]`**, the assign record body on stdin only (at most 16384 bytes).
+Under the VM's lock, so vm-ctl is the one host writer of the mailbox: the VM must be a pool VM
+(`not_a_pool_vm`), running (`not_running`), its guest's live status `waiting`
+(`guest_not_waiting`, with `guest_state`: spec r6 R3, nothing is written), the assignment must name
+this VM and identity (`assignment_mismatch`, exit 2) and be the one it took, if any
+(`already_assigned`). Then slot 4 is written body first, header last, and `assignment.json` (root,
+0600) keeps its sha256. Without the lock, slot 5 is read every 10 ms for `VM_ASSIGN_ACK_WAIT`
+(5 s, R9): `ack_timeout` (exit 1; the same body again writes nothing and waits again),
+`assignment_refused` or `assigned_other` (exit 3), or the answer with `assignment_sha256`,
+`written`, `host_key_sha256` and `ack_b64`. The host checks shape and binding; the guest checks the
+signature.
+
+Status of a pool VM adds `assignment` (spec r5 5.2): `state`, `assignment_sha256` and `matches`
+(the ack names the stored assignment), read from slot 5 now. Advisory: verify_vm's REPORT_ID check
+is the proof. The launcher zeroes slot 5 before every launch of a pool VM (start, reboot,
+`Restart=`), so an ack the host reads is this launch's; a v1 VM's mailbox is never written.
 
 ## Not here yet
 

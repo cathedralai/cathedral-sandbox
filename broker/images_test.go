@@ -38,6 +38,20 @@ type fakeHotel struct {
 	deleted       []string
 	failPull      bool
 	pullDelay     time.Duration
+	pullOnCreate  time.Duration   // a create of an image not pulled here first waits this long, as the hotel's own pull (create_pull_test.go)
+	pulled        map[string]bool // images a prefetch or a create pulled here (with pullOnCreate)
+	createPulls   int             // creates that had to pull their image (with pullOnCreate)
+	prefetchState string          // "status" of a prefetch answer; "": done
+	// Refill (refill_test.go): imageGets is "guest ref" of every GET
+	// /v1/images/<ref>; holdsPulled answers that GET cached for an image a
+	// prefetch or create pulled here; onPrefetch runs on each prefetch, under
+	// f.mu; prefetchNow and prefetchPeak count prefetches at once.
+	imageGets     []string
+	holdsPulled   bool
+	prefetchFull  bool // answer every prefetch 507 image_store_full
+	onPrefetch    func(ref string)
+	prefetchNow   int
+	prefetchPeak  int
 	n             int
 	execs         []map[string]any
 	builds        []map[string]any
@@ -45,6 +59,7 @@ type fakeHotel struct {
 	createDelay   time.Duration
 	healthFail    bool
 	healthRuntime string           // "runtime" in the /room/health answer; empty: omitted
+	guestPortWS   *int             // "guest_port_ws" in the /room/health answer; nil: omitted (guest_port_ws_test.go)
 	healthLive    map[string]any   // "live" in the /room/health answer; nil: omitted (disk_test.go)
 	answerDelay   time.Duration    // wait between starting a room and answering its create (disk_test.go)
 	listFail      bool             // answer every room list 503 (disk_test.go)
@@ -116,6 +131,19 @@ type fakeHotel struct {
 	// upgrade answers WebSocket handshakes when set (terminal_ws_test.go). It
 	// runs without f.mu so it may hijack and hold the connection.
 	upgrade http.HandlerFunc
+	// Files API writes (PUT /v1/sandboxes/{id}/files, room_storage_test.go):
+	// every write, and a status to answer instead of 200.
+	filePuts        []fakeFilePut
+	filePutFail     int
+	filePutFailPath string // only puts to this path fail; empty: every put
+	// roomResources: a room GET carries the resources the create sent, as
+	// the real hotel's room document does (room_storage_test.go).
+	roomResources bool
+}
+
+type fakeFilePut struct {
+	room, path, mode string
+	body             []byte
 }
 
 // snapGuestOK is whether a snapshot call may see snapshot doc d.
@@ -125,6 +153,14 @@ func (f *fakeHotel) snapGuestOK(r *http.Request, d map[string]any) bool {
 	}
 	labels, _ := d["labels"].(map[string]any)
 	return labels[guestLabel] == r.Header.Get(guestHeader)
+}
+
+// markPulled notes an image as held here. Caller holds f.mu.
+func (f *fakeHotel) markPulled(ref string) {
+	if f.pulled == nil {
+		f.pulled = map[string]bool{}
+	}
+	f.pulled[ref] = true
 }
 
 func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -149,6 +185,16 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.mu.Unlock()
 			time.Sleep(d)
 			f.mu.Lock()
+		}
+		if img, _ := req["image"].(string); f.pullOnCreate > 0 && img != "" && !f.pulled[img] {
+			f.createPulls++
+			f.mu.Unlock()
+			time.Sleep(f.pullOnCreate)
+			f.mu.Lock()
+			f.markPulled(img)
+		}
+		if img, _ := req["image"].(string); f.holdsPulled && img != "" {
+			f.markPulled(img)
 		}
 		f.creates = append(f.creates, req)
 		f.createBodies = append(f.createBodies, body)
@@ -358,6 +404,8 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(f.attestation)
 	case p == "/room/health" && f.healthFail:
 		writeErr(w, 503, "busy", "health did not answer")
+	case p == "/room/health" && f.guestPortWS != nil:
+		writeJSON(w, 200, map[string]any{"guest_port_ws": *f.guestPortWS})
 	case p == "/room/health" && f.healthLive != nil:
 		writeJSON(w, 200, map[string]any{"live": f.healthLive})
 	case p == "/room/health" && f.healthRuntime != "":
@@ -466,12 +514,20 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"deleted": true})
 	case strings.HasPrefix(p, "/v1/images/") && r.Method == "GET" && !strings.HasPrefix(p, "/v1/images/prefetch"):
 		ref := strings.TrimPrefix(p, "/v1/images/")
-		writeJSON(w, 200, map[string]any{"ref": ref, "cached": f.cached[ref]})
+		f.imageGets = append(f.imageGets, r.Header.Get(guestHeader)+" "+ref)
+		writeJSON(w, 200, map[string]any{"ref": ref, "cached": f.cached[ref] || (f.holdsPulled && f.pulled[ref])})
 	case p == "/v1/images/prefetch":
 		f.prefetch = append(f.prefetch, req)
 		f.prefetchGuest = append(f.prefetchGuest, r.Header.Get(guestHeader))
+		f.prefetchNow++
+		f.prefetchPeak = max(f.prefetchPeak, f.prefetchNow)
+		defer func() { f.prefetchNow-- }() // before the deferred f.mu.Unlock: under f.mu
 		if refs, _ := req["images"].([]any); f.failRef != "" && len(refs) > 0 && refs[0] == f.failRef {
 			writeErr(w, 502, "image_pull_failed", "manifest unknown")
+			return
+		}
+		if f.prefetchFull {
+			writeErr(w, 507, "image_store_full", "no room for another image")
 			return
 		}
 		if f.pullDelay > 0 {
@@ -486,8 +542,25 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		images := []any{}
 		for _, ref := range req["images"].([]any) {
 			images = append(images, map[string]any{"ref": ref, "size_bytes": 3640000})
+			s, _ := ref.(string)
+			f.markPulled(s)
+			if f.onPrefetch != nil {
+				f.onPrefetch(s)
+			}
 		}
-		writeJSON(w, 202, map[string]any{"operation_id": "op_2", "status": "done", "result": map[string]any{"images": images}})
+		state := "done"
+		if f.prefetchState != "" {
+			state = f.prefetchState
+		}
+		writeJSON(w, 202, map[string]any{"operation_id": "op_2", "status": state, "result": map[string]any{"images": images}})
+	case strings.HasPrefix(p, "/v1/sandboxes/") && strings.HasSuffix(p, "/files") && r.Method == "PUT":
+		id := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/sandboxes/"), "/files")
+		f.filePuts = append(f.filePuts, fakeFilePut{room: id, path: r.URL.Query().Get("path"), mode: r.URL.Query().Get("mode"), body: body})
+		if f.filePutFail != 0 && (f.filePutFailPath == "" || f.filePutFailPath == r.URL.Query().Get("path")) {
+			writeErr(w, f.filePutFail, "write_failed", "the room is not running")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"path": r.URL.Query().Get("path"), "written": len(body)})
 	case strings.HasPrefix(p, "/v1/sandboxes/") && strings.Count(p, "/") == 3 && r.Method == "GET":
 		id := strings.TrimPrefix(p, "/v1/sandboxes/")
 		if f.getStatus != nil {
@@ -508,6 +581,9 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"network": map[string]any{"mode": "deny_all", "allow": []any{}}}
 				if rm["state"] == "frozen" { // after a freeze, as the hotel lists it (#704)
 					doc["state"] = "frozen"
+				}
+				if f.roomResources && rm["resources"] != nil {
+					doc["resources"] = rm["resources"]
 				}
 				if f.healthRuntime != "" {
 					delete(doc, "runtime") // the real hotel's room document has none

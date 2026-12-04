@@ -1,0 +1,13 @@
+{
+  "base_root_data_bytes": 880803840,
+  "base_root_packages_lock_sha256": "5b9f42154cabbf33c67a56b6a4208985bef085d04d35b79a2a24d613553fcf5b",
+  "base_root_raw_sha256": "3659e0728176d7d8de706b8b8ff3e3e660561c53c337a69fa0a05a64bfd549e7",
+  "base_root_verity": "df60dca679b1a68d6a6ce6415f20eac5339a18f70f822ef08acbde43dd612e59",
+  "from_run": "47076220990",
+  "note": "The base root of VM bundle build run 47076220990 at dbbee40b, the first with upstream rclone v1.76.0 at /usr/bin/rclone: noble's 1.60.1 sent x-amz-acl on every upload and Hippius refuses any ACL header (AB#1142). It replaces the base root of run 46964237213 (bundle 84cf905e). While pinned, both lanes build with this epoch and the summary publishes only a byte-identical base root, so later bundles share it and a VM can rebundle between them (spec r3 7.5, AB#1022). A new base root (lock, snapshot or recipe) needs a new pin and a new first bundle: see room-kit/vm/README.md.",
+  "recipe_sha256": "45cdcc8c0d5a712526b2ac6c9c81db46d8fc773b751e0933b7a2364c51383b9c",
+  "schema": "cathedral.vm.base-root-pin/v1",
+  "snapshot": "20261126T000000Z",
+  "source_date_epoch": 1796290023,
+  "status": "pinned"
+}

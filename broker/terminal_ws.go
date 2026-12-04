@@ -145,6 +145,19 @@ func (b *broker) proxyTerminalWS(w http.ResponseWriter, r *http.Request, h *hote
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// On a claimed room the handshake is a call a revoke cancels, and the
+	// pump after the 101 one whose sockets it closes (claims_revoke.go).
+	leaveHandshake, ok := b.registerRoomCall(bid, true, cancel)
+	defer leaveHandshake()
+	if !ok {
+		writeErr(w, 409, "sandbox_deleting", "this sandbox is being deleted")
+		return
+	}
+	// A room socket carries writes both ways after its GET: refused in a trial (trial.go).
+	if err := trialHotelCall(h.cfg.ID, "WEBSOCKET", "/v1/sandboxes/"+hid+"/"+tail); err != nil {
+		writeErr(w, 503, "trial_mode", "a trial broker opens no room socket")
+		return
+	}
 	tr := h.wsTransport()
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -168,6 +181,10 @@ func (b *broker) proxyTerminalWS(w http.ResponseWriter, r *http.Request, h *hote
 	resp, err := client.Do(req)
 	timer.Stop()
 	if err != nil {
+		if b.revokedNow(bid) { // a revoke cancelled the handshake
+			writeErr(w, 409, "sandbox_deleting", "this sandbox is being deleted")
+			return
+		}
 		writeErr(w, 502, "hotel_unreachable", "hotel "+h.cfg.ID+" did not answer")
 		return
 	}
@@ -200,6 +217,14 @@ func (b *broker) proxyTerminalWS(w http.ResponseWriter, r *http.Request, h *hote
 	idle := b.terminalWSIdle
 	if idle <= 0 {
 		idle = defaultTerminalWSIdle
+	}
+	leavePump, ok := b.registerRoomCall(bid, true, func() {
+		_ = conn.Close()
+		_ = upstream.Close()
+	})
+	defer leavePump()
+	if !ok {
+		return // revoked during the handshake: both sockets close here
 	}
 	pumpWebSocket(conn, brw.Reader, upstream, idle)
 }
@@ -254,6 +279,20 @@ func writeSwitching(bw *bufio.Writer, hdr http.Header) error {
 // reads the guest connection through the hijack's buffer, so bytes the guest
 // sent right after its handshake are kept.
 func pumpWebSocket(guest net.Conn, fromGuest io.Reader, hotel io.ReadWriteCloser, idle time.Duration) {
+	pumpWebSocketWatched(guest, fromGuest, hotel, idle, nil)
+}
+
+// socketWatch ends a pumped socket from outside the byte flow. Every is how
+// often Alive is asked (0: never); a false answer closes both ends. MaxSession
+// (0: none) closes both ends that long after the pump starts, busy or not.
+type socketWatch struct {
+	Every      time.Duration
+	Alive      func() bool
+	MaxSession time.Duration
+}
+
+// pumpWebSocketWatched is pumpWebSocket plus a watch (nil: none).
+func pumpWebSocketWatched(guest net.Conn, fromGuest io.Reader, hotel io.ReadWriteCloser, idle time.Duration, watch *socketWatch) {
 	var once sync.Once
 	closeBoth := func() {
 		once.Do(func() {
@@ -263,6 +302,31 @@ func pumpWebSocket(guest net.Conn, fromGuest io.Reader, hotel io.ReadWriteCloser
 	}
 	timer := time.AfterFunc(idle, closeBoth)
 	defer timer.Stop()
+	if watch != nil {
+		stop := make(chan struct{})
+		defer close(stop)
+		if watch.MaxSession > 0 {
+			session := time.AfterFunc(watch.MaxSession, closeBoth)
+			defer session.Stop()
+		}
+		if watch.Every > 0 && watch.Alive != nil {
+			go func() {
+				tick := time.NewTicker(watch.Every)
+				defer tick.Stop()
+				for {
+					select {
+					case <-stop:
+						return
+					case <-tick.C:
+						if !watch.Alive() {
+							closeBoth()
+							return
+						}
+					}
+				}
+			}()
+		}
+	}
 	pipe := func(dst io.Writer, src io.Reader) {
 		defer closeBoth()
 		buf := make([]byte, 32<<10)

@@ -353,8 +353,18 @@ func TestRootFinishBindsModulesToolsAndWritesTheNetworkFile(t *testing.T) {
 
 	cfg := FinishConfig{Link: []byte("10.216.0.5 10.216.0.6"), KernelRelease: release,
 		Tools: []Bind{{Source: tool.Path, Name: "cathedral-attest"}, {Source: tool.Path, Name: "cathedral-vm"}}}
-	if err := m.Finish(cfg); err != nil {
+	// The VM init runs Finish under bootstate.PrepareKernelViews' umask.
+	old := syscall.Umask(0o077)
+	err = m.Finish(cfg)
+	syscall.Umask(old)
+	if err != nil {
 		t.Fatal(err)
+	}
+	// B4: /run/systemd was root-only, so every non-root service failed.
+	for _, dir := range []string{"run/systemd", "run/systemd/network", "run/cathedral", "run/cathedral/bin"} {
+		if fi, err := os.Lstat(filepath.Join(m.Path(), dir)); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Errorf("%s: %v %v, want 0755", dir, fi.Mode(), err)
+		}
 	}
 	if got, err := os.ReadFile(filepath.Join(m.Path(), "usr/lib/modules", release, "modules.dep")); err != nil || len(got) == 0 {
 		t.Fatalf("modules not bound: %v", err)
@@ -382,6 +392,29 @@ func TestRootFinishBindsModulesToolsAndWritesTheNetworkFile(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal(err)
 	}
+	// A v1 boot adds none of the v2 files.
+	for _, name := range []string{"run/cathedral/vm-identity.json", "run/systemd/system"} {
+		if _, err := os.Lstat(filepath.Join(m.Path(), name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("v1 Finish wrote %s: %v", name, err)
+		}
+	}
+	// A v2 boot (a second Finish stacks a fresh /run tmpfs) adds them, readable by systemd, under the umask.
+	cfg.AssignIdentity = []byte(`{"schema":"cathedral.vm.identity/v2"}`)
+	old = syscall.Umask(0o077)
+	err = m.Finish(cfg)
+	syscall.Umask(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, mode := range map[string]os.FileMode{"run/cathedral/vm-identity.json": 0o644, "run/systemd/system": 0o755,
+		"run/systemd/system/multi-user.target.wants": 0o755, "run/systemd/system/" + AssignUnitName: 0o644} {
+		if fi, err := os.Lstat(filepath.Join(m.Path(), name)); err != nil || fi.Mode().Perm() != mode {
+			t.Errorf("%s: %v, want %v", name, err, mode)
+		}
+	}
+	if link, err := os.Readlink(filepath.Join(m.Path(), "run/systemd/system/multi-user.target.wants", AssignUnitName)); err != nil || link != "../"+AssignUnitName {
+		t.Errorf("wants link %q %v", link, err)
+	}
 }
 
 func TestSwitchRootGuards(t *testing.T) {
@@ -399,5 +432,30 @@ func TestSwitchRootGuards(t *testing.T) {
 	}
 	if err := (&Mounted{}).Finish(FinishConfig{KernelRelease: "6.8.0-1-generic"}); err == nil {
 		t.Error("Finish with no tools was accepted")
+	}
+}
+
+// The VM init sets up the root under bootstate.PrepareKernelViews' umask 0077. B4's guest got a
+// root-only /run/systemd from it, so every non-root service failed. Each directory the setup
+// creates must still get its own mode.
+func TestCreatedDirectoriesKeepTheirModesUnderTheInitUmask(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0o077))
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := WriteNetwork(root, []byte("10.216.0.5 10.216.0.6")); err != nil {
+		t.Fatal(err)
+	}
+	if err := AssertCloudInitOff(root); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]os.FileMode{"systemd": 0o755, "systemd/network": 0o755,
+		"systemd/network/10-uplink.network": 0o644, "etc": 0o755, "etc/cloud": 0o755} {
+		if fi, err := os.Lstat(filepath.Join(dir, name)); err != nil || fi.Mode().Perm() != want {
+			t.Errorf("%s: %v %v, want %v", name, fi.Mode().Perm(), err, want)
+		}
 	}
 }

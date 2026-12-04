@@ -17,7 +17,10 @@ import (
 type Identity struct {
 	VMID           string
 	IdentitySHA256 string
-	SSHPublicKey   string // "<type> <base64>", no comment
+	SSHPublicKey   string // "<type> <base64>", no comment; empty for a v2 identity
+	// AwaitsAssignment is a v2 identity (premade VMs, AB 1033): the first boot writes no
+	// authorized_keys, and keys come only from the signed assignment (cathedral-vm assign-wait).
+	AwaitsAssignment bool
 }
 
 const (
@@ -66,7 +69,11 @@ const (
 // off, on a mounted pristine copy of the base root. A cut leaves a partial tree, which the next
 // boot throws away by copying the base again (7.2 step 4: "repeats from step 1").
 func PrepareTree(root *os.Root, o TreeOptions) error {
-	if !keyLineRe.MatchString(o.Identity.SSHPublicKey) {
+	if o.Identity.AwaitsAssignment {
+		if o.Identity.SSHPublicKey != "" {
+			return errors.New("vmroot: an identity that awaits its assignment carries no ssh key")
+		}
+	} else if !keyLineRe.MatchString(o.Identity.SSHPublicKey) {
 		return errors.New("vmroot: the identity's ssh key is not one OpenSSH public key")
 	}
 	if err := addUser(root, o); err != nil {
@@ -125,7 +132,7 @@ func addUser(root *os.Root, o TreeOptions) error {
 			return err
 		}
 	}
-	if err := root.MkdirAll("home/"+userName+"/.ssh", 0o700); err != nil {
+	if err := mkdirAllMode(root, "home/"+userName+"/.ssh", 0o700); err != nil {
 		return err
 	}
 	for _, dir := range []string{"home/" + userName, "home/" + userName + "/.ssh"} {
@@ -136,22 +143,56 @@ func addUser(root *os.Root, o TreeOptions) error {
 			return err
 		}
 	}
-	keys := "home/" + userName + "/.ssh/authorized_keys"
-	if err := writeNew(root, keys, []byte(o.Identity.SSHPublicKey+"\n"), 0o600); err != nil {
-		return err
-	}
-	if err := o.chown(root, keys, userID, userID); err != nil {
-		return err
+	// A v2 identity gets no key here: nobody can log in until assign-wait installs the signed set.
+	if !o.Identity.AwaitsAssignment {
+		keys := "home/" + userName + "/.ssh/authorized_keys"
+		if err := writeNew(root, keys, []byte(o.Identity.SSHPublicKey+"\n"), 0o600); err != nil {
+			return err
+		}
+		if err := o.chown(root, keys, userID, userID); err != nil {
+			return err
+		}
 	}
 	// The old cloud-init config gave the user sudo without a password (f7b3ed3 vm_ctl.py make_seed);
 	// verify_vm.py runs `sudo -n cathedral-attest`.
-	if err := root.MkdirAll("etc/sudoers.d", 0o750); err != nil {
+	if err := mkdirAllMode(root, "etc/sudoers.d", 0o750); err != nil {
 		return err
 	}
 	return writeNew(root, "etc/sudoers.d/90-cathedral", []byte(userName+" ALL=(ALL) NOPASSWD:ALL\n"), 0o440)
 }
 
 // writeNew creates name and fails if it exists: a pristine base never has these files.
+// mkdirAllMode makes name in root with mode, and any missing parent with 0755. The VM init runs
+// under bootstate.PrepareKernelViews' umask 0077, which MkdirAll applies to every directory it
+// makes: B4's guest got a root-only /run/systemd, so every non-root service failed. A directory
+// that exists is left as it is.
+func mkdirAllMode(root *os.Root, name string, mode os.FileMode) error {
+	parts := strings.Split(name, "/")
+	for i := range parts {
+		dir, want := strings.Join(parts[:i+1], "/"), os.FileMode(0o755)
+		if i == len(parts)-1 {
+			want = mode
+		}
+		info, err := root.Stat(dir)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("%s is not a directory", dir)
+			}
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := root.Mkdir(dir, want); err != nil {
+			return err
+		}
+		if err := root.Chmod(dir, want); err != nil { // the umask must not narrow it
+			return err
+		}
+	}
+	return nil
+}
+
 func writeNew(root *os.Root, name string, data []byte, mode os.FileMode) error {
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
@@ -173,7 +214,7 @@ func writeNew(root *os.Root, name string, data []byte, mode os.FileMode) error {
 // writeHostKey removes any host key the base shipped (a shared key would be one key for every VM)
 // and makes this VM's Ed25519 key, the only one sshd is told to load.
 func writeHostKey(root *os.Root, o TreeOptions) error {
-	if err := root.MkdirAll("etc/ssh/sshd_config.d", 0o755); err != nil {
+	if err := mkdirAllMode(root, "etc/ssh/sshd_config.d", 0o755); err != nil {
 		return err
 	}
 	dir, err := root.Open("etc/ssh")
@@ -213,7 +254,7 @@ func writeHostKey(root *os.Root, o TreeOptions) error {
 // boot calls it and so does every later boot (7.2 step 5), so the customer cannot leave cloud-init
 // on across a restart by deleting the marker. A datasource from SMBIOS or a seed disk then does nothing.
 func AssertCloudInitOff(root *os.Root) error {
-	if err := root.MkdirAll("etc/cloud", 0o755); err != nil {
+	if err := mkdirAllMode(root, "etc/cloud", 0o755); err != nil {
 		return err
 	}
 	const marker = "etc/cloud/cloud-init.disabled"
@@ -244,7 +285,7 @@ func WriteRecovery(root *os.Root, o TreeOptions) (vmrecovery.Record, error) {
 		return vmrecovery.Record{}, err
 	}
 	defer clear(raw)
-	if err := root.MkdirAll("var/lib/cathedral-vm", 0o700); err != nil {
+	if err := mkdirAllMode(root, "var/lib/cathedral-vm", 0o700); err != nil {
 		return vmrecovery.Record{}, err
 	}
 	if err := root.Chmod("var/lib/cathedral-vm", 0o700); err != nil {
@@ -256,13 +297,52 @@ func WriteRecovery(root *os.Root, o TreeOptions) (vmrecovery.Record, error) {
 	return rec, o.cut(CutRecovery)
 }
 
+// AssignUnitName is the guest service of a v2 VM (spec r5 3.7, r6 2.1): it runs beside sshd, which
+// starts with no authorized_keys. Exit status 3 is a final refusal, so systemd does not restart it.
+const AssignUnitName = "cathedral-vm-assign.service"
+
+const assignUnit = `[Unit]
+Description=Cathedral VM: wait for the signed assignment and install its login keys
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/run/cathedral/bin/cathedral-vm assign-wait
+Restart=on-failure
+RestartSec=1
+RestartPreventExitStatus=3
+`
+
+// WriteAssignRuntime is a v2 VM's part of every boot, under the new root's fresh /run (guest
+// memory, never the disk): the identity bytes the init checked, for assign-wait and the attest
+// tool to check again against /proc/cmdline, and the unit with its wants link. A v1 VM never
+// gets these files.
+func WriteAssignRuntime(run *os.Root, identity []byte) error {
+	if len(identity) == 0 || len(identity) > 16384 {
+		return errors.New("vmroot: identity size invalid")
+	}
+	if err := mkdirAllMode(run, "cathedral", 0o755); err != nil {
+		return err
+	}
+	if err := writeNew(run, "cathedral/vm-identity.json", identity, 0o644); err != nil {
+		return err
+	}
+	if err := mkdirAllMode(run, "systemd/system/multi-user.target.wants", 0o755); err != nil {
+		return err
+	}
+	if err := writeNew(run, "systemd/system/"+AssignUnitName, []byte(assignUnit), 0o644); err != nil {
+		return err
+	}
+	return run.Symlink("../"+AssignUnitName, "systemd/system/multi-user.target.wants/"+AssignUnitName)
+}
+
 // WriteNetwork writes the runtime network file under /run of the new root, never /etc.
 func WriteNetwork(run *os.Root, linkRaw []byte) error {
 	link, err := ParseLink(linkRaw)
 	if err != nil {
 		return err
 	}
-	if err := run.MkdirAll("systemd/network", 0o755); err != nil {
+	if err := mkdirAllMode(run, "systemd/network", 0o755); err != nil {
 		return err
 	}
 	if err := run.Remove("systemd/network/10-uplink.network"); err != nil && !errors.Is(err, fs.ErrNotExist) {

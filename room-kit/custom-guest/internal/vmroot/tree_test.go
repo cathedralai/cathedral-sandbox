@@ -371,3 +371,77 @@ func TestWriteNetworkAndLink(t *testing.T) {
 		t.Fatal("bad link accepted")
 	}
 }
+
+// A v2 identity (premade VMs) gets the same tree with no authorized_keys and no chown of one; a
+// key on a v2 identity, or a v1 identity with no key, is refused. The v1 tree is unchanged.
+func TestPrepareTreeV2WritesNoLoginKey(t *testing.T) {
+	v1Dir, v2Dir := t.TempDir(), t.TempDir()
+	pristine(t, v1Dir)
+	pristine(t, v2Dir)
+	if _, err := runAll(t, v1Dir, opts(&chownLog{}, nil)); err != nil {
+		t.Fatal(err)
+	}
+	log := &chownLog{}
+	o := opts(log, nil)
+	o.Identity.SSHPublicKey, o.Identity.AwaitsAssignment = "", true
+	if _, err := runAll(t, v2Dir, o); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(v2Dir, "home/cathedral/.ssh/authorized_keys")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a v2 first boot wrote authorized_keys: %v", err)
+	}
+	if info, err := os.Stat(filepath.Join(v2Dir, "home/cathedral/.ssh")); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatal("the v2 user has no private .ssh for assign-wait to fill")
+	}
+	for _, e := range log.entries {
+		if strings.Contains(e, "authorized_keys") {
+			t.Fatalf("chown of a key file on v2: %v", log.entries)
+		}
+	}
+	os.Remove(filepath.Join(v1Dir, "home/cathedral/.ssh/authorized_keys"))
+	if digest(t, v1Dir) != digest(t, v2Dir) {
+		t.Fatal("v1 and v2 trees differ in more than authorized_keys")
+	}
+	for name, mutate := range map[string]func(*TreeOptions){
+		"v2 with a key":  func(o *TreeOptions) { o.Identity.AwaitsAssignment = true },
+		"v1 with no key": func(o *TreeOptions) { o.Identity.SSHPublicKey = "" },
+	} {
+		dir := t.TempDir()
+		pristine(t, dir)
+		o := opts(&chownLog{}, nil)
+		mutate(&o)
+		if _, err := runAll(t, dir, o); err == nil {
+			t.Fatalf("%s: accepted", name)
+		}
+	}
+}
+
+func TestWriteAssignRuntime(t *testing.T) {
+	dir := t.TempDir()
+	run, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.Close()
+	identity := []byte(`{"schema":"cathedral.vm.identity/v2"}`)
+	if err := WriteAssignRuntime(run, identity); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dir, "cathedral/vm-identity.json")); !bytes.Equal(raw, identity) {
+		t.Fatal("identity file")
+	}
+	unit, err := os.ReadFile(filepath.Join(dir, "systemd/system", AssignUnitName))
+	if err != nil || !strings.Contains(string(unit), "ExecStart=/run/cathedral/bin/cathedral-vm assign-wait\n") ||
+		!strings.Contains(string(unit), "RestartPreventExitStatus=3\n") || !strings.Contains(string(unit), "Restart=on-failure\n") {
+		t.Fatalf("unit: %v\n%s", err, unit)
+	}
+	link, err := os.Readlink(filepath.Join(dir, "systemd/system/multi-user.target.wants", AssignUnitName))
+	if err != nil || link != "../"+AssignUnitName {
+		t.Fatalf("wants link %q %v", link, err)
+	}
+	for _, bad := range [][]byte{nil, make([]byte, 16385)} {
+		if err := WriteAssignRuntime(run, bad); err == nil {
+			t.Fatalf("identity of %d bytes accepted", len(bad))
+		}
+	}
+}

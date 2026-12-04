@@ -3,43 +3,28 @@
 // sudo -n /run/cathedral/bin/cathedral-attest CHALLENGE_HEX. It hashes the persistent
 // /etc/ssh/ssh_host_ed25519_key.pub, so REPORT_DATA binds the key OpenSSH verified on that
 // same connection. The customer is root in the VM and could replace this tool; that only affects
-// their own VM (spec r3 6.4).
+// their own VM (spec r3 6.4). On a v2 VM (the init wrote /run/cathedral/vm-identity.json) the
+// report is live attest v2, which also names the installed assignment (vmattest.RunV2).
 package main
 
 import (
 	"encoding/json"
 	"os"
-	"syscall"
 
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/snp"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmattest"
+	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmclaim"
 )
 
-// readHostKey opens the file without following links and requires a root-owned regular file that
-// no one else can write, so a non-root login cannot swap the key between the read and the report.
-func readHostKey() ([]byte, error) {
-	fd, err := syscall.Open(vmattest.HostKeyPath, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), vmattest.HostKeyPath)
-	defer f.Close()
-	var meta syscall.Stat_t
-	if err = syscall.Fstat(fd, &meta); err != nil {
-		return nil, err
-	}
-	if meta.Mode&syscall.S_IFMT != syscall.S_IFREG || meta.Uid != 0 || meta.Mode&0022 != 0 || meta.Size > 4096 {
-		return nil, os.ErrPermission
-	}
-	buf := make([]byte, meta.Size)
-	if _, err = f.ReadAt(buf, 0); err != nil && meta.Size != 0 {
-		return nil, err
-	}
-	return buf, nil
-}
-
 func main() {
-	answer, err := vmattest.Run(os.Args[1:], os.Geteuid(), readHostKey, snp.Collect)
+	var answer vmattest.Answer
+	var err error
+	if _, statErr := os.Lstat("/" + vmclaim.IdentityPath); statErr == nil {
+		claimed := func() (string, []byte, error) { return vmclaim.InstalledThisLaunch("/", 0) }
+		answer, err = vmattest.RunV2(os.Args[1:], os.Geteuid(), vmattest.ReadHostKey, snp.Collect, claimed)
+	} else {
+		answer, err = vmattest.Run(os.Args[1:], os.Geteuid(), vmattest.ReadHostKey, snp.Collect)
+	}
 	if err != nil {
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"error": "vm_report_failed", "reason": err.Error()})
 		os.Exit(1)

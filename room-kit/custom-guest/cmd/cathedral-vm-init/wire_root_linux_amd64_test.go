@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmdisk"
+	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmidentity"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmkey"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmmailbox"
 	"github.com/cathedralai/cathedral-sandbox/custom-guest/internal/vmroot"
@@ -79,16 +80,16 @@ func pinnedCopy(t *testing.T, name string) vmroot.Tool {
 
 // image is the world of one test: a base image with its verity root hash, three backing files.
 type image struct {
-	t                                 *testing.T
-	dir                               string
-	base, root, mailbox               string
-	dataBytes                         int64
-	rootHash                          string
-	identity                          []byte
-	cmdline                           string
-	names                             vmdisk.Names
-	release                           string
-	attest, vmTool, mounts, newrootAt string
+	t                                          *testing.T
+	dir                                        string
+	base, root, mailbox                        string
+	dataBytes                                  int64
+	rootHash                                   string
+	identity                                   []byte
+	cmdline                                    string
+	names                                      vmdisk.Names
+	release                                    string
+	attest, vmTool, storage, mounts, newrootAt string
 }
 
 func newImage(t *testing.T) *image {
@@ -146,14 +147,15 @@ func newImage(t *testing.T) *image {
 	os.MkdirAll(im.mounts, 0o755)
 	os.WriteFile(im.mounts+"/modules.dep", []byte("x\n"), 0o644)
 	os.MkdirAll("/usr/lib/cathedral", 0o755)
-	im.attest, im.vmTool = "/"+attestName, "/"+vmToolName
-	for _, p := range []string{im.attest, im.vmTool} {
+	im.attest, im.vmTool, im.storage = "/"+attestName, "/"+vmToolName, "/"+storageName
+	for _, p := range []string{im.attest, im.vmTool, im.storage} {
 		os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755)
 	}
 	t.Cleanup(func() {
 		os.RemoveAll(im.mounts)
 		os.Remove(im.attest)
 		os.Remove(im.vmTool)
+		os.Remove(im.storage)
 	})
 	return im
 }
@@ -195,7 +197,7 @@ func (h *hybrid) Disk(ctx context.Context, cfg vmdisk.Config) (vmdisk.Outcome, e
 }
 func (h *hybrid) Root() Root {
 	m := manifest{KernelRelease: h.im.release, Executables: map[string]string{}}
-	for _, n := range []string{verityName, resizeName, attestName, vmToolName} {
+	for _, n := range []string{verityName, resizeName, attestName, vmToolName, storageName} {
 		if n != h.dropPin {
 			m.Executables[n] = strings.Repeat("a", 64)
 		}
@@ -213,7 +215,7 @@ type hybridRoot struct {
 	h *hybrid
 }
 
-func (r hybridRoot) Start(ctx context.Context, fsArea *os.File, link []byte, ready func() error) error {
+func (r hybridRoot) Start(ctx context.Context, fsArea *os.File, link []byte, id vmidentity.Identity, ready func() error) error {
 	if r.err != nil {
 		return r.err
 	}
@@ -222,7 +224,11 @@ func (r hybridRoot) Start(ctx context.Context, fsArea *os.File, link []byte, rea
 	if err != nil {
 		return err
 	}
-	if err := m.Finish(vmroot.FinishConfig{Link: link, KernelRelease: r.release, Tools: r.binds}); err != nil {
+	cfg := vmroot.FinishConfig{Link: link, KernelRelease: r.release, Tools: r.binds}
+	if id.Version == 2 {
+		cfg.AssignIdentity = id.Raw
+	}
+	if err := m.Finish(cfg); err != nil {
 		return err
 	}
 	if err := ready(); err != nil { // the status record, as the real SwitchRoot calls it first

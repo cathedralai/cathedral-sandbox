@@ -14,7 +14,10 @@ module and `room-kit/vm`.
 | `internal/vmrecovery` | The recovery key record and the line `recovery show` prints. |
 | `internal/vmattest` | REPORT_DATA and the answer of the in-guest attest tool. |
 | `cmd/cathedral-vm-attest` | Packed as `/run/cathedral/bin/cathedral-attest`. |
-| `cmd/cathedral-vm` | `sudo cathedral-vm recovery show`. `slots prune` is a follow-up. |
+| `internal/vmclaim` | The premade VM's guest service (`cathedral-vm assign-wait`, AB 1033): claim fence, key install, ack. Pure Go. |
+| `cmd/cathedral-vm` | `sudo cathedral-vm recovery show`, and `assign-wait` (v2 VMs only). `slots prune` is a follow-up. |
+| `internal/vmstorage` | Hippius storage in the guest (AB#1147): reads the storage record (mailbox kind 6, `record.go`; outside `vmassign`, whose bytes the initrd pins), makes the crypt key once, writes `rclone.conf`, moves local `/storage` into the mount. Pure Go. |
+| `cmd/cathedral-storage` | `cathedral-storage sync` (its timer, every 30 s) and `sudo cathedral-storage export-key`; the three units are in `units/` (installed by `build-bundle.sh`; the program is bound from the initrd at `/run/cathedral/bin`, step 3). |
 | `room-kit/vm/build-vm-initrd.py` | The VM initrd recipe and its checks. |
 | `scripts/build_vm_initrd_tools.py` | The static C tools build. |
 
@@ -52,6 +55,75 @@ info string), which goes one step beyond "info = the string" of the 14:44Z decis
 The offer's REPORT_DATA is `sha512("cathedral-vm-rewrap/v1\0" || pubkey || nonce)`
 (`vmmailbox.RewrapReportData`).
 
+## Re-wrap answer v2 (AB#1022, spec r3 7.5 with the r4 erratum)
+
+**Why:** `OpenAnswer` proves only that an answer was sealed to the offer's public key, and anyone
+can seal to a public key. A host could therefore build a volume that names this VM's identity,
+with a recovery slot under a key it chose, and seal that key to the offer: the genuine init would
+add its measurement key to the host's header and boot the host's root. So the guest acts only on
+an answer signed by the identity's `ssh_public_key`. That key is measured (its sha256 is in the
+cmdline and in HOST_DATA), and it is already the VM's only login key, so the signature adds no new
+trust root.
+
+**The answer:** `{"schema":"cathedral.vm.rewrap-answer/v2","offer_sha256","epk","nonce","ct","sig"}`,
+canonical JSON, at most 4096 bytes. `offer_sha256`, `epk`, `nonce` and `ct` are the v1 envelope
+above, unchanged. `sig` is one SSHSIG blob (OpenSSH `PROTOCOL.sshsig`), unarmored, in strict
+canonical standard base64, at most 2400 bytes decoded. Every reader refuses v1.
+
+**What is signed:**
+
+```
+M = "cathedral.vm.rewrap-answer/v2\0" (30 bytes)
+    || offer_sha256 as 32 raw bytes || epk (32) || nonce (12) || ct (48)        154 bytes
+D = "SSHSIG" || string(namespace) || string("") || string("sha512") || string(SHA-512(M))
+```
+
+- namespace `vm-rewrap-answer-v2@cathedral.computer`; reserved empty; `hash_algorithm` `sha512` only.
+- `offer_sha256` binds the answer to one boot's offer (its key, nonce and report); `epk`, `nonce` and
+  `ct` bind the ciphertext, so a genuine signature cannot carry a host's sealed key.
+
+**The verifier (Go stdlib only, for every `keyTypes` entry):** the magic is `SSHSIG` and the version
+is 1; the five strings fit and nothing trails the blob; `publickey` equals the identity's key blob
+byte for byte; namespace, reserved and hash are as above; the signature string's fields lie inside
+it, nothing trails them, and its type is:
+
+| Key type | Signature | Check |
+|---|---|---|
+| `ssh-ed25519` | `ssh-ed25519`, 64 bytes | `ed25519.Verify(key, D, sig)` |
+| `ecdsa-sha2-nistp256`, `-nistp384`, `-nistp521` | the key's type; string(mpint r, mpint s) | the key's curve name matches its type; Q is uncompressed (0x04) and on the curve; r and s are minimal mpints in 1..n-1; `ecdsa.Verify(pub, SHA-256/384/512(D), r, s)` |
+| `ssh-rsa` | `rsa-sha2-512` only; `ssh-rsa` (SHA-1) and `rsa-sha2-256` are refused | the signature length equals the modulus length; `rsa.VerifyPKCS1v15(pub, crypto.SHA512, SHA-512(D), sig)` |
+| `sk-ssh-ed25519@openssh.com` | the type, 64 bytes, then byte flags and uint32 counter | flags bit 0 (user present) is set; `ed25519.Verify(key, SHA-256(application) \|\| flags \|\| counter \|\| SHA-256(D), sig)` |
+| `sk-ecdsa-sha2-nistp256@openssh.com` | the type, string(mpint r, mpint s), flags, counter | flags bit 0 is set; ECDSA P-256 over SHA-256(SHA-256(application) \|\| flags \|\| counter \|\| SHA-256(D)) |
+
+The counter is not checked: the guest keeps no state, and `offer_sha256` makes each signature
+single-use. The init verifies before `OpenAnswer`; a refused answer is logged once and the guest
+keeps polling.
+
+**Vectors:** `tests/fixtures/vm_rewrap_answer_v2.json` and `tests/fixtures/vm_ssh_key_shapes_v1.json`,
+made by `scripts/make_vm_rewrap_answer_vectors.py` (`--check` fails if either file differs). All
+signatures are deterministic, from test keys: never a real private key; the fixture's test keys
+are public by design and must never be used as an identity. Each case carries the refusal code
+the guest must give (from the generator's reference verifier, `null` when valid) and, where
+known, `openssh_accepts`: `tests/test_vm_rewrap_answer_vectors.py` runs `ssh-keygen -Y
+check-novalidate` over those cases, and `ssh-keygen -Y sign` makes the Ed25519 and RSA vectors byte
+for byte. Both OpenSSH tests skip on a machine without `ssh-keygen` and fail in CI without it.
+The worst case is RSA 8192: 3173 bytes. OpenSSH accepts seven cases the guest refuses (another
+key, `sha256`, `rsa-sha2-256`, a short RSA signature, a non-minimal mpint, an sk signature
+without the user-present bit, and a reserved field that is not empty), so `verify_vm.py
+rewrap` checks those rules itself before it prints an answer. The negatives of erratum 2.6 each
+have a case, a blob cut short among them: a reader refuses it and never panics.
+
+**Key shape at VM create only:** a key the guest could not verify within 4096 bytes is refused when
+the VM is made (`vm_ssh_key_shapes_v1.json`): a blob of at most 1100 bytes, an RSA modulus of 2048
+to 8192 bits with an odd e in 3..2^31-1, a 32-byte Ed25519 key, and an uncompressed point (0x04,
+65, 97 or 133 bytes) whose coordinates are below p and satisfy the named curve's equation. The
+identity parser that `start`, `rebundle`, `verify` and the init use does not
+change, so a VM made before the rule keeps booting; only its re-wrap is refused
+(`rewrap_key_unsupported`).
+
+**Customers:** never forward an agent that holds this key to a machine you do not control. A
+signing oracle is the only way a host could make an answer, the same exposure as the login key.
+
 ## Attest (6.4)
 
 `cathedral-attest CHALLENGE_HEX` hashes the ssh-ed25519 wire blob of
@@ -62,6 +134,35 @@ The offer's REPORT_DATA is `sha512("cathedral-vm-rewrap/v1\0" || pubkey || nonce
 stdout is one JSON object with `report_b64`. The Go result equals `verify_vm.report_data` on
 `tests/fixtures/vm_attest_report_data_v1.json`, made by `scripts/make_vm_attest_vectors.py`. It is
 not the dedicated guest's path or domain.
+
+## Identity v2: the premade VM hand-over (AB 1033, spec r6 2, r5 3.7)
+
+A v2 identity names an assignment key instead of an SSH key. Only a VM launched with one takes this
+path; a v1 VM boots, attests and lays out its root exactly as before.
+
+- The init takes v2 through `vmidentity.CheckV1OrV2` (v1 first, unchanged); the disk key is derived
+  over HOST_DATA v2 (D1: format at the pool first boot). The first boot writes no `authorized_keys`.
+- Every v2 boot, `Finish` writes into the fresh `/run` tmpfs (guest memory): the checked identity at
+  `/run/cathedral/vm-identity.json`, the unit `cathedral-vm-assign.service` and its
+  `multi-user.target.wants` link. The unit runs `/run/cathedral/bin/cathedral-vm assign-wait`
+  beside sshd, `Restart=on-failure`, exit 3 final.
+- `assign-wait` writes status `waiting` to slot 0, polls slot 4 every 10 ms (O_DIRECT, the 4 KiB
+  header block first) and ignores anything that is not a record whose header, sha256, canonical body
+  and signature check (R2). The first valid assignment is fenced in `/run/cathedral/claim/assign`
+  (exclusive create), stored at `/var/lib/cathedral/assignment.json` (root 0600), and its keys
+  written to `~cathedral/.ssh/authorized_keys` (chowned before it has its name, 0600), then the
+  install marker `/var/lib/cathedral/installed` (root 0600, `installed <sha256>`, fsynced with its
+  directory). Then the ack (`installed`, the assignment's sha256, REPORT_DATA per
+  `vmassign.AckReportData`) goes to slot 5, body first and header last, and status `claimed` to
+  slot 0. A restart in the same launch reads the fence and installs nothing else; a reboot reads the
+  stored copy and acks it for the new launch. Keys are written only while the marker is absent (no
+  installed ack was ever sent), so a crash before the marker finishes the first install. Once it is
+  there, removed or changed keys, a marker that is torn or names another assignment, a marker with no
+  stored copy, or a bad stored copy at boot ack `refused` (r5 3.7 table) and write no key: a customer
+  who deletes `authorized_keys` stays locked out across reboots.
+- `cathedral-attest` on a v2 VM answers `cathedral.vm.guest-report/v2`: REPORT_DATA is live attest
+  v2 (adds the installed assignment's sha256), and the answer carries that sha256 and this launch's
+  ack (`ack_b64`), so verify_vm v2 gets both reports over one connection.
 
 ## Recovery (7.5)
 
@@ -124,6 +225,37 @@ mode fixed per artifact. It reuses `custom_guest_initrd.py` read-only.
   A new snapshot, kernel or tool changes them: build with `VM_BUNDLE_LOCK_UPDATE=1` and an unpinned
   closure, review the pin output the lanes agree on, commit it. `build` and `check` refuse an unpinned
   closure.
+
+## Base root pin (AB#1022)
+
+`room-kit/vm/base_root_pin.json` (schema `cathedral.vm.base-root-pin/v1`) fixes the base root, so a
+later bundle (a kernel or init fix) shares it and a VM can `rebundle` to it; another base root is
+`base_root_differs`.
+
+- While it is `pinned`, both lanes build with its `source_date_epoch`, not the commit time.
+- The summary publishes only a base root whose `base-root.raw`, verity root, data bytes and lock are
+  the pin's. The `bundle.env` step also fails when the snapshot, the base lock or the recipe
+  (`recipe_sha256`) is not the pin's. The byte check is the gate.
+- The pin today: base root `3659e072`, verity `df60dca6`, of run 47076220990, the first with upstream
+  rclone v1.76.0 at `/usr/bin/rclone` (noble's 1.60.1 sent `x-amz-acl` on every upload and Hippius
+  refuses any ACL header). It replaces base root `2499fa17` (verity `71c4c8bf`) of run 46964237213
+  (bundle `84cf905e`), the first with rclone, fuse3 and the cathedral-storage units (AB#1142 step 3),
+  which replaced base root `2097eece` (verity
+  `65059b4c`) of bundle `d232676b` (run 46139434416), which replaced base root `0a200cc3` (verity `45044764`) of bundles `a9585311` to `f5389487`. In
+  that root, openssh's postinst had linked ssh.socket into `ssh.service.requires/`, and the build
+  masked ssh.socket without disabling it, so ssh.service required a masked unit and never
+  started: port 22 refused on first boot. The bundle lanes now check the root's unit links
+  (`vm_bundle_build_summary.py units`). A VM on the old base root cannot `rebundle` to it
+  (`base_root_differs`).
+- Bundle B2 `c95300cb` (run 46114654444) replaces B1 `a9585311` and shares its base root. Its firmware is
+  `ovmf-amdsev` 2025.11-3ubuntu7.3 (`OVMF.amdsev.fd` `ac27e626`, the sealed kits' firmware), in place of
+  noble `ovmf` 2024.02-2ubuntu0.10 (`a50b4bca`). Under SEV-SNP on the proof host, B1's firmware stopped at
+  the APIC page before any serial output. A B1 VM can `rebundle` to B2.
+- **Take only the `vm-bundle` artifact.** The lanes upload `bundle-first` and `bundle-second`
+  before the summary checks the pin, so a run that fails the pin still leaves lane artifacts with a
+  base root that is not the pin's.
+- A new base root (snapshot, lock or recipe) means a new pin and a new first bundle: set `status`
+  to `unpinned`, run the workflow, and commit the pin its summary prints.
 
 ## Static tools build
 

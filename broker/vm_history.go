@@ -154,19 +154,21 @@ func (s *vmStore) settleLocked(name string) error {
 		return nil
 	}
 	var restore func()
-	if name == vmRunsFile {
+	var err error
+	switch name {
+	case vmRunsFile:
 		oldR, oldT, oldC, oldA, oldRes, oldAcc, oldRef := s.receipts, s.tombs, s.closeIntents, s.authIntents, s.authRes, s.authAccepted, s.closeRefused
 		restore = func() {
 			s.receipts, s.tombs, s.closeIntents, s.authIntents, s.authRes, s.authAccepted, s.closeRefused = oldR, oldT, oldC, oldA, oldRes, oldAcc, oldRef
 		}
-	} else {
+		err = s.loadRunsFile()
+	case vmPoolFile:
+		oldP := s.pool
+		restore = func() { s.pool = oldP }
+		err = s.loadPoolFile()
+	default:
 		oldH := s.hist
 		restore = func() { s.hist = oldH }
-	}
-	var err error
-	if name == vmRunsFile {
-		err = s.loadRunsFile()
-	} else {
 		err = s.loadHistFile()
 	}
 	if err != nil {
@@ -236,6 +238,7 @@ func (s *vmStore) loadRuns() error {
 	if err := s.loadRunsFile(); err != nil {
 		return err
 	}
+	s.loadPoolAtStart() // never stops the start (vm_pool_history.go)
 	return s.loadHistFile()
 }
 
@@ -540,7 +543,16 @@ func (s *vmStore) idUsedLocked(id string) bool {
 			return true
 		}
 	}
-	return false
+	// An id the journal may name is never reused. rl.seen is the store's copy, so
+	// no journal lock is taken under s.mu (resvSeed).
+	return s.resv != nil && s.rl.seen[id]
+}
+
+// tombstonedLocked: the record's VM is deleted and the tombstone matches it, so
+// it no longer holds capacity or a port (journal on only). Caller holds s.mu.
+func (s *vmStore) tombstonedLocked(r *vmRecord) bool {
+	t, ok := s.tombs[r.ID]
+	return ok && t.Account == r.Account && t.Host == r.Host
 }
 
 // ---------------------------------------------------------------- receipts (B0, B1)
@@ -583,7 +595,10 @@ func receiptErr(w http.ResponseWriter, err error) {
 // hostCancel asks the host to close generation gen and answers its close
 // record's stopped_at. Idempotent on the host: a repeat returns the same record.
 func (s *vmStore) hostCancel(ctx context.Context, h vmHostConfig, id string, gen uint64) (int64, *vmCallErr) {
-	doc, cerr := s.call(ctx, h, vmCancelCallTimeout, nil, "cancel", id, strconv.FormatUint(gen, 10))
+	doc, out, cerr := s.callOut(ctx, h, vmCancelCallTimeout, nil, "cancel", id, strconv.FormatUint(gen, 10))
+	if cerr != nil && cerr.code == "vm_host_refused" && vmHostNotFound(out) {
+		return s.hostCloseAfterDelete(ctx, h, id, gen, cerr)
+	}
 	if cerr != nil {
 		if cerr.code == "stale_authorization" { // exit 3: not a staleness question for cancel
 			cerr = &vmCallErr{502, "vm_host_refused", "the VM host refused to cancel this generation", false}
@@ -600,6 +615,31 @@ func (s *vmStore) hostCancel(ctx context.Context, h vmHostConfig, id string, gen
 		return 0, &vmCallErr{502, "vm_host_bad_answer", "the host's cancel answer has no stopped_at", false}
 	}
 	return at, nil
+}
+
+// hostCloseAfterDelete answers the close of generation gen when the host's
+// cancel found no VM: the VM was deleted on the host already (2 Dec: a trial
+// broker deleted a pool VM, and every later delete stopped at this cancel). A
+// host delete keeps the VM's history (vm-ctl history works after delete), so
+// a close on record there is the record a repeated cancel would have
+// answered. Anything else keeps the cancel's refusal; a history call whose
+// outcome is unknown answers that instead.
+func (s *vmStore) hostCloseAfterDelete(ctx context.Context, h vmHostConfig, id string, gen uint64, refused *vmCallErr) (int64, *vmCallErr) {
+	doc, cerr := s.call(ctx, h, vmHistoryCallTimeout, nil, "history", id, strconv.FormatUint(gen, 10))
+	if cerr != nil {
+		log.Printf("vms: host %s: %s generation %d: cancel found no VM; history answered %s", h.ID, id, gen, cerr.code)
+		if cerr.unknown {
+			return 0, cerr
+		}
+		return 0, refused
+	}
+	hl, err := parseHostHistory(doc, id, gen)
+	if err != nil {
+		log.Printf("vms: host %s: %s generation %d: cancel found no VM; history not usable: %v", h.ID, id, gen, err)
+		return 0, refused
+	}
+	log.Printf("vms: host %s: %s generation %d: already deleted on the host; its close at %d is taken from the host history", h.ID, id, gen, hl.StoppedAt)
+	return hl.StoppedAt, nil
 }
 
 // finishClose finishes a close the host has confirmed: B1 receipt, vms.json,
@@ -927,6 +967,9 @@ func (s *vmStore) reconcileRuns(ctx context.Context, id string) {
 // receipt gets one through host cancel, and pending history is retried,
 // tombstoned VMs included.
 func (s *vmStore) replay(ctx context.Context) {
+	if trialSkips("VM history replay") {
+		return
+	}
 	s.mu.Lock()
 	ids := make([]string, 0, len(s.recs))
 	for id := range s.recs {
@@ -954,6 +997,7 @@ func (s *vmStore) replay(ctx context.Context) {
 // nil once the VM is gone from vms.json. Every step is idempotent, so a delete
 // interrupted anywhere replays from the top. Caller holds the VM's busy mark.
 func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *vmCallErr {
+	defer s.resvKick()
 	s.mu.Lock()
 	rec := s.recs[id]
 	if rec == nil {
@@ -961,6 +1005,8 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 		return &vmCallErr{404, "vm_not_found", "no such VM", false}
 	}
 	account, host := rec.Account, rec.Host
+	// A pool VM has no birth, so its delete writes no journal line (vm_pool_journal.go).
+	poolVM := s.resv != nil && s.poolRecExemptLocked(id)
 	// 1. The outstanding set: the run, the authorized run, and any unresolved
 	// start intent (state starting is the run in Generation).
 	set := map[uint64]bool{}
@@ -1069,7 +1115,8 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 	}
 
 	// 4. Host delete. A VM already gone answers existed:false.
-	if _, cerr := s.call(ctx, h, 2*time.Minute, nil, "delete", id, "--confirm", id); cerr != nil {
+	delDoc, cerr := s.call(ctx, h, 2*time.Minute, nil, "delete", id, "--confirm", id)
+	if cerr != nil {
 		if cerr.unknown {
 			s.mu.Lock()
 			if rec := s.recs[id]; rec != nil {
@@ -1080,6 +1127,13 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 		}
 		return cerr
 	}
+	// The host answered: the end of the reservation is observed now, before the tombstone.
+	if !poolVM {
+		s.resvObserveDelete(id, account, delDoc["existed"] != false, s.now().Unix())
+	}
+	// 4b. A Hippius folder: entry deleting, every token revoked under 30 s; the
+	// storage loop empties the folder. Never fails the delete (storage spec 4.5).
+	s.storageOnDelete(id)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1095,6 +1149,16 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 		}
 		s.tombs[id] = l
 	}
+	if s.resv != nil && !poolVM {
+		// The release follows the tombstone. Journal I/O never runs under s.mu;
+		// the caller's busy mark keeps every other operation on this VM out.
+		deletedAt := s.tombs[id].DeletedAt
+		func() {
+			s.mu.Unlock()
+			defer s.mu.Lock() // also on a panic, so the deferred Unlock below stays balanced
+			s.resvAppendReleased(id, account, deletedAt, "live")
+		}()
+	}
 	// 6. Only now out of vms.json.
 	old := s.recs[id]
 	delete(s.recs, id)
@@ -1103,6 +1167,7 @@ func (s *vmStore) deleteSteps(ctx context.Context, id string, h vmHostConfig) *v
 		log.Printf("vms: %s not saved after delete of %s: %v", vmsFile, id, err)
 		return &vmCallErr{500, "state_not_saved", "the host deleted the VM but the broker could not record it; repeat the delete", false}
 	}
+	delete(s.rl.pend, id) // only once the record is gone from disk; until then it is retried
 	return nil
 }
 
@@ -1120,10 +1185,20 @@ func (b *broker) getVMRun(w http.ResponseWriter, r *http.Request, id, genText st
 	k := vmRunKey{id, gen}
 	s.mu.Lock()
 	serr := s.settleLocked(vmRunsFile)
+	perr := s.poolReadyLocked()
 	rc, ok := s.receipts[k]
+	var claim *vmPoolLine
+	if c := s.claimOfLocked(id, gen); c != nil {
+		cc := *c
+		claim = &cc
+	}
 	s.mu.Unlock()
 	if serr != nil {
 		writeErr(w, 500, "state_not_saved", "the run journal could not be settled")
+		return
+	}
+	if perr != nil { // any run may be a claimed one: none is answered without the pool history
+		writeErr(w, 503, "vm_pool_unknown", "the pool history is not readable, so this run's billable start is unknown; try again later")
 		return
 	}
 	if !ok {
@@ -1134,16 +1209,46 @@ func (b *broker) getVMRun(w http.ResponseWriter, r *http.Request, id, genText st
 		writeErr(w, 409, "vm_receipt_mismatch", "an older broker recorded another stopped_at for this run than the host's close; settle it by hand")
 		return
 	}
+	// A claimed run started in the pool: started_at is the pool's start, not the
+	// customer's. A reader that does not ask for the claim view gets a 409, as
+	// for a disputed receipt, so it can never bill the pool's time to the customer.
+	if claim != nil && r.URL.Query().Get("claim") != "v1" {
+		writeErr(w, 409, "vm_run_claimed", "this run started in the pool and was handed over at its claim; ask with ?claim=v1 and bill from claimed_at")
+		return
+	}
+	if claim != nil && claim.Account != rc.Account {
+		writeErr(w, 409, "vm_claim_mismatch", "the run's receipt names another account than its claim; settle it by hand")
+		return
+	}
 	hl, cerr := s.storeHistory(r.Context(), id, gen)
 	if cerr != nil {
 		cerr.write(w)
 		return
 	}
-	writeJSON(w, 200, map[string]any{
+	doc := map[string]any{
 		"vm": rc.VM, "account": rc.Account, "host": rc.Host, "generation": gen,
 		"started_at": hl.StartedAt, "stopped_at": rc.StoppedAt, "close_reason": hl.CloseReason,
 		"history_id": fmt.Sprintf("%s:%d:%s", rc.VM, gen, rc.Host),
-	})
+	}
+	if claim != nil {
+		doc["claimed_at"], doc["pool_account"] = claim.At, claim.From
+	}
+	writeJSON(w, 200, doc)
+}
+
+// vmHostNotFound: the host's answer is vm-ctl's not_found (exit 5, no such
+// VM directory). Only this code is read from the answer.
+func vmHostNotFound(out []byte) bool {
+	line := bytes.TrimSpace(out)
+	if i := bytes.LastIndexByte(line, '\n'); i >= 0 {
+		line = line[i+1:]
+	}
+	var doc map[string]any
+	if json.Unmarshal(line, &doc) != nil {
+		return false
+	}
+	c, _ := doc["error"].(string)
+	return c == "not_found"
 }
 
 // vmRefusalCode reads the code of a host exit 3 that is a history refusal.

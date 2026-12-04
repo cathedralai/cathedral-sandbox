@@ -32,7 +32,15 @@ LOCK_TOOL=$KIT/sealed/packages_lock.py
 # bundle's and its modules are bind-mounted from the measured initrd. No cloud-init and no
 # qemu-guest-agent (spec r2 7.3, 6.5). systemd-networkd reads the file the init writes from
 # the link; sshd takes the host keys the init makes at first boot.
-BASE_PKGS=systemd,systemd-sysv,systemd-resolved,systemd-timesyncd,udev,kmod,dbus,iproute2,iputils-ping,netbase,openssh-server,sudo,ca-certificates,curl,gnupg,less,vim-tiny,procps,psmisc,util-linux,passwd,e2fsprogs,tzdata,locales,bash-completion,apt-utils,lsb-release
+# rclone and fuse3 are the Hippius storage mount (AB#1142 step 3, spec 5). fuse3 comes from universe;
+# rclone does not (RCLONE_ZIP below).
+BASE_PKGS=systemd,systemd-sysv,systemd-resolved,systemd-timesyncd,udev,kmod,dbus,iproute2,iputils-ping,netbase,openssh-server,sudo,ca-certificates,curl,gnupg,less,vim-tiny,procps,psmisc,util-linux,passwd,e2fsprogs,tzdata,locales,bash-completion,apt-utils,lsb-release,fuse3
+# rclone is upstream's static release, not noble's 1.60.1: 1.60.1 turns an empty acl into
+# "private" and sends x-amz-acl on every upload, and Hippius refuses any ACL header (400
+# AccessControlListNotSupported), so /storage kept no bytes. 1.61.0 stopped sending it
+# (rclone changelog v1.61.0). The sha256 is the zip's in rclone's signed SHA256SUMS (key
+# FBF737ECE9F8AB18604BD2AC93935E02FF3B54FA); scripts/vm_bundle_build_inputs.json fetches it.
+RCLONE_ZIP=rclone-v1.76.0-linux-amd64.zip RCLONE_ZIP_SHA256=b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7
 # Stock Ubuntu kernel, the package the kit boots (build-guest.sh PKGS). Only its vmlinuz
 # and module tree leave this root.
 KERNEL_PKGS=linux-image-virtual
@@ -84,6 +92,10 @@ OUT=${VM_BUNDLE_OUT:-}
 B=$OUT/build
 LOCK_UPDATE=${VM_BUNDLE_LOCK_UPDATE:-0}
 TOOLS=${VM_BUNDLE_TOOLS:-}
+GUEST_INPUTS=${VM_BUNDLE_GUEST_INPUTS:-}
+if [ "$CMD" = base-root ] && ! [ -f "$GUEST_INPUTS/$RCLONE_ZIP" ]; then
+  die "VM_BUNDLE_GUEST_INPUTS must hold $RCLONE_ZIP (scripts/fetch_vm_bundle_inputs.py --group guest)"
+fi
 if [ -n "$TOOLS" ] && ! { [ -x "$TOOLS/mke2fs" ] && [ -x "$TOOLS/veritysetup" ]; }; then
   die "VM_BUNDLE_TOOLS must hold executable mke2fs and veritysetup"
 fi
@@ -135,12 +147,52 @@ pinned_root() {
   done
   rm -rf "${root:?}" "$root.packages.lock.tmp"
   log "mmdebstrap $SUITE $name from snapshot $SNAPSHOT ($SUITE, $SUITE-updates, $SUITE-security)"
-  # The hook runs on the build host before mmdebstrap removes the apt lists, which hold
+  # Network options and the .deb cache live in the root only while it is built: --aptopt would keep
+  # an option there and so change the root's bytes. A busy snapshot server answers 502 or 503, so
+  # apt asks again (Retries) and gives up on a hung connection after 30 s (Timeout) instead of
+  # holding the job to its time limit.
+  local net=/etc/apt/apt.conf.d/00cathedral-build-network cache=${VM_BUNDLE_APT_CACHE:+$VM_BUNDLE_APT_CACHE/$name}
+  local from_cache=0 hooks=(--setup-hook="printf 'Acquire::Retries \"8\";\nAcquire::http::Timeout \"30\";\nAcquire::https::Timeout \"30\";\n' > \"\$1$net\"")
+  local after=(--customize-hook="rm -f \"\$1$net\"")
+  if [ -n "$cache" ] && [ "$LOCK_UPDATE" != 1 ]; then
+    # Outside the chroot, between runs: the .debs apt downloaded, as in mmdebstrap(1) EXAMPLES.
+    # apt does not re-hash an archive it finds in its cache directory, so nothing is trusted on
+    # its word: every file whose sha256 is not one the committed lock names is deleted first. The
+    # lock's sha256 is the signed index's, and this build must end on exactly that lock.
+    # sync-in extracts as the cache's owner, so the directory the image keeps is made root's again.
+    mkdir -p "$cache"
+    # Best effort: .debs this lock names that the cache lacks come from public mirrors and
+    # Launchpad (each file only if its sha256 is the lock's), so the snapshot is asked for the
+    # small indexes and not for the .deb bodies. What stays missing, apt takes from the snapshot.
+    python3 "$VM/prefill_apt_cache.py" "$want" "$cache" --snapshot-url "$MIRROR" --suite "$SUITE" \
+      --arch "$(dpkg --print-architecture)" || log "$name: prefill failed, apt takes the .debs from the snapshot"
+    python3 "$LOCK_TOOL" prune-cache "$want" "$cache"
+    from_cache=$(find "$cache" -maxdepth 1 -name '*.deb' | wc -l)
+    hooks+=(--skip=essential/unlink
+      --setup-hook='mkdir -p "$1/var/cache/apt/archives"'
+      --setup-hook="sync-in $(printf '%q' "$cache") /var/cache/apt/archives")
+    after=(--customize-hook="sync-out /var/cache/apt/archives $(printf '%q' "$cache")" "${after[@]}"
+      --customize-hook='chown 0:0 "$1/var/cache/apt/archives" && chmod 0755 "$1/var/cache/apt/archives"')
+  fi
+  # The emit hook runs on the build host before mmdebstrap removes the apt lists, which hold
   # the sha256 of every .deb (packages_lock.py emit).
-  ( export SOURCE_DATE_EPOCH=$SNAPSHOT_EPOCH
+  # The snapshot's indexes are all a build still needs from it; when it answers 5xx for a while,
+  # ask again after a pause instead of failing the job (each try starts from nothing).
+  local attempt=1
+  until ( export SOURCE_DATE_EPOCH=$SNAPSHOT_EPOCH
     mmdebstrap --variant=minbase --aptopt='APT::Install-Recommends "false"' \
+      "${hooks[@]}" "${after[@]}" \
       --customize-hook="python3 $(printf '%q' "$LOCK_TOOL") emit \"\$1\" > $(printf '%q' "$root.packages.lock.tmp")" \
-      --include="$pkgs" "$SUITE" "$root" "${sources[@]}" )
+      --include="$pkgs" "$SUITE" "$root" "${sources[@]}" ); do
+    [ "$attempt" -lt 4 ] || die "$name: mmdebstrap failed $attempt times"
+    log "$name: mmdebstrap failed (try $attempt of 4); again in $((attempt * 60)) s"
+    sleep $((attempt * 60))
+    attempt=$((attempt + 1))
+    rm -rf "${root:?}" "$root.packages.lock.tmp"
+  done
+  if [ -n "$cache" ] && [ "$LOCK_UPDATE" != 1 ]; then
+    log "$name: $from_cache .debs taken from the cache, $(( $(find "$cache" -maxdepth 1 -name '*.deb' | wc -l) - from_cache )) downloaded"
+  fi
   mv "$root.packages.lock.tmp" "$OUT/$name.packages.lock"
   python3 "$LOCK_TOOL" check "$root" "$OUT/$name.packages.lock" || die "$name does not match its packages.lock"
   if [ "$LOCK_UPDATE" = 1 ]; then
@@ -206,6 +258,32 @@ EOF
   # systemd-resolved's postinst keeps the build host's resolv.conf here.
   rm -f "$R/etc/.resolv.conf.systemd-resolved.bak"
   in_root systemctl enable -q ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service
+  # Hippius storage (AB#1142 step 3): the units of cmd/cathedral-storage. The program is the
+  # measured initrd's, bound at /run/cathedral/bin by the init, like cathedral-vm. Each unit waits
+  # for its file (the mount for rclone.conf; sync for the mailbox), so a VM without storage idles.
+  local u
+  for u in cathedral-storage-mount.service cathedral-storage-sync.service cathedral-storage-sync.timer; do
+    install -m 0644 "$KIT/custom-guest/cmd/cathedral-storage/units/$u" "$R/etc/systemd/system/$u"
+  done
+  in_root systemctl enable -q cathedral-storage-mount.service cathedral-storage-sync.timer
+  # The mount unit runs /usr/bin/rclone: the one binary of the pinned upstream zip.
+  echo "$RCLONE_ZIP_SHA256  $GUEST_INPUTS/$RCLONE_ZIP" | sha256sum -c --quiet - || die "$RCLONE_ZIP: sha256 is not the pin"
+  python3 -I -c 'import sys, zipfile; open(sys.argv[2], "xb").write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[3]))' \
+    "$GUEST_INPUTS/$RCLONE_ZIP" "$R/usr/bin/rclone" "${RCLONE_ZIP%.zip}/rclone"
+  chmod 0755 "$R/usr/bin/rclone"
+  # sudo's secure_path has /usr/local/sbin but not /run/cathedral/bin, so `sudo cathedral-storage
+  # export-key` needs this link; it dangles until the init binds the program at boot.
+  mkdir -p "$R/usr/local/sbin"
+  ln -sfn /run/cathedral/bin/cathedral-storage "$R/usr/local/sbin/cathedral-storage"
+  # sshd runs as ssh.service, not socket-activated. openssh's postinst enabled ssh.socket, which
+  # links it into sockets.target.wants/ and ssh.service.requires/, and a mask removes neither: a
+  # service that requires a masked unit is dropped from the boot with no console line (B5, port
+  # 22 refused). So disable it, then mask it ("vm_bundle_build_summary.py units" checks the root).
+  in_root systemctl disable -q ssh.socket
+  rm -f "$R/etc/systemd/system/ssh.service.requires/ssh.socket"
+  if [ -d "$R/etc/systemd/system/ssh.service.requires" ]; then
+    rmdir --ignore-fail-on-non-empty "$R/etc/systemd/system/ssh.service.requires"
+  fi
   in_root systemctl mask -q ssh.socket
   in_root passwd -l root >/dev/null
   # apt upgrade updates userland; the kernel is the bundle's (spec r2 4), so no kernel or

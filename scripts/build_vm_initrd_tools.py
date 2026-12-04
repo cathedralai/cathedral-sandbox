@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -77,23 +78,53 @@ def _unique(pairs):
     return out
 
 
+UBUNTU_POOL = "http://archive.ubuntu.com/ubuntu/"
+UBUNTU_MIRRORS = (
+    "http://mirrors.edge.kernel.org/ubuntu/",
+    "http://mirror.math.princeton.edu/pub/ubuntu/",
+    "http://security.ubuntu.com/ubuntu/",
+)
+LAUNCHPAD_FILES = "https://launchpad.net/ubuntu/+archive/primary/+files/"
+
+
+def candidate_urls(url: str) -> list[str]:
+    """The pinned URL first; for an Ubuntu pool file also the same pool path on other mirrors
+    and Launchpad's file store. Every source is held to the same sha256."""
+    if not url.startswith(UBUNTU_POOL):
+        return [url]
+    path = url[len(UBUNTU_POOL):]
+    return [url, *(m + path for m in UBUNTU_MIRRORS), LAUNCHPAD_FILES + path.rsplit("/", 1)[1]]
+
+
 def fetch(target: Path) -> None:
     files = load_lock()
     if target.exists() and any(target.iterdir()):
         raise SystemExit("--inputs must be a new or empty directory")
     target.mkdir(parents=True, exist_ok=True)
     for name, item in files.items():
-        for attempt in range(4):  # a reset connection is not a reason to fail; the digest decides
-            try:
-                with urllib.request.urlopen(item["url"], timeout=120) as response:
-                    data = response.read(512 * 1024 * 1024)
+        data = None
+        for url in candidate_urls(item["url"]):
+            for attempt in range(3):  # a reset connection is not a reason to give up on a source
+                try:
+                    with urllib.request.urlopen(url, timeout=60) as response:
+                        data = response.read(512 * 1024 * 1024)
+                    break
+                except urllib.error.HTTPError as exc:
+                    print(f"{name}: {url}: {exc}", file=sys.stderr)
+                    if exc.code not in (408, 429) and exc.code < 500:
+                        break  # 403 or 404: another source, not the same one again
+                    time.sleep(3 * (attempt + 1))
+                except OSError as exc:
+                    print(f"{name}: {url}: {exc}", file=sys.stderr)
+                    time.sleep(3 * (attempt + 1))
+            # The digest decides: bytes from a mirror are used only if they are the pinned bytes.
+            if data is not None and hashlib.sha256(data).hexdigest() == item["sha256"]:
                 break
-            except OSError as exc:
-                if attempt == 3:
-                    raise SystemExit(f"cannot download {name}: {exc}")
-                time.sleep(5 * (attempt + 1))
-        if hashlib.sha256(data).hexdigest() != item["sha256"]:
-            raise SystemExit(f"digest mismatch after download: {name} from {item['url']}")
+            if data is not None:
+                print(f"{name}: digest mismatch from {url}", file=sys.stderr)
+            data = None
+        if data is None:
+            raise SystemExit(f"cannot download {name} from any source with its pinned sha256")
         (target / name).write_bytes(data)
         print(f"fetched {name}", file=sys.stderr)
 

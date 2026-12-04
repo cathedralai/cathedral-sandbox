@@ -27,6 +27,11 @@ so it holds with the API and the broker down:
 - enforce (a timer, every 30 s) stops any running VM past paid_through. Disks
   are kept; only delete --confirm <name> removes one.
 
+Pool VMs (premade, AB 1033, VM GA spec r6 2.1, 2.2): create --pool --assignment-key K makes a VM
+whose identity is v2 (it names K and no SSH key); it runs with no login key until assign hands its
+running guest the front-signed assignment in mailbox slot 4 and reads the guest's ack in slot 5.
+A v1 VM is never touched by either.
+
 Execution history (AB#992, docs/VM_EXECUTION_HISTORY.md H1 to H9): <root>/.history/<name>.jsonl
 is an append-only record, outside the VM directory, that delete never removes. A start
 line is durable before a run launches and a close line is durable before the run's
@@ -35,6 +40,7 @@ start time, or proof that a run never started, from `history <name> <generation>
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import datetime
 import fcntl
@@ -72,7 +78,21 @@ def capacity():
         mod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = mod  # dataclasses look the module up while the class is made
         spec.loader.exec_module(mod)
+        mod.launch_unresolved = launch_unresolved
     return mod
+
+
+def launch_unresolved(name: str) -> bool:
+    """For the ledger (vm_capacity.vm_holds): is this VM's last started run still open?
+
+    A run acquires compute when it starts, never when it is authorized, so only start events
+    count: the highest generation with a start event needs a close. No start event at all is a VM
+    that never ran. A missing or corrupt history proves nothing and stays unresolved."""
+    h = read_history(name, durable=False)
+    if not h["exists"] or h["corrupt"]:
+        return True
+    started = [e["generation"] for e in h["events"] if e["event"] == "start"]
+    return bool(started) and event_of(h, "close", max(started)) is None
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 # Entries of $VM_ROOT that are not VMs: no VM may take their name.
 RESERVED_NAMES = (".history", "bundles")
@@ -90,7 +110,7 @@ KEY_TYPES = (
 NET = ipaddress.IPv4Network("10.216.0.0/16")
 SLOTS = NET.num_addresses // 4
 COMMANDS = ("create", "authorize", "start", "stop", "reboot", "delete", "status", "list", "enforce",
-            "cancel", "history", "rebundle", "rewrap")
+            "cancel", "history", "rebundle", "rewrap", "terminal-evidence", "assign", "storage", "capacity")
 STOP_WAIT = int(os.environ.get("VM_STOP_WAIT", "60"))
 MAILBOX_BYTES = vm_mailbox.MAILBOX_BYTES
 # rewrap reads a torn offer (spec r3 7.5 Read) again this many times, this far apart, under that
@@ -98,6 +118,9 @@ MAILBOX_BYTES = vm_mailbox.MAILBOX_BYTES
 # slow every list on the host.
 MAILBOX_RETRIES = 5
 MAILBOX_RETRY_WAIT = float(os.environ.get("VM_MAILBOX_RETRY_WAIT", "0.2"))
+# assign (spec r6 R9): how long the guest has to ack, and how often slot 5 is read meanwhile.
+ASSIGN_ACK_WAIT = float(os.environ.get("VM_ASSIGN_ACK_WAIT", "5"))
+ASSIGN_POLL = 0.01
 # Rebundle (spec r3 7.5 step 1): the applied op_ids a VM remembers, with their results.
 SELECTION_OPS_MAX = 64
 BUNDLE_ID_RE = re.compile(r"[0-9a-f]{64}")
@@ -919,7 +942,75 @@ def close_open_generation(name: str, d: Path, a: dict, reason: str) -> None:
 
 # ---- status ---------------------------------------------------------------------
 
-def status_of(name: str) -> dict:
+SSH_PROBE_TIMEOUT = 0.3  # seconds for connect plus banner read, in total
+SSH_BANNER_MAX = 256  # RFC 4253 4.2 caps the identification line at 255 bytes
+SSH_FRESH_SECONDS = 10  # how long a caller may act on one observation
+INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def unit_launch(name: str) -> tuple[str, str | None]:
+    """(ActiveState, InvocationID) of the VM's unit in one read. systemd makes a new InvocationID
+    at every start and restart, so it names one launch even when the generation is the same
+    (reboot keeps the generation). None when systemd gives none (a fake or an old systemd)."""
+    p = systemctl("show", "-p", "ActiveState", "-p", "InvocationID", unit_name(name), check=False)
+    props = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+    inv = props.get("InvocationID", "")
+    return props.get("ActiveState", ""), inv if INVOCATION_ID_RE.fullmatch(inv) else None
+
+
+def ssh_banner_up(ip: str, port: int = 22, timeout: float = SSH_PROBE_TIMEOUT) -> bool:
+    """True when the guest answers on its SSH port with an SSH-2.0 identification line within
+    `timeout` in all. Operational readiness only: nothing is sent and nothing is verified (spec r2 5.1)."""
+    deadline = time.monotonic() + timeout
+    try:
+        with socket.create_connection((ip, port), timeout=timeout) as s:
+            data = b""
+            while b"\n" not in data and len(data) < SSH_BANNER_MAX:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                s.settimeout(left)
+                chunk = s.recv(SSH_BANNER_MAX - len(data))
+                if not chunk:
+                    break
+                data += chunk
+    except OSError:
+        return False
+    # A whole identification line: a prefix with no end inside the cap is not one.
+    return b"\n" in data and data.startswith(b"SSH-2.0-")
+
+
+def ssh_view(name: str, d: Path, env: dict, generation: int) -> dict:
+    """Live SSH readiness of this launch (spec r2 5.1, Astra finding 6). Never a stored answer.
+
+    banner is True only when all hold: the unit is active (not stopping), no reboot is pending
+    (a guest being powered down still answers), and the unit's launch id is the same before and
+    after the probe (a restart in between made the banner someone else's). launch_id names the
+    launch the observation belongs to; a caller keeps nothing longer than max_age_s after
+    checked_at, and drops it when launch_id differs from the one in a newer status."""
+    now = int(time.time())
+    out = {"banner": False, "launch_id": None, "checked_at": now, "max_age_s": SSH_FRESH_SECONDS}
+    # Only this generation's marker: one left by an older run (a relaunch that failed, then a stop)
+    # says nothing about this launch.
+    try:
+        pending = read_json(reboot_marker(d), {}).get("generation")
+    except (OSError, ValueError, AttributeError):
+        pending = generation  # unreadable: cannot say no reboot is pending, so not ready
+    if pending == generation:
+        return out
+    active, before = unit_launch(name)
+    out["launch_id"] = before
+    # Not "activating": the tap may not exist yet, and a connect to the guest address could then
+    # leave by the host's default route and reach some other machine.
+    if active != "active" or before is None:
+        return out
+    if ssh_banner_up(env["VM_GUEST_IP"]) and unit_launch(name) == (active, before):
+        out["banner"] = True
+    return out
+
+
+def status_of(name: str, probe: bool = False) -> dict:
+    """probe adds the live SSH check (status and start only; list stays a pure read)."""
     d = vm_dir(name)
     env, a = read_env(d / "vm.env"), auth_of(d)
     launch = read_json(d / "launch.json", {})
@@ -927,6 +1018,7 @@ def status_of(name: str) -> dict:
         state = "running"
     else:
         state = "stopped" if (d / "started").exists() else "created"
+    ssh = ssh_view(name, d, env, a["generation"]) if probe and state == "running" else None
     return {
         "name": name, "state": state, "generation": a["generation"], "paid_through": a["paid_through"],
         # True once this generation was stopped or cancelled: it can never run again.
@@ -937,13 +1029,57 @@ def status_of(name: str) -> dict:
         # Sealed VM launch values (spec r2 6.3): the customer recomputes expected_measurement from
         # the published bundle and their identity document; the broker passes these through.
         **{k: launch[k] for k in LAUNCH_STATUS if k in launch},
+        **({"ssh": ssh} if ssh else {}),
         **({"identity_document": identity_text(d, launch),
             "disks": {"root": (d / "root.raw").is_file(), "mailbox": (d / "mailbox.raw").is_file()},
             # The caller passes it back as rebundle --expect-revision (spec r3 7.5 step 1).
             "bundle_selection_revision": launch.get("bundle_selection_revision", 0),
-            **mailbox_view(d, env, state == "running")}
+            **mailbox_view(d, env, state == "running"),
+            **({"assignment": assignment_view(d, env)} if pool_identity(d, launch) else {})}
            if launch else {}),
     }
+
+
+def pool_identity(d: Path, launch: dict) -> dict | None:
+    """The VM's v2 identity (a pool VM, create --pool), the one launch.json was computed from, or
+    None: a v1 VM, or a file that is not that identity."""
+    try:
+        with open(d / "vm-identity.json", "rb") as f:
+            raw = f.read(vm_measure.DOC_MAX + 1)
+        if hashlib.sha256(raw).hexdigest() == launch.get("identity_sha256"):
+            return vm_measure.parse_identity_v2(raw)
+    except (OSError, vm_measure.Refusal):
+        pass
+    return None
+
+
+def read_ack(fd: int) -> dict | None:
+    """Slot 5's ack, parsed, with its body; None when empty, torn or not an ack (guest data)."""
+    try:
+        body = vm_mailbox.decode_record(os.pread(fd, vm_mailbox.SLOT_BYTES, vm_mailbox.ACK_OFFSET),
+                                        vm_mailbox.KIND_ACK)
+        return None if body is None else {**vm_mailbox.parse_ack_body(body), "body": body}
+    except Exception:
+        return None
+
+
+def assignment_view(d: Path, env: dict) -> dict:
+    """Spec r5 5.2: a pool VM's slot 5 now. matches: the ack names the assignment assign stored.
+    Advisory, as all guest data here: the proof is verify_vm's REPORT_ID check."""
+    view = {"state": None, "assignment_sha256": None, "matches": False}
+    try:
+        fd = mailbox_open(d, env["VM_USER"])
+    except Exception:
+        return view
+    try:
+        ack = read_ack(fd)
+    finally:
+        os.close(fd)
+    if ack:
+        stored = read_json(d / "assignment.json", {}).get("assignment_sha256")
+        view.update(state=ack["state"], assignment_sha256=ack["assignment_sha256"],
+                    matches=stored == ack["assignment_sha256"])
+    return view
 
 
 def identity_text(d: Path, launch: dict) -> str | None:
@@ -1052,6 +1188,18 @@ def unit_mounts(d: Path, env: dict) -> tuple[list[str], list[str], list[str]]:
     return hidden, read_only, read_write
 
 
+# Every `+` hook of the VM unit runs in the host's mount namespace. systemd runs a `+` command with full
+# privileges, but (on systemd 255 and 259 alike) still inside the unit's own mount namespace, whose
+# TemporaryFileSystem=/srv:ro hides every VM directory. Seen from there, check-paid found no
+# authorization.json, read the default generation 0, and refused every start as generation_closed
+# (live VM proof, 28 Nov, systemd 259.5); launch.json, the history journal and the VM lock are hidden too.
+# `nsenter --mount=/proc/1/ns/mnt` puts only the hook, never QEMU, in PID 1's mount namespace, as the
+# custom guest unit does (#812). Chosen over binding the hooks' files into the unit: the VM user would
+# then see its billing state, and the list would grow with every hook.
+NSENTER = "/usr/bin/nsenter"
+HOST_NS = f"{NSENTER} --mount=/proc/1/ns/mnt --"
+
+
 def unit_text(name: str, d: Path, env: dict) -> str:
     ctl, net, launch, gates = KIT / "vm-ctl.sh", KIT / "vm-net.sh", KIT / "launch-vm.py", KIT / "vm-gates.sh"
     vm_env, user = d / "vm.env", env["VM_USER"]
@@ -1059,10 +1207,10 @@ def unit_text(name: str, d: Path, env: dict) -> str:
     tmpfs = "".join(f"TemporaryFileSystem={h}\n" for h in hidden)
     mem = int(env["VM_MEM_GIB"]) + MEM_OVERHEAD_GIB
     # The dedicated unit (D 5.8) as the VM's own user, never root and no -runas. The '+' steps
-    # run as root outside the sandbox: KVM, the credit check, the pre-launch gates (8.3, so a
-    # host boot, a crash restart and a guest reboot pass them too), the link with a tap the VM
-    # user owns, stale QMP sockets. Restart: a guest reset exits 75 and relaunches in the same
-    # generation (check-paid needs its start line and no close line, so no new charge); a
+    # run as root in the host's mount namespace (HOST_NS): KVM, the credit check, the pre-launch
+    # gates (8.3, so a host boot, a crash restart and a guest reboot pass them too), the link
+    # with a tap the VM user owns, stale QMP sockets. Restart: a guest reset exits 75 and
+    # relaunches in the same generation (check-paid needs its start line and no close line, so no new charge); a
     # poweroff exits 0 and stays down; a refused launch exits 78 and stays down.
     return f"""[Unit]
 Description=Cathedral sealed customer VM {name}
@@ -1076,15 +1224,15 @@ User={user}
 Group={user}
 SupplementaryGroups=kvm {SEV_GROUP}
 Environment=VM_ROOT={root()}
-ExecStartPre=+-/sbin/modprobe -q kvm_amd
-ExecStartPre=+/bin/sh -c 'for i in $$(seq 1 120); do [ -c /dev/kvm ] && exit 0; sleep 1; done; echo "no /dev/kvm after 120 s" >&2; exit 1'
-ExecStartPre=+{ctl} check-paid {name}
-ExecStartPre=+{gates} check {name}
-ExecStartPre=+{net} up {vm_env}
-ExecStartPre=+/bin/rm -f {d}/run/qmp.sock {d}/run/events.sock
+ExecStartPre=+-{HOST_NS} /sbin/modprobe -q kvm_amd
+ExecStartPre=+{HOST_NS} /bin/sh -c 'for i in $$(seq 1 120); do [ -c /dev/kvm ] && exit 0; sleep 1; done; echo "no /dev/kvm after 120 s" >&2; exit 1'
+ExecStartPre=+{HOST_NS} {ctl} check-paid {name}
+ExecStartPre=+{HOST_NS} {gates} check {name}
+ExecStartPre=+{HOST_NS} {net} up {vm_env}
+ExecStartPre=+{HOST_NS} /bin/rm -f {d}/run/qmp.sock {d}/run/events.sock
 ExecStart=/usr/bin/python3 -I {launch} {d}
-ExecStop=+{ctl} powerdown {name}
-ExecStopPost=+{net} down {vm_env}
+ExecStop=+{HOST_NS} {ctl} powerdown {name}
+ExecStopPost=+{HOST_NS} {net} down {vm_env}
 KillSignal=SIGTERM
 TimeoutStopSec=90
 TimeoutStartSec=180
@@ -1207,7 +1355,11 @@ WantedBy=timers.target
 
 
 def cmd_create(args: list[str], key_text: str | None) -> dict:
-    opts = parse_opts(args, {"--vcpus", "--mem-gib", "--disk-gib", "--ssh-key-file", "--ssh-port", "--bundle"}, 1)
+    # --pool takes no value: a pool VM (spec r6 2.1), identity v2 naming --assignment-key, no SSH key.
+    pool = "--pool" in args
+    opts = parse_opts([a for a in args if a != "--pool"],
+                      {"--vcpus", "--mem-gib", "--disk-gib", "--ssh-key-file", "--ssh-port", "--bundle",
+                       "--assignment-key"}, 1)
     name = check_name(opts["_"][0])
     for req in ("--vcpus", "--mem-gib", "--disk-gib", "--ssh-port"):
         if req not in opts:
@@ -1216,14 +1368,23 @@ def cmd_create(args: list[str], key_text: str | None) -> dict:
     mem = check_int(opts["--mem-gib"], "mem_gib", 1, 512)
     disk = check_int(opts["--disk-gib"], "disk_gib", 4, 4096)
     port = check_int(opts["--ssh-port"], "ssh_port", 1024, 65535)
-    if key_text is None:
-        if "--ssh-key-file" not in opts:
-            raise Refusal("missing_option", "create needs --ssh-key-file")
-        try:
-            key_text = Path(opts["--ssh-key-file"]).read_text()
-        except (OSError, UnicodeDecodeError):
-            raise Refusal("invalid_ssh_key", "cannot read --ssh-key-file") from None
-    key = check_key(key_text)
+    if pool != ("--assignment-key" in opts):
+        raise Refusal("missing_option", "--pool and --assignment-key go together")
+    if pool:
+        if "--ssh-key-file" in opts or (key_text or "").strip():
+            raise Refusal("invalid_option", "a pool VM takes no SSH key: its keys come with assign")
+        key = opts["--assignment-key"]
+        if not re.fullmatch(r"[0-9a-f]{64}", key):
+            raise Refusal("invalid_assignment_key", "--assignment-key is an Ed25519 public key, 64 hex")
+    else:
+        if key_text is None:
+            if "--ssh-key-file" not in opts:
+                raise Refusal("missing_option", "create needs --ssh-key-file")
+            try:
+                key_text = Path(opts["--ssh-key-file"]).read_text()
+            except (OSError, UnicodeDecodeError):
+                raise Refusal("invalid_ssh_key", "cannot read --ssh-key-file") from None
+        key = check_key(key_text)
     cfg = host_config()
     bundle = opts.get("--bundle", cfg["default_bundle"])
     if bundle not in cfg["bundles"]:
@@ -1240,10 +1401,10 @@ def cmd_create(args: list[str], key_text: str | None) -> dict:
     # The identity and its launch values first: nothing is written and no lock is held while
     # sev-snp-measure runs. The salt comes from the CSPRNG (vm_measure.identity_document).
     try:
-        identity = vm_measure.identity_document(vm_id, key, manifest["base_root_verity"],
-                                                manifest["base_root_data_bytes"])
+        identity = (vm_measure.identity_document_v2 if pool else vm_measure.identity_document)(
+            vm_id, key, manifest["base_root_verity"], manifest["base_root_data_bytes"])
         launch = vm_measure.launch_values(bundle_dir(bundle), identity, vcpus, cfg["cpu_family"],
-                                          cfg.get("sev_snp_measure"))
+                                          cfg.get("sev_snp_measure"), v2=pool)
     except vm_measure.Refusal as e:
         raise Refusal("launch_values", str(e), 1) from None
     launch["vm_id"] = vm_id
@@ -1395,8 +1556,11 @@ def cmd_start(args: list[str]) -> dict:
         # The enabled unit is this start's record in the ledger: the next start counts it.
         admission.close()
         systemctl("reset-failed", unit_name(name), check=False)
+        # Under the lock cmd_reboot holds, so no reboot is in flight: a marker here is left over
+        # from a relaunch that failed, and must not mark this run as rebooting.
+        reboot_marker(d).unlink(missing_ok=True)
         systemctl("start", unit_name(name))
-    return status_of(name)
+    return status_of(name, probe=True)
 
 
 def wait_inactive(name: str, seconds: float) -> bool:
@@ -1726,6 +1890,125 @@ def cmd_rewrap(args: list[str], answer: bytes | None) -> dict:
     return {"name": name, "generation": gen, "offer_sha256": doc["offer_sha256"], "written": written}
 
 
+# ---- assign (pool VMs, spec r6 2.2 step 3) ----------------------------------------
+
+def cmd_assign(args: list[str], body: bytes | None) -> dict:
+    """Hand a running pool VM its assignment: the assign record body (front-signed, at most 16384
+    bytes) from stdin only goes to slot 4 while the guest runs, then the guest's ack is awaited in
+    slot 5 for ASSIGN_ACK_WAIT. The write is under the VM lock, so vm-ctl is the one host writer of
+    the mailbox (piece 6 review note 2); the wait is not, so stop and enforce never queue behind it.
+    Refused with nothing written: a v1 VM, a VM not running, a guest whose live status is not
+    `waiting` (R3: retire it, spend no other slot), an assignment that names another VM or identity,
+    and another assignment than the one this VM took. The same body again writes nothing (R9: retry
+    the same VM once) and returns the ack. The host checks shape and binding; the guest checks the
+    signature with the identity's key."""
+    opts = parse_opts(args, {"--generation"}, 1)
+    name = check_name(opts["_"][0])
+    if body is None:
+        body = sys.stdin.buffer.read(vm_mailbox.RECORD_MAX[vm_mailbox.KIND_ASSIGN] + 1)
+    try:
+        assignment_raw, _, assignment = vm_mailbox.parse_assign_body(body)
+    except vm_mailbox.Refusal as e:
+        raise Refusal("invalid_assignment", str(e)) from None
+    sha = hashlib.sha256(assignment_raw).hexdigest()
+    d = vm_dir(name)
+    with Lock(d / ".lock"):
+        begin(name, d)
+        check_generation(opts, auth_of(d))
+        launch = read_json(d / "launch.json", {})
+        identity = pool_identity(d, launch)
+        if identity is None:
+            raise Refusal("not_a_pool_vm", f"VM {name} has no v2 identity: its keys came with create", 3)
+        if (assignment["vm_id"], assignment["identity_sha256"]) != (identity["vm_id"], launch["identity_sha256"]):
+            raise Refusal("assignment_mismatch", "the assignment names another VM or identity")
+        stored = read_json(d / "assignment.json", {}).get("assignment_sha256")
+        if stored not in (None, sha):
+            raise Refusal("already_assigned", f"VM {name} took assignment {stored}", 3)
+        user = read_env(d / "vm.env")["VM_USER"]
+        if not unit_active(name):
+            raise Refusal("not_running", f"VM {name} is not running: no guest waits", 3)
+        launch_id = unit_launch(name)[1]
+        fd = mailbox_open(d, user, write=True)
+        try:
+            ack, written = read_ack(fd), False
+            if ack is None:
+                status = guest_record(fd, vm_mailbox.STATUS_OFFSET)
+                guest_state = status[0]["state"] if status else None
+                if guest_state != "waiting":
+                    raise Refusal("guest_not_waiting", f"the guest's live status is {guest_state}", 3,
+                                  guest_state=guest_state)
+                try:
+                    written = vm_mailbox.write_assign_record(fd, body)
+                except vm_mailbox.Refusal as e:
+                    raise Refusal("slot_holds_another", str(e), 3) from None
+            # After slot 4 holds it (or the guest acked it): status `matches` compares with this.
+            if stored is None and (ack is None or ack["assignment_sha256"] == sha):
+                write_atomic(d / "assignment.json", json.dumps(
+                    {"assignment_sha256": sha, "assigned_at": int(time.time())}, sort_keys=True) + "\n")
+        finally:
+            os.close(fd)
+    if ack is None:
+        ack = wait_ack(d, user)
+    if ack["state"] != "installed":
+        raise Refusal("assignment_refused", "the guest refused the assignment", 3,
+                      ack_assignment_sha256=ack["assignment_sha256"])
+    if ack["assignment_sha256"] != sha:
+        raise Refusal("assigned_other", "the guest installed another assignment", 3,
+                      ack_assignment_sha256=ack["assignment_sha256"])
+    return {"name": name, "assignment_sha256": sha, "written": written, "launch_id": launch_id,
+            "host_key_sha256": ack["host_key_sha256"], "ack_b64": base64.b64encode(ack["body"]).decode()}
+
+
+# ---- storage (Hippius-backed VMs, AB 1145, spec 4.2) ----------------------------------------
+
+def cmd_storage(args: list[str], body: bytes | None) -> dict:
+    """Put the storage record (broker-built canonical JSON, at most 4096 bytes, on stdin) into
+    mailbox slot 6, in any VM state. Every check runs before the VM lock and before a byte is
+    written; no refusal carries the body, which holds a secret key. The same body again writes
+    nothing; another body with a seq at or below the stored one is refused. Launch never touches
+    slot 6, so the record outlives a stop and start."""
+    opts = parse_opts(args, set(), 1)
+    name = check_name(opts["_"][0])
+    if body is None:
+        body = sys.stdin.buffer.read(vm_mailbox.RECORD_MAX[vm_mailbox.KIND_STORAGE] + 1)
+    try:
+        doc = vm_mailbox.parse_storage_body(body)
+    except vm_mailbox.Refusal as e:
+        raise Refusal("invalid_storage", str(e)) from None
+    if doc["vm_id"] != name:
+        raise Refusal("storage_vm_mismatch", "vm_id is not the VM named on the command line")
+    d = vm_dir(name)
+    with Lock(d / ".lock"):
+        user = read_env(d / "vm.env")["VM_USER"]
+        if not (d / "mailbox.raw").exists():
+            raise Refusal("no_mailbox", f"VM {name} has no mailbox", 3)
+        fd = mailbox_open(d, user, write=True)
+        try:
+            written = vm_mailbox.write_storage_record(fd, body)
+        except vm_mailbox.StaleSeq as e:
+            raise Refusal("storage_seq_stale", str(e), 3) from None
+        except vm_mailbox.Refusal as e:
+            raise Refusal("invalid_storage", str(e)) from None
+        finally:
+            os.close(fd)
+    return {"name": name, "seq": doc["seq"], "written": True}
+
+
+def wait_ack(d: Path, user: str) -> dict:
+    """The first ack the guest writes to slot 5 within ASSIGN_ACK_WAIT. The launcher zeroed slot 5
+    when this launch began, so an ack here is this launch's (hygiene: the proof is REPORT_ID)."""
+    deadline = time.monotonic() + ASSIGN_ACK_WAIT
+    fd = mailbox_open(d, user)
+    try:
+        while (ack := read_ack(fd)) is None:
+            if time.monotonic() >= deadline:
+                raise Refusal("ack_timeout", f"no ack in slot 5 within {ASSIGN_ACK_WAIT} s", 1)
+            time.sleep(ASSIGN_POLL)
+    finally:
+        os.close(fd)
+    return ack
+
+
 # ---- delete, status, list, enforce ---------------------------------------------
 
 def close_unreached_generation(name: str, d: Path) -> None:
@@ -1874,8 +2157,69 @@ def cmd_history(args: list[str]) -> dict:
             "stopped_at": close["stopped_at"], "tracked_from": n, "close_reason": close["reason"], "history": "v2"}
 
 
+# Runs per call. The broker's command line is at most 512 characters of BROKER_SAFE (no colon), so
+# the runs are given as alternating words and a batch must fit: 20 runs of a 41-character name do not,
+# 20 of the names the broker makes (vm- and 12 hex) do with room to spare.
+TERMINAL_EVIDENCE_MAX = 20
+# One answer for the whole batch within this long. A run whose unit or history could not be read
+# in time is reported unknown (never terminal) and the rest still get their answer.
+TERMINAL_EVIDENCE_BUDGET = float(os.environ.get("VM_TERMINAL_EVIDENCE_BUDGET", "45"))
+
+
+def cmd_terminal_evidence(args: list[str]) -> dict:
+    """Read only, no lock: `terminal-evidence <name> <generation> [<name> <generation> ...]`.
+    For each run: is it over for good?
+
+    The broker's catch-up uses it to free the room of a run the host ended without a reply reaching
+    the broker (a lost stop answer, the credit cutoff). A run is terminal only when its unit is
+    known disabled and inactive, its control group holds no process, and its history has a close
+    for exactly that generation. Each fact is given beside the verdict, null when it is not known;
+    an unknown is never terminal. Works after delete: the history outlives the VM directory."""
+    if len(args) % 2 or not 2 <= len(args) <= 2 * TERMINAL_EVIDENCE_MAX or any(a.startswith("--") for a in args):
+        raise Refusal("usage", f"expected 1 to {TERMINAL_EVIDENCE_MAX} <name> <generation> pairs")
+    runs, seen = [], set()
+    for name, gen in zip(args[0::2], args[1::2]):
+        key = (check_name(name), check_int(gen, "generation", 1, 2**53))
+        if key in seen:
+            raise Refusal("usage", f"{name} generation {gen} is given twice")
+        seen.add(key)
+        runs.append(key)
+    cap, out = capacity(), []
+    # One deadline for the whole answer. Every systemd read and every history read gets only what
+    # is left of it, so the batch cannot outlast its budget by more than the last call's teardown.
+    deadline = time.monotonic() + TERMINAL_EVIDENCE_BUDGET
+    unknown_history = {"events": [], "exists": False, "corrupt": True, "tracked_from": None}
+    for name, g in runs:
+        unit = unit_name(name)
+        # One systemd read per run, shared by both judgements; none once the batch is out of time.
+        props = cap.unit_props(unit, timeout=min(30.0, deadline - time.monotonic()))
+        state = cap.unit_state(unit, props)
+        active, enabled = (None, None) if state is None else state
+        processes = cap.unit_has_processes(unit, props)
+        try:
+            with history_budget(max(0.0, deadline - time.monotonic())):
+                h = hio(name, read_history, name)
+        except OSError:  # HistoryStalled too: this run is unknown, the next one is still read
+            h = unknown_history
+        out.append(terminal_evidence_row(name, g, active, enabled, processes, h))
+    return {"evidence": out, "history": "v2"}
+
+
+def terminal_evidence_row(name: str, g: int, active, enabled, processes, h: dict) -> dict:
+    known = h["exists"] and not h["corrupt"] and h["tracked_from"] is not None and g >= h["tracked_from"]
+    close = event_of(h, "close", g) if known else None
+    return {
+        "vm": name, "generation": g, "unit_active": active, "unit_enabled": enabled, "processes": processes,
+        "history_known": known, "started": (event_of(h, "start", g) is not None) if known else None,
+        "closed": (close is not None) if known else None,
+        "stopped_at": close["stopped_at"] if close else None,
+        "close_reason": close["reason"] if close else None,
+        "terminal": active is False and enabled is False and processes is False and close is not None,
+    }
+
+
 def cmd_status(args: list[str]) -> dict:
-    return status_of(check_name(parse_opts(args, set(), 1)["_"][0]))
+    return status_of(check_name(parse_opts(args, set(), 1)["_"][0]), probe=True)
 
 
 def cmd_list(args: list[str]) -> dict:
@@ -2001,9 +2345,10 @@ BROKER_SAFE = re.compile(r"[A-Za-z0-9 ._-]{1,512}")
 def from_broker() -> tuple[list[str], str | bytes | None]:
     """authorized_keys forced command: SSH_ORIGINAL_COMMAND split on spaces, never a shell.
 
-    stdin is read only for the two commands that take a document: create (the customer key) and
+    stdin is read only for the three commands that take a document: create (the customer key),
     rewrap (the answer: one byte more than vm_mailbox.ANSWER_MAX, so a longer one is refused,
-    never cut)."""
+    never cut), assign (the assign record body, the same way) and storage (the storage record
+    body, 4096 + 1 bytes)."""
     raw = os.environ.get("SSH_ORIGINAL_COMMAND")
     if raw is None:
         raise Refusal("usage", "--from-broker needs SSH_ORIGINAL_COMMAND")
@@ -2020,6 +2365,10 @@ def from_broker() -> tuple[list[str], str | bytes | None]:
         return args, sys.stdin.read(16385)
     if args[0] == "rewrap":
         return args, sys.stdin.buffer.read(vm_mailbox.ANSWER_MAX + 1)
+    if args[0] == "assign":
+        return args, sys.stdin.buffer.read(vm_mailbox.RECORD_MAX[vm_mailbox.KIND_ASSIGN] + 1)
+    if args[0] == "storage":
+        return args, sys.stdin.buffer.read(vm_mailbox.RECORD_MAX[vm_mailbox.KIND_STORAGE] + 1)
     return args, None
 
 
@@ -2038,11 +2387,16 @@ def main(argv: list[str]) -> int:
             "delete": cmd_delete, "status": cmd_status, "list": cmd_list, "enforce": cmd_enforce,
             "check-paid": cmd_check_paid, "powerdown": cmd_powerdown, "cancel": cmd_cancel,
             "history": cmd_history, "qmp-as-vm-user": cmd_qmp_as_vm_user, "rebundle": cmd_rebundle,
+            "terminal-evidence": cmd_terminal_evidence,
         }
         if cmd == "create":
             out(cmd_create(rest, key_text))
         elif cmd == "rewrap":
             out(cmd_rewrap(rest, key_text))
+        elif cmd == "assign":
+            out(cmd_assign(rest, key_text))
+        elif cmd == "storage":
+            out(cmd_storage(rest, key_text))
         elif cmd == "capacity":
             doc = cmd_capacity(rest)
             out(doc)
