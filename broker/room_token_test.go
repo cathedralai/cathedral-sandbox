@@ -182,3 +182,31 @@ func TestLoadRoomTokenSecrets(t *testing.T) {
 		}
 	}
 }
+
+// check-config refuses what the start refuses, so a preflight never says "config ok" for a
+// room token key the broker will not start with.
+func TestCheckConfigRefusesABadRoomTokenKey(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	path := filepath.Join(t.TempDir(), "config.json")
+	write := func() {
+		raw, _ := json.Marshal(c)
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.RoomTokenKeyID = "kid-1"
+	write()
+	if err := checkConfigFile(path); err == nil || !strings.Contains(err.Error(), "room_token") {
+		t.Fatalf("kid without a secret file passed check-config: %v", err)
+	}
+	c.RoomTokenSecretFile = writeSecretFile(t, testRoomTokenSecret, 0o644)
+	write()
+	if err := checkConfigFile(path); err == nil || !strings.Contains(err.Error(), "room_token_secret_file") {
+		t.Fatalf("a world-readable secret file passed check-config: %v", err)
+	}
+	c.RoomTokenSecretFile = writeSecretFile(t, testRoomTokenSecret, 0o600)
+	write()
+	if err := checkConfigFile(path); err != nil {
+		t.Fatalf("a good room token key failed check-config: %v", err)
+	}
+}
