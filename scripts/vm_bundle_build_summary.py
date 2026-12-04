@@ -48,7 +48,7 @@ PIN_SCHEMA = "cathedral.vm.base-root-pin/v1"
 # workflow's paths filter covers every file named here.
 RECIPE_SCRIPT = "room-kit/vm/build-bundle.sh"
 RECIPE_FUNCTIONS = ("build_base_root", "pinned_root", "clamp", "uuid_of", "host_leaks", "e2fsprogs_floor")
-RECIPE_LINES = ("BASE_PKGS=",)
+RECIPE_LINES = ("BASE_PKGS=", "RCLONE_ZIP=")
 # The static mke2fs and veritysetup the image is made with ($TOOLS), and mmdebstrap.
 RECIPE_FILES = ("scripts/vm_initrd_tools_inputs.json", "scripts/build_vm_initrd_tools.py")
 RECIPE_HOST_INPUT = ("scripts/vm_bundle_build_inputs.json", "mmdebstrap_1.5.7-3_all.deb")

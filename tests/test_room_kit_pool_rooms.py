@@ -8,6 +8,7 @@ only. `POST /v1/sandboxes/<id>/claim` binds it to one sandbox id, one try per ro
 from __future__ import annotations
 
 import datetime
+import hashlib
 import http.client
 import json
 import threading
@@ -649,6 +650,48 @@ def test_the_sealed_env_handler_is_refused_on_an_unclaimed_room_and_reaches_the_
     # Claimed: an ordinary room, so the request reaches the handler (this hotel has the feature off).
     assert front.call("GET", f"/v1/sandboxes/{room}/sealed-env")[0] == 403
     assert_idle(front.ledger)
+
+
+# ---------------------------------------------------------------- spec 2a (AB#894): a pool create with a start
+
+def test_a_pool_create_with_start_image_is_signed_pool_with_its_start_command_and_body_hash(front) -> None:
+    """The broker proves a start key's room by receipt 1: its body hash and the start command the API ran."""
+    front.api.create_answer = {"start_command": ["desktop-supervise"]}
+    body = json.dumps({**POOL, "start": "image"}).encode()
+    status, headers, out = front.create(body)
+    assert status == 200, out
+    statement = receipt_of(headers)["statement"]
+    assert statement["pool"] is True
+    assert statement["start_command"] == ["desktop-supervise"]
+    assert statement["customer_request_sha256"] == hashlib.sha256(body).hexdigest()
+    assert json.loads(out)["id"] in front.ledger.pool
+    (_method, _path, sent), = [s for s in front.api.seen if s[:2] == ("POST", "/v1/sandboxes")]
+    assert sent == body  # the API gets the exact body, start included
+
+
+@pytest.mark.parametrize("value", ["", "Image", "entrypoint", None, True, ["image"], {"image": 1}])
+def test_a_pool_create_with_any_start_but_image_is_refused_unsent(front, value) -> None:
+    status, headers, out = front.create({**POOL, "start": value})
+    assert status == 400 and code(out) == "pool_create_invalid" and "X-Room-Receipt" not in headers
+    assert front.api.seen == [] and front.ledger.chain == []
+
+
+def test_a_pool_create_with_start_still_needs_the_other_five_keys(front) -> None:
+    body = {k: v for k, v in POOL.items() if k != "ttl_seconds"}
+    status, _headers, out = front.create({**body, "start": "image"})
+    assert status == 400 and code(out) == "pool_create_invalid"
+    assert front.api.seen == []
+
+
+def test_a_claim_of_an_ended_room_signs_a_failed_claim(front) -> None:
+    """Spec 2a 3.2 item 4: the API answers the claim's lifetime call 409 room_ended; the front signs it failed."""
+    room = pool_room(front)
+    front.api.reply(rf"POST /v1/sandboxes/{room}/lifetime", 409, {"error": {"code": "room_ended"}})
+    status, headers, out = claim(front, room)
+    assert status == 409 and code(out) == "pool_claim_failed"
+    statement = receipt_of(headers)["statement"]
+    assert statement["action"] == "claim" and statement["status"] == 409
+    assert room in front.ledger.broken
 
 
 # ---------------------------------------------------------------- the exact shape, a write before the flag, the claim method

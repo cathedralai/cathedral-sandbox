@@ -681,3 +681,18 @@ func TestScratchConfigChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// After a broker start h.rooms is empty until the first room list answers,
+// so the big rooms already on the hotel would not count: a big room waits
+// for that list, a room of the default disk does not.
+func TestBigRoomWaitsForTheFirstRoomListAfterAStart(t *testing.T) {
+	tc := newChain(t)
+	onB := map[string]any{"hotels": []string{"b"}}
+	setAdmitByUse(tc, "b", 86, pctp(10))
+	setScratch(tc, "b", 600)
+	setHotel(tc, "b", func(h *hotel) { h.roomsUnchecked = true })
+	wantDiskRefused(t, tc, diskBody(150, onB))
+	tc.room(t, "key1", diskBody(50, onB))
+	setHotel(tc, "b", func(h *hotel) { h.roomsUnchecked = false })
+	tc.room(t, "key1", diskBody(150, onB))
+}

@@ -97,6 +97,9 @@ type placement struct {
 	// noLent: a workspace create. A lent hotel is destroyed at reclaim, so it
 	// never holds a workspace (lend.go).
 	noLent bool
+	// hippius: a Hippius fallback room (room_storage.go), base local disk;
+	// it may use the hotel's hippius_admit_used_pct (disk.go diskFitsPlaced).
+	hippius bool
 	// ownHostsOnly: "own_hosts_only": true. No miner hotel (isMinerHotel)
 	// matches, whatever the guest policy says, so no retry, fallback or
 	// queue move can reach one either.
@@ -645,7 +648,8 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 			continue
 		}
 		free := b.freeFor(h)
-		if now := time.Now(); free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
+		now := time.Now()
+		if free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
 			free = 0
 		}
 		labels := h.labels()
@@ -653,6 +657,7 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 			labels = map[string]string{}
 		}
 		row := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent, "free_rooms": free, "down_since": downSince(h)}
+		addHotelState(row, h, now) // retry_after.go
 		if h.pinOnly() {
 			row["pin_only"] = true // listed for its owner; takes only marked dedicated creates (pin_only.go)
 		}

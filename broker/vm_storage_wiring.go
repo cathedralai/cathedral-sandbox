@@ -101,12 +101,13 @@ func vmStorageRecordBody(vmID string, seq int64, endpoint, region, bucket, prefi
 	})
 }
 
-// storageNeedsTokenLocked is spec 4.1's "needs a token". Caller holds s.mu.
-func storageNeedsTokenLocked(e *vmStorage, rec *vmRecord, now int64) bool {
-	if e.State == vmStorageDeleting || rec.PaidThrough <= now || now < e.RetryAt {
+// storageNeedsTokenLocked is spec 4.1's "needs a token", for a VM's
+// paid_through or a sandbox's stop time. Caller holds s.mu.
+func storageNeedsTokenLocked(e *vmStorage, paidThrough, now int64) bool {
+	if e.State == vmStorageDeleting || paidThrough <= now || now < e.RetryAt {
 		return false
 	}
-	renewUnder := min(rec.PaidThrough+86400-vmStorageRenewSlack, now+vmStorageRenewAhead)
+	renewUnder := min(paidThrough+86400-vmStorageRenewSlack, now+vmStorageRenewAhead)
 	return e.TokenID == "" || e.ExpiresAt < renewUnder || e.PendingTokenID != ""
 }
 
@@ -188,7 +189,7 @@ func (s *vmStore) storageEnsure(ctx context.Context, id, caller string) error {
 		return nil
 	}
 	now := s.now().Unix()
-	if !storageNeedsTokenLocked(e, rec, now) {
+	if !storageNeedsTokenLocked(e, rec.PaidThrough, now) {
 		s.mu.Unlock()
 		return nil
 	}
@@ -343,6 +344,16 @@ func (s *vmStore) storageEnsure(ctx context.Context, id, caller string) error {
 	return nil
 }
 
+// storageTokenPrefix is the name every token of a folder starts with:
+// cvm-<vm>- for a VM, csb-<room>- for a sandbox (room_storage.go). A room id
+// never matches vmIDRE, and neither prefix is a prefix of another folder's.
+func storageTokenPrefix(id string) string {
+	if roomStorageIDRe.MatchString(id) {
+		return "csb-" + id + "-"
+	}
+	return "cvm-" + id + "-"
+}
+
 // storageSweep lists the active cvm-<vm>- tokens and revokes each one the
 // entry does not name, or every one when all is set (delete, POST revoke).
 func (s *vmStore) storageSweep(ctx context.Context, id string, all bool) error {
@@ -353,7 +364,7 @@ func (s *vmStore) storageSweep(ctx context.Context, id string, all bool) error {
 	}
 	client := s.st.client
 	s.mu.Unlock()
-	toks, err := client.listSubTokens(ctx, "cvm-"+id+"-")
+	toks, err := client.listSubTokens(ctx, storageTokenPrefix(id))
 	if err != nil {
 		s.noteHippiusErr(err)
 		return err
@@ -580,7 +591,9 @@ func (s *vmStore) storageLoop(ctx context.Context) {
 func (s *vmStore) storageTick(ctx context.Context) {
 	s.mu.Lock()
 	live := s.storageLiveLocked()
-	on := live && s.st.buckets.FallbackOn
+	// Either switch needs the gate's inputs read: the sandbox switch is its
+	// own (room_storage.go), the VM switch may be off.
+	on := live && (s.st.buckets.FallbackOn || s.st.roomOn)
 	serving := live && len(s.st.entries) > 0
 	s.mu.Unlock()
 	if !on && !serving {
@@ -608,7 +621,7 @@ func (s *vmStore) storageTick(ctx context.Context) {
 		if rec.PaidThrough > now && e.TokenID != "" && e.ExpiresAt-now < vmStorageLowTokenAlert {
 			s.alertOncePerDayLocked("storage-low-"+id, fmt.Sprintf("vms: the Hippius key of paid VM %s lapses in under 6 h and no new one is delivered yet", id))
 		}
-		if (rec.DesiredState == vmStateStarting || rec.DesiredState == vmStateRunning) && !storageUnhandedLocked(e, rec) && storageNeedsTokenLocked(e, rec, now) {
+		if (rec.DesiredState == vmStateStarting || rec.DesiredState == vmStateRunning) && !storageUnhandedLocked(e, rec) && storageNeedsTokenLocked(e, rec.PaidThrough, now) {
 			ensure = append(ensure, id)
 		}
 	}
