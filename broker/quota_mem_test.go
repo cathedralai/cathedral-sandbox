@@ -402,3 +402,42 @@ func TestPoolPlanSkipsAKeyTooBigForTheMemoryQuota(t *testing.T) {
 		t.Fatalf("plan %+v, want a node-22 create\n%s", w, pc.debug("a"))
 	}
 }
+
+// A failed create that started its room, whose reap fails, leaves a room the
+// broker never adopts (recordedLeftover). The hotel's usage counts it, so it
+// keeps its memory after the create's own hold ends (#969 Codex P1).
+func TestMemQuotaCountsALeftoverOfAFailedCreate(t *testing.T) {
+	tc := newChain(t)
+	setMemQuota(tc, "b", 16)
+	memQuotaOn(tc, "b")
+	syncQuota(tc, "b")
+	f := tc.hotels["b"]
+	f.mu.Lock()
+	f.createFail, f.createFailAfterStart, f.roomDeleteFail = 500, true, 503
+	f.mu.Unlock()
+	if status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", memBody(8, "b")); status != 500 {
+		t.Fatalf("create on a failing b: %d %v", status, doc)
+	}
+	f.mu.Lock()
+	f.createFail, f.createFailAfterStart = 0, false
+	left := len(f.rooms)
+	f.mu.Unlock()
+	if left != 1 {
+		t.Fatalf("b holds %d rooms; want the failed create's room (its reap failed)", left)
+	}
+	setHotel(tc, "b", func(h *hotel) {
+		if held := h.quotaMemHeld(); held != 8 {
+			t.Fatalf("before a read: held %d GiB, want the lost create's 8", held)
+		}
+		h.backoffUntil = time.Time{} // the 500 rested b
+	})
+	syncQuota(tc, "b") // asked after the answer: the create's hold ends, usage has the leftover
+	setHotel(tc, "b", func(h *hotel) {
+		if len(h.rooms) != 0 || h.quotaMemHeld() != 0 || h.quotaMem.usage != 8 {
+			t.Fatalf("after the read: %d rooms adopted, held %d, usage %v; want 0, 0, 8", len(h.rooms), h.quotaMemHeld(), h.quotaMem.usage)
+		}
+		h.backoffUntil = time.Time{}
+	})
+	tc.room(t, "key1", memBody(8, "b")) // 16 less the leftover's 8
+	wantMemRefused(t, tc, memBody(8, "b"))
+}
