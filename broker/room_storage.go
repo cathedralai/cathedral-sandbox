@@ -19,7 +19,8 @@
 // files API (roomStoragePath), and the customer copies with rclone. The file
 // is rewritten at each key renewal. The broker also writes a checked rclone
 // there once (roomStorageClient), so a room that reaches only the S3 endpoint
-// has one.
+// has one, and a pinned CA bundle with each key (roomStorageCA), so rclone can
+// check the endpoint's certificate in an image with no CA certificates.
 //
 // Encryption mirrors the VM path: the config's "storage" remote is rclone
 // crypt over the folder, and its key is made in the room and never leaves
@@ -38,6 +39,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -403,9 +405,17 @@ func (b *broker) dropRoomStorage(id string) {
 
 // roomStorageView is the storage field of a room's answers: kind, state, the
 // local part and where the config is. Bucket, prefix and token ids never
-// leave the broker.
+// leave the broker. The state says "attached" only once the room has all it
+// needs from the broker to connect: the key, the helper and the CA bundle
+// (written together) and the checked rclone (written after them). Until the
+// rclone is in, the entry is attached but the room answers "attaching": the
+// helper there runs only an rclone 1.61 or newer that the image already has.
 func roomStorageView(e *vmStorage) map[string]any {
-	return map[string]any{"kind": e.Kind, "state": e.State, "local_gib": e.LocalDiskGiB, "config_path": roomStoragePath, "helper_path": roomStorageHelper}
+	state := e.State
+	if state == vmStorageAttached && !e.ClientSent {
+		state = vmStorageAttaching
+	}
+	return map[string]any{"kind": e.Kind, "state": state, "local_gib": e.LocalDiskGiB, "config_path": roomStoragePath, "helper_path": roomStorageHelper}
 }
 
 // roomStorageDocs gives each listed room with a folder its ordered disk_gib
@@ -609,9 +619,31 @@ var roomStorageRclone = struct{ url, zipSHA256, entry, sha256, file string }{
 // roomStorageClientMu: one client write at a time (about 58 MiB each).
 var roomStorageClientMu sync.Mutex
 
+// The CA bundle the broker writes into each Hippius room with every key
+// (roomStorageEnsure). rclone checks the S3 endpoint's certificate against
+// the system CA bundle, and slim or distroless images have none: in a
+// node:22-slim room (the node-22 template) every request failed with "x509:
+// certificate signed by unknown authority" and no byte was stored (live test,
+// 4 Dec 2026). The helper points rclone at this file only when the image has
+// no system bundle and the file's sha256 matches. The file is curl's extract
+// of the Mozilla roots (curl.se/ca/cacert.pem, "as of" 3 Dec 2026; its sha256
+// is the one curl publishes in cacert.pem.sha256). It has ISRG Root X1 and X2:
+// s3.hippius.com serves Let's Encrypt YE2 under ISRG Root YE, with Root YE
+// cross-signed by X2 and X2 by X1, so the bundle verifies that chain
+// (TestRoomStorageCABundleVerifiesHippius). To update it, replace the file and
+// this sha256 together.
+const (
+	roomStorageCA       = roomStorageDir + "/ca-certificates.crt"
+	roomStorageCASHA256 = "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12"
+)
+
+//go:embed room_storage_cacert.crt
+var roomStorageCABundle []byte
+
 // roomStorageHelperScript is the room's one command. Any rclone command
-// works; the helper sets the config and the crypt key. The key is made in
-// the room on first use and never leaves it. CATHEDRAL_STORAGE_DIR is for
+// works; the helper sets the config and the crypt key, and the CA bundle when
+// the image has none. The key is made in the room on first use and never
+// leaves it. CATHEDRAL_STORAGE_DIR and CATHEDRAL_STORAGE_SYSTEM_CA are for
 // tests.
 const roomStorageHelperScript = `#!/bin/sh
 # cathedral-storage: copy files to and from this sandbox's storage on Hippius.
@@ -652,6 +684,26 @@ if [ ! -s "$key" ]; then
 fi
 if [ "$(id -u)" = 0 ] && [ ! -e /root/.config/rclone/rclone.conf ] && [ ! -L /root/.config/rclone/rclone.conf ]; then
   mkdir -p /root/.config/rclone && ln -s "$dir/rclone.conf" /root/.config/rclone/rclone.conf
+fi
+# rclone checks the storage endpoint's certificate against the system CA bundle. Slim and
+# distroless images have none (then every request fails: "certificate signed by unknown
+# authority"). Then the helper points rclone at the bundle Cathedral writes to
+# $dir/ca-certificates.crt, if its sha256 matches. A caller's SSL_CERT_FILE or SSL_CERT_DIR stays.
+system_ca=${CATHEDRAL_STORAGE_SYSTEM_CA:-/etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/pki/tls/cacert.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/cert.pem}
+has_system_ca() {
+  for f in $system_ca; do
+    if [ -s "$f" ]; then return 0; fi
+  done
+  return 1
+}
+if [ -z "${SSL_CERT_FILE:-}" ] && [ -z "${SSL_CERT_DIR:-}" ] && ! has_system_ca; then
+  if [ -s "$dir/ca-certificates.crt" ] && command -v sha256sum >/dev/null 2>&1 &&
+    [ "$(sha256sum "$dir/ca-certificates.crt" | cut -d' ' -f1)" = ` + roomStorageCASHA256 + ` ]; then
+    SSL_CERT_FILE="$dir/ca-certificates.crt"
+    export SSL_CERT_FILE
+  else
+    echo "cathedral-storage: this image has no CA certificates, and the bundle Cathedral writes to $dir/ca-certificates.crt is not in place or fails its check, so storage connections will fail. Try again in a few minutes, or install the image's ca-certificates package." >&2
+  fi
 fi
 RCLONE_CONFIG="$dir/rclone.conf"
 RCLONE_CONFIG_STORAGE_PASSWORD="$(cat "$key")"
@@ -780,14 +832,18 @@ func (b *broker) roomStorageEnsure(ctx context.Context, id string) error {
 		return serr
 	}
 
-	// 3. The writes: the hotel's files API. The helper (0755), then the
-	// config (0600: the room's root reads it).
+	// 3. The writes: the hotel's files API. The helper (0755), the CA bundle
+	// (0644), then the config (0600: the room's root reads it). All three go
+	// with every key, so a room keeps a current helper and bundle.
 	put := func(path, mode string, data []byte) (int, error) {
 		status, _, _, err := h.do(ctx, http.MethodPut, "/v1/sandboxes/"+url.PathEscape(hid)+"/files",
 			url.Values{"path": {path}, "mode": {mode}}, data, roomStorageWriteWait)
 		return status, err
 	}
 	status, perr := put(roomStorageHelper, "755", []byte(roomStorageHelperScript))
+	if perr == nil && status == 200 {
+		status, perr = put(roomStorageCA, "644", roomStorageCABundle)
+	}
 	if perr == nil && status == 200 {
 		status, perr = put(roomStoragePath, "600", body)
 	}
