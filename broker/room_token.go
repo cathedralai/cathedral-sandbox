@@ -3,44 +3,48 @@ package main
 // Console room tokens (spec 2d G7 / session-grant helper, task 4 console 3x).
 //
 // The Polaris API mints a SHORT-LIVED, ROOM-SCOPED HMAC bearer token for a signed-in
-// console session. The broker verifies it and grants exec/files access to ONE room
-// without that caller holding the room's guest key. This is the "other half" of the
-// token: the mint is polariscomputer #2482 (cathedral_room_tokens.py), and the two
-// sides MUST agree on the wire format below.
+// console session that owns the room (polariscomputer #2482, cathedral_room_tokens.py).
+// The broker verifies it here. The two sides MUST agree on the wire format below.
 //
 // Wire format (JWT-like, base64url raw, NO padding, "." separated):
 //
 //	token = b64url(header) "." b64url(payload) "." b64url(hmac_sha256(secret, b64url(header) "." b64url(payload)))
 //
 //	header  = {"kid": <key-id>, "alg": "HS256"}
-//	payload = {"room": <room_id>, "acct": <billed_account_uuid>, "sub": "console-room",
+//	payload = {"room": <room_id>, "acct": <calling user id>, "sub": "console-room",
 //	           "iat": <unix>, "exp": <unix>}
 //
-// Verification (constant-time): split on ".", base64url-decode header and payload (JSON),
-// check alg == HS256 and sub == "console-room", look up the secret by kid, recompute the
-// HMAC over the EXACT received `header_b64 + "." + payload_b64` bytes and compare with
-// hmac.Equal, then require exp > now. The token is accepted only on the one room it names
-// and only for the direct actions (exec, files, and their tails); every other tail is
-// refused. A token whose room is gone or whose owner changed is refused by the caller's
-// ownership/room checks, exactly as a guest-key caller would be.
+// Verification: split on ".", look up the secret by the header's kid, recompute the HMAC
+// over the EXACT received `header_b64 "." payload_b64` bytes and compare it in constant
+// time (hmac.Equal) before any claim is trusted. Then require alg HS256, sub console-room,
+// the room claim equal to the room the URL names, and exp after now.
+//
+// Config: room_token_key_id and room_token_secret_file, both or neither. The file holds the
+// raw secret (at least 32 bytes, mode 600 or 640), the same value as the API's
+// SESSION_GRANT_ROOM_TOKEN_SECRET. The secret never sits in the config file, never in an
+// answer and never in a log line. Both are read at start only: a reload that changes them
+// answers needs_restart.
 
 import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"time"
 )
 
 const (
-	roomTokenSubject = "console-room"
-	roomTokenAlg     = "HS256"
+	roomTokenSubject      = "console-room"
+	roomTokenAlg          = "HS256"
+	roomTokenMinSecretLen = 32
 )
 
-// roomTokenClaims is the signed payload. JSON field order in the payload does not matter
-// to the broker: the HMAC is over the raw header_b64.payload_b64 strings the mint sent,
-// not over a re-serialization, so any sibling field order verifies.
+// roomTokenClaims is the signed payload. Field order does not matter: the HMAC is over the
+// raw header_b64.payload_b64 strings the mint sent, never over a re-serialization.
 type roomTokenClaims struct {
 	Room string `json:"room"`
 	Acct string `json:"acct"`
@@ -54,29 +58,57 @@ type roomTokenHeader struct {
 	Alg string `json:"alg"`
 }
 
-// roomTokenSecrets holds the shared HMAC secret per key id. The secret is the raw value
-// the API's session_grant_room_token_secret holds (env only), never logged.
+// roomTokenSecrets holds the shared HMAC secret per key id. Never logged.
 type roomTokenSecrets map[string]string
 
 // find returns the secret for kid, or "" when the kid is unknown.
 func (s roomTokenSecrets) find(kid string) string {
-	if s == nil {
+	if s == nil || kid == "" {
 		return ""
 	}
 	return s[kid]
 }
 
 func b64urlDecode(s string) ([]byte, error) {
-	// Go's RawURLEncoding matches Python's urlsafe_b64encode with padding stripped.
+	// RawURLEncoding matches Python's urlsafe_b64encode with the padding stripped.
 	return base64.RawURLEncoding.DecodeString(s)
 }
 
-// verifyRoomToken checks a minted token for roomID at time now.
-// It returns true only when: the token parses, the kid's secret is configured, the
-// HMAC matches constant-time, alg and sub and exp are valid, the "room" claim equals
-// roomID, and the token has not expired.
+// loadRoomTokenSecrets reads room_token_secret_file for room_token_key_id. Neither set: no
+// secrets, so no room token verifies. One without the other, a file readable by others, or a
+// secret under 32 bytes refuses the start.
+func loadRoomTokenSecrets(c config) (roomTokenSecrets, error) {
+	if c.RoomTokenKeyID == "" && c.RoomTokenSecretFile == "" {
+		return nil, nil
+	}
+	if c.RoomTokenKeyID == "" || c.RoomTokenSecretFile == "" {
+		return nil, errors.New("config: room_token_key_id and room_token_secret_file go together")
+	}
+	st, err := os.Stat(c.RoomTokenSecretFile)
+	if err != nil {
+		return nil, fmt.Errorf("config: room_token_secret_file: %w", err)
+	}
+	// 600, or 640 root:<broker group>, as the other key files: never readable by others,
+	// never writable by the group.
+	if st.Mode().Perm()&0o027 != 0 {
+		return nil, errors.New("config: room_token_secret_file must be mode 600 or 640")
+	}
+	raw, err := os.ReadFile(c.RoomTokenSecretFile)
+	if err != nil {
+		return nil, fmt.Errorf("config: room_token_secret_file: %w", err)
+	}
+	secret := strings.TrimSpace(string(raw))
+	if len(secret) < roomTokenMinSecretLen {
+		return nil, fmt.Errorf("config: room_token_secret_file must hold a secret of at least %d bytes", roomTokenMinSecretLen)
+	}
+	return roomTokenSecrets{c.RoomTokenKeyID: secret}, nil
+}
+
+// verifyRoomToken checks a minted token for roomID at time now. True only when the token
+// parses, its kid has a configured secret, the HMAC matches, alg and sub are right, the room
+// claim is roomID and the token has not expired.
 func verifyRoomToken(roomID, token string, now time.Time, secrets roomTokenSecrets) bool {
-	if token == "" || strings.Count(token, ".") != 2 {
+	if roomID == "" || token == "" {
 		return false
 	}
 	parts := strings.Split(token, ".")
@@ -90,32 +122,22 @@ func verifyRoomToken(roomID, token string, now time.Time, secrets roomTokenSecre
 	if err != nil || json.Unmarshal(hb, &header) != nil || header.Alg != roomTokenAlg {
 		return false
 	}
+	secret := secrets.find(header.Kid)
+	if secret == "" {
+		return false
+	}
+	// The signature first: no claim is read until the bytes are known to be the mint's.
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(hd + "." + pd))
+	sb, err := b64urlDecode(sd)
+	if err != nil || !hmac.Equal(sb, mac.Sum(nil)) {
+		return false
+	}
 
 	var claims roomTokenClaims
 	pb, err := b64urlDecode(pd)
 	if err != nil || json.Unmarshal(pb, &claims) != nil {
 		return false
 	}
-	if claims.Sub != roomTokenSubject || claims.Room != roomID {
-		return false
-	}
-	if claims.Exp <= now.Unix() {
-		return false
-	}
-
-	secret := secrets.find(header.Kid)
-	if secret == "" {
-		return false
-	}
-
-	// The signature is over the exact header_b64.payload_b64 the mint produced.
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(hd + "." + pd))
-	expected := mac.Sum(nil)
-
-	sb, err := b64urlDecode(sd)
-	if err != nil || len(sb) != len(expected) || !hmac.Equal(sb, expected) {
-		return false
-	}
-	return true
+	return claims.Sub == roomTokenSubject && claims.Room == roomID && claims.Exp > now.Unix()
 }
