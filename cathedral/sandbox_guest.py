@@ -730,6 +730,27 @@ _REGISTRY_REFUSED = re.compile(
 )
 
 
+def _docker_socket_path(image: str) -> str:
+    """The unix socket of the dockerd the docker CLI talks to.
+
+    CATHEDRAL_DOCKER_SOCKET first, then DOCKER_HOST as the CLI reads it (a
+    room-kit hotel runs its daemon on /run/pool-room/docker.sock and sets
+    DOCKER_HOST, room-kit/install.sh), else the default socket. A DOCKER_HOST
+    that is not unix:// has no socket to check through: fail closed.
+    """
+    explicit = os.environ.get("CATHEDRAL_DOCKER_SOCKET", "").strip()
+    if explicit:
+        return explicit
+    host = os.environ.get("DOCKER_HOST", "").strip()
+    if not host:
+        return DOCKER_SOCKET_DEFAULT
+    if host.startswith("unix://") and len(host) > len("unix://"):
+        return host[len("unix://"):]
+    raise SandboxOpError(
+        "image_pull_failed", 502, f"registry check for {image} failed: DOCKER_HOST is not a unix socket"
+    )
+
+
 class _DockerSocketConnection(http.client.HTTPConnection):
     """HTTP to dockerd on its unix socket (the Engine API, no docker CLI)."""
 
@@ -999,8 +1020,7 @@ class DockerClient:
                 "serveraddress": _registry_host(name),
             }
             headers["X-Registry-Auth"] = base64.urlsafe_b64encode(json.dumps(auth).encode("utf-8")).decode("ascii")
-        path = os.environ.get("CATHEDRAL_DOCKER_SOCKET", "").strip() or DOCKER_SOCKET_DEFAULT
-        conn = _DockerSocketConnection(path, REGISTRY_CHECK_TIMEOUT_S)
+        conn = _DockerSocketConnection(_docker_socket_path(image), REGISTRY_CHECK_TIMEOUT_S)
         try:
             conn.request("GET", "/distribution/" + urllib.parse.quote(name, safe="/:@") + "/json", headers=headers)
             response = conn.getresponse()

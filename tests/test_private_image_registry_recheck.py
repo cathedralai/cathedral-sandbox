@@ -191,3 +191,28 @@ def test_registry_access_without_dockerd_fails_closed(tmp_path, monkeypatch) -> 
     with pytest.raises(SandboxOpError) as err:
         DockerClient().registry_access(PRIVATE)
     assert (err.value.code, err.value.http_status) == ("image_pull_failed", 502)
+
+
+def test_registry_access_follows_docker_host_like_the_cli(dockerd, monkeypatch) -> None:
+    # room-kit hotels run dockerd on /run/pool-room/docker.sock and set DOCKER_HOST (install.sh).
+    seen, _ = dockerd
+    path = os.environ["CATHEDRAL_DOCKER_SOCKET"]
+    monkeypatch.delenv("CATHEDRAL_DOCKER_SOCKET")
+    monkeypatch.setenv("DOCKER_HOST", "unix://" + path)
+    assert DockerClient().registry_access(PRIVATE) is True
+    assert len(seen) == 1
+
+
+def test_registry_access_explicit_socket_wins_over_docker_host(dockerd, monkeypatch) -> None:
+    seen, _ = dockerd
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/docker.sock")
+    assert DockerClient().registry_access(PRIVATE) is True
+    assert len(seen) == 1
+
+
+def test_registry_access_non_unix_docker_host_fails_closed(monkeypatch) -> None:
+    monkeypatch.delenv("CATHEDRAL_DOCKER_SOCKET", raising=False)
+    monkeypatch.setenv("DOCKER_HOST", "tcp://10.0.0.1:2375")
+    with pytest.raises(SandboxOpError) as err:
+        DockerClient().registry_access(PRIVATE)
+    assert (err.value.code, err.value.http_status) == ("image_pull_failed", 502)
