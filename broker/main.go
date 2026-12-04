@@ -218,6 +218,13 @@ type config struct {
 	// rooms and freezes them when that guest's account runs out. Empty: both
 	// routes answer 404.
 	MeterKeySHA256 string `json:"meter_key_sha256,omitempty"`
+	// RoomTokenSecret is the shared HMAC secret for the console room token (spec 2d G7),
+	// the same value as the API's session_grant_room_token_secret. It must differ from the
+	// operator/miner/meter keys. Empty: the broker accepts no room token. Not a SHA-256: the
+	// token verifier needs the raw secret to recompute the HMAC.
+	RoomTokenSecret string `json:"room_token_secret,omitempty"`
+	// RoomTokenKeyID is the kid the API signs room tokens with. Empty: no room token works.
+	RoomTokenKeyID string `json:"room_token_key_id,omitempty"`
 	// MinerHotkeyCaps is the operator-approved maximum number of joined hotels
 	// per miner hotkey. Miner joins without an entry are refused.
 	MinerHotkeyCaps map[string]int `json:"miner_hotkey_caps,omitempty"`
