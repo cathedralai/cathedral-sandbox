@@ -655,6 +655,7 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 		if free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
 			free = 0
 		}
+		free = b.memFreeRooms(h, free) // no more default rooms than its memory rules fit (mem_admit.go)
 		labels := h.labels()
 		if labels == nil {
 			labels = map[string]string{}

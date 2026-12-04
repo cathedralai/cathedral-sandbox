@@ -30,11 +30,36 @@
 // the create ends (holdCreate), so two creates can never both take the last
 // of one hotel's memory. A create no hotel has the memory for gets the
 // ordinary no-room answer.
+//
+// The hotel's memory quota, always on.
+//
+// A hotel refuses a create that would take its resident memory past its
+// quota, limits.memory_gib (cathedral/sandbox_api.py evaluate_quota: 429
+// project_quota_exhausted). room-kit sizes that quota at slots x 4 GiB, so a
+// hotel of 8 GiB rooms runs out of quota with half its slots free. On 4 Dec
+// 2026 chi-ur had 8 of 16 slots free and 64 of 64 GiB booked: every desktop
+// create there came back 429 while the broker counted 8 free rooms.
+//
+// The sync loop reads GET /v1/quota on every pass, and a hotel takes a room
+// only while the room's limit fits what its quota has left:
+//
+//	new limit <= limits.memory_gib - usage.memory_gib - max(limits held - limits listed at the read, 0)
+//
+// "limits held" is memLimitsHeld (listed rooms and creates in flight), so a
+// room made since the read counts until the next read. A room deleted since
+// the read still counts until then, and a create in flight at the read that
+// the hotel had already taken counts twice: a moment's refusal, never an
+// over-booking. The hotel enforces the quota anyway, so the rule only keeps
+// back creates it would refuse. With no good read (an error, or an answer
+// without limits.memory_gib) the rule is off for the hotel, as before, and
+// the hotel still refuses by itself. Where both rules apply, the smaller
+// free memory wins.
 package main
 
 import (
 	"fmt"
 	"math"
+	"strconv"
 )
 
 const (
@@ -70,9 +95,10 @@ func roomMemGiB(memGiB int) int {
 }
 
 // memLimitsHeld is the memory limits of h's rooms plus the creates queued or
-// creating there. Caller holds b.mu.
+// creating there and the listed rooms failed creates left behind. Caller
+// holds b.mu.
 func (h *hotel) memLimitsHeld() int {
-	n := h.memPending
+	n := h.memPending + h.leftoverMemGiB
 	for _, rm := range h.rooms {
 		n += roomMemGiB(rm.memGiB)
 	}
@@ -94,23 +120,82 @@ func (h *hotel) memAdmitFree() (free float64, ok bool) {
 	return h.memTotalGiB - *headroom - float64(h.memLimitsHeld()), true
 }
 
+// noteQuotaMem keeps the memory quota of a /v1/quota answer and the limits of
+// the rooms listed with it. A failed read, or an answer without a positive
+// limits.memory_gib, clears it: the quota rule is then off for h. Caller
+// holds b.mu.
+func (h *hotel) noteQuotaMem(limits, usage map[string]float64, ok bool) {
+	lim := limits["memory_gib"]
+	if !ok || !(lim > 0) || math.IsInf(lim, 1) {
+		h.quotaMemGiB, h.quotaMemUsedGiB, h.quotaListedGiB = 0, 0, 0
+		return
+	}
+	h.quotaMemGiB, h.quotaMemUsedGiB = lim, 0
+	if u := usage["memory_gib"]; u > 0 && !math.IsInf(u, 1) {
+		h.quotaMemUsedGiB = u
+	}
+	h.quotaListedGiB = float64(h.memLimitsHeld() - h.memPending)
+}
+
+// quotaMemFree is the memory h's quota has left for new rooms. ok is false
+// when there is no quota reading. Caller holds b.mu.
+func (h *hotel) quotaMemFree() (free float64, ok bool) {
+	if h.quotaMemGiB <= 0 {
+		return 0, false
+	}
+	since := math.Max(float64(h.memLimitsHeld())-h.quotaListedGiB, 0) // rooms and creates since the read
+	return h.quotaMemGiB - h.quotaMemUsedGiB - since, true
+}
+
+// memFree is the memory h may still give rooms: the smaller of what the
+// limit rule and the quota leave. ok is false when neither applies. Caller
+// holds b.mu.
+func (h *hotel) memFree() (free float64, ok bool) {
+	free, ok = h.memAdmitFree()
+	if q, qok := h.quotaMemFree(); qok && (!ok || q < free) {
+		free, ok = q, true
+	}
+	return free, ok
+}
+
 // memFits reports whether h may take a room of memGiB (0: the hotel default)
 // now. Caller holds b.mu.
 func (b *broker) memFits(h *hotel, memGiB int) bool {
-	free, ok := h.memAdmitFree()
+	free, ok := h.memFree()
 	return !ok || float64(roomMemGiB(memGiB)) <= free
 }
 
 // memFreeRooms caps a free room count at the rooms of the default memory
-// that still fit h under the rule (f unchanged when the rule is off), so the
+// that still fit h (f unchanged when no memory rule applies), so the
 // capacity reads never offer a room the placer would refuse. Caller holds
 // b.mu.
 func (b *broker) memFreeRooms(h *hotel, f int) int {
-	free, ok := h.memAdmitFree()
+	return memCap(h, f, defaultRoomMemGiB)
+}
+
+// roomSizesGiB are the room memory sizes the capacity reads count free rooms
+// for (free_rooms_by_size): the 2 GiB paid room, the 4 GiB default, the
+// 8 GiB desktop and CI room, and 16 GiB.
+var roomSizesGiB = []int{2, 4, 8, 16}
+
+// memFreeRoomsBySize is memFreeRooms for each of roomSizesGiB, keyed by the
+// size in GiB. Caller holds b.mu.
+func (b *broker) memFreeRoomsBySize(h *hotel, f int) map[string]int {
+	out := make(map[string]int, len(roomSizesGiB))
+	for _, s := range roomSizesGiB {
+		out[strconv.Itoa(s)] = memCap(h, f, s)
+	}
+	return out
+}
+
+// memCap is f capped at the rooms of sizeGiB that still fit h's free memory.
+// Caller holds b.mu.
+func memCap(h *hotel, f, sizeGiB int) int {
+	free, ok := h.memFree()
 	if !ok {
 		return f
 	}
-	return min(f, max(int(math.Floor(free/defaultRoomMemGiB)), 0))
+	return min(f, max(int(math.Floor(free/float64(sizeGiB))), 0))
 }
 
 // checkMemAdmitConfig validates mem_admit_headroom_gib (config file or join).
@@ -121,9 +206,10 @@ func checkMemAdmitConfig(p *float64) error {
 	return nil
 }
 
-// memAdmitDoc is the operator readback of h's memory rule: the headroom,
+// memAdmitDoc is the operator readback of h's memory rules: the headroom,
 // the guest MemTotal it reads and the limits it holds (null when the rule is
-// off or there is no reading). Caller holds b.mu.
+// off or there is no reading), and the hotel's memory quota. Caller holds
+// b.mu.
 func memAdmitDoc(h *hotel, d map[string]any) {
 	var headroom, total, free any
 	if p := h.cfg.MemAdmitHeadroomGiB; p != nil {
@@ -139,4 +225,12 @@ func memAdmitDoc(h *hotel, d map[string]any) {
 	d["mem_total_gib"] = total
 	d["mem_limits_gib"] = h.memLimitsHeld()
 	d["mem_admit_free_gib"] = free
+	// The hotel's memory quota at the last read; null with no reading.
+	var qlim, qused, qfree any
+	if f, ok := h.quotaMemFree(); ok {
+		qlim, qused, qfree = h.quotaMemGiB, h.quotaMemUsedGiB, f
+	}
+	d["quota_mem_gib"] = qlim
+	d["quota_mem_used_gib"] = qused
+	d["quota_mem_free_gib"] = qfree
 }

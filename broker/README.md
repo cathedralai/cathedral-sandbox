@@ -157,6 +157,19 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   `mem_admit_headroom_gib`, `mem_total_gib`, `mem_limits_gib` and
   `mem_admit_free_gib`. N covers what is not a room (guest kernel, dockerd,
   the hotel API).
+- Hotel memory quota (`mem_admit.go`), always on. A hotel answers 429
+  `project_quota_exhausted` to a create past its `/v1/quota`
+  `limits.memory_gib`, which room-kit sets at slots x 4 GiB: on 4 Dec 2026
+  chi-ur had 8 of 16 slots free and 64 of 64 GiB booked by 8 GiB desktops.
+  The broker reads the quota on every sync and takes a room on a hotel only
+  while its limit fits `limits.memory_gib` less `usage.memory_gib` less the
+  limits of rooms and creates since that read. No good read, or no memory
+  limit in it: the rule is off for that hotel. With the limit rule too, the
+  smaller free memory wins. `free_rooms` counts the 4 GiB rooms that fit;
+  `free_rooms_by_size` (`"2"`, `"4"`, `"8"`, `"16"` GiB) counts each size, per
+  hotel and in the class totals. The operator capacity and hotel docs show
+  `quota_mem_gib`, `quota_mem_used_gib` and `quota_mem_free_gib` (null with
+  no reading).
 - Disk budget (AB#831, `disk.go`). A room's disk is its
   `resources.disk_gib` (hotel default 10 GiB). A hotel with
   `"disk_extra_gib": N` in its config entry takes a room above 10 GiB only

@@ -591,6 +591,10 @@ type hotel struct {
 	memGiB          float64
 	roomDataPct     *float64 // live.room_data_used_pct of the last good health; nil: no reading (disk.go)
 	memTotalGiB     float64  // machine.ram_gib (the guest MemTotal) of the last health that sent it; 0: none yet (mem_admit.go)
+	quotaMemGiB     float64  // limits.memory_gib of the last good /v1/quota; 0: none, or the read failed (mem_admit.go)
+	quotaMemUsedGiB float64  // usage.memory_gib of that answer (mem_admit.go)
+	quotaListedGiB  float64  // limits of the rooms listed when that answer was taken (mem_admit.go)
+	leftoverMemGiB  int      // limits of the rooms failed creates left behind, in the last good list; not in rooms (mem_admit.go)
 	load1           float64
 	containers      int
 	apiRunning      int
@@ -3482,7 +3486,8 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	herr := h.getJSON(ctx, h.cfg.Health, "/room/health", nil, &hd)
 	healthMs := ms(time.Since(t0))
 	var quota struct {
-		Usage map[string]float64 `json:"usage"`
+		Usage  map[string]float64 `json:"usage"`
+		Limits map[string]float64 `json:"limits"` // memory_gib: the hotel's memory quota (mem_admit.go)
 	}
 	qerr := h.getJSON(ctx, h.cfg.API, "/v1/quota", nil, &quota)
 	var list struct {
@@ -3631,6 +3636,9 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.apiDeleting = int(quota.Usage["deleting_sandboxes"])
 		h.removingDiskGiB = int(quota.Usage["removing_disk_gib"])
 	}
+	// Run last, after the room list below, so the rooms it lists and the
+	// quota's usage are from the same pass (mem_admit.go).
+	defer h.noteQuotaMem(quota.Limits, quota.Usage, qerr == nil)
 	// Slot delivery credits only a trusted health report this tick (AB#331).
 	b.recordDelivery(h, offered, now, slotsTrusted) // before the room list return: a failed list does not stop the count
 	if lerr != nil {
@@ -3644,12 +3652,15 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	if list.APIStartedAt != "" {
 		h.apiStartedAt = list.APIStartedAt
 	}
+	leftoverMem := 0
 	for _, s := range list.Sandboxes {
 		seen[s.ID] = true
 		// A room a failed create left behind is not the guest's room: the
 		// guest got its room elsewhere or an error. It is never adopted (or
-		// billed) under the guest label; it waits for its removal.
+		// billed) under the guest label; it waits for its removal. Its memory
+		// still counts until a list no longer shows it (mem_admit.go).
 		if h.recordedLeftover(s.ID, s.Labels) {
+			leftoverMem += roomMemGiB(memGiBOf(s.Resources))
 			leftover[s.Labels[batchLabel]] = true
 			if rm := h.rooms[s.ID]; rm != nil { // adopted before the request was recorded
 				b.release(h, rm)
@@ -3687,6 +3698,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.place(rm)
 		b.forgetEnded(rm.guest, rm.id) // a late list: the room is back
 	}
+	h.leftoverMemGiB = leftoverMem
 	for _, s := range list.Sandboxes {
 		// Every listed room uses compute. After the loop above, one not in
 		// the room map is a recorded leftover of a failed create (usage_meter.go).

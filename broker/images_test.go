@@ -62,6 +62,7 @@ type fakeHotel struct {
 	guestPortWS   *int             // "guest_port_ws" in the /room/health answer; nil: omitted (guest_port_ws_test.go)
 	healthLive    map[string]any   // "live" in the /room/health answer; nil: omitted (disk_test.go)
 	healthMachine map[string]any   // "machine" in the /room/health answer, with live; nil: omitted (mem_admit_test.go)
+	quotaDoc      map[string]any   // the GET /v1/quota answer; nil: {} (mem_admit_test.go)
 	answerDelay   time.Duration    // wait between starting a room and answering its create (disk_test.go)
 	listFail      bool             // answer every room list 503 (disk_test.go)
 	snapListFail  bool             // answer GET /v1/snapshots 500, like a hotel API that is down (AB#866)
@@ -413,6 +414,8 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"live": f.healthLive})
 	case p == "/room/health" && f.healthRuntime != "":
 		writeJSON(w, 200, map[string]any{"runtime": f.healthRuntime, "kernel_isolation": true})
+	case p == "/v1/quota" && f.quotaDoc != nil:
+		writeJSON(w, 200, f.quotaDoc)
 	case p == "/room/health" || p == "/v1/quota" || p == "/v1/status":
 		writeJSON(w, 200, map[string]any{})
 	case strings.HasSuffix(p, "/network") && r.Method == "PUT":

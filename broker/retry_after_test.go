@@ -233,10 +233,11 @@ func TestCapacityShowsHotelState(t *testing.T) {
 	// Up: the old fields unchanged, plus state and resting_until.
 	before := map[string][]string{
 		"key1 /v1/broker/capacity": {"admission", "class", "disk_admit_used_pct", "disk_full", "disk_used_pct", "down_since", "drain", "free_rooms",
-			"guest_port_ws", "health_late", "id", "labels", "last_ok_at", "list_silent", "reserved_for", "slots", "source", "tier", "up"},
+			"free_rooms_by_size", "guest_port_ws", "health_late", "id", "labels", "last_ok_at", "list_silent", "reserved_for", "slots", "source", "tier", "up"},
 		"operator-key /v1/broker/capacity": {"admission", "big_room_free_gib", "big_room_held_gib", "class", "disk_admit_used_pct", "disk_extra_gib", "disk_extra_used_gib", "disk_full", "down_since", "drain",
-			"free_rooms", "guest_port_ws", "health_late", "hippius_admit_used_pct", "id", "labels", "last_ok_at", "lent_from", "list_silent",
-			"mem_admit_free_gib", "mem_admit_headroom_gib", "mem_limits_gib", "mem_total_gib", "reserved_for",
+			"free_rooms", "free_rooms_by_size", "guest_port_ws", "health_late", "hippius_admit_used_pct", "id", "labels", "last_ok_at", "lent_from", "list_silent",
+			"mem_admit_free_gib", "mem_admit_headroom_gib", "mem_limits_gib", "mem_total_gib",
+			"quota_mem_free_gib", "quota_mem_gib", "quota_mem_used_gib", "reserved_for",
 			"room_data_used_pct", "rooms_in_use", "scratch_gib", "slots", "source", "up"},
 		"key1 /v1/broker/hotels": {"down_since", "drain", "free_rooms", "id", "labels", "list_silent", "name", "up"},
 	}
