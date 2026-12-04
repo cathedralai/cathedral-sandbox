@@ -314,12 +314,15 @@ func TestPoolCreateRechecksMemQuotaBeforeItIsSent(t *testing.T) {
 		h := pc.b.hotelByID("a")
 		pc.up("a")
 		pc.target(1)
+		pc.b.mu.Lock()
+		h.quotaMem = quotaMemRead{ok: true, limit: 1024, asked: time.Now()}
+		pc.b.mu.Unlock()
 		w := pc.b.poolPlan(h)
 		if w == nil || w.create == nil {
 			t.Fatal("the plan made no create")
 		}
 		pc.b.mu.Lock()
-		h.quotaMem = quotaMemRead{ok: true, limit: c.limit, asked: time.Now()}
+		h.quotaMem = quotaMemRead{ok: true, limit: c.limit, asked: time.Now()} // the quota as it is at dispatch
 		pc.b.mu.Unlock()
 		pc.b.poolCreate(context.Background(), h, *w.create, w.att)
 		if n := len(f.creates()); n != c.want {
@@ -363,4 +366,39 @@ func TestMemQuotaRefusedCreateHoldsNoMemory(t *testing.T) {
 	tc.hotels["b"].mu.Unlock()
 	tc.room(t, "key1", memBody(8, "b")) // no read since: the refusal held nothing
 	wantMemRefused(t, tc, memBody(8, "b"))
+}
+
+// The pool plan skips a key the memory quota cannot take, so a smaller key
+// that fits still fills (codex review of #974).
+func TestPoolPlanSkipsAKeyTooBigForTheMemoryQuota(t *testing.T) {
+	lfm, _ := templateByName("lfm3-1.7b")
+	pc := newPoolChain(t, []string{"a"}, func(c *config) {
+		c.Hotels[0].MemQuotaAdmit = true
+		c.ReadyRooms.Keys = []readyRoomKeyEntry{{Template: "lfm3-1.7b"}, {Template: "node-22"}} // lfm3 first on a tie
+	})
+	h := pc.b.hotelByID("a")
+	pc.up("a")
+	waitFor(t, "lfm3 image warm", func() bool {
+		pc.sync("a")
+		pc.b.mu.Lock()
+		defer pc.b.mu.Unlock()
+		return h.warm[lfm.Image]
+	})
+	st, doc := pc.operator("PUT", "/v1/broker/ready-rooms", map[string]any{"per_hotel": map[string]int{"node-22": 1, "lfm3-1.7b": 1},
+		"refill_per_second": 4, "refill_during_claims": 1, "reserve_share": 0.25})
+	if st != 200 {
+		t.Fatalf("PUT: %d %v", st, doc)
+	}
+	pc.b.mu.Lock()
+	for i := range pc.b.pool.keys {
+		if k := &pc.b.pool.keys[i]; k.name == "lfm3-1.7b" {
+			k.resources = map[string]any{"vcpu": 2, "memory_gib": 8, "disk_gib": 10} // an 8 GiB key here
+		}
+	}
+	h.quotaMem = quotaMemRead{ok: true, limit: 4, asked: time.Now()} // 4 GiB left
+	pc.b.mu.Unlock()
+	w := pc.b.poolPlan(h)
+	if w == nil || w.create == nil || w.create.name != "node-22" {
+		t.Fatalf("plan %+v, want a node-22 create\n%s", w, pc.debug("a"))
+	}
 }

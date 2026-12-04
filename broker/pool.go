@@ -1001,7 +1001,9 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 		}
 	}
 	for _, k := range b.poolKeysByNeedLocked(h, ph) {
-		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && poolStartOK(h, k) {
+		// The memory quota per key here too, not only at dispatch: a key too
+		// big for what is left must not hold back a smaller key that fits.
+		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && h.capByMemQuota(1, memGiBOf(k.resources), now) > 0 && poolStartOK(h, k) {
 			if at.Before(now) {
 				at = now
 			}

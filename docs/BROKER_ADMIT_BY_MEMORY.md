@@ -54,6 +54,12 @@ the broker kept sending creates, and the hotel refused each one.
   both memory fields), that hotel takes no room. It counts as `full` in the
   429 `no_free_rooms` reason (`quota_mem_full`). Other hotels keep placing.
 - A down hotel is already out of placement; nothing changes there.
+- A lost create (5xx or no answer) is held until the first read asked after
+  its answer, and the hotel rests 10 s (`hotelFailBackoff`), so a start a
+  few seconds late is in `usage` before the hotel is placed again. A start
+  later than that can book one room past the quota; the hotel then refuses
+  it (429) and the broker tries another hotel. Holding to the create
+  deadline instead would hide that memory for up to 12 minutes.
 
 ## Interactions
 
