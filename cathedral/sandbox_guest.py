@@ -289,6 +289,12 @@ def runsc_room_processes(container_id: str, *, proc: Path = Path("/proc")) -> di
         return {}
     found: dict[int, str] = {}
     for entry in entries:
+        pid = int(entry.name)
+        # The start time before and after the cmdline read: the same only when both reads saw
+        # one process, so a pid recycled mid-scan never pairs a sentry's argv with another start.
+        before = _proc_start_time(proc, pid)
+        if before is None:
+            continue
         try:
             argv = (entry / "cmdline").read_bytes().split(b"\0")
         except OSError:
@@ -297,9 +303,8 @@ def runsc_room_processes(container_id: str, *, proc: Path = Path("/proc")) -> di
             continue
         if not any(needle in arg for arg in argv[1:]):
             continue
-        start = _proc_start_time(proc, int(entry.name))
-        if start is not None:
-            found[int(entry.name)] = start
+        if _proc_start_time(proc, pid) == before:
+            found[pid] = before
     return found
 
 

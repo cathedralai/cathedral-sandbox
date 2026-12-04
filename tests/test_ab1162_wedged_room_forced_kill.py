@@ -90,6 +90,22 @@ def test_scan_finds_only_this_rooms_runsc_processes(tmp_path) -> None:
     assert runsc_room_processes(cid, proc=tmp_path / "no-proc") == {}
 
 
+def test_scan_drops_a_pid_recycled_while_it_read_the_cmdline(tmp_path, monkeypatch) -> None:
+    proc = FakeProc(tmp_path / "proc")
+    cid = _cid()
+    proc.add_room(cid, sentry=100, gofer=101)
+    real = guest._proc_start_time  # noqa: SLF001
+    reads: dict[int, int] = {}
+
+    def start_time(root: Path, pid: int) -> str | None:
+        # pid 100: the sentry when its argv was read, another process by the next stat read.
+        reads[pid] = reads.get(pid, 0) + 1
+        return "9999" if pid == 100 and reads[pid] > 1 else real(root, pid)
+
+    monkeypatch.setattr(guest, "_proc_start_time", start_time)
+    assert runsc_room_processes(cid, proc=proc.root) == {101: "4242"}
+
+
 def test_kill_signals_both_and_waits_for_them_to_go(tmp_path) -> None:
     proc = FakeProc(tmp_path / "proc")
     cid = _cid()
