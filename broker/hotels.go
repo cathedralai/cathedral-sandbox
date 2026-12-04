@@ -425,7 +425,7 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 	hc.ReservationGeneration, hc.ReservationRef = 0, ""
 	if enroller {
 		if hc.MinerHotkey == "" || !hc.Sealed || (req.Verify != nil && !*req.Verify) ||
-			hc.ReservedFor != "" || hc.PinOnly || hc.Labels != nil || hc.DataConns != 0 || hc.DataConnWaitSeconds != 0 || hc.MemFullPct != nil || hc.PullOutsideSlot ||
+			hc.ReservedFor != "" || hc.PinOnly || hc.Labels != nil || hc.DataConns != 0 || hc.DataConnWaitSeconds != 0 || hc.MemFullPct != nil || hc.MemAdmitHeadroomGiB != nil || hc.PullOutsideSlot ||
 			hc.RefillImages != 0 || hc.RefillStopUsedPct != nil ||
 			!strings.HasPrefix(hc.API, "https://") || (hc.Health != "" && !strings.HasPrefix(hc.Health, "https://")) {
 			writeErr(w, 403, "enroller_scope", "miner enrollment requires a verified HTTPS sealed miner hotel without custom labels or reservation")
@@ -475,6 +475,9 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 		return
 	case checkMemFullPct(hc.MemFullPct) != nil:
 		writeErr(w, 400, "invalid_hotel", checkMemFullPct(hc.MemFullPct).Error())
+		return
+	case checkMemAdmitConfig(hc.MemAdmitHeadroomGiB) != nil:
+		writeErr(w, 400, "invalid_hotel", checkMemAdmitConfig(hc.MemAdmitHeadroomGiB).Error())
 		return
 	case !validAlertChat(hc.AlertChatID):
 		writeErr(w, 400, "invalid_hotel", "alert_chat_id must be a Telegram chat id (digits) or @channel")
@@ -1224,6 +1227,7 @@ func (b *broker) hotelDoc(h *hotel) map[string]any {
 		"mem_pct":      h.memPct, "mem_full_pct": b.memFullLimit(h), "mem_full": b.memFull(h),
 		"custom_guest_hold": holdDoc(v.hold)} // null when unset (custom_guest_hold.go)
 	diskDoc(h, d)
+	memAdmitDoc(h, d)
 	if p := b.probationDoc(h); p != nil {
 		d["probation"] = p
 	}

@@ -21,6 +21,8 @@
 //     a config file hotel (disk_admit_used_pct may be set, changed or
 //     removed: the hotel then admits by the disk_extra_gib rule again);
 //     pull_outside_slot of a config file hotel (create_pull.go);
+//     mem_admit_headroom_gib of a config file hotel (mem_admit.go; set,
+//     changed or removed);
 //     refill_images and refill_stop_used_pct of a config file hotel
 //     (refill.go).
 //
@@ -114,10 +116,11 @@ type reloadSummary struct {
 	HotelsDiskLineChanged []string `json:"hotels_disk_admit_changed"`
 	HotelsPullChanged     []string `json:"hotels_pull_outside_slot_changed"`
 	HotelsRefillChanged   []string `json:"hotels_refill_changed"`
+	HotelsMemAdmitChanged []string `json:"hotels_mem_admit_changed"`
 }
 
 func (s reloadSummary) empty() bool {
-	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
+	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemAdmitChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
 		!s.HostDataChanged && !s.MinerCapsChanged
 }
 
@@ -272,7 +275,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	// Lists are [] when empty, never null: readers index them.
 	sum := reloadSummary{GuestsAdded: []string{}, GuestKeysChanged: []string{}, GuestLimitsChanged: []string{},
 		HotelsAdded: []string{}, HotelsDrainChanged: []string{}, HotelsDiskLineChanged: []string{}, HotelsPullChanged: []string{},
-		HotelsRefillChanged: []string{}}
+		HotelsRefillChanged: []string{}, HotelsMemAdmitChanged: []string{}}
 	if raw, err := hex.DecodeString(wantSHA); err != nil || len(raw) != sha256.Size {
 		return sum, &reloadErr{400, "invalid_sha256", "sha256 must be the hex SHA-256 of the config file"}
 	}
@@ -313,7 +316,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		newHotelCfg[hc.ID] = true
 		if o, ok := oldHotels[hc.ID]; ok {
 			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "hippius_admit_used_pct": true,
-				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true}) {
+				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_admit_headroom_gib": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
 		}
@@ -501,6 +504,22 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		h.cfg.HippiusAdmitUsedPct = copyDiskLine(hc.HippiusAdmitUsedPct)
 		h.cfgMu.Unlock()
 		sum.HotelsDiskLineChanged = append(sum.HotelsDiskLineChanged, hc.ID)
+	}
+	// mem_admit_headroom_gib: swap the pointer like the disk lines above.
+	// Readers (memFits, the capacity docs) hold b.mu, which this block holds.
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || diskLineEqual(o.MemAdmitHeadroomGiB, hc.MemAdmitHeadroomGiB) {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.MemAdmitHeadroomGiB = copyDiskLine(hc.MemAdmitHeadroomGiB)
+		h.cfgMu.Unlock()
+		sum.HotelsMemAdmitChanged = append(sum.HotelsMemAdmitChanged, hc.ID)
 	}
 	// pull_outside_slot: read by createPullFor under h.cfgMu. Pulls already
 	// running finish; marks stay and only matter while it is on.

@@ -141,6 +141,22 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   full memory limit. Such a hotel shows 0 free rooms, and the operator stats
   show `mem_full: true`. When every eligible hotel is full this way, a
   create gets 429 `no_free_rooms`.
+- Memory limit rule (`mem_admit.go`). Use alone cannot see rooms that will
+  grow: on 4 Dec 2026 a 128 GiB guest took 35 rooms with 228 GiB of limits.
+  A hotel with `"mem_admit_headroom_gib": N` in its
+  config entry takes a room only while the memory limits of its rooms
+  (`resources.memory_gib`, hotel default 4; every guest's room, ready rooms
+  and rooms queued, creating or being deleted included) plus the new room's
+  limit are at most the guest MemTotal (health `machine.ram_gib`) less N.
+  With no MemTotal reading, or after a start before the first room list
+  answers, the hotel takes no room. `max_slots` and `mem_full_pct` still
+  apply. Absent: no limit rule, as before. 0 to 1024; a config reload
+  changes it (`hotels_mem_admit_changed`). A create no hotel has the memory
+  for gets 429 `no_free_rooms`; `free_rooms` counts only the rooms of the
+  default 4 GiB that still fit. The operator capacity and hotel docs show
+  `mem_admit_headroom_gib`, `mem_total_gib`, `mem_limits_gib` and
+  `mem_admit_free_gib`. N covers what is not a room (guest kernel, dockerd,
+  the hotel API).
 - Disk budget (AB#831, `disk.go`). A room's disk is its
   `resources.disk_gib` (hotel default 10 GiB). A hotel with
   `"disk_extra_gib": N` in its config entry takes a room above 10 GiB only
@@ -1501,7 +1517,7 @@ POST /v1/broker/config/reload   operator key   {"sha256": "<sha256 of the config
 
 - The broker reads its config file again and runs the start's config checks on it. `thin-broker -check-config -config <file>` runs the same checks with no side effect (exit 0 or 1). Not covered (checked only at start; a reload cannot change them anyway): `listen`, `uncertain_create_hold_seconds`, `usage_meter_every_seconds`, `ready_rooms`.
 - The file is compared with the last file applied, not with live state, so a runtime PATCH stays unless the file changed that field.
-- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain`, `disk_admit_used_pct` (set, changed, or removed back to the `disk_extra_gib` rule; the same 1 to 99 check as a start) and `hippius_admit_used_pct` (the line for a Hippius sandbox room, needs `disk_admit_used_pct` and at least it; the answer lists the hotel ids in `hotels_disk_admit_changed`); a config hotel's `pull_outside_slot` (`hotels_pull_outside_slot_changed`), and `refill_images` and `refill_stop_used_pct` (`hotels_refill_changed`).
+- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain`, `disk_admit_used_pct` (set, changed, or removed back to the `disk_extra_gib` rule; the same 1 to 99 check as a start) and `hippius_admit_used_pct` (the line for a Hippius sandbox room, needs `disk_admit_used_pct` and at least it; the answer lists the hotel ids in `hotels_disk_admit_changed`); a config hotel's `pull_outside_slot` (`hotels_pull_outside_slot_changed`), and `refill_images` and `refill_stop_used_pct` (`hotels_refill_changed`); a config hotel's `mem_admit_headroom_gib` (set, changed or removed; `hotels_mem_admit_changed`).
 - Anything else (a removed guest or hotel, any other field) answers 409 `needs_restart` naming each field, and nothing changes. A wrong sha256 answers 409 `config_changed`; a file that would not start answers 400 `invalid_config`.
 - A measurement that leaves the list refuses its hotels at once; every gated hotel is checked again under the new lists. A removed `sealed_host_data` entry applies at the hotel's next successful check.
 - The answer lists ids and counts only, never a key or hash.

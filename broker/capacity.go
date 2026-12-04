@@ -229,7 +229,9 @@ func (b *broker) reportedFreeIn(h *hotel, now time.Time, mb *minerBudget) int {
 	if f > 0 && h.roomDataPct != nil && !b.diskFits(h, baseRoomDiskGiB) {
 		return 0
 	}
-	return f
+	// A hotel with the memory limit rule offers no more rooms of the
+	// default memory than its memory still fits (mem_admit.go).
+	return b.memFreeRooms(h, f)
 }
 
 // admissibleFreeIn is admissibleFree with the miner caps (placement.go) read
@@ -392,6 +394,7 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			d["rooms_in_use"] = e.h.used()
 			diskDoc(e.h, d) // disk budget (disk.go, AB#831)
 			b.diskFullDoc(e.h, d)
+			memAdmitDoc(e.h, d) // memory limit rule (mem_admit.go)
 			out = append(out, d)
 			b.addTotals(totals, e, now, sum)
 			continue
