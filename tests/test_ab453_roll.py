@@ -72,6 +72,13 @@ case "$args" in
     n=$(cat "$F/rooms.txt")
     # A guest-TLS hotel: the host has no hotel key, as post_hotel.sh answers it.
     [ "$n" = nokey ] && { echo '{"status": 0, "error": "no guest ip or key file in sealed.env"}'; exit 0; }
+    # A guest-TLS hotel whose host still holds a key file: its guest serves only /room/attestation
+    # on the plain port (https_required); 403other is any other 403.
+    case "$n" in https|403other)
+      [ "$n" = https ] && c=https_required || c=forbidden
+      body=$(python3 -c "import base64,json,sys; print(base64.b64encode(json.dumps({'error': {'code': sys.argv[1], 'message': 'x'}}).encode()).decode())" "$c")
+      echo "{\"status\": 403, \"body_b64\": \"$body\"}"; exit 0 ;;
+    esac
     body=$(python3 -c "import base64,json,sys; print(base64.b64encode(json.dumps({'sandboxes': [{}]*int(sys.argv[1])}).encode()).decode())" "$n")
     echo "{\"status\": 200, \"body_b64\": \"$body\"}"; exit 0 ;;
 esac
@@ -964,6 +971,9 @@ def test_unknown_hotel_or_missing_route_refuses_when_the_hotel_document_does_not
 # The host cannot ask a guest-TLS hotel's API for its rooms. Only the broker's restart guard can prove
 # it empty; the broker's hotel document (rooms_in_use) is never a substitute (it leaves out rooms the
 # guard counts), and a broker without the guard refuses.
+# The host cannot list a guest-TLS hotel's rooms in two ways: no hotel key on the host ("nokey"), or a
+# guest that answers the plain port with 403 https_required ("https", the fed85a0f Escape build).
+NO_ROOM_LIST = ["nokey", "https"]
 NOT_DRAINED = {"error": {"code": "restart_refused", "message": "x"},
                "check": {"restart_ok": False, "count_known": True, "rooms": 0, "reasons": ["the hotel is not drained"]}}
 
@@ -972,9 +982,10 @@ NOT_DRAINED = {"error": {"code": "restart_refused", "message": "x"},
     (404, {"error": {"code": "hotel_not_found", "message": "no hotel x"}}),  # broker before the guard
     (404, "404 page not found"),                                              # no guard route at all
 ])
-def test_guest_tls_hotel_without_a_restart_guard_refuses_even_at_zero_broker_rooms(env, code, body):
+@pytest.mark.parametrize("no_list", NO_ROOM_LIST)
+def test_guest_tls_hotel_without_a_restart_guard_refuses_even_at_zero_broker_rooms(env, no_list, code, body):
     e, fake, _ = env
-    (fake / "rooms.txt").write_text("nokey")
+    (fake / "rooms.txt").write_text(no_list)
     (fake / "hotel.json").write_text(json.dumps({"id": HOTEL, "drain": True, "rooms_in_use": 0}))
     guard(fake, code, body)
     r = run(e, "apply", HOTEL)
@@ -989,9 +1000,10 @@ def test_guest_tls_hotel_without_a_restart_guard_refuses_even_at_zero_broker_roo
      "reasons": ["the hotel is not drained", "the room count is not known (no good room list from the hotel)"]},
     {"restart_ok": False, "count_known": True, "rooms": 0, "reasons": ["the hotel is not drained", "1 unreaped"]},
 ])
-def test_guest_tls_hotel_refuses_unless_the_guard_proves_zero(env, check):
+@pytest.mark.parametrize("no_list", NO_ROOM_LIST)
+def test_guest_tls_hotel_refuses_unless_the_guard_proves_zero(env, no_list, check):
     e, fake, _ = env
-    (fake / "rooms.txt").write_text("nokey")
+    (fake / "rooms.txt").write_text(no_list)
     guard(fake, 409, {"error": {"code": "restart_refused", "message": "x"}, "check": check})
     r = run(e, "apply", HOTEL)
     assert r.returncode == 1
@@ -999,9 +1011,10 @@ def test_guest_tls_hotel_refuses_unless_the_guard_proves_zero(env, check):
     no_mutation(fake)
 
 
-def test_guest_tls_hotel_with_an_unreadable_guard_refuses(env):
+@pytest.mark.parametrize("no_list", NO_ROOM_LIST)
+def test_guest_tls_hotel_with_an_unreadable_guard_refuses(env, no_list):
     e, fake, _ = env
-    (fake / "rooms.txt").write_text("nokey")
+    (fake / "rooms.txt").write_text(no_list)
     guard(fake, 200, "not json")
     r = run(e, "apply", HOTEL)
     assert r.returncode == 1
@@ -1010,9 +1023,10 @@ def test_guest_tls_hotel_with_an_unreadable_guard_refuses(env):
 
 
 @pytest.mark.parametrize("before", [NOT_DRAINED, GUARD_OK])
-def test_guest_tls_hotel_rolls_when_the_guard_proves_zero(env, before):
+@pytest.mark.parametrize("no_list", NO_ROOM_LIST)
+def test_guest_tls_hotel_rolls_when_the_guard_proves_zero(env, no_list, before):
     e, fake, home = env
-    (fake / "rooms.txt").write_text("nokey")
+    (fake / "rooms.txt").write_text(no_list)
     # preflight reads the guard before the drain (not drained is its only reason), the later checks after
     guard(fake, 409 if before is NOT_DRAINED else 200, before)
     curl = fake.parent / "bin" / "curl"
@@ -1029,6 +1043,17 @@ def test_guest_tls_hotel_rolls_when_the_guard_proves_zero(env, before):
     assert "ssh install" in c
     assert "GET hotel" not in c  # the broker's hotel document is never the room count
     assert "PHASE=done" in (home / "state" / f"{HOTEL}.env").read_text()
+
+
+def test_any_other_403_from_the_hotel_is_an_unknown_count_even_when_the_guard_says_ok(env):
+    e, fake, _ = env
+    (fake / "rooms.txt").write_text("403other")
+    guard(fake, 200, GUARD_OK)
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "rooms=?" in r.stdout, r.stdout
+    assert "GET restart-check" not in calls(fake)  # an unknown 403 never falls back to the guard
+    no_mutation(fake)
 
 
 # install-sealed.sh refuses to restart a miner-mode guest (SEALED_MINER=1) unless told the hotel was
