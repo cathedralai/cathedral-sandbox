@@ -225,6 +225,14 @@ func (b *broker) reportedFree(h *hotel, now time.Time) int {
 }
 
 func (b *broker) reportedFreeIn(h *hotel, now time.Time, mb *minerBudget) int {
+	// A hotel offers no more rooms of the default memory than its memory
+	// rules still fit: the limit rule and the hotel's quota (mem_admit.go).
+	return b.memFreeRooms(h, b.slotFreeIn(h, now, mb))
+}
+
+// slotFreeIn is reportedFreeIn before the memory rules: admissibleFreeIn, and
+// 0 when the base disk does not fit. Caller holds b.mu.
+func (b *broker) slotFreeIn(h *hotel, now time.Time, mb *minerBudget) int {
 	f := b.admissibleFreeIn(h, now, mb)
 	if f > 0 && h.roomDataPct != nil && !b.diskFits(h, baseRoomDiskGiB) {
 		return 0
@@ -288,10 +296,14 @@ func (b *broker) capacityDoc(e capacityEntry, now time.Time, mb *minerBudget) ma
 	if r := h.reservedFor(); r != "" {
 		reserved = r
 	}
+	sf := b.slotFreeIn(h, now, mb)
 	d := map[string]any{
 		"id": h.cfg.ID, "class": hotelClass(h), "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent,
-		"free_rooms": b.reportedFreeIn(h, now, mb), "source": e.source, "down_since": downSince(h),
-		"reserved_for": reserved, "slots": h.slots, "admission": b.admissionDoc(h, now),
+		"free_rooms": b.memFreeRooms(h, sf), "source": e.source, "down_since": downSince(h),
+		// free_rooms_by_size: free rooms of each memory size, GiB as the key
+		// (mem_admit.go). free_rooms is the "4" entry.
+		"free_rooms_by_size": b.memFreeRoomsBySize(h, sf),
+		"reserved_for":       reserved, "slots": h.slots, "admission": b.admissionDoc(h, now),
 		// last_ok_at: the last good /room/health answer. health_late: rooms
 		// answer but health is slow; the hotel is still up and placed (AB#869).
 		"last_ok_at": lastOKAt(h), "health_late": h.healthLate,
@@ -330,6 +342,10 @@ type classTotals struct {
 	ListSilent int `json:"list_silent"`
 	Slots      int `json:"slots"`
 	FreeRooms  int `json:"free_rooms"`
+	// FreeRoomsBySize adds each hotel's free_rooms_by_size. A miner cap
+	// shared by several hotels is taken once for free_rooms only, so the
+	// sizes under the default can count it more than once.
+	FreeRoomsBySize map[string]int `json:"free_rooms_by_size"`
 }
 
 // addTotals adds h to the class totals. It takes h's free rooms from mb, so
@@ -358,7 +374,14 @@ func (b *broker) addTotals(t map[string]*classTotals, e capacityEntry, now time.
 		c.Placeable++
 	}
 	c.Slots += h.slots
-	f := b.reportedFreeIn(h, now, mb)
+	sf := b.slotFreeIn(h, now, mb)
+	f := b.memFreeRooms(h, sf)
+	if c.FreeRoomsBySize == nil {
+		c.FreeRoomsBySize = map[string]int{}
+	}
+	for k, n := range b.memFreeRoomsBySize(h, sf) {
+		c.FreeRoomsBySize[k] += n
+	}
 	mb.consume(h, f)
 	c.FreeRooms += f
 }
@@ -392,6 +415,7 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			d["rooms_in_use"] = e.h.used()
 			diskDoc(e.h, d) // disk budget (disk.go, AB#831)
 			b.diskFullDoc(e.h, d)
+			memAdmitDoc(e.h, d) // memory limit rule (mem_admit.go)
 			out = append(out, d)
 			b.addTotals(totals, e, now, sum)
 			continue

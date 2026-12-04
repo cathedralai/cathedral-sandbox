@@ -1001,7 +1001,7 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 		}
 	}
 	for _, k := range b.poolKeysByNeedLocked(h, ph) {
-		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && poolStartOK(h, k) {
+		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && b.memFits(h, memGiBOf(k.resources)) && poolStartOK(h, k) {
 			if at.Before(now) {
 				at = now
 			}
@@ -1343,18 +1343,18 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	}
 	p := b.pool
 	body := poolCreateBody(k)
-	pl := placement{diskGiB: k.diskGiB}
+	pl := placement{diskGiB: k.diskGiB, memGiB: memGiBOf(k.resources)}
 	b.mu.Lock()
 	ph := p.hotel(h.cfg.ID)
 	// Read again at dispatch: the step's reads and deletes ran since the plan.
-	if why := b.poolCreateRefusalLocked(h, ph, time.Now()); why != "" || !b.poolNeedsLocked(h, ph, &k) || !h.warm[k.image] || !b.diskFits(h, k.diskGiB) || !poolStartOK(h, &k) {
+	if why := b.poolCreateRefusalLocked(h, ph, time.Now()); why != "" || !b.poolNeedsLocked(h, ph, &k) || !h.warm[k.image] || !b.diskFits(h, k.diskGiB) || !b.memFits(h, pl.memGiB) || !poolStartOK(h, &k) {
 		b.mu.Unlock()
 		<-h.sem
 		return
 	}
-	rm := &room{h: h, guest: poolGuestID, state: stCreating, since: time.Now(), diskGiB: k.diskGiB}
+	rm := &room{h: h, guest: poolGuestID, state: stCreating, since: time.Now(), diskGiB: k.diskGiB, memGiB: pl.memGiB}
 	h.creating++
-	h.holdDisk(pl, 1)
+	h.holdCreate(pl, 1)
 	h.place(rm)
 	ph.creating[k.name]++
 	tStart := time.Now()
@@ -1367,7 +1367,7 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 
 	b.mu.Lock()
 	h.creating--
-	h.holdDisk(pl, -1)
+	h.holdCreate(pl, -1)
 	ph.creating[k.name]--
 	delete(ph.started, rm)
 	if errors.Is(err, errHotelBusy) {

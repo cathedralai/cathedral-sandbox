@@ -172,6 +172,12 @@ type hotelConfig struct {
 	// that holds many rooms needs a lower mark than a plain one. Nil: the
 	// broker-wide value. 1 to 100. PATCH sets or clears it live.
 	MemFullPct *float64 `json:"mem_full_pct,omitempty"`
+	// MemAdmitHeadroomGiB: admit by the rooms' memory limits, not by use
+	// (mem_admit.go). Set, the hotel takes a room only while the memory
+	// limits of its rooms (queued and creating creates too) plus the new
+	// room's limit fit its guest MemTotal less this many GiB. Nil: no limit
+	// rule, as before. 0 to 1024. A config reload changes it.
+	MemAdmitHeadroomGiB *float64 `json:"mem_admit_headroom_gib,omitempty"`
 }
 
 type guestConfig struct {
@@ -475,6 +481,7 @@ type room struct {
 	since    time.Time
 	vanished time.Time
 	diskGiB  int // resources.disk_gib; 0: unknown, the hotel default (disk.go)
+	memGiB   int // resources.memory_gib; 0: unknown, the hotel default (mem_admit.go)
 	// deleteSent: the guest asked for the delete. A room marked deleting by
 	// the sync loop alone may be listed again (a late list) and come back.
 	deleteSent bool
@@ -534,6 +541,7 @@ type hotel struct {
 	claims       int // prefetch, workspace create and prewarm calls selected here and not ended (pin_only.go)
 	diskPending  int // extra disk GiB of the creates in queued and creating (disk.go)
 	bigPending   int // whole disk GiB of the creates above bigRoomDiskGiB in queued and creating (disk.go)
+	memPending   int // memory limit GiB of the creates in queued and creating (mem_admit.go)
 	backoffUntil time.Time
 	secretCalls  int             // secret calls admitted here and not ended (custom_guest_hold.go)
 	secretClosed string          // the launch whose kit_down PATCH closed secret admission here; memory only
@@ -582,6 +590,11 @@ type hotel struct {
 	memPct          float64
 	memGiB          float64
 	roomDataPct     *float64 // live.room_data_used_pct of the last good health; nil: no reading (disk.go)
+	memTotalGiB     float64  // machine.ram_gib (the guest MemTotal) of the last health that sent it; 0: none yet (mem_admit.go)
+	quotaMemGiB     float64  // limits.memory_gib of the last good /v1/quota; 0: none, or the read failed (mem_admit.go)
+	quotaMemUsedGiB float64  // usage.memory_gib of that answer (mem_admit.go)
+	quotaListedGiB  float64  // limits of the rooms listed when that answer was taken (mem_admit.go)
+	leftoverMemGiB  int      // limits of the rooms failed creates left behind, in the last good list; not in rooms (mem_admit.go)
 	load1           float64
 	containers      int
 	apiRunning      int
@@ -1093,6 +1106,9 @@ func prepareConfigHotel(c config, hc hotelConfig) (*hotel, error) {
 	if err := checkMemFullPct(hc.MemFullPct); err != nil {
 		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
 	}
+	if err := checkMemAdmitConfig(hc.MemAdmitHeadroomGiB); err != nil {
+		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
+	}
 	k, err := os.ReadFile(hc.KeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("hotel %s key: %w", hc.ID, err)
@@ -1406,7 +1422,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 	total := 0.0
 	weight := make([]float64, len(hotels))
 	for i, h := range hotels {
-		if exclude[h] || !pl.allows(h) || !b.diskFitsPlaced(h, pl) {
+		if exclude[h] || !pl.allows(h) || !b.diskFitsPlaced(h, pl) || !b.memFits(h, pl.memGiB) {
 			continue
 		}
 		// require_chip_id is a hard constraint: a hotel on another chip never gets weight,
@@ -1572,7 +1588,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			}
 			// A hotel would take the room but for its disk: sold out of disk,
 			// not of rooms.
-			// The disk extra is held on the hotel (holdDisk) from pick until
+			// The disk extra is held on the hotel (holdCreate) from pick until
 			// the room is known or the create ends (disk.go).
 			diskOnly := last.status == 0 && b.pick(tried, pl.withoutDisk()) != nil
 			b.mu.Unlock()
@@ -1597,7 +1613,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		tried[h] = true
 		h.queued++
 		g.queued++
-		h.holdDisk(pl, 1)
+		h.holdCreate(pl, 1)
 		b.mu.Unlock()
 
 		// Wait for a create slot. A create that waits too long moves to
@@ -1625,7 +1641,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		if b.dedicatedStaleLocked(pl) {
 			h.queued--
 			g.queued--
-			h.holdDisk(pl, -1)
+			h.holdCreate(pl, -1)
 			b.mu.Unlock()
 			<-h.sem
 			return finish(dedicatedStaleResult(pl))
@@ -1639,7 +1655,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		if stale || freshStale {
 			h.queued--
 			g.queued--
-			h.holdDisk(pl, -1)
+			h.holdCreate(pl, -1)
 			b.mu.Unlock()
 			<-h.sem
 			if pl.fresh != nil {
@@ -1654,7 +1670,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			// waited for a slot: start no room.
 			h.queued--
 			g.queued--
-			h.holdDisk(pl, -1)
+			h.holdCreate(pl, -1)
 			b.mu.Unlock()
 			<-h.sem
 			if gone {
@@ -1664,7 +1680,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		}
 		b.mu.Unlock()
 		tDispatch := time.Now()
-		rm := &room{h: h, guest: g.cfg.ID, state: stCreating, since: tDispatch, diskGiB: pl.diskGiB}
+		rm := &room{h: h, guest: g.cfg.ID, state: stCreating, since: tDispatch, diskGiB: pl.diskGiB, memGiB: pl.memGiB}
 		b.mu.Lock()
 		if h.drain() && h.lentFrom() != "" {
 			// Drained while this create waited for its slot. A lent hotel's
@@ -1672,7 +1688,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			// the create again.
 			h.queued--
 			g.queued--
-			h.holdDisk(pl, -1)
+			h.holdCreate(pl, -1)
 			b.mu.Unlock()
 			<-h.sem
 			if pl.fresh != nil {
@@ -1725,7 +1741,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 
 		b.mu.Lock()
 		h.creating--
-		h.holdDisk(pl, -1) // a started room counts in h.rooms from here (same b.mu hold)
+		h.holdCreate(pl, -1) // a started room counts in h.rooms from here (same b.mu hold)
 		if errors.Is(err, errCreateDeadline) {
 			// The create's deadline passed while it waited for a data
 			// connection: never sent, so as errHotelBusy nothing to reap.
@@ -1947,6 +1963,7 @@ func (b *broker) createMany(ctx context.Context, g *guestState, payload map[stri
 	payload["labels"] = labels
 	delete(payload, "count")
 	pl.diskGiB = diskGiBOf(payload["resources"])
+	pl.memGiB = memGiBOf(payload["resources"])
 	body, _ := json.Marshal(payload)
 	results := make([]createResult, count)
 	if count == 1 {
@@ -3451,6 +3468,11 @@ type healthDoc struct {
 		// RoomDataPct: use of the scratch that holds the room disks (disk.go).
 		RoomDataPct *float64 `json:"room_data_used_pct"`
 	} `json:"live"`
+	// Machine.RAMGiB: the guest MemTotal (room_health.py machine.ram_gib),
+	// what the memory limit rule fits rooms into (mem_admit.go).
+	Machine struct {
+		RAMGiB *float64 `json:"ram_gib"`
+	} `json:"machine"`
 
 	// PoolStart: the hotel takes a pool create with start and a ready probe
 	// (spec 2a); absent: no.
@@ -3464,7 +3486,8 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	herr := h.getJSON(ctx, h.cfg.Health, "/room/health", nil, &hd)
 	healthMs := ms(time.Since(t0))
 	var quota struct {
-		Usage map[string]float64 `json:"usage"`
+		Usage  map[string]float64 `json:"usage"`
+		Limits map[string]float64 `json:"limits"` // memory_gib: the hotel's memory quota (mem_admit.go)
 	}
 	qerr := h.getJSON(ctx, h.cfg.API, "/v1/quota", nil, &quota)
 	var list struct {
@@ -3590,6 +3613,9 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		}
 		h.memPct, h.memGiB, h.load1 = hd.Live.MemPct, hd.Live.MemGiB, hd.Live.Load1
 		h.roomDataPct = hd.Live.RoomDataPct
+		if r := hd.Machine.RAMGiB; r != nil && *r > 0 {
+			h.memTotalGiB = *r // an answer without it keeps the last: MemTotal moves only with a new guest
+		}
 		if hd.SandboxesRunning != nil {
 			h.containers = *hd.SandboxesRunning
 		}
@@ -3610,6 +3636,9 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.apiDeleting = int(quota.Usage["deleting_sandboxes"])
 		h.removingDiskGiB = int(quota.Usage["removing_disk_gib"])
 	}
+	// Run last, after the room list below, so the rooms it lists and the
+	// quota's usage are from the same pass (mem_admit.go).
+	defer h.noteQuotaMem(quota.Limits, quota.Usage, qerr == nil)
 	// Slot delivery credits only a trusted health report this tick (AB#331).
 	b.recordDelivery(h, offered, now, slotsTrusted) // before the room list return: a failed list does not stop the count
 	if lerr != nil {
@@ -3623,12 +3652,15 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	if list.APIStartedAt != "" {
 		h.apiStartedAt = list.APIStartedAt
 	}
+	leftoverMem := 0
 	for _, s := range list.Sandboxes {
 		seen[s.ID] = true
 		// A room a failed create left behind is not the guest's room: the
 		// guest got its room elsewhere or an error. It is never adopted (or
-		// billed) under the guest label; it waits for its removal.
+		// billed) under the guest label; it waits for its removal. Its memory
+		// still counts until a list no longer shows it (mem_admit.go).
 		if h.recordedLeftover(s.ID, s.Labels) {
+			leftoverMem += roomMemGiB(memGiBOf(s.Resources))
 			leftover[s.Labels[batchLabel]] = true
 			if rm := h.rooms[s.ID]; rm != nil { // adopted before the request was recorded
 				b.release(h, rm)
@@ -3638,6 +3670,9 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		if rm := h.rooms[s.ID]; rm != nil {
 			if d := diskGiBOf(s.Resources); d > 0 {
 				rm.diskGiB = d
+			}
+			if m := memGiBOf(s.Resources); m > 0 {
+				rm.memGiB = m
 			}
 			rm.noteListed(s.Labels, s.ExpiresAt, s.State, s.EndReason)
 			b.noteListedExpiryLocked(rm, s.ExpiresAt, listAsked) // a claimed room's billing deadline (claims_deadline.go)
@@ -3651,7 +3686,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 			}
 			continue
 		}
-		rm := &room{hid: s.ID, id: h.cfg.ID + "." + s.ID, h: h, guest: s.Labels[guestLabel], state: stRunning, since: now, born: now, diskGiB: diskGiBOf(s.Resources)}
+		rm := &room{hid: s.ID, id: h.cfg.ID + "." + s.ID, h: h, guest: s.Labels[guestLabel], state: stRunning, since: now, born: now, diskGiB: diskGiBOf(s.Resources), memGiB: memGiBOf(s.Resources)}
 		rm.noteListed(s.Labels, s.ExpiresAt, s.State, s.EndReason)
 		h.rooms[s.ID] = rm
 		if b.adoptMappedLocked(h, rm) { // a claimed room after a restart: the journal's customer (claims_state.go)
@@ -3663,6 +3698,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.place(rm)
 		b.forgetEnded(rm.guest, rm.id) // a late list: the room is back
 	}
+	h.leftoverMemGiB = leftoverMem
 	for _, s := range list.Sandboxes {
 		// Every listed room uses compute. After the loop above, one not in
 		// the room map is a recorded leftover of a failed create (usage_meter.go).

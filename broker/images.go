@@ -114,6 +114,9 @@ type placement struct {
 	// diskGiB: the create's resources.disk_gib (0: the hotel default). Above
 	// the base disk it must fit a hotel's disk budget (disk.go).
 	diskGiB int
+	// memGiB: the create's resources.memory_gib (0: the hotel default). It
+	// must fit a hotel's memory limit rule (mem_admit.go).
+	memGiB int
 	// registryAuth: the create carries the guest's own registry login
 	// (image.registry_auth, AB#817). Only a hotel whose create leg is
 	// encrypted to the room runtime matches (encryptedCreateLeg), on every
@@ -257,10 +260,10 @@ func (b *broker) noRoomReason(pl placement) createResult {
 		case b.freeFor(h) > 0 && mb.limit(h) == 0:
 			full++ // a miner cap (placement.go) takes no more rooms here
 			capped++
-		case b.freeFor(h) > 0:
+		case b.freeFor(h) > 0 && b.memFits(h, pl.memGiB):
 			free++
 		default:
-			full++
+			full++ // out of slots, or of memory under its limit rule (mem_admit.go)
 		}
 	}
 	unavailable := down + draining + silent + resting + pending
@@ -652,6 +655,7 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 		if free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
 			free = 0
 		}
+		free = b.memFreeRooms(h, free) // no more default rooms than its memory rules fit (mem_admit.go)
 		labels := h.labels()
 		if labels == nil {
 			labels = map[string]string{}
