@@ -12,6 +12,7 @@ recorded kill; one test kills a real process through the real /proc (Linux only)
 
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
 import sys
@@ -57,10 +58,14 @@ class FakeProc:
         self.add(sentry, ["runsc-sandbox", "--root=/run/containerd/runc/pool-room-r1", "boot", bundle, cid])
         self.add(gofer, ["runsc-gofer", "--root=/run/containerd/runc/pool-room-r1", "gofer", bundle])
 
-    def kill(self, pid: int, sig: int) -> None:
+    def kill(self, proc: Path, pid: int, start: str) -> None:
+        """The _sigkill_pinned contract on this tree: only the process that started at *start*."""
+        assert proc == self.root
         if self.refuse:
             raise PermissionError(1, "Operation not permitted")
-        self.signals.append((pid, sig))
+        if guest._proc_start_time(proc, pid) != start:  # noqa: SLF001
+            return
+        self.signals.append((pid, signal.SIGKILL))
         if pid not in self.survivors:
             # The parent has not reaped it yet: a zombie, which holds no memory.
             stat = self.root / str(pid) / "stat"
@@ -113,15 +118,22 @@ def test_kill_says_why_it_did_not_free_the_room(tmp_path, setup, outcome) -> Non
     assert kill_runsc_room(cid, timeout=0.3, proc=proc.root, kill=proc.kill) == outcome
 
 
-def test_a_reused_pid_is_never_signalled(tmp_path, monkeypatch) -> None:
+def test_a_pid_taken_by_another_process_is_never_signalled(tmp_path) -> None:
     proc = FakeProc(tmp_path / "proc")
     cid = _cid()
     proc.add_room(cid, sentry=100, gofer=101)
-    scanned = runsc_room_processes(cid, proc=proc.root)
-    # Between the scan and the kill the sentry exits and its pid goes to another process.
-    (proc.root / "100" / "stat").write_text("100 (bash) S " + " ".join(["0"] * 18 + ["9999"] + ["0"] * 10) + "\n")
-    monkeypatch.setattr(guest, "runsc_room_processes", lambda *_a, **_k: scanned)
-    assert kill_runsc_room(cid, timeout=1.0, proc=proc.root, kill=proc.kill) == "killed"
+    seen: list[tuple[int, str]] = []
+
+    def kill(root: Path, pid: int, start: str) -> None:
+        if pid == 100:
+            # Between the scan and the kill the sentry exits and its pid goes to another process.
+            (root / "100" / "stat").write_text("100 (bash) S " + " ".join(["0"] * 18 + ["9999"] + ["0"] * 10) + "\n")
+        seen.append((pid, start))
+        proc.kill(root, pid, start)
+
+    assert kill_runsc_room(cid, timeout=1.0, proc=proc.root, kill=kill) == "killed"
+    # The kill gets the start time of the scan, so the new owner of pid 100 is spared.
+    assert sorted(seen) == [(100, "4242"), (101, "4242")]
     assert proc.signals == [(101, signal.SIGKILL)]
 
 
@@ -137,6 +149,23 @@ def test_kill_ends_a_real_process_named_like_a_sentry(tmp_path) -> None:
             time.sleep(0.05)
         assert list(runsc_room_processes(cid)) == [child.pid]
         assert kill_runsc_room(cid, timeout=5.0) == "killed"
+        assert child.wait(timeout=5) == -signal.SIGKILL
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="needs Linux pidfds")
+def test_pinned_kill_spares_a_process_with_another_start_time() -> None:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        start = guest._proc_start_time(Path("/proc"), child.pid)  # noqa: SLF001
+        assert start is not None
+        # The pid now names a process that started at another time: never signalled.
+        guest._sigkill_pinned(Path("/proc"), child.pid, str(int(start) + 1))  # noqa: SLF001
+        with pytest.raises(subprocess.TimeoutExpired):
+            child.wait(timeout=0.5)
+        guest._sigkill_pinned(Path("/proc"), child.pid, start)  # noqa: SLF001
         assert child.wait(timeout=5) == -signal.SIGKILL
     finally:
         child.kill()

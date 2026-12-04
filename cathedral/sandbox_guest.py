@@ -303,12 +303,34 @@ def runsc_room_processes(container_id: str, *, proc: Path = Path("/proc")) -> di
     return found
 
 
+def _sigkill_pinned(proc: Path, pid: int, start: str) -> None:
+    """SIGKILL *pid* only while it is the process that started at *start*.
+
+    The pidfd pins one process: once it is open a recycled pid cannot take the signal, and
+    the start time read after the open proves the pinned process is the one scanned. A
+    process gone or replaced is skipped. PermissionError: the kernel refused the signal.
+    """
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        if _proc_start_time(proc, pid) != start:
+            return
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    finally:
+        os.close(fd)
+
+
 def kill_runsc_room(
     container_id: str,
     *,
     timeout: float,
     proc: Path = Path("/proc"),
-    kill: Callable[[int, int], None] = os.kill,
+    kill: Callable[[Path, int, str], None] = _sigkill_pinned,
 ) -> str:
     """SIGKILL a room's runsc sentry and gofer from the guest, then wait up to *timeout* for them to go.
 
@@ -322,12 +344,8 @@ def kill_runsc_room(
         return "not_found"
     refused = False
     for pid, start in targets.items():
-        if _proc_start_time(proc, pid) != start:
-            continue  # gone since the scan; never signal a pid that now names another process
         try:
-            kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            kill(proc, pid, start)
         except PermissionError:
             refused = True
     if refused:
@@ -338,6 +356,7 @@ def kill_runsc_room(
             return "outlived"
         time.sleep(FORCE_KILL_POLL_SECONDS)
     return "killed"
+
 
 # The image probe (AB#732): the same checks as the single probes, in one sh.
 # bash: `bash -c :` runs. timeout: GNU `timeout 5 true` first, then BusyBox
@@ -2108,7 +2127,7 @@ class DockerGuestProvider:
         self._force_kill_after = _env_float("CATHEDRAL_SANDBOX_FORCE_KILL_AFTER", 60.0)
         self._force_kill_timeout = _env_float("CATHEDRAL_SANDBOX_FORCE_KILL_TIMEOUT", 10.0, minimum=0.1)
         self._proc_root = Path("/proc")
-        self._kill_process: Callable[[int, int], None] = os.kill
+        self._kill_process: Callable[[Path, int, str], None] = _sigkill_pinned
         self._reconcile_interval = _env_float("CATHEDRAL_SANDBOX_RECONCILE_SECONDS", 60.0)
         self._last_reconcile: float | None = None
         # AB#920: GET, wait and list read every room's engine state from one docker ps, at most once
