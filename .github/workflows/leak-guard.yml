@@ -19,7 +19,9 @@ concurrency:
 jobs:
   scan:
     name: Leak guard
-    runs-on: ubuntu-latest
+    # CI_RUNS_ON (repository variable, JSON) moves this job, as in ci.yml. Unset keeps
+    # ubuntu-latest. Fork pull requests always stay on ubuntu-latest.
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 5
 
     steps:
