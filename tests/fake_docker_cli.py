@@ -10,6 +10,7 @@ call log. Only the commands DockerGuestProvider uses are modelled.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import stat
@@ -761,4 +762,23 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
     # AB#650 ownership store: isolated per test under tmp_path.
     monkeypatch.setenv("CATHEDRAL_IMAGE_OWNERS_PATH", str(tmp_path / "image-owners.json"))
     monkeypatch.setenv("CATHEDRAL_SHARED_HOTEL_BUILDS", "allow")
+    # dockerd's registry check (GET /distribution) goes to the socket, not the
+    # CLI: answer it from behaviour "registry" {image: {"anonymous": bool,
+    # "logins": [[user, password], ...]}}. An image not listed is public.
+    from cathedral.sandbox_guest import DockerClient
+
+    def registry_access(self, image, *, registry_auth=None):
+        with open(str(state_path) + ".lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = json.loads(state_path.read_text())
+            state.setdefault("registry_calls", []).append([image, registry_auth["username"] if registry_auth else ""])
+            state_path.write_text(json.dumps(state))
+        rule = state["behaviour"].get("registry", {}).get(image)
+        if rule is None:
+            return True
+        if registry_auth is None:
+            return bool(rule.get("anonymous"))
+        return [registry_auth["username"], registry_auth["password"]] in rule.get("logins", [])
+
+    monkeypatch.setattr(DockerClient, "registry_access", registry_access)
     return FakeDocker(state_path)
