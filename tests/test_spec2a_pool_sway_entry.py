@@ -24,8 +24,9 @@ from tests.fake_docker_cli import FakeDocker, install
 
 SHIPPED = Path(__file__).resolve().parents[1] / "cathedral" / "start_commands.json"
 SWAY_ARGV = ("/usr/local/bin/desktop-supervisor",)
-# cathedral-desktop :pool-sway-<sha>: placeholder until the publish run gives the digest.
-SWAY_DIGEST = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+# cathedral-desktop :pool-sway-b857953c6cbc3a09d8ff771a3e638029455c3938, publish run 47277787208 (an OCI index:
+# linux/amd64 plus its attestation manifest, as the benched bench-sway image).
+SWAY_DIGEST = "sha256:5807abd7b65996da5e8e31ce0c67d690a94a8c181ab6274394c2cc45e0360b39"
 PROBE = ("sh", "-c", "grep -qx ready /run/desktop/state")  # spec 2a r3 3.1
 TIGERVNC_POOL_ARGV = ("desktop-up", "--foreground", "--vnc-auth", "none", "--web-listen", "127.0.0.1")
 TIGERVNC_POOL_DIGEST = "sha256:2bbb6194a63caba5448ff5d42bca369100aa77cc275725cef094cc4e53eca24c"
