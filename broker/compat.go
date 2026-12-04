@@ -1665,7 +1665,7 @@ func (b *broker) freeRoomsFor(g *guestState) int {
 		if !h.ok || !g.allowsHotel(h) || h.closedToShared() || !b.admitted(h, time.Now()) {
 			continue // a pin_only hotel is no free room for unmarked creates (pin_only.go)
 		}
-		if f := b.freeFor(h); f > 0 {
+		if f := h.capByMemQuota(b.freeFor(h), 0, time.Now()); f > 0 { // 4 GiB rooms on a mem_quota_admit hotel (quota_mem.go)
 			free += f
 		}
 	}

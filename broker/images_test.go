@@ -139,6 +139,24 @@ type fakeHotel struct {
 	// roomResources: a room GET carries the resources the create sent, as
 	// the real hotel's room document does (room_storage_test.go).
 	roomResources bool
+	// /v1/quota memory (quota_mem_test.go). memQuota set: the answer has
+	// limits.memory_gib and usage.memory_gib, the sum of the listed rooms'
+	// memory_gib (4 when absent) plus memHidden, memory the room list does
+	// not show (a room being deleted). quotaFail: answer 503.
+	memQuota  *int
+	memHidden int
+	quotaFail bool
+}
+
+// memQuotaDoc is the /v1/quota answer of a hotel with memQuota set, as the
+// hotel's quota() builds it. Caller holds f.mu.
+func (f *fakeHotel) memQuotaDoc() map[string]any {
+	used := f.memHidden
+	for _, rm := range f.rooms {
+		used += roomMemGiB(memGiBOf(rm["resources"]))
+	}
+	return map[string]any{"limits": map[string]any{"running_sandboxes": 100, "vcpu": 400, "memory_gib": *f.memQuota},
+		"usage": map[string]any{"running_sandboxes": len(f.rooms), "memory_gib": used}}
 }
 
 type fakeFilePut struct {
@@ -410,6 +428,10 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"live": f.healthLive})
 	case p == "/room/health" && f.healthRuntime != "":
 		writeJSON(w, 200, map[string]any{"runtime": f.healthRuntime, "kernel_isolation": true})
+	case p == "/v1/quota" && f.quotaFail:
+		writeErr(w, 503, "busy", "quota did not answer")
+	case p == "/v1/quota" && f.memQuota != nil:
+		writeJSON(w, 200, f.memQuotaDoc())
 	case p == "/room/health" || p == "/v1/quota" || p == "/v1/status":
 		writeJSON(w, 200, map[string]any{})
 	case strings.HasSuffix(p, "/network") && r.Method == "PUT":

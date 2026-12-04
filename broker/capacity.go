@@ -225,11 +225,19 @@ func (b *broker) reportedFree(h *hotel, now time.Time) int {
 }
 
 func (b *broker) reportedFreeIn(h *hotel, now time.Time, mb *minerBudget) int {
+	return b.reportedFreeSized(h, now, mb, 0)
+}
+
+// reportedFreeSized is reportedFreeIn for rooms of memGiB (0: the hotel
+// default, 4 GiB): on a mem_quota_admit hotel, capped at the rooms of that
+// size its memory quota still takes (quota_mem.go), as pickIn caps them.
+// Caller holds b.mu.
+func (b *broker) reportedFreeSized(h *hotel, now time.Time, mb *minerBudget, memGiB int) int {
 	f := b.admissibleFreeIn(h, now, mb)
 	if f > 0 && h.roomDataPct != nil && !b.diskFits(h, baseRoomDiskGiB) {
 		return 0
 	}
-	return f
+	return h.capByMemQuota(f, memGiB, now)
 }
 
 // admissibleFreeIn is admissibleFree with the miner caps (placement.go) read
@@ -392,6 +400,7 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			d["rooms_in_use"] = e.h.used()
 			diskDoc(e.h, d) // disk budget (disk.go, AB#831)
 			b.diskFullDoc(e.h, d)
+			b.memQuotaDoc(e.h, now, docs, d) // memory quota rule (quota_mem.go)
 			out = append(out, d)
 			b.addTotals(totals, e, now, sum)
 			continue
