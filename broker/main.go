@@ -172,6 +172,10 @@ type hotelConfig struct {
 	// that holds many rooms needs a lower mark than a plain one. Nil: the
 	// broker-wide value. 1 to 100. PATCH sets or clears it live.
 	MemFullPct *float64 `json:"mem_full_pct,omitempty"`
+	// MemQuotaAdmit: take a room only while its memory fits what the hotel's
+	// own /v1/quota has left (quota_mem.go). Off by default: free slots alone,
+	// as before. Config file or operator join; a config reload changes it.
+	MemQuotaAdmit bool `json:"mem_quota_admit,omitempty"`
 }
 
 type guestConfig struct {
@@ -534,6 +538,7 @@ type hotel struct {
 	claims       int // prefetch, workspace create and prewarm calls selected here and not ended (pin_only.go)
 	diskPending  int // extra disk GiB of the creates in queued and creating (disk.go)
 	bigPending   int // whole disk GiB of the creates above bigRoomDiskGiB in queued and creating (disk.go)
+	memPending   int // memory GiB of the creates in queued and creating (quota_mem.go)
 	backoffUntil time.Time
 	secretCalls  int             // secret calls admitted here and not ended (custom_guest_hold.go)
 	secretClosed string          // the launch whose kit_down PATCH closed secret admission here; memory only
@@ -620,6 +625,10 @@ type hotel struct {
 	// never seen empty in between (pin_only.go occupancyKnown). Guarded by
 	// broker.mu.
 	lostPending int
+	// quotaMem: the memory of the hotel's last good /v1/quota read; memSent:
+	// the creates answered since (quota_mem.go). Guarded by broker.mu.
+	quotaMem quotaMemRead
+	memSent  []memSend
 	// lostCreateUntil: until when a create sent here with no usable answer may
 	// still start a room (UnixNano; lend.go noteLostCreate).
 	lostCreateUntil atomic.Int64
@@ -1414,7 +1423,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 		if pl.requireChipID && !strings.EqualFold(h.adm.chipFull, pl.preferChipID) {
 			continue
 		}
-		if f := b.admissibleFreeIn(h, now, mb); f > 0 {
+		if f := h.capByMemQuota(b.admissibleFreeIn(h, now, mb), pl.memGiB, now); f > 0 {
 			weight[i] = h.weight(f)
 			total += weight[i]
 		}
@@ -1572,7 +1581,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			}
 			// A hotel would take the room but for its disk: sold out of disk,
 			// not of rooms.
-			// The disk extra is held on the hotel (holdDisk) from pick until
+			// The disk extra is held on the hotel (holdCreate) from pick until
 			// the room is known or the create ends (disk.go).
 			diskOnly := last.status == 0 && b.pick(tried, pl.withoutDisk()) != nil
 			b.mu.Unlock()
@@ -1597,7 +1606,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		tried[h] = true
 		h.queued++
 		g.queued++
-		h.holdDisk(pl, 1)
+		h.holdCreate(pl, 1)
 		b.mu.Unlock()
 
 		// Wait for a create slot. A create that waits too long moves to
@@ -1625,7 +1634,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		if b.dedicatedStaleLocked(pl) {
 			h.queued--
 			g.queued--
-			h.holdDisk(pl, -1)
+			h.holdCreate(pl, -1)
 			b.mu.Unlock()
 			<-h.sem
 			return finish(dedicatedStaleResult(pl))
@@ -1639,7 +1648,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		if stale || freshStale {
 			h.queued--
 			g.queued--
-			h.holdDisk(pl, -1)
+			h.holdCreate(pl, -1)
 			b.mu.Unlock()
 			<-h.sem
 			if pl.fresh != nil {
@@ -1654,7 +1663,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			// waited for a slot: start no room.
 			h.queued--
 			g.queued--
-			h.holdDisk(pl, -1)
+			h.holdCreate(pl, -1)
 			b.mu.Unlock()
 			<-h.sem
 			if gone {
@@ -1672,7 +1681,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			// the create again.
 			h.queued--
 			g.queued--
-			h.holdDisk(pl, -1)
+			h.holdCreate(pl, -1)
 			b.mu.Unlock()
 			<-h.sem
 			if pl.fresh != nil {
@@ -1725,7 +1734,10 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 
 		b.mu.Lock()
 		h.creating--
-		h.holdDisk(pl, -1) // a started room counts in h.rooms from here (same b.mu hold)
+		h.holdCreate(pl, -1) // a started room counts in h.rooms from here (same b.mu hold)
+		if createMayHoldRoom(status, err) {
+			h.noteMemSent(pl.memGiB, tDone) // until a quota read asked after the answer (quota_mem.go)
+		}
 		if errors.Is(err, errCreateDeadline) {
 			// The create's deadline passed while it waited for a data
 			// connection: never sent, so as errHotelBusy nothing to reap.
@@ -1947,6 +1959,7 @@ func (b *broker) createMany(ctx context.Context, g *guestState, payload map[stri
 	payload["labels"] = labels
 	delete(payload, "count")
 	pl.diskGiB = diskGiBOf(payload["resources"])
+	pl.memGiB = memGiBOf(payload["resources"])
 	body, _ := json.Marshal(payload)
 	results := make([]createResult, count)
 	if count == 1 {
@@ -3464,8 +3477,10 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	herr := h.getJSON(ctx, h.cfg.Health, "/room/health", nil, &hd)
 	healthMs := ms(time.Since(t0))
 	var quota struct {
-		Usage map[string]float64 `json:"usage"`
+		Limits map[string]float64 `json:"limits"`
+		Usage  map[string]float64 `json:"usage"`
 	}
+	quotaAsked := time.Now() // a create answered before this is in the answer's usage (quota_mem.go)
 	qerr := h.getJSON(ctx, h.cfg.API, "/v1/quota", nil, &quota)
 	var list struct {
 		Sandboxes []struct {
@@ -3610,6 +3625,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.apiDeleting = int(quota.Usage["deleting_sandboxes"])
 		h.removingDiskGiB = int(quota.Usage["removing_disk_gib"])
 	}
+	h.noteQuotaMem(quota.Limits, quota.Usage, qerr == nil, quotaAsked, now)
 	// Slot delivery credits only a trusted health report this tick (AB#331).
 	b.recordDelivery(h, offered, now, slotsTrusted) // before the room list return: a failed list does not stop the count
 	if lerr != nil {

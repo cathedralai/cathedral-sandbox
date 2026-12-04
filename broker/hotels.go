@@ -426,7 +426,7 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 	if enroller {
 		if hc.MinerHotkey == "" || !hc.Sealed || (req.Verify != nil && !*req.Verify) ||
 			hc.ReservedFor != "" || hc.PinOnly || hc.Labels != nil || hc.DataConns != 0 || hc.DataConnWaitSeconds != 0 || hc.MemFullPct != nil || hc.PullOutsideSlot ||
-			hc.RefillImages != 0 || hc.RefillStopUsedPct != nil ||
+			hc.RefillImages != 0 || hc.RefillStopUsedPct != nil || hc.MemQuotaAdmit ||
 			!strings.HasPrefix(hc.API, "https://") || (hc.Health != "" && !strings.HasPrefix(hc.Health, "https://")) {
 			writeErr(w, 403, "enroller_scope", "miner enrollment requires a verified HTTPS sealed miner hotel without custom labels or reservation")
 			return
@@ -1224,6 +1224,11 @@ func (b *broker) hotelDoc(h *hotel) map[string]any {
 		"mem_pct":      h.memPct, "mem_full_pct": b.memFullLimit(h), "mem_full": b.memFull(h),
 		"custom_guest_hold": holdDoc(v.hold)} // null when unset (custom_guest_hold.go)
 	diskDoc(h, d)
+	var mb *minerBudget // as reportedFree reads the miner caps
+	if h.cfg.MinerHotkey != "" {
+		mb = b.minerBudgetNow()
+	}
+	b.memQuotaDoc(h, now, mb, d) // memory quota rule (quota_mem.go)
 	if p := b.probationDoc(h); p != nil {
 		d["probation"] = p
 	}

@@ -97,9 +97,11 @@ func checkDiskConfig(hc hotelConfig) error {
 	return nil
 }
 
-// holdDisk takes (sign 1) or gives back (sign -1) the extra disk of a create
-// of pl on h while it is queued or creating. Caller holds b.mu.
-func (h *hotel) holdDisk(pl placement, sign int) {
+// holdCreate takes (sign 1) or gives back (sign -1) the extra disk and the
+// memory (quota_mem.go) of a create of pl on h while it is queued or
+// creating. Caller holds b.mu.
+func (h *hotel) holdCreate(pl placement, sign int) {
+	h.memPending += sign * roomMemGiB(pl.memGiB)
 	if pl.diskGiB > bigRoomDiskGiB {
 		h.bigPending += sign * pl.diskGiB
 	}
