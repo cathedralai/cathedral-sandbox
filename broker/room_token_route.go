@@ -5,6 +5,7 @@ package main
 // With room_token_enabled on, a request whose Bearer is no guest key may carry a room
 // token (room_token.go) instead, on the command routes of the one room the token names:
 //
+//	POST   /v1/sandboxes/<room>/sealed-exec   a sealed command (the console terminal's)
 //	POST   /v1/sandboxes/<room>/exec          a sync command
 //	POST   /v1/sandboxes/<room>/execs         a background command
 //	GET    /v1/sandboxes/<room>/execs/<id>    its state and result
@@ -26,7 +27,7 @@ import (
 // is a command route a room token may use.
 func roomTokenRoute(method, tail string) bool {
 	switch {
-	case tail == "exec" || tail == "execs":
+	case tail == "sealed-exec" || tail == "exec" || tail == "execs":
 		return method == "POST"
 	case strings.HasPrefix(tail, "execs/"):
 		id := strings.TrimPrefix(tail, "execs/")

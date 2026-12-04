@@ -39,6 +39,25 @@ func TestRoomTokenRunsASyncExecOnItsRoom(t *testing.T) {
 	brokerSplit(t, hdr)
 }
 
+func TestRoomTokenRunsASealedExecByteForByte(t *testing.T) {
+	tc := newChain(t)
+	enableRoomTokens(tc)
+	bid, _ := sealedExecRoom(t, tc)
+	_, hid, _ := strings.Cut(bid, ".")
+	body := bytes.Replace(sealedExecRequest, []byte(`"ROOM"`), []byte(`"`+hid+`"`), 1)
+
+	resp, out := postSealedExec(t, tc, liveRoomToken(t, bid), bid, body)
+
+	if resp.StatusCode != 200 || !bytes.Equal(out, sealedExecAnswer) {
+		t.Fatalf("sealed exec with a room token: %d %s", resp.StatusCode, out)
+	}
+	// A token for another room never reaches this one.
+	other := tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
+	if resp, _ := postSealedExec(t, tc, liveRoomToken(t, other), bid, body); resp.StatusCode != 401 {
+		t.Fatalf("another room's token: %d, want 401", resp.StatusCode)
+	}
+}
+
 func TestRoomTokenRunsAndPollsABackgroundExec(t *testing.T) {
 	tc, release := execChain(t, t.TempDir())
 	enableRoomTokens(tc)
@@ -158,7 +177,10 @@ func TestRoomTokenRoute(t *testing.T) {
 		{"GET", "execs/", false},
 		{"GET", "execs/a/b", false},
 		{"POST", "exec/cancel", false},
-		{"POST", "sealed-exec", false},
+		{"POST", "sealed-exec", true},
+		{"GET", "sealed-exec", false},
+		{"POST", "sealed-secrets", false},
+		{"POST", "sealed-env", false},
 		{"GET", "files", false},
 		{"DELETE", "", false},
 		{"GET", "", false},

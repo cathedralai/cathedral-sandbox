@@ -302,8 +302,8 @@ room token verifies. `room_token.go` has the wire format and the checks.
 
 `room_token_enabled` (default off, needs the two above) lets a valid room
 token stand in for its room's guest key on that one room's command routes:
-`POST /v1/sandboxes/<room>/exec`, `POST .../execs`, and `GET` or `DELETE
-.../execs/<id>`. The request then runs as the room's guest would send it,
+`POST /v1/sandboxes/<room>/sealed-exec` (the console terminal), `POST
+.../exec`, `POST .../execs`, and `GET` or `DELETE .../execs/<id>`. The request then runs as the room's guest would send it,
 with every room check. Any other route or room, an expired, unsigned or
 unknown-kid token, a compat client, or the switch off gets the unknown key's
 401. `room_token_route.go`.
