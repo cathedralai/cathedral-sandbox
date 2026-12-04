@@ -142,6 +142,12 @@ type hotelConfig struct {
 	// value and none at or above it; disk_extra_gib is not counted. Nil: the
 	// disk_extra_gib rule above.
 	DiskAdmitUsedPct *float64 `json:"disk_admit_used_pct,omitempty"`
+	// ScratchGiB: the size of the volume room_data_used_pct is measured on
+	// (the sealed guest's scratch disk, SEALED_SCRATCH_GIB). With
+	// disk_admit_used_pct, a room above bigRoomDiskGiB is taken only while its
+	// whole disk fits under the admit line beside the hotel's other big rooms
+	// (disk.go). Nil: big rooms are admitted like any room. Restart only.
+	ScratchGiB *int `json:"scratch_gib,omitempty"`
 	// PullOutsideSlot: a create's image is pulled on this hotel before the
 	// create takes a create slot (create_pull.go). Off by default: the hotel
 	// create pulls it inside the slot, as before. A config reload changes it.
@@ -527,6 +533,7 @@ type hotel struct {
 	creating     int
 	claims       int // prefetch, workspace create and prewarm calls selected here and not ended (pin_only.go)
 	diskPending  int // extra disk GiB of the creates in queued and creating (disk.go)
+	bigPending   int // whole disk GiB of the creates above bigRoomDiskGiB in queued and creating (disk.go)
 	backoffUntil time.Time
 	secretCalls  int             // secret calls admitted here and not ended (custom_guest_hold.go)
 	secretClosed string          // the launch whose kit_down PATCH closed secret admission here; memory only

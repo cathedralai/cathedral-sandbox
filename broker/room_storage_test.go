@@ -1065,3 +1065,28 @@ func TestRoomStorageSandboxSwitchAloneRefreshesHealth(t *testing.T) {
 		t.Fatalf("health after a tick with only the sandbox switch on: %q", why)
 	}
 }
+
+// AB#1156 with the sandbox fallback: a big room whose whole disk does not fit
+// in a hotel's scratch is refused there for its disk only, so a guest on the
+// sandbox switch gets the fallback (base local disk, data on Hippius) while
+// the hotel is well under its admit line, not only once it is nearly full.
+func TestRoomStorageBigRoomThatDoesNotFitLocallyTakesTheFallback(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	for _, id := range []string{"a", "b", "c"} {
+		setAdmitByUse(rt.testChain, id, 86, pctp(10))
+		setScratch(rt.testChain, id, 100) // 76 GiB left under the line
+		setHotel(rt.testChain, id, func(h *hotel) { h.cfg.HippiusAdmitUsedPct = pctp(92) })
+	}
+	// g2 is not on the sandbox switch: refused as before.
+	status, hdr, doc := diskCall(t, rt.testChain, "key2", "POST", "/v1/sandboxes", roomStorageBody(150, "internet"), "")
+	wantDiskSoldOut(t, status, hdr, doc)
+	status, doc = rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(150, "internet"))
+	id, _ := doc["id"].(string)
+	if status != 202 || id == "" {
+		t.Fatalf("150 GiB room on a 100 GiB scratch at 10%%: %d %v", status, doc)
+	}
+	if sent := sentDisk(t, roomHotel(rt.testChain, id)); sent != float64(roomStorageLocalGiB) {
+		t.Fatalf("the hotel was asked for %v GiB, want %d", sent, roomStorageLocalGiB)
+	}
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+}
