@@ -1734,8 +1734,10 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 
 		b.mu.Lock()
 		h.creating--
-		h.holdCreate(pl, -1)            // a started room counts in h.rooms from here (same b.mu hold)
-		h.noteMemSent(pl.memGiB, tDone) // until a quota read asked after the answer (quota_mem.go)
+		h.holdCreate(pl, -1) // a started room counts in h.rooms from here (same b.mu hold)
+		if createMayHoldRoom(status, err) {
+			h.noteMemSent(pl.memGiB, tDone) // until a quota read asked after the answer (quota_mem.go)
+		}
 		if errors.Is(err, errCreateDeadline) {
 			// The create's deadline passed while it waited for a data
 			// connection: never sent, so as errHotelBusy nothing to reap.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -331,4 +332,35 @@ func TestPoolCreateRechecksMemQuotaBeforeItIsSent(t *testing.T) {
 			t.Fatal("a sent pool create holds no memory until the next quota read")
 		}
 	}
+}
+
+// Only a create that may have a room holds memory after its answer: a 4xx
+// refusal or a create never sent holds none (codex review of #974).
+func TestMemQuotaRefusedCreateHoldsNoMemory(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		err    error
+		want   bool
+	}{{202, nil, true}, {200, nil, true}, {502, nil, true}, {504, nil, true}, {0, errors.New("reply lost"), true},
+		{429, nil, false}, {400, nil, false}, {409, nil, false}, {0, errHotelBusy, false}, {0, errCreateDeadline, false}} {
+		if got := createMayHoldRoom(c.status, c.err); got != c.want {
+			t.Fatalf("createMayHoldRoom(%d, %v) = %v, want %v", c.status, c.err, got, c.want)
+		}
+	}
+
+	tc := newChain(t)
+	setMemQuota(tc, "b", 8)
+	memQuotaOn(tc, "b")
+	syncQuota(tc, "b")
+	tc.hotels["b"].mu.Lock()
+	tc.hotels["b"].createFail = 400
+	tc.hotels["b"].mu.Unlock()
+	if status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", memBody(8, "b")); status != 400 {
+		t.Fatalf("refused create: %d %v", status, doc)
+	}
+	tc.hotels["b"].mu.Lock()
+	tc.hotels["b"].createFail = 0
+	tc.hotels["b"].mu.Unlock()
+	tc.room(t, "key1", memBody(8, "b")) // no read since: the refusal held nothing
+	wantMemRefused(t, tc, memBody(8, "b"))
 }

@@ -1370,7 +1370,9 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	b.mu.Lock()
 	h.creating--
 	h.holdCreate(pl, -1)
-	h.noteMemSent(pl.memGiB, tDone) // until a quota read asked after the answer (quota_mem.go)
+	if createMayHoldRoom(status, err) {
+		h.noteMemSent(pl.memGiB, tDone) // until a quota read asked after the answer (quota_mem.go)
+	}
 	ph.creating[k.name]--
 	delete(ph.started, rm)
 	if errors.Is(err, errHotelBusy) {

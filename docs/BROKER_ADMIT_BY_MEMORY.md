@@ -25,8 +25,9 @@ the broker kept sending creates, and the hotel refused each one.
 - What the read cannot see yet is held on the hotel by the broker:
   - creates queued or in flight there (held from pick to answer; a queue move
     takes the hold along, like the disk hold);
-  - creates answered after the read was asked (dropped at the first read
-    asked after the answer).
+  - creates answered after the read was asked that may have a room (a 2xx,
+    a 5xx or a lost answer; not a 4xx or a create never sent), dropped at
+    the first read asked after the answer.
 - `free_gib = limits.memory_gib - usage.memory_gib - held`. A create that the
   read and the hold both count is a short false refusal, never an over-admit.
 

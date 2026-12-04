@@ -147,7 +147,7 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   room only while the room's `resources.memory_gib` (absent: 4) fits
   `limits.memory_gib - usage.memory_gib` of the hotel's own `/v1/quota`,
   less the creates queued or in flight there and those answered since that
-  read was asked. The sync loop reads it every pass. A read is good for 15 s;
+  read was asked that may have a room (a 2xx, a 5xx or a lost answer). The sync loop reads it every pass. A read is good for 15 s;
   with no good read (none yet, too old, or an answer without both memory
   fields) the hotel takes no room, that hotel only. The placer weighs a
   hotel by the rooms of the create's size that fit, so an 8 GiB create skips

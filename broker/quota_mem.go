@@ -29,6 +29,7 @@
 package main
 
 import (
+	"errors"
 	"math"
 	"strconv"
 	"time"
@@ -109,9 +110,21 @@ func (h *hotel) noteQuotaMem(limits, usage map[string]float64, ok bool, asked, n
 	h.memSent = keep
 }
 
-// noteMemSent records that a create of memGiB sent to h was answered at at:
-// its room counts until a quota read asked after at (any answer: a lost or
-// failed create may still have started one). Caller holds b.mu.
+// createMayHoldRoom reports whether a create that ended with status and err
+// may have a room on the hotel: a 2xx, a 5xx or a lost answer (the hotel may
+// fail after it started the room). A create never sent (errHotelBusy,
+// errCreateDeadline) or refused with a 4xx (the hotel's quota, validation and
+// auth refusals come before any room) has none, so it holds no memory.
+func createMayHoldRoom(status int, err error) bool {
+	if errors.Is(err, errHotelBusy) || errors.Is(err, errCreateDeadline) {
+		return false
+	}
+	return err != nil || status < 400 || status >= 500
+}
+
+// noteMemSent records that a create of memGiB sent to h was answered at at
+// (createMayHoldRoom): its room counts until a quota read asked after at.
+// Caller holds b.mu.
 func (h *hotel) noteMemSent(memGiB int, at time.Time) {
 	h.memSent = append(h.memSent, memSend{gib: roomMemGiB(memGiB), at: at})
 }
