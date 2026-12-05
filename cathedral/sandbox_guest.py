@@ -10,8 +10,10 @@ guest, and no path that pretends Kata or DinD when they are absent.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -20,6 +22,7 @@ import selectors
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -27,6 +30,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -834,6 +838,50 @@ class PullGate:
                 self._inflight -= 1
 
 
+DOCKER_SOCKET_DEFAULT = "/var/run/docker.sock"
+REGISTRY_CHECK_TIMEOUT_S = 60.0
+# dockerd's text for a registry that refused the caller (any HTTP status).
+_REGISTRY_REFUSED = re.compile(
+    r"unauthorized|denied|authentication required|not found|manifest unknown|no such image|access to the resource",
+    re.IGNORECASE,
+)
+
+
+def _docker_socket_path(image: str) -> str:
+    """The unix socket of the dockerd the docker CLI talks to.
+
+    CATHEDRAL_DOCKER_SOCKET first, then DOCKER_HOST as the CLI reads it (a
+    room-kit hotel runs its daemon on /run/pool-room/docker.sock and sets
+    DOCKER_HOST, room-kit/install.sh), else the default socket. A DOCKER_HOST
+    that is not unix:// has no socket to check through: fail closed.
+    """
+    explicit = os.environ.get("CATHEDRAL_DOCKER_SOCKET", "").strip()
+    if explicit:
+        return explicit
+    host = os.environ.get("DOCKER_HOST", "").strip()
+    if not host:
+        return DOCKER_SOCKET_DEFAULT
+    if host.startswith("unix://") and len(host) > len("unix://"):
+        return host[len("unix://"):]
+    raise SandboxOpError(
+        "image_pull_failed", 502, f"registry check for {image} failed: DOCKER_HOST is not a unix socket"
+    )
+
+
+class _DockerSocketConnection(http.client.HTTPConnection):
+    """HTTP to dockerd on its unix socket (the Engine API, no docker CLI)."""
+
+    def __init__(self, path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
 class DockerClient:
     """Real docker CLI only — every call hits the local daemon."""
 
@@ -1060,6 +1108,52 @@ class DockerClient:
                 pass
         self.pull(image, registry_auth=registry_auth)
         return True
+
+    def registry_access(self, image: str, *, registry_auth: Mapping[str, str] | None = None) -> bool:
+        """Ask the registry now whether *image* is served to exactly this login.
+
+        A docker pull of a digest that is already here makes no registry call,
+        so it proves nothing about the caller: on 4 Dec a create with no login,
+        and one with a wrong login, both started a private image another
+        create had pulled with its login. dockerd's GET /distribution/{name}/json
+        always asks the registry, over dockerd's own network path (its mirrors
+        first for an anonymous Hub ref). The login sent is the caller's or none,
+        never the hotel's own docker config.
+
+        True: the registry served the manifest. False: it refused this login.
+        Anything else (dockerd unreachable, a registry 5xx) raises
+        image_pull_failed: the caller fails closed.
+        """
+        name = image
+        headers: dict[str, str] = {}
+        if registry_auth is not None:
+            direct = hub_direct_ref(image)
+            if direct is not None:
+                # A Hub login goes to Hub itself, never a mirror (AB#817).
+                name = direct
+            auth = {
+                "username": registry_auth["username"],
+                "password": registry_auth["password"],
+                "serveraddress": _registry_host(name),
+            }
+            headers["X-Registry-Auth"] = base64.urlsafe_b64encode(json.dumps(auth).encode("utf-8")).decode("ascii")
+        conn = _DockerSocketConnection(_docker_socket_path(image), REGISTRY_CHECK_TIMEOUT_S)
+        try:
+            conn.request("GET", "/distribution/" + urllib.parse.quote(name, safe="/:@") + "/json", headers=headers)
+            response = conn.getresponse()
+            status = response.status
+            body = response.read(64 * 1024).decode("utf-8", "replace")
+        except OSError as exc:
+            raise SandboxOpError(
+                "image_pull_failed", 502, f"registry check for {image} failed: {type(exc).__name__}"
+            ) from None
+        finally:
+            conn.close()
+        if status == 200:
+            return True
+        if status in (401, 403, 404) or _REGISTRY_REFUSED.search(body):
+            return False
+        raise SandboxOpError("image_pull_failed", 502, f"registry check for {image} failed: dockerd answered {status}")
 
     def image_inspect(self, image: str) -> dict[str, Any]:
         result = self.run(
@@ -2296,6 +2390,13 @@ class DockerGuestProvider:
             # Preserve credential rechecks for private images and pull-policy always.
             if registry_auth is not None or image in self._auth_pulled or self._pull_policy == "always":
                 self._ensure_image(image, registry_auth=registry_auth, refresh=True)
+                if (registry_auth is not None or image in self._auth_pulled) and not self._client.registry_access(
+                    image, registry_auth=registry_auth
+                ):
+                    # The pull of a digest already here asked no registry.
+                    raise SandboxOpError(
+                        "image_pull_failed", 502, f"the registry refused {image} to this create's login"
+                    )
                 # Refresh may land a newer Id under the same tag; grant that Id
                 # so the post-authorize require() on the run Id can pass.
                 refreshed = self._image_id_after_auth(image, registry_auth=registry_auth)
@@ -2348,6 +2449,14 @@ class DockerGuestProvider:
                     "this guest cannot use that image on this hotel",
                 ) from None
             raise
+        # The pull alone is no grant: of a digest already here it asked no
+        # registry, and without a login it ran under the hotel's own config.
+        if not self._client.registry_access(image, registry_auth=registry_auth):
+            raise SandboxOpError(
+                "image_not_owned",
+                403,
+                "this guest cannot use that image on this hotel",
+            )
         image_id = self._image_id_after_auth(image, registry_auth=registry_auth)
         if image_id is None:
             raise SandboxOpError("image_pull_failed", 502, f"image {image} has no docker id after pull")
