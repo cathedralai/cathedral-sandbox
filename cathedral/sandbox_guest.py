@@ -21,8 +21,8 @@ import re
 import selectors
 import shlex
 import shutil
-import socket
 import signal
+import socket
 import stat
 import subprocess
 import sys
