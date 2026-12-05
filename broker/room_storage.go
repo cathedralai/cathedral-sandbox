@@ -11,7 +11,14 @@
 // its ordered disk is a Hippius folder, sbx/<room id>/, in the same
 // spaces, with the same signer, master key and scoped key rules as a VM
 // folder (vm_storage.go, vm_storage_wiring.go). Gate shut, guest not listed,
-// or a room that cannot reach the S3 endpoint: 429 disk_sold_out, as before.
+// or a room that cannot reach the S3 endpoint: 429 disk_sold_out, as before,
+// and the 429 says to set storage_network. A create that sets
+// "storage_network": true takes the fallback for such a room too: only then,
+// and only when the disk really overflows, its network becomes an allowlist
+// of the S3 host on port 443 (added to the customer's own allowlist if it has
+// one). The customer's network is never changed unasked; the answer's storage
+// block says network_added, and a later network change that would cut the host
+// is refused (409 storage_network_needed) unless it sends storage_network false.
 //
 // No hotel or kit change: a gVisor room cannot mount (no CAP_SYS_ADMIN, probe
 // of 3 Dec 2026), so there is no /storage mount. The broker writes an rclone
@@ -53,6 +60,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -107,7 +115,8 @@ type roomStorageLine struct {
 	State            string `json:"state"`
 	RetryAt          int64  `json:"retry_at,omitempty"`
 	DeletingSince    int64  `json:"deleting_since,omitempty"`
-	ClientSent       bool   `json:"client_sent,omitempty"` // the rclone binary is in the room
+	ClientSent       bool   `json:"client_sent,omitempty"`   // the rclone binary is in the room
+	NetAdded         bool   `json:"network_added,omitempty"` // storage_network: the broker added the S3 endpoint to the room's network
 }
 
 type roomStorageDoc struct {
@@ -126,7 +135,7 @@ func (l roomStorageLine) entry() *vmStorage {
 		TokenID: l.TokenID, ExpiresAt: l.ExpiresAt, PendingTokenID: l.PendingTokenID, PendingExpiresAt: l.PendingExpiresAt,
 		PrevTokenID: l.PrevTokenID, Seq: l.Seq, Created: l.Created, OrderedDiskGiB: l.OrderedDiskGiB, State: l.State,
 		RetryAt: l.RetryAt, DeletingSince: l.DeletingSince, Room: true, Guest: l.Guest, LocalDiskGiB: l.LocalDiskGiB,
-		ClientSent: l.ClientSent}
+		ClientSent: l.ClientSent, NetAdded: l.NetAdded}
 }
 
 func roomStorageLineOf(e *vmStorage) roomStorageLine {
@@ -134,7 +143,7 @@ func roomStorageLineOf(e *vmStorage) roomStorageLine {
 		ExpiresAt: e.ExpiresAt, PendingTokenID: e.PendingTokenID, PendingExpiresAt: e.PendingExpiresAt,
 		PrevTokenID: e.PrevTokenID, Seq: e.Seq, Created: e.Created, OrderedDiskGiB: e.OrderedDiskGiB,
 		LocalDiskGiB: e.LocalDiskGiB, State: e.State, RetryAt: e.RetryAt, DeletingSince: e.DeletingSince,
-		ClientSent: e.ClientSent}
+		ClientSent: e.ClientSent, NetAdded: e.NetAdded}
 }
 
 func (l roomStorageLine) check() error {
@@ -265,6 +274,7 @@ func (s *vmStore) roomStorageGateLocked(guest string, ordered int) bool {
 // placement and body, and the ordered size the guest asked for.
 type roomFallback struct {
 	ordered, local int
+	netAdded       bool // the room's network was widened to the S3 endpoint (storage_network)
 	pl             placement
 	body           []byte
 }
@@ -274,31 +284,52 @@ type roomFallback struct {
 // create bound to one hotel or one body (fresh, fork, workspace, dedicated),
 // and never for a room whose network cannot reach the S3 endpoint. Caller
 // holds no lock.
-func (b *broker) roomStorageFallback(g *guestState, pl placement, body []byte) *roomFallback {
+//
+// The room's network is the customer's security control and is never changed
+// unasked. A room that cannot reach the S3 endpoint takes the fallback only
+// when the create set storage_network: its network is then widened to the
+// endpoint on port 443 only (roomStorageNetwork), and the answer says so.
+// Without the flag the second result is true when the flag alone would have
+// opened the fallback, so the 429 can say how.
+func (b *broker) roomStorageFallback(g *guestState, pl placement, body []byte) (*roomFallback, bool) {
 	s := b.vms
 	if s == nil || s.st == nil || pl.diskGiB <= roomStorageLocalGiB ||
 		pl.fresh != nil || pl.only != nil || pl.snapshotRef != "" || pl.hotelWorkspace != "" || pl.dedicated != "" {
-		return nil
+		return nil, false
 	}
 	var payload map[string]any
 	if json.Unmarshal(body, &payload) != nil {
-		return nil
+		return nil, false
 	}
 	res, ok := payload["resources"].(map[string]any)
 	if !ok {
-		return nil
+		return nil, false
 	}
 	s.mu.Lock()
 	endpoint := s.st.cfg.S3Endpoint
 	open := s.roomStorageGateLocked(g.cfg.ID, pl.diskGiB)
 	s.mu.Unlock()
 	if !open {
-		return nil
+		return nil, false
 	}
 	u, err := url.Parse(endpoint)
-	if err != nil || !roomNetworkReaches(payload["network"], u.Hostname()) {
-		log.Printf("sandboxes: Hippius fallback not taken for guest %s: the room's network does not reach %s", g.cfg.ID, endpoint)
-		return nil
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	// The storage network opens port 443 only, so an endpoint on another port could not be reached.
+	if p := u.Port(); p != "" && p != "443" {
+		log.Printf("sandboxes: Hippius fallback not taken for guest %s: the endpoint %s is not on port 443", g.cfg.ID, endpoint)
+		return nil, false
+	}
+	foldNetworkAllow(payload)
+	netAdded := false
+	if !roomNetworkReaches(payload["network"], u.Hostname()) {
+		if !pl.storageNet {
+			log.Printf("sandboxes: Hippius fallback not taken for guest %s: the room's network does not reach %s and storage_network is not set", g.cfg.ID, endpoint)
+			return nil, true
+		}
+		payload["network"] = roomStorageNetwork(payload["network"], u.Hostname())
+		netAdded = true
 	}
 	// Only a hotel with a public egress_ip: the room's key names that address.
 	ids := b.roomStorageEgressHotels()
@@ -311,18 +342,89 @@ func (b *broker) roomStorageFallback(g *guestState, pl placement, body []byte) *
 	}
 	if len(ids) == 0 {
 		log.Printf("sandboxes: Hippius fallback not taken for guest %s: no hotel it may use has a public egress_ip label", g.cfg.ID)
-		return nil
+		return nil, false
 	}
 	res["disk_gib"] = roomStorageLocalGiB
 	local, err := json.Marshal(payload)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	lpl := pl
 	lpl.diskGiB = roomStorageLocalGiB
 	lpl.ids, lpl.prefer = ids, false // no "prefer" move to a hotel outside them
 	lpl.hippius = true               // may use hippius_admit_used_pct (disk.go)
-	return &roomFallback{ordered: pl.diskGiB, local: roomStorageLocalGiB, pl: lpl, body: local}
+	return &roomFallback{ordered: pl.diskGiB, local: roomStorageLocalGiB, pl: lpl, body: local, netAdded: netAdded}, false
+}
+
+// takeStorageNetwork reads and removes the create's storage_network flag: the
+// hotel never sees it. Absent or null is false; anything but a boolean is a 400.
+func takeStorageNetwork(payload map[string]any) (bool, *apiErr) {
+	v, ok := payload["storage_network"]
+	if !ok {
+		return false, nil
+	}
+	delete(payload, "storage_network")
+	switch t := v.(type) {
+	case nil:
+		return false, nil
+	case bool:
+		return t, nil
+	}
+	return false, &apiErr{400, "invalid_storage_network", "storage_network must be true or false"}
+}
+
+// roomStorageNetwork is the room's network with the S3 host on port 443 added.
+// deny_all, none and a missing network become an allowlist of that host alone.
+// An allowlist keeps its entries and its credentials and gains the host.
+// Only called for a network that does not reach host, so internet never gets here.
+func roomStorageNetwork(n any, host string) map[string]any {
+	entry := host + ":443"
+	if m, ok := n.(map[string]any); ok {
+		if mode, _ := m["mode"].(string); mode == "allowlist" {
+			out := make(map[string]any, len(m))
+			for k, v := range m {
+				out[k] = v
+			}
+			allow, _ := m["allow"].([]any)
+			out["allow"] = append(append([]any{}, allow...), entry)
+			return out
+		}
+	}
+	return map[string]any{"mode": "allowlist", "allow": []any{entry}}
+}
+
+// foldNetworkAllow turns the string form of a create's network ("allowlist"
+// with the list beside it in network_allow) into the object form the hotel
+// reads the same way, so the list is kept when the storage host is added and
+// is seen when the room's reach is checked. "public" is the old name of
+// "internet". Any other network is left as it is.
+func foldNetworkAllow(payload map[string]any) {
+	mode, ok := payload["network"].(string)
+	if !ok {
+		return
+	}
+	if mode == "public" {
+		mode = "internet"
+	}
+	allow, _ := payload["network_allow"].([]any)
+	if allow == nil {
+		allow = []any{}
+	}
+	payload["network"] = map[string]any{"mode": mode, "allow": allow}
+	delete(payload, "network_allow")
+}
+
+// canonAllowName is an allowlist entry as the hotel canonicalizes it for the
+// check of 443: lower case, no trailing dot, and no ":443" (which the hotel
+// also reads as ":0443"). Another port stays on the name, so it never matches.
+func canonAllowName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if i := strings.LastIndex(name, ":"); i > 0 {
+		if port, err := strconv.Atoi(name[i+1:]); err == nil && port == 443 {
+			name = name[:i]
+		}
+	}
+	return strings.TrimSuffix(name, ".")
 }
 
 // roomNetworkReaches: the room's network lets it reach host. internet does;
@@ -339,13 +441,16 @@ func roomNetworkReaches(n any, host string) bool {
 		mode, _ = v["mode"].(string)
 		allow, _ = v["allow"].([]any)
 	}
+	if mode == "public" { // the old name of internet
+		mode = "internet"
+	}
 	switch mode {
 	case "internet":
 		return true
 	case "allowlist":
 		for _, a := range allow {
 			name, _ := a.(string)
-			name = strings.ToLower(strings.TrimSpace(name))
+			name = canonAllowName(name)
 			if name == host || (strings.HasPrefix(name, "*.") && strings.HasSuffix(host, name[1:])) {
 				return true
 			}
@@ -356,7 +461,7 @@ func roomNetworkReaches(n any, host string) bool {
 
 // newRoomStorage records the folder of a room the fallback just started.
 // Nothing reaches Hippius here: the first key is minted by roomStorageEnsure.
-func (s *vmStore) newRoomStorage(id, guest string, ordered, local int) error {
+func (s *vmStore) newRoomStorage(id, guest string, ordered, local int, netAdded bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.st
@@ -371,7 +476,7 @@ func (s *vmStore) newRoomStorage(id, guest string, ordered, local int) error {
 		return errors.New("sandbox storage: no open space")
 	}
 	st.entries[id] = &vmStorage{VM: id, Kind: vmStorageKindHippius, Bucket: bucket, Prefix: "sbx/" + id + "/",
-		Created: s.now().Unix(), OrderedDiskGiB: ordered, State: vmStorageAttaching, Room: true, Guest: guest, LocalDiskGiB: local}
+		Created: s.now().Unix(), OrderedDiskGiB: ordered, State: vmStorageAttaching, Room: true, Guest: guest, LocalDiskGiB: local, NetAdded: netAdded}
 	st.roomsSeen.Store(true) // before the save: an answer may read it at once
 	if err := s.saveStorageLocked(); err != nil {
 		delete(st.entries, id)
@@ -415,7 +520,13 @@ func roomStorageView(e *vmStorage) map[string]any {
 	if state == vmStorageAttached && !e.ClientSent {
 		state = vmStorageAttaching
 	}
-	return map[string]any{"kind": e.Kind, "state": state, "local_gib": e.LocalDiskGiB, "config_path": roomStoragePath, "helper_path": roomStorageHelper}
+	v := map[string]any{"kind": e.Kind, "state": state, "local_gib": e.LocalDiskGiB, "config_path": roomStoragePath, "helper_path": roomStorageHelper}
+	if e.NetAdded {
+		// The customer asked for it (storage_network): say what the network allows.
+		v["network_added"] = true
+		v["network_note"] = "This room's network allows the encrypted storage host on port 443 only, because you set storage_network. Data leaves the room only as ciphertext, encrypted with a key that stays in the room."
+	}
+	return v
 }
 
 // roomStorageDocs gives each listed room with a folder its ordered disk_gib
@@ -1184,4 +1295,32 @@ func (b *broker) storageRoomFallbackSwitch(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	writeJSON(w, 200, map[string]any{"on": on, "fallback_guests": append([]string{}, guests...), "vm_fallback_on": st.buckets.FallbackOn})
+}
+
+// roomStorageNetworkGuard: "" lets a live network change through. For a room
+// whose disk is on Hippius it answers the refusal when the new policy would not
+// reach the S3 endpoint, unless the caller passed storage_network false, which
+// accepts that the storage stops syncing. The customer keeps the last word:
+// the room's data stays on Hippius and its network can be cut again at will.
+func (b *broker) roomStorageNetworkGuard(id string, net any, storageNetwork any) string {
+	if !b.roomHasStorage(id) {
+		return ""
+	}
+	if off, ok := storageNetwork.(bool); ok && !off {
+		return ""
+	}
+	s := b.vms
+	s.mu.Lock()
+	var host string
+	if s.st != nil {
+		if u, err := url.Parse(s.st.cfg.S3Endpoint); err == nil {
+			host = u.Hostname()
+		}
+	}
+	s.mu.Unlock()
+	if host == "" || roomNetworkReaches(net, host) {
+		return ""
+	}
+	return "this room's disk is on encrypted storage that syncs through " + host + " on port 443. " +
+		"Keep that host allowed, or send storage_network false to cut it and stop the storage from syncing."
 }
