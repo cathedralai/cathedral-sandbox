@@ -12,7 +12,7 @@ import (
 // AB#532: a hotel that holds a catalog image is preferred for a create of that
 // image, and a cold hotel still takes the create when no warm hotel has room.
 
-const warmImage = "alpine:3.20" // room-1x4 catalog image
+const warmImage = "alpine:3.20" // room-2x8 catalog image (room-1x4 is the pool desktop)
 
 func warmUp(tc *testChain, on bool, warm ...string) {
 	tc.b.mu.Lock()
@@ -35,7 +35,7 @@ func warmCreates(t *testing.T, tc *testChain, n int) map[string]int {
 	for i := 0; i < n; i++ {
 		setHotel(tc, "b", func(h *hotel) { h.createEWMA = 1 })
 		setHotel(tc, "c", func(h *hotel) { h.createEWMA = 1 })
-		h, _, _ := createdOn(t, tc, map[string]any{"template": "room-1x4"})
+		h, _, _ := createdOn(t, tc, map[string]any{"template": "room-2x8"})
 		got[h]++
 	}
 	return got
@@ -212,7 +212,7 @@ func compatWarmCreates(t *testing.T, tc *testChain, n int) map[string]int {
 		setHotel(tc, "b", func(h *hotel) { h.createEWMA = 1 })
 		setHotel(tc, "c", func(h *hotel) { h.createEWMA = 1 })
 		before := map[string]int{"b": creates(tc, "b"), "c": creates(tc, "c")}
-		status, doc := tc.clientCall(t, "POST", "/v1/sandboxes", mustMarshal(map[string]any{"template": "room-1x4"}), nil)
+		status, doc := tc.clientCall(t, "POST", "/v1/sandboxes", mustMarshal(map[string]any{"template": "room-2x8"}), nil)
 		if status != 201 {
 			t.Fatalf("compat create: %d %v", status, doc)
 		}

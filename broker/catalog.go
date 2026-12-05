@@ -84,11 +84,18 @@ var digestPin = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // LFM rollout order (publish, then pin the digest, then flip Sealed to ready):
 // 1.7B, VL, Omni, d1, Audio, d1-Omni, Base.
 var catalogTemplates = []catalogTemplate{
+	// room-1x4 is the pool desktop (spec 2a 3.6, chain step 8, AB#894): the
+	// one desktop image pinned by digest, its ENTRYPOINT and CMD run by the
+	// hotel's start allowlist (cathedral/start_commands.json, #953). A pool
+	// key needs a pinned image (loadReadyRooms). To revert, swap to the
+	// parent's binary with ALLOW_CATALOG_DIGEST at its digest, then revert
+	// this commit (docs/READY_ROOMS_SWITCH_ON.md, "Switch 2").
 	{
 		Name: "room-1x4", DisplayName: "room-1x4",
 		Description: "1 vCPU, 4 GiB room",
 		CPU:         1, MemoryGiB: 4, DiskGiB: 10,
-		Image: "alpine:3.20", Live: true, Sealed: sealedReady,
+		Image: pinnedImage(desktopRepo, desktopPoolDigest), Live: true, Sealed: sealedReady,
+		Start: "image",
 	},
 	{
 		Name: "room-2x8", DisplayName: "room-2x8",
@@ -155,6 +162,13 @@ var catalogTemplates = []catalogTemplate{
 		Image: pinnedImage("node", nodeDigest), Live: true, Sealed: sealedReady, SealedOnly: true,
 	},
 }
+
+// The pool desktop (cathedral-desktop :pool-e8821b0d, spec 2a): on the hotel
+// start allowlist with its ready probe since #953.
+const (
+	desktopRepo       = "ghcr.io/cathedralai/cathedral-desktop"
+	desktopPoolDigest = "sha256:2bbb6194a63caba5448ff5d42bca369100aa77cc275725cef094cc4e53eca24c"
+)
 
 // nodeDigest is node:22-slim (22-bookworm-slim).
 const nodeDigest = "sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee"

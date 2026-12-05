@@ -1,8 +1,9 @@
 package main
 
 // Spec 2a (AB#894), PR B: start keys, idle_mib, claim_internet and the
-// network at the claim. Inert until configured: no template sets Start or
-// DefaultNetwork, and no key sets claim_internet.
+// network at the claim. Inert until configured: no key sets claim_internet.
+// The switch (spec 2a 3.6, chain step 8) moves room-1x4 alone to the pool
+// desktop with Start "image"; no template sets DefaultNetwork.
 
 import (
 	"context"
@@ -16,24 +17,42 @@ import (
 	"time"
 )
 
-// Main's catalog digest before spec 2a. The build PR leaves it as it is, so a
-// swap needs no ALLOW_CATALOG_DIGEST (spec 2a 3.3 item 1).
-const catalogDigestBeforeSpec2a = "sha256:f06611e898219a1593d7d6f49b1864c8ee46100917049d96c13a37af661be1a6"
+// D_pre: main's catalog digest before the switch (spec 2a 3.6), unchanged by
+// the build PR (3.3 item 1). The rollback swaps to the switch commit's
+// parent with ALLOW_CATALOG_DIGEST=D_pre.
+const catalogDigestBeforeSwitch = "sha256:f06611e898219a1593d7d6f49b1864c8ee46100917049d96c13a37af661be1a6"
 
-func TestCatalogDigestUnchangedBySpec2aFields(t *testing.T) {
-	if got := catalogDigest(); got != catalogDigestBeforeSpec2a {
-		t.Fatalf("catalog digest %s, want %s: no template may set Start or DefaultNetwork before the switch", got, catalogDigestBeforeSpec2a)
+// The switch changes room-1x4's line alone: room-1x4 back on alpine with no
+// start hashes to D_pre. room-1x4 is the pool desktop pinned by digest with
+// start "image", shown in the catalog; no other template sets Start, and none
+// sets DefaultNetwork.
+func TestCatalogSwitchChangesOnlyRoom1x4(t *testing.T) {
+	pre := append([]catalogTemplate(nil), catalogTemplates...)
+	for i := range pre {
+		if pre[i].Name == "room-1x4" {
+			pre[i].Image, pre[i].Start = "alpine:3.20", ""
+		}
+	}
+	if got := catalogDigestOf(pre); got != catalogDigestBeforeSwitch {
+		t.Fatalf("the catalog without the switch hashes to %s, want D_pre %s: the switch commit must change only room-1x4", got, catalogDigestBeforeSwitch)
+	}
+	if catalogDigest() == catalogDigestBeforeSwitch {
+		t.Fatal("the catalog digest is still D_pre: the switch did not change it")
 	}
 	for _, tp := range catalogTemplates {
-		if tp.Start != "" || tp.DefaultNetwork != "" {
-			t.Fatalf("template %s sets start %q, default_network %q; the switch PR does that, not this one", tp.Name, tp.Start, tp.DefaultNetwork)
-		}
 		view := tp.catalogView()
-		if _, ok := view["start"]; ok {
-			t.Fatalf("template %s shows start", tp.Name)
+		if tp.DefaultNetwork != "" || view["default_network"] != nil {
+			t.Fatalf("template %s sets default_network %q", tp.Name, tp.DefaultNetwork)
 		}
-		if _, ok := view["default_network"]; ok {
-			t.Fatalf("template %s shows default_network", tp.Name)
+		if tp.Name == "room-1x4" {
+			want := "ghcr.io/cathedralai/cathedral-desktop@sha256:2bbb6194a63caba5448ff5d42bca369100aa77cc275725cef094cc4e53eca24c"
+			if tp.Image != want || tp.Start != "image" || view["start"] != "image" || !tp.Live || tp.Sealed != sealedReady {
+				t.Fatalf("room-1x4: image %s start %q view %v, want the pool desktop %s with start image, live and sealed-ready", tp.Image, tp.Start, view["start"], want)
+			}
+			continue
+		}
+		if _, ok := view["start"]; ok || tp.Start != "" {
+			t.Fatalf("template %s sets start %q", tp.Name, tp.Start)
 		}
 	}
 }
@@ -96,7 +115,11 @@ func TestApplyCatalogTemplateStartAndDefaultNetwork(t *testing.T) {
 		if e := applyCatalogTemplate(req); e != nil {
 			t.Fatal(e)
 		}
-		if _, ok := req["start"]; ok {
+		if name == "room-1x4" {
+			if req["start"] != "image" {
+				t.Fatalf("room-1x4: start %v, want image (the pool desktop)", req["start"])
+			}
+		} else if _, ok := req["start"]; ok {
 			t.Fatalf("%s got a start", name)
 		}
 		if _, ok := req["network"]; ok {
@@ -132,15 +155,17 @@ func createCounts(tc *testChain) map[string]int {
 	return out
 }
 
-// The build PR changes nothing for room-*: the hotel bodies of their compat
-// and native creates are today's, byte for byte (batch label masked): alpine,
-// no start, deny_all when no network is named.
-func TestRoomTemplateHotelBodiesAreUnchanged(t *testing.T) {
+// The hotel bodies of room-* compat and native creates, byte for byte (batch
+// label masked). room-2x8 and room-4x16 are today's: alpine, no start,
+// deny_all when no network is named. room-1x4 (the switch) is the pool
+// desktop by digest with start "image", still deny_all when no network is
+// named (no DefaultNetwork).
+func TestRoomTemplateHotelBodies(t *testing.T) {
 	tc := newChain(t)
 	for _, c := range []struct{ name, compat, native string }{
 		{"room-1x4",
-			`{"image":"alpine:3.20","labels":{"broker_batch":"B","broker_guest":"g1"},"network":{"allow":[],"mode":"deny_all"},"resources":{"disk_gib":10,"memory_gib":4,"vcpu":1},"ttl_seconds":3600}`,
-			`{"image":"alpine:3.20","labels":{"broker_batch":"B","broker_guest":"g1"},"network":{"allow":[],"mode":"deny_all"},"resources":{"disk_gib":10,"memory_gib":4,"vcpu":1}}`},
+			`{"image":"ghcr.io/cathedralai/cathedral-desktop@sha256:2bbb6194a63caba5448ff5d42bca369100aa77cc275725cef094cc4e53eca24c","labels":{"broker_batch":"B","broker_guest":"g1"},"network":{"allow":[],"mode":"deny_all"},"resources":{"disk_gib":10,"memory_gib":4,"vcpu":1},"start":"image","ttl_seconds":3600}`,
+			`{"image":"ghcr.io/cathedralai/cathedral-desktop@sha256:2bbb6194a63caba5448ff5d42bca369100aa77cc275725cef094cc4e53eca24c","labels":{"broker_batch":"B","broker_guest":"g1"},"network":{"allow":[],"mode":"deny_all"},"resources":{"disk_gib":10,"memory_gib":4,"vcpu":1},"start":"image"}`},
 		{"room-2x8",
 			`{"image":"alpine:3.20","labels":{"broker_batch":"B","broker_guest":"g1"},"network":{"allow":[],"mode":"deny_all"},"resources":{"disk_gib":10,"memory_gib":8,"vcpu":2},"ttl_seconds":3600}`,
 			`{"image":"alpine:3.20","labels":{"broker_batch":"B","broker_guest":"g1"},"network":{"allow":[],"mode":"deny_all"},"resources":{"disk_gib":10,"memory_gib":8,"vcpu":2}}`},
@@ -194,12 +219,32 @@ func loadPoolKeys(t *testing.T, keys ...readyRoomKeyEntry) (*broker, error) {
 }
 
 func TestReadyRoomsKeyEntrySpec2a(t *testing.T) {
-	// room-* are alpine by tag until the switch: a config naming one fails to
-	// load, so the keys enter the config only at the switch swap.
-	for _, name := range []string{"room-1x4", "room-2x8", "room-4x16"} {
+	// room-2x8 and room-4x16 are alpine by tag until their switch: a config
+	// naming one fails to load, so their keys enter the config only at their
+	// swap.
+	for _, name := range []string{"room-2x8", "room-4x16"} {
 		if _, err := loadPoolKeys(t, readyRoomKeyEntry{Template: name}); err == nil || !strings.Contains(err.Error(), "pinned by digest") {
 			t.Fatalf("%s: %v, want the pinned-template refusal", name, err)
 		}
+	}
+	// room-1x4 (the switch) loads as the swap's config names it: a start key
+	// on the pool desktop, with its own idle memory and internet at the
+	// claim. Its pool body is distinct from node-22's and stable: the bytes
+	// the front hashes into receipt 1, so a change retires every ready room.
+	desk, err := loadPoolKeys(t, readyRoomKeyEntry{Template: "node-22"}, readyRoomKeyEntry{Template: "room-1x4", IdleMiB: 400, ClaimInternet: true})
+	if err != nil {
+		t.Fatalf("the switch config: %v", err)
+	}
+	k1 := desk.pool.key("room-1x4")
+	if k1 == nil || k1.start != "image" || k1.idleMiB != 400 || !k1.claimInternet || k1.image != pinnedImage(desktopRepo, desktopPoolDigest) {
+		t.Fatalf("room-1x4 key %+v: want the pool desktop, start image, idle 400, claim_internet", k1)
+	}
+	wantBody := `{"image":"ghcr.io/cathedralai/cathedral-desktop@sha256:2bbb6194a63caba5448ff5d42bca369100aa77cc275725cef094cc4e53eca24c","labels":{"broker_guest":"cathedral-pool","cathedral_pool":"1"},"network":{"allow":[],"mode":"deny_all"},"resources":{"disk_gib":10,"memory_gib":4,"vcpu":1},"start":"image","ttl_seconds":14400}`
+	if got := string(poolCreateBody(*k1)); got != wantBody {
+		t.Fatalf("room-1x4 pool body\n got %s\nwant %s", got, wantBody)
+	}
+	if k1.bodySHA == desk.pool.key("node-22").bodySHA {
+		t.Fatal("room-1x4 and node-22 share a pool body")
 	}
 	for _, n := range []int{-1, poolIdleMiBMax + 1} {
 		if _, err := loadPoolKeys(t, readyRoomKeyEntry{Template: "node-22", IdleMiB: n}); err == nil || !strings.Contains(err.Error(), "idle_mib") {

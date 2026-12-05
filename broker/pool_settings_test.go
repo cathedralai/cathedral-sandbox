@@ -171,7 +171,7 @@ func TestReadyRoomsConfigRefusals(t *testing.T) {
 		"no state_dir":            func(c *config) { c.StateDir = "" },
 		"no key":                  func(c *config) { c.ReadyRooms.Keys = nil },
 		"unknown template":        func(c *config) { c.ReadyRooms.Keys = []readyRoomKeyEntry{{Template: "nope"}} },
-		"template not pinned":     func(c *config) { c.ReadyRooms.Keys = []readyRoomKeyEntry{{Template: "room-1x4"}} },
+		"template not pinned":     func(c *config) { c.ReadyRooms.Keys = []readyRoomKeyEntry{{Template: "room-2x8"}} },
 		"key twice":               func(c *config) { c.ReadyRooms.Keys = append(c.ReadyRooms.Keys, c.ReadyRooms.Keys[0]) },
 		"rig flag without pool":   func(c *config) { c.ReadyRooms = nil; c.ReadyRoomsUnsealedForTests = true },
 		"rig flag, public listen": func(c *config) { c.ReadyRoomsUnsealedForTests = true; c.Listen = "0.0.0.0:1" },
