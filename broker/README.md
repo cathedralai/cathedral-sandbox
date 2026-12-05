@@ -304,6 +304,16 @@ and one whose guest key is a self-serve key gets 409 `key_in_use`.
 can still reserve a hotel for a self-serve guest at runtime (hotel PATCH or
 join), which only narrows who else may use that hotel.
 
+### Console room tokens (spec 2d G7)
+
+`room_token_key_id` and `room_token_secret_file` set the shared HMAC key for
+the console room token the Polaris API mints (polariscomputer
+`cathedral_room_tokens.py`): a short-lived bearer naming one room. Both or
+neither. The file holds the raw secret, at least 32 bytes, mode 600 or 640,
+and is the same value as the API's `SESSION_GRANT_ROOM_TOKEN_SECRET`; the
+broker reads it at start only, so a change needs a restart. Neither set: no
+room token verifies. `room_token.go` has the wire format and the checks.
+
 ### Meter routes (AB#890)
 
 `meter_key_sha256` is the SHA-256 of a narrow key for an external meter (the

@@ -254,6 +254,13 @@ type config struct {
 	// rooms and freezes them when that guest's account runs out. Empty: both
 	// routes answer 404.
 	MeterKeySHA256 string `json:"meter_key_sha256,omitempty"`
+	// RoomTokenKeyID and RoomTokenSecretFile: the console room token (spec 2d G7,
+	// room_token.go). The kid the API signs with, and a file (mode 600 or 640) holding
+	// the raw shared HMAC secret, the API's SESSION_GRANT_ROOM_TOKEN_SECRET: the
+	// verifier recomputes the HMAC, so it needs the secret, never a hash, and the
+	// secret stays out of this file. Both or neither; neither: no room token verifies.
+	RoomTokenKeyID      string `json:"room_token_key_id,omitempty"`
+	RoomTokenSecretFile string `json:"room_token_secret_file,omitempty"`
 	// MinerHotkeyCaps is the operator-approved maximum number of joined hotels
 	// per miner hotkey. Miner joins without an entry are refused.
 	MinerHotkeyCaps map[string]int `json:"miner_hotkey_caps,omitempty"`
@@ -717,6 +724,7 @@ type broker struct {
 	portSockets      map[portSocketKey]int           // live port sockets by guest and hotel (guest_port_ws.go); guarded by mu
 	terminalWSIdle   time.Duration                   // idle close of a terminal socket; 0: defaultTerminalWSIdle (terminal_ws.go)
 	hostProbes       hostProbes                      // the last ledger read of each VM host (host_probe.go)
+	roomTokens       roomTokenSecrets                // console room token secrets by kid, read at start (room_token.go)
 	mu               sync.Mutex
 	hset             atomic.Pointer[hotelSet] // hotels; replaced as a whole when one joins or leaves (hotels.go)
 	hotelsMu         sync.Mutex               // serialises joins and leaves
@@ -865,11 +873,15 @@ func loadBroker(path string) (*broker, error) {
 	if err := checkFreshMeasurementsSealed(c); err != nil {
 		return nil, err
 	}
+	roomTokens, err := loadRoomTokenSecrets(c)
+	if err != nil {
+		return nil, err
+	}
 	alerts, err := newAlerter(c.Alerts)
 	if err != nil {
 		return nil, err
 	}
-	b := &broker{cfgPath: path, cfg: c, alerts: alerts, guests: map[string]*guestState{}, byKey: map[string]*guestState{}, byUUID: map[string]*room{}, compat: newCompat(), answers: newAnswerPool(), nexec: newNativeExecs(), shares: map[string]*liveShare{}, started: time.Now()}
+	b := &broker{cfgPath: path, cfg: c, alerts: alerts, guests: map[string]*guestState{}, byKey: map[string]*guestState{}, byUUID: map[string]*room{}, compat: newCompat(), answers: newAnswerPool(), nexec: newNativeExecs(), shares: map[string]*liveShare{}, started: time.Now(), roomTokens: roomTokens}
 	b.freshEnforcement = freshGuestEnforcementFor(c)
 	b.nidem = openNativeIdemStore(c.NativeIdemStore, c.StateDir) // reads its answers in the background
 	for _, gc := range c.Guests {

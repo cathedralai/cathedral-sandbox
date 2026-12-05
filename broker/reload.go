@@ -240,6 +240,10 @@ func checkConfigFile(path string) error {
 	if err != nil {
 		return err
 	}
+	// The room token key file is read at start (loadBroker), so check it the same way here.
+	if _, err := loadRoomTokenSecrets(c); err != nil {
+		return err
+	}
 	return checkFreshMeasurementsSealed(c)
 }
 

@@ -156,6 +156,8 @@ func TestReloadRefusesWhatNeedsARestartAndAppliesNothing(t *testing.T) {
 		"hotel api":     {func(c *config) { c.Hotels[0].API = "http://127.0.0.1:2" }, "hotels[h1].api"},
 		"hotel removed": {func(c *config) { c.Hotels = nil }, "hotels[h1] removed"},
 		"meter key":     {func(c *config) { c.MeterKeySHA256 = sha("meter") }, "meter_key_sha256"},
+		// The room token secret is read at start only (room_token.go).
+		"room token kid": {func(c *config) { c.RoomTokenKeyID = "kid-2" }, "room_token_key_id"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
