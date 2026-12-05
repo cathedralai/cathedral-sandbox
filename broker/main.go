@@ -2744,7 +2744,8 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 	// A live network change on a room whose disk is on Hippius (room_storage.go):
 	// refused when it would cut the storage host unless storage_network is
 	// false. The flag is the broker's own and never reaches the hotel.
-	if tail == "network" && (r.Method == "PUT" || r.Method == "POST" || r.Method == "PATCH") {
+	// The hotel reads the route without ";params", so this does too.
+	if routeTail, _, _ := strings.Cut(tail, ";"); routeTail == "network" && (r.Method == "PUT" || r.Method == "POST" || r.Method == "PATCH") {
 		var nreq map[string]any
 		if json.Unmarshal(body, &nreq) == nil && nreq != nil {
 			if msg := b.roomStorageNetworkGuard(bid, nreq, nreq["storage_network"]); msg != "" {

@@ -787,6 +787,14 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 	// was refused above, and every hotel is sealed, so "sealed": true adds
 	// nothing.
 	b.scope(g, &pl)
+	// storage_network (room_storage.go): the customer's own opt in, read here
+	// because compat builds the hotel body field by field.
+	sn, serr := takeStorageNetwork(req)
+	if serr != nil {
+		compatErr(w, serr.status, serr.code, serr.msg, 0)
+		return
+	}
+	pl.storageNet = sn
 	// create_timeout_seconds (AB#862): the native rule; compat builds the
 	// hotel body field by field, so the value never reaches a hotel.
 	deadline, derr := createDeadline(req, tRecv)

@@ -315,6 +315,7 @@ func (b *broker) roomStorageFallback(g *guestState, pl placement, body []byte) (
 	if err != nil || u.Hostname() == "" {
 		return nil, false
 	}
+	foldNetworkAllow(payload)
 	netAdded := false
 	if !roomNetworkReaches(payload["network"], u.Hostname()) {
 		if !pl.storageNet {
@@ -386,6 +387,27 @@ func roomStorageNetwork(n any, host string) map[string]any {
 	return map[string]any{"mode": "allowlist", "allow": []any{entry}}
 }
 
+// foldNetworkAllow turns the string form of a create's network ("allowlist"
+// with the list beside it in network_allow) into the object form the hotel
+// reads the same way, so the list is kept when the storage host is added and
+// is seen when the room's reach is checked. "public" is the old name of
+// "internet". Any other network is left as it is.
+func foldNetworkAllow(payload map[string]any) {
+	mode, ok := payload["network"].(string)
+	if !ok {
+		return
+	}
+	if mode == "public" {
+		mode = "internet"
+	}
+	allow, _ := payload["network_allow"].([]any)
+	if allow == nil {
+		allow = []any{}
+	}
+	payload["network"] = map[string]any{"mode": mode, "allow": allow}
+	delete(payload, "network_allow")
+}
+
 // roomNetworkReaches: the room's network lets it reach host. internet does;
 // an allowlist does when it names host or a *.parent of it; deny_all never.
 func roomNetworkReaches(n any, host string) bool {
@@ -399,6 +421,9 @@ func roomNetworkReaches(n any, host string) bool {
 	case map[string]any:
 		mode, _ = v["mode"].(string)
 		allow, _ = v["allow"].([]any)
+	}
+	if mode == "public" { // the old name of internet
+		mode = "internet"
 	}
 	switch mode {
 	case "internet":
