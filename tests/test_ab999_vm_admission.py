@@ -120,7 +120,7 @@ class Host:
         self.env.pop("SSH_ORIGINAL_COMMAND", None)
         self.facts()
 
-    def facts(self, mem_total_gib=512, mem_avail_gib=None, threads=64, asids=16, current=0, usable_gib=None):
+    def facts(self, mem_total_gib=512, mem_avail_gib=None, threads=64, asids=16, current=0, usable_gib=None, cma_gib=0):
         p = self.root / "proc"
         p.mkdir(exist_ok=True)
         avail = mem_total_gib if mem_avail_gib is None else mem_avail_gib
@@ -131,7 +131,7 @@ class Host:
         free = (avail if usable_gib is None else usable_gib) * 262144
         (p / "zoneinfo").write_text(f"Node 0, zone   Normal\n  pages free     {free}\n        min      0\n"
                                     f"        managed  {mem_total_gib * 262144}\n        nr_free_pages {free}\n"
-                                    "        nr_free_cma 0\n        cma      0\n")
+                                    f"        nr_free_cma 0\n        cma      {cma_gib * 262144}\n")
         (p / "cpuinfo").write_text("".join(f"processor\t: {i}\nmodel name\t: x\n\n" for i in range(threads)))
         cg = self.root / "sys" / "fs" / "cgroup"
         cg.mkdir(parents=True, exist_ok=True)
@@ -457,6 +457,32 @@ def test_memory_commit_counts_kits_vms_overhead_and_the_reserve(host, cap):
     host.facts(mem_total_gib=140 + 9)  # room for a new 8 GiB VM (plus 1 GiB overhead), exactly
     cap.check_create(1, 8, 4, host.vms / "vm3")
     assert refused(cap, cap.check_create, 1, 9, 4, host.vms / "vm3") == "memory"
+
+
+def test_memory_commit_leaves_out_the_cma_kho_scratch(host, cap):
+    # The same 140 GiB commit as above on a host whose MemTotal holds 49 GiB of CMA (the KHO scratch
+    # of Ubuntu 7.0 kernels, measured 49.15 GiB on the Chicago VM host): SNP guests cannot use it.
+    host.kit("alpha", mem=64)
+    host.kit("beta", mem=32, active=False)
+    host.vm("vm1", mem=4)
+    host.vm("vm2", mem=4)
+    host.facts(mem_total_gib=140 + 9 + 49, cma_gib=49)
+    cap.check_create(1, 8, 4, host.vms / "vm3")
+    assert refused(cap, cap.check_create, 1, 9, 4, host.vms / "vm3") == "memory"
+    host.facts(mem_total_gib=140 + 9 + 49)  # control: no CMA, so 49 GiB more fits
+    cap.check_create(1, 8 + 49, 4, host.vms / "vm3")
+    # A start counts the same way: the 140 GiB commit fits a 140 GiB host, and 1 GiB of scratch ends that.
+    host.facts(mem_total_gib=140)
+    cap.check_start("vm1")
+    host.facts(mem_total_gib=140, cma_gib=1)
+    assert refused(cap, cap.check_start, "vm1") == "memory"
+
+
+def test_unreadable_zoneinfo_refuses_create_and_start(host, cap):
+    host.vm("vm1", mem=4)
+    (host.root / "proc" / "zoneinfo").unlink()
+    assert refused(cap, cap.check_create, 1, 1, 4, host.vms / "vm2") == "memory"
+    assert refused(cap, cap.check_start, "vm1") == "memory"
 
 
 def test_memory_live_start_uses_mem_available(host, cap):
@@ -1163,6 +1189,15 @@ def test_only_create_and_start_take_the_capacity_lock(host):
         os.close(fd)
 
 
+def test_capacity_read_cuts_the_vm_share_by_the_cma_kho_scratch(host):
+    host.facts(mem_total_gib=256, cma_gib=49)
+    host.kit("alpha", vcpus=16, mem=128, scratch=1, active=True)
+    code, out = host.ctl("capacity")
+    assert code == 0, out
+    # 256 - 49 - 32 - (128 + 1) GiB.
+    assert out["vm_share"]["mem_gib"] == 46 and out["host"]["cma_mib"] == 49 * 1024
+
+
 def test_capacity_read_reports_the_ledger_and_checks_the_broker_maxima(host):
     host.facts(mem_total_gib=256, threads=64, asids=16, current=1)
     host.kit("alpha", vcpus=16, mem=128, scratch=1, active=True)
@@ -1174,6 +1209,7 @@ def test_capacity_read_reports_the_ledger_and_checks_the_broker_maxima(host):
     assert out["host"]["asid_capacity"] == 16 and out["host"]["asid_current"] == 1
     # VM share: 64 - 4 - 16 vCPUs; 256 - 32 - (128 + 1) GiB; 16 - 1 ASIDs.
     assert (out["vm_share"]["vcpus"], out["vm_share"]["mem_gib"], out["vm_share"]["asids"]) == (44, 95, 15)
+    assert out["host"]["cma_mib"] == 0
     assert out["commit"]["asids"] == 2 and out["unaccounted"] == []
     code, ok = host.ctl("capacity", "--broker-max-vcpus", "44", "--broker-max-mem-gib", "80")
     assert code == 0 and ok["broker_check"] == {"ok": True, "over": [], "config": {"max_vcpus": 44, "max_mem_gib": 80}}

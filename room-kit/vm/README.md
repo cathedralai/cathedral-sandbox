@@ -221,7 +221,9 @@ and `install-sealed.sh` behaves as before).
   its ASID still refuses every start (`asid_unaccounted`). The other VM tools ignore the key.
 - **create** (commit), exit 5 on the first resource that does not fit:
   - `memory`: kits + VMs + declared extra guests + this VM, each plus `VM_GUEST_OVERHEAD_MIB`
-    (default 1024), plus a 32 GiB reserve, at most `MemTotal`;
+    (default 1024), plus a 32 GiB reserve, at most `MemTotal` less the CMA pages of
+    `/proc/zoneinfo` (the KHO scratch of Ubuntu 7.0 kernels, which SNP guest memory cannot use; the
+    VM share is cut the same way);
   - `disk`: on this VM's file system, `df` avail less the remaining growth of every sparse file on
     it (VM disks, kit `scratch.raw` and `data.raw`: full size less allocated) less this VM's full
     size, at least the reserve (the largest `SEALED_MIN_HOST_FREE_GIB` of a kit on that file
