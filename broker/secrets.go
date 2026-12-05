@@ -3,7 +3,8 @@
 // A secret is a named value that the hotel egress proxy adds as a header to
 // plain HTTP requests from a room to one allowed host. The room never holds
 // the value. The broker keeps no value: it sends a put or a delete to every
-// hotel the guest may use and answers with the state on each hotel. No
+// hotel the guest may use, except that a put never goes to a miner hotel
+// (secretAdmit), and answers with the state on each hotel. No
 // broker answer carries a value. The broker logs no request data.
 //
 // The broker sends the guest id to the hotel in the X-Cathedral-Guest header
@@ -30,7 +31,8 @@ var secretNameRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 
 // secretFanout runs one call on every hotel the guest may use and returns
 // the status of each hotel (0: the hotel did not answer; secretBusy: it had
-// no free connection and was not asked). A hotel held by a custom guest with
+// no free connection and was not asked; secretWithheldStatus: a PUT not sent
+// to a miner hotel). A hotel held by a custom guest with
 // its kit down is skipped, and a DELETE counts it as not found; while its
 // kit_down PATCH has closed admission, it gets 0 with no call
 // (custom_guest_hold.go).
@@ -40,8 +42,13 @@ func (b *broker) secretFanout(ctx context.Context, g *guestState, method, path s
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, h := range b.hotelList() {
-		switch b.secretAdmit(g, h) {
+		switch b.secretAdmit(g, h, method) {
 		case secretNotAllowed:
+			continue
+		case secretWithheld:
+			mu.Lock()
+			statuses[h.cfg.ID] = secretWithheldStatus
+			mu.Unlock()
 			continue
 		case secretKitDown:
 			if method == "DELETE" {
@@ -80,7 +87,10 @@ func (b *broker) secretFanout(ctx context.Context, g *guestState, method, path s
 	return statuses, bodies
 }
 
-const secretBusy = -1
+const (
+	secretBusy           = -1
+	secretWithheldStatus = -2
+)
 
 // secretState names the result on one hotel. It never echoes a hotel body,
 // so no part of a request reaches the answer.
@@ -94,6 +104,8 @@ func secretState(status int) string {
 		return "no_secrets"
 	case status == secretBusy:
 		return "busy"
+	case status == secretWithheldStatus:
+		return "withheld"
 	case status == 0:
 		return "unreachable"
 	case status >= 400 && status < 500:
@@ -140,11 +152,13 @@ func (b *broker) handleSecrets(w http.ResponseWriter, r *http.Request, g *guestS
 
 func (b *broker) secretAnswer(w http.ResponseWriter, name string, statuses map[string]int, okStatus int) {
 	hotels := map[string]string{}
-	done, notFound, refused, bad, busy := 0, 0, 0, 0, 0
+	done, notFound, refused, bad, busy, withheld := 0, 0, 0, 0, 0, 0
 	for id, s := range statuses {
 		st := secretState(s)
 		hotels[id] = st
 		switch st {
+		case "withheld":
+			withheld++ // never sent: neither a store nor a failure
 		case "done":
 			done++
 		case "not_found", "no_secrets":
@@ -177,6 +191,10 @@ func (b *broker) secretAnswer(w http.ResponseWriter, name string, statuses map[s
 	// elsewhere is "retry", not "not found" (AB#819).
 	case busy > 0:
 		writeJSON(w, 503, map[string]any{"error": map[string]string{"code": "sold_out", "message": "a hotel has no free connection; nothing was sent to it, retry shortly"}, "hotels": hotels})
+	// No hotel that stores secrets took it, and a miner hotel was withheld:
+	// say so rather than "not found" for a hotel without secrets (G3).
+	case withheld > 0 && bad == 0 && refused == 0:
+		writeJSON(w, 409, map[string]any{"error": map[string]string{"code": "secrets_withheld", "message": "secrets are not stored on miner hotels, and no other hotel of this guest stored it"}, "hotels": hotels})
 	case notFound > 0:
 		writeJSON(w, 404, map[string]any{"error": map[string]string{"code": "secret_not_found", "message": "no secret " + name}, "hotels": hotels})
 	case refused > 0:

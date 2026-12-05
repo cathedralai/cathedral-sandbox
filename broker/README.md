@@ -1158,13 +1158,21 @@ holds the value. See `room-kit/README.md`, "Egress credentials".
 
 | Route | What it does |
 |---|---|
-| `PUT /v1/secrets/<NAME>` `{"value": "..."}` | Stores the value on every hotel the guest may use. The answer gives the state on each hotel, never the value. |
+| `PUT /v1/secrets/<NAME>` `{"value": "..."}` | Stores the value on every hotel the guest may use, except miner hotels. The answer gives the state on each hotel, never the value: a miner hotel shows `withheld`. When no other hotel stored it, the answer is 409 `secrets_withheld`. |
 | `GET /v1/secrets` | Names and the hotels that hold them. |
 | `DELETE /v1/secrets/<NAME>` | Deletes it on every hotel. |
 
 The broker keeps no value and logs no request data. A secret of another
 guest answers 404 `secret_not_found`. A hotel that joins later does not have
 the secret: put it again.
+
+A secret value is never sent to a miner hotel (a miner hotkey, label
+`miner=true`, or an id starting `miner-`), whatever the guest's policy: its
+operator is not Cathedral. Rooms may still be placed there; a call from such
+a room through a credential gets 502 from the hotel egress proxy. A list and a delete
+still reach miner hotels, so a copy stored before this rule can be cleared.
+Before labelling a hotel `miner=true`, list each guest's secrets and delete
+any held on it: the label stops new puts, not old copies.
 
 ## Image prefetch
 

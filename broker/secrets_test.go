@@ -18,10 +18,11 @@ const testSecretValue = "test-secret-value-7f3a"
 // keeps values per guest (X-Cathedral-Guest) and never returns a value.
 type secretHotel struct {
 	*fakeHotel
-	smu     sync.Mutex
-	values  map[string]map[string]string // guest -> name -> value
-	headers []string
-	down    bool
+	smu       sync.Mutex
+	values    map[string]map[string]string // guest -> name -> value
+	headers   []string
+	down      bool
+	noSecrets bool // answers 501, as a hotel without a secret store
 }
 
 func (f *secretHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -33,6 +34,10 @@ func (f *secretHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.smu.Unlock()
 	if f.down {
 		writeErr(w, 503, "egress_unavailable", "down")
+		return
+	}
+	if f.noSecrets {
+		writeErr(w, 501, "secrets_unsupported", "no secret store")
 		return
 	}
 	guest := r.Header.Get(guestHeader)
@@ -75,6 +80,12 @@ type secretChain struct {
 
 func newSecretChain(t *testing.T, g1Hotels []string) *secretChain {
 	t.Helper()
+	return newSecretChainOf(t, g1Hotels, []string{"a", "b", "c"})
+}
+
+// newSecretChainOf is newSecretChain with the given hotel ids.
+func newSecretChainOf(t *testing.T, g1Hotels, ids []string) *secretChain {
+	t.Helper()
 	dir := t.TempDir()
 	key := filepath.Join(dir, "hotel.key")
 	if err := os.WriteFile(key, []byte("hotel-key"), 0o600); err != nil {
@@ -84,7 +95,7 @@ func newSecretChain(t *testing.T, g1Hotels []string) *secretChain {
 	g1 := guestConfig{ID: "g1", KeySHA256: sha("key1"), ViewTokenSHA256: sha("view1")}
 	g1.Hotels = g1Hotels
 	cfg := config{InsecureCookie: true, Guests: []guestConfig{g1, {ID: "g2", KeySHA256: sha("key2")}}}
-	for _, id := range []string{"a", "b", "c"} {
+	for _, id := range ids {
 		f := &fakeHotel{t: t, snaps: map[string]map[string]any{}}
 		h := &secretHotel{fakeHotel: f, values: map[string]map[string]string{}}
 		hs := httptest.NewServer(h)
