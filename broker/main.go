@@ -2689,7 +2689,9 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 	claimed := rm.mapping != nil
 	b.mu.Unlock()
 	if del && claimed {
-		writeNativeRevokeAnswer(w, bid, b.revokeClaimed(rm, nil))
+		res := b.revokeClaimed(rm, nil)
+		b.dropNativeExecsOfRoom(bid)
+		writeNativeRevokeAnswer(w, bid, res)
 		return
 	}
 	// A Hippius room's storage for its own guest (room_storage.go); no
@@ -2837,6 +2839,7 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 	if r.Method == "DELETE" && tail == "" && (status == 204 || status == 404) {
 		b.roomDeleteAnswered(rm, status)
 		b.roomStorageDeleted(bid) // a Hippius room's folder ends (room_storage.go)
+		b.dropNativeExecsOfRoom(bid) // its saved command output ends with it (nativeexec.go)
 	}
 	for _, k := range []string{"Content-Type", "Content-Range", "Content-Length", "Retry-After", "Accept-Ranges"} {
 		if v := hdr.Get(k); v != "" {
