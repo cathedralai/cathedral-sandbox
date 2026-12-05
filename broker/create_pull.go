@@ -270,7 +270,7 @@ func (b *broker) waitCreatePull(ctx context.Context, g *guestState, h *hotel, pl
 	b.mu.Lock()
 	h.queued--
 	g.queued--
-	h.holdDisk(pl, -1)
+	h.holdCreate(pl, -1)
 	b.mu.Unlock()
 	return false
 }

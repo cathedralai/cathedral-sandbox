@@ -14,10 +14,19 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+# Runner. Unset repository variables keep every job on GitHub-hosted ubuntu-latest.
+#   CI_RUNS_ON         the Go, helper and receipt contract jobs (and leak-guard.yml)
+#   CI_PYTHON_RUNS_ON  the Python test shards, kept apart: on 27 Nov 9 of about
+#                      10,850 tests failed in a Cathedral room (root, gVisor file
+#                      semantics; closed PR #801). Set it once those pass there.
+# Value: a JSON runs-on, e.g. ["self-hosted","cathedral"] (Cathedral CI rooms) or
+# "ubuntu-latest" with the quotes. Fork pull requests always stay on ubuntu-latest:
+# a self-hosted runner never runs fork code, and the dispatcher gives forks no room.
+# custom-guest-data-root never moves (loop devices and dm-crypt, hosted only).
 jobs:
   test:
     name: Python ${{ matrix.python-version }} (${{ matrix.shard }}/4)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_PYTHON_RUNS_ON || '"ubuntu-latest"') }}
     strategy:
       fail-fast: false
       matrix:
@@ -59,7 +68,7 @@ jobs:
 
   cross-repository-receipt-contract:
     name: Compute-Distill-Validator receipt contract
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -99,7 +108,7 @@ jobs:
 
   custom-guest-helper:
     name: Static custom guest report helper
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -148,7 +157,7 @@ jobs:
 
   broker:
     name: Broker (Go)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -173,7 +182,7 @@ jobs:
           export CATHEDRAL_TEST_PYTHON="$RUNNER_TEMP/amd-py/bin/python"
           test -z "$(gofmt -l .)"
           go vet ./...
-          go test -race -short ./...
+          go test -race -short -timeout 20m ./...
 
       - name: Vulnerability scan
         working-directory: broker
@@ -183,7 +192,7 @@ jobs:
 
   tdx-verifier:
     name: Static TDX verifier
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -231,7 +240,7 @@ jobs:
 
   room-gateway:
     name: LFM3 room chat gateway (Go)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -263,7 +272,7 @@ jobs:
 
   snp-verifier:
     name: SNP receipt verifier (Go)
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNS_ON || '"ubuntu-latest"') }}
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4

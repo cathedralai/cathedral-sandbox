@@ -313,6 +313,30 @@ func (n *nativeExecs) pruneLocked(now time.Time) {
 	}
 }
 
+// dropNativeExecsOfRoom removes every exec record of a deleted room, from
+// memory and from the saved file, so a deleted room's command output does not
+// outlive it for the 24 hour bound. Other rooms' records are untouched. A
+// command that still runs when the room goes ends against a record that is no
+// longer held: its poll reads 404 and nothing is written back.
+func (b *broker) dropNativeExecsOfRoom(bid string) {
+	n := b.nexec
+	n.mu.Lock()
+	dropped := 0
+	for id, e := range n.execs {
+		if e.Room == bid {
+			delete(n.execs, id)
+			dropped++
+		}
+	}
+	n.mu.Unlock()
+	if dropped == 0 {
+		return
+	}
+	if err := b.saveNativeExecs(); err != nil && !errors.Is(err, errNoExecStore) {
+		log.Printf("native execs: %s not rewritten after a room delete (%v)", nativeExecFile, err)
+	}
+}
+
 // saveNativeExecs prunes, then writes the file atomically. With no state
 // directory it still prunes, and reports errNoExecStore. Any error means the
 // file on disk is not current (AB#733).

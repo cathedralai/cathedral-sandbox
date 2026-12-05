@@ -109,7 +109,9 @@ def test_build_spec_requires_context() -> None:
 # ---------------------------------------------------------------- §3.6 resources
 def test_resources_enforce_numeric_bounds() -> None:
     Resources(vcpu=2, memory_gib=8, disk_gib=20)
-    for kwargs in ({"vcpu": 0}, {"vcpu": 17}, {"memory_gib": 0}, {"disk_gib": 4}, {"vcpu": True}):
+    Resources(disk_gib=150)
+    Resources(disk_gib=200)
+    for kwargs in ({"vcpu": 0}, {"vcpu": 17}, {"memory_gib": 0}, {"disk_gib": 4}, {"disk_gib": 201}, {"vcpu": True}):
         with pytest.raises(SandboxContractError, match="invalid_resources"):
             Resources(**kwargs)
 

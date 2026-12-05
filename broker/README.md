@@ -141,6 +141,20 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   full memory limit. Such a hotel shows 0 free rooms, and the operator stats
   show `mem_full: true`. When every eligible hotel is full this way, a
   create gets 429 `no_free_rooms`.
+- Memory quota (`quota_mem.go`, design in
+  `docs/BROKER_ADMIT_BY_MEMORY.md`). A hotel with `"mem_quota_admit": true`
+  (config file or operator join; a config reload sets or clears it) takes a
+  room only while the room's `resources.memory_gib` (absent: 4) fits
+  `limits.memory_gib - usage.memory_gib` of the hotel's own `/v1/quota`,
+  less the creates queued or in flight there and those answered since that
+  read was asked that may have a room (a 2xx, a 5xx or a lost answer). The sync loop reads it every pass. A read is good for 15 s;
+  with no good read (none yet, too old, or an answer without both memory
+  fields) the hotel takes no room, that hotel only. The placer weighs a
+  hotel by the rooms of the create's size that fit, so an 8 GiB create skips
+  a hotel with 4 GiB left while a 2 GiB one still lands. A create no hotel
+  has the memory for gets 429 `no_free_rooms` with `quota_mem_full` in its
+  `reason`. Ready-room claims are not checked (the ready room is already in
+  `usage`); pool creates are. Absent or false: free slots alone, as before.
 - Disk budget (AB#831, `disk.go`). A room's disk is its
   `resources.disk_gib` (hotel default 10 GiB). A hotel with
   `"disk_extra_gib": N` in its config entry takes a room above 10 GiB only
@@ -155,6 +169,14 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   10 GiB. When a
   hotel would take the room but none has the disk, the create gets 429
   `disk_sold_out` with `Retry-After: 60` (native and compat).
+- Big rooms (AB#1156, `disk.go`). On a hotel with `disk_admit_used_pct` and
+  `"scratch_gib": N` (the size of the volume `room_data_used_pct` is read on,
+  the sealed guest's `SEALED_SCRATCH_GIB`), a room above 50 GiB is taken only
+  while `N x (disk_admit_used_pct - room_data_used_pct) / 100`, less the whole
+  disk of the hotel's other rooms above 50 GiB (queued and creating
+  included), is at least its disk. Rooms of 50 GiB or less keep the
+  admit-by-use rule. Without `scratch_gib` a big room is admitted by use as
+  before. `scratch_gib` needs a restart.
 - A create a hotel fails (502 `hotel_unreachable`, or the hotel's own 5xx
   passed through, such as 504 `docker_timeout`) rests that hotel for 10 s,
   and a create in that window gets 503 `hotels_unavailable`. The 5xx carries
@@ -281,6 +303,24 @@ and one whose guest key is a self-serve key gets 409 `key_in_use`.
 `reserved_for` in the config file must name a config file guest; an operator
 can still reserve a hotel for a self-serve guest at runtime (hotel PATCH or
 join), which only narrows who else may use that hotel.
+
+### Console room tokens (spec 2d G7)
+
+`room_token_key_id` and `room_token_secret_file` set the shared HMAC key for
+the console room token the Polaris API mints (polariscomputer
+`cathedral_room_tokens.py`): a short-lived bearer naming one room. Both or
+neither. The file holds the raw secret, at least 32 bytes, mode 600 or 640,
+and is the same value as the API's `SESSION_GRANT_ROOM_TOKEN_SECRET`; the
+broker reads it at start only, so a change needs a restart. Neither set: no
+room token verifies. `room_token.go` has the wire format and the checks.
+
+`room_token_enabled` (default off, needs the two above) lets a valid room
+token stand in for its room's guest key on that one room's command routes:
+`POST /v1/sandboxes/<room>/sealed-exec` (the console terminal), `POST
+.../exec`, `POST .../execs`, and `GET` or `DELETE .../execs/<id>`. The request then runs as the room's guest would send it,
+with every room check. Any other route or room, an expired, unsigned or
+unknown-kid token, a compat client, or the switch off gets the unknown key's
+401. `room_token_route.go`.
 
 ### Meter routes (AB#890)
 
@@ -551,8 +591,14 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
 
 - Operator key: every hotel with `id`, `class`, `labels`, `up`, `drain`,
   `free_rooms`, `slots`, `reserved_for`, `lent_from`, `down_since`, `source`,
-  `admission`, `disk_extra_gib` (null: no disk limit), `disk_extra_used_gib`
-  and `room_data_used_pct` (null: no reading yet), plus `classes`: for the one class (`sealed`) the totals
+  `admission`, `disk_extra_gib` (null: no disk limit), `disk_extra_used_gib`,
+  `room_data_used_pct` (null: no reading yet), `scratch_gib` (null: not set),
+  `big_room_free_gib` (the largest room above 50 GiB the hotel takes now;
+  null: no `scratch_gib`, admit line or reading), `big_room_held_gib`,
+  `mem_quota_admit`, `quota_mem_gib`, `quota_mem_used_gib` and
+  `quota_mem_free_gib` (null: no good read), `quota_mem_held_gib`,
+  `quota_mem_read_age_seconds` and `free_rooms_by_mem_gib` (`"2"`, `"4"`,
+  `"8"`, `"16"`: the free rooms of that memory size), plus `classes`: for the one class (`sealed`) the totals
   `hotels`, `joined`, `up`, `placeable`, `pending_admission`, `draining`,
   `slots` and `free_rooms`.
 - Guest key: only the hotels the guest can reach, each with `tier`
@@ -572,7 +618,9 @@ hotel has a `room_data_used_pct` reading and its disk admission refuses even
 a base 10 GiB room (at or over `disk_admit_used_pct`); a hotel with a
 `disk_extra_gib` budget, even 0, and a hotel with no reading keep their free
 slots (AB#1150). A hotel listed with free rooms takes a create of the base
-disk; a bigger room still needs the disk budget (`disk_sold_out`).
+disk; a bigger room still needs the disk budget (`disk_sold_out`). On a
+`mem_quota_admit` hotel it is also at most the 4 GiB rooms its memory quota
+still takes; `GET /v1/broker/hotels` lists the same number.
 `source` is `broker` for a config hotel and
 `join` for a hotel that joined at runtime.
 
@@ -1491,7 +1539,7 @@ POST /v1/broker/config/reload   operator key   {"sha256": "<sha256 of the config
 
 - The broker reads its config file again and runs the start's config checks on it. `thin-broker -check-config -config <file>` runs the same checks with no side effect (exit 0 or 1). Not covered (checked only at start; a reload cannot change them anyway): `listen`, `uncertain_create_hold_seconds`, `usage_meter_every_seconds`, `ready_rooms`.
 - The file is compared with the last file applied, not with live state, so a runtime PATCH stays unless the file changed that field.
-- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain`, `disk_admit_used_pct` (set, changed, or removed back to the `disk_extra_gib` rule; the same 1 to 99 check as a start) and `hippius_admit_used_pct` (the line for a Hippius sandbox room, needs `disk_admit_used_pct` and at least it; the answer lists the hotel ids in `hotels_disk_admit_changed`); a config hotel's `pull_outside_slot` (`hotels_pull_outside_slot_changed`), and `refill_images` and `refill_stop_used_pct` (`hotels_refill_changed`).
+- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain`, `disk_admit_used_pct` (set, changed, or removed back to the `disk_extra_gib` rule; the same 1 to 99 check as a start) and `hippius_admit_used_pct` (the line for a Hippius sandbox room, needs `disk_admit_used_pct` and at least it; the answer lists the hotel ids in `hotels_disk_admit_changed`); a config hotel's `pull_outside_slot` (`hotels_pull_outside_slot_changed`), `refill_images` and `refill_stop_used_pct` (`hotels_refill_changed`), and `mem_quota_admit` (`hotels_mem_quota_admit_changed`).
 - Anything else (a removed guest or hotel, any other field) answers 409 `needs_restart` naming each field, and nothing changes. A wrong sha256 answers 409 `config_changed`; a file that would not start answers 400 `invalid_config`.
 - A measurement that leaves the list refuses its hotels at once; every gated hotel is checked again under the new lists. A removed `sealed_host_data` entry applies at the hotel's next successful check.
 - The answer lists ids and counts only, never a key or hash.

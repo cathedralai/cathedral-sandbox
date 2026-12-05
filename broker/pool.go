@@ -1001,7 +1001,9 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 		}
 	}
 	for _, k := range b.poolKeysByNeedLocked(h, ph) {
-		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && poolStartOK(h, k) {
+		// The memory quota per key here too, not only at dispatch: a key too
+		// big for what is left must not hold back a smaller key that fits.
+		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && h.capByMemQuota(1, memGiBOf(k.resources), now) > 0 && poolStartOK(h, k) {
 			if at.Before(now) {
 				at = now
 			}
@@ -1343,18 +1345,20 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	}
 	p := b.pool
 	body := poolCreateBody(k)
-	pl := placement{diskGiB: k.diskGiB}
+	pl := placement{diskGiB: k.diskGiB, memGiB: memGiBOf(k.resources)}
 	b.mu.Lock()
 	ph := p.hotel(h.cfg.ID)
 	// Read again at dispatch: the step's reads and deletes ran since the plan.
-	if why := b.poolCreateRefusalLocked(h, ph, time.Now()); why != "" || !b.poolNeedsLocked(h, ph, &k) || !h.warm[k.image] || !b.diskFits(h, k.diskGiB) || !poolStartOK(h, &k) {
+	now := time.Now()
+	if why := b.poolCreateRefusalLocked(h, ph, now); why != "" || !b.poolNeedsLocked(h, ph, &k) || !h.warm[k.image] || !b.diskFits(h, k.diskGiB) ||
+		h.capByMemQuota(1, pl.memGiB, now) == 0 || !poolStartOK(h, &k) {
 		b.mu.Unlock()
 		<-h.sem
 		return
 	}
 	rm := &room{h: h, guest: poolGuestID, state: stCreating, since: time.Now(), diskGiB: k.diskGiB}
 	h.creating++
-	h.holdDisk(pl, 1)
+	h.holdCreate(pl, 1)
 	h.place(rm)
 	ph.creating[k.name]++
 	tStart := time.Now()
@@ -1367,7 +1371,10 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 
 	b.mu.Lock()
 	h.creating--
-	h.holdDisk(pl, -1)
+	h.holdCreate(pl, -1)
+	if createMayHoldRoom(status, err) {
+		h.noteMemSent(pl.memGiB, tDone) // until a quota read asked after the answer (quota_mem.go)
+	}
 	ph.creating[k.name]--
 	delete(ph.started, rm)
 	if errors.Is(err, errHotelBusy) {

@@ -301,10 +301,16 @@ func TestRoomStorageFallbackPlacesLocalDiskAndWritesTheKey(t *testing.T) {
 	puts := append([]fakeFilePut(nil), f.filePuts...)
 	f.mu.Unlock()
 	hid := strings.SplitN(id, ".", 2)[1]
-	if len(puts) != 3 || puts[0].room != hid || puts[1].room != hid || puts[2].room != hid ||
+	// The helper, the CA bundle and the config with the key, then the client.
+	caPEM, err := os.ReadFile("room_storage_cacert.crt")
+	if err != nil {
+		t.Fatalf("the pinned CA bundle is missing: %v", err)
+	}
+	if len(puts) != 4 || puts[0].room != hid || puts[1].room != hid || puts[2].room != hid || puts[3].room != hid ||
 		puts[0].path != roomStorageHelper || puts[0].mode != "755" || string(puts[0].body) != roomStorageHelperScript ||
-		puts[1].path != roomStoragePath || puts[1].mode != "600" ||
-		puts[2].path != roomStorageClient || puts[2].mode != "755" || !bytes.Equal(puts[2].body, rt.rclone.bin) {
+		puts[1].path != "/work/.cathedral/storage/ca-certificates.crt" || puts[1].mode != "644" || !bytes.Equal(puts[1].body, caPEM) ||
+		puts[2].path != roomStoragePath || puts[2].mode != "600" ||
+		puts[3].path != roomStorageClient || puts[3].mode != "755" || !bytes.Equal(puts[3].body, rt.rclone.bin) {
 		t.Fatalf("file writes %+v", puts)
 	}
 	if e := rt.entry(id); !e.ClientSent {
@@ -313,7 +319,7 @@ func TestRoomStorageFallbackPlacesLocalDiskAndWritesTheKey(t *testing.T) {
 	if kept, err := os.ReadFile(filepath.Join(rt.s.dir, roomStorageRclone.file)); err != nil || !bytes.Equal(kept, rt.rclone.bin) {
 		t.Fatalf("checked rclone not kept in the state dir: %v", err)
 	}
-	conf := string(puts[1].body)
+	conf := string(puts[2].body)
 	for _, want := range []string{"[hippius]\ntype = s3\n", "endpoint = https://s3.hippius.com\n", "[storage]\ntype = crypt\n",
 		"remote = hippius:" + hippiusTestBucket + "/sbx/" + id + "/\n", "This sandbox has 50 GiB of disk: 10 GiB local",
 		"Storage is not a mounted folder", roomStorageHelper + " copy /work/data storage:data"} {
@@ -1064,4 +1070,29 @@ func TestRoomStorageSandboxSwitchAloneRefreshesHealth(t *testing.T) {
 	if !ok {
 		t.Fatalf("health after a tick with only the sandbox switch on: %q", why)
 	}
+}
+
+// AB#1156 with the sandbox fallback: a big room whose whole disk does not fit
+// in a hotel's scratch is refused there for its disk only, so a guest on the
+// sandbox switch gets the fallback (base local disk, data on Hippius) while
+// the hotel is well under its admit line, not only once it is nearly full.
+func TestRoomStorageBigRoomThatDoesNotFitLocallyTakesTheFallback(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	for _, id := range []string{"a", "b", "c"} {
+		setAdmitByUse(rt.testChain, id, 86, pctp(10))
+		setScratch(rt.testChain, id, 100) // 76 GiB left under the line
+		setHotel(rt.testChain, id, func(h *hotel) { h.cfg.HippiusAdmitUsedPct = pctp(92) })
+	}
+	// g2 is not on the sandbox switch: refused as before.
+	status, hdr, doc := diskCall(t, rt.testChain, "key2", "POST", "/v1/sandboxes", roomStorageBody(150, "internet"), "")
+	wantDiskSoldOut(t, status, hdr, doc)
+	status, doc = rt.call(t, "key1", "POST", "/v1/sandboxes", roomStorageBody(150, "internet"))
+	id, _ := doc["id"].(string)
+	if status != 202 || id == "" {
+		t.Fatalf("150 GiB room on a 100 GiB scratch at 10%%: %d %v", status, doc)
+	}
+	if sent := sentDisk(t, roomHotel(rt.testChain, id)); sent != float64(roomStorageLocalGiB) {
+		t.Fatalf("the hotel was asked for %v GiB, want %d", sent, roomStorageLocalGiB)
+	}
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
 }
