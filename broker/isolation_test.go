@@ -208,6 +208,13 @@ func TestRoomRuntimeFromHotelHealth(t *testing.T) {
 	if rt := isolationDoc(h, map[string]any{"runtime": "docker"})["room_runtime"]; rt != "runsc" {
 		t.Fatalf("stale docker label overrode the hotel runtime: %v", rt)
 	}
+	// Without a passed isolation probe the hotel's default runtime is not
+	// proof of the room's runtime, so the label stays.
+	h.healthIsolated.Store(false)
+	if rt := isolationDoc(h, map[string]any{"runtime": "docker"})["room_runtime"]; rt != "docker" {
+		t.Fatalf("docker label replaced without a passed probe: %v", rt)
+	}
+	h.healthIsolated.Store(true)
 	// With no known hotel runtime the room's own label stays.
 	if rt := isolationDoc(tc.b.hotelByID("b"), map[string]any{"runtime": "docker"})["room_runtime"]; rt != "docker" {
 		t.Fatalf("docker label lost without a hotel runtime: %v", rt)
