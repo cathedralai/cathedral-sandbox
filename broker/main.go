@@ -2689,9 +2689,7 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 	claimed := rm.mapping != nil
 	b.mu.Unlock()
 	if del && claimed {
-		res := b.revokeClaimed(rm, nil)
-		b.dropNativeExecsOfRoom(bid)
-		writeNativeRevokeAnswer(w, bid, res)
+		writeNativeRevokeAnswer(w, bid, b.revokeClaimed(rm, nil))
 		return
 	}
 	// A Hippius room's storage for its own guest (room_storage.go); no
