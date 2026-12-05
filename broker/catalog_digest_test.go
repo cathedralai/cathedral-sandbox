@@ -62,7 +62,7 @@ func TestCatalogDigestChangesWithEveryCreateField(t *testing.T) {
 		"disk":        func(c *catalogTemplate) { c.DiskGiB++ },
 		"name":        func(c *catalogTemplate) { c.Name += "-x" },
 		// spec 2a: they decide what a create gets, so they are in the digest.
-		"start":           func(c *catalogTemplate) { c.Start = "image" },
+		"start":           func(c *catalogTemplate) { c.Start += "-x" },
 		"default_network": func(c *catalogTemplate) { c.DefaultNetwork = "internet" },
 	}
 	for field, mutate := range mutations {

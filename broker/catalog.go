@@ -154,7 +154,27 @@ var catalogTemplates = []catalogTemplate{
 		CPU:         1, MemoryGiB: 4, DiskGiB: 10,
 		Image: pinnedImage("node", nodeDigest), Live: true, Sealed: sealedReady, SealedOnly: true,
 	},
+	// desktop-pool-4x8 is the pool desktop's ready-room key (AB#894), the size customers order a Desktop at
+	// (sealed-4x8) with a 10 GiB disk. The image is cathedral-desktop's Sway pool variant, the row #967 put on
+	// the hotel start allowlist (argv /usr/local/bin/desktop-supervisor, ready probe on /run/desktop/state).
+	// Start "image" makes its pool creates run that command, and only on hotels that report pool_start.
+	// The API's desktop pool body (polariscomputer CATHEDRAL_DESKTOP_POOL_START_PIN) must name this digest and
+	// this size: a claim is matched field for field. Not a room-* name, so no existing template changes.
+	{
+		Name: "desktop-pool-4x8", DisplayName: "Desktop pool 4x8",
+		Description: "4 vCPU, 8 GiB room that boots the Cathedral desktop (Sway) at start. Ready-room key for Desktop orders.",
+		CPU:         4, MemoryGiB: 8, DiskGiB: 10,
+		Image: pinnedImage(desktopRepo, desktopPoolSwayDigest), Live: true, Sealed: sealedReady, SealedOnly: true,
+		Start: "image",
+	},
 }
+
+// desktopRepo and desktopPoolSwayDigest: cathedral-desktop's Sway pool variant (:pool-sway-b857953c, publish
+// run 47277787208), allowlisted on the hotels by cathedral-sandbox #967.
+const (
+	desktopRepo           = "ghcr.io/cathedralai/cathedral-desktop"
+	desktopPoolSwayDigest = "sha256:5807abd7b65996da5e8e31ce0c67d690a94a8c181ab6274394c2cc45e0360b39"
+)
 
 // nodeDigest is node:22-slim (22-bookworm-slim).
 const nodeDigest = "sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee"
