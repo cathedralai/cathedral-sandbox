@@ -338,6 +338,11 @@ _BASE_ROOM_DISK_GIB = api.Resources().disk_gib
 # AB#864: how long a room that left is named, with why, in list "ended" and a GET 404.
 ENDED_RETENTION = timedelta(minutes=10)
 
+# AB#1162: a "deleting" room holds its slot until its kill is confirmed. One whose sentry hung
+# stayed so for 48 h on 4 Dec, hidden from the list. Past this age quota counts it as stuck,
+# for a watcher to alert on.
+DELETING_STUCK_AFTER = timedelta(minutes=10)
+
 
 @dataclass
 class _Sandbox:
@@ -1946,6 +1951,14 @@ class InMemorySandboxProvider:
             sandbox.state = "deleted"
             shutil.rmtree(sandbox.root, ignore_errors=True)
 
+    def deleting_seconds(self, sandbox_id: str) -> float | None:
+        """Seconds since a "deleting" record's delete began; None in any other state (AB#1162)."""
+        with self._lock:
+            sandbox = self._sandboxes.get(sandbox_id)
+            if sandbox is None or sandbox.state != "deleting" or sandbox.deleted_at is None:
+                return None
+            return (_now() - sandbox.deleted_at).total_seconds()
+
     def state_of(self, sandbox_id: str) -> str | None:
         """The state of a record, None when there is none."""
         with self._lock:
@@ -2582,6 +2595,9 @@ class InMemorySandboxProvider:
         frozen = [s for s in self._sandboxes.values() if s.state == "frozen"]
         deleting = [s for s in self._sandboxes.values() if s.state == "deleting"]
         removing = [s for s in self._sandboxes.values() if s.state == "stopped_deleting"]
+        now = _now()
+        deleting_ages = [(now - s.deleted_at).total_seconds() for s in deleting if s.deleted_at is not None]
+        stuck_after = DELETING_STUCK_AFTER.total_seconds()
         return {
             "limits": {
                 "running_sandboxes": self._limits.running_sandboxes,
@@ -2592,6 +2608,10 @@ class InMemorySandboxProvider:
                 "running_sandboxes": len(running),
                 "frozen_sandboxes": len(frozen),
                 "deleting_sandboxes": len(deleting),
+                # AB#1162: deleting rooms past DELETING_STUCK_AFTER, and the age of the oldest
+                # (0 when none). Both always present, so a watcher alerts on stuck > 0.
+                "deleting_stuck_sandboxes": sum(1 for age in deleting_ages if age > stuck_after),
+                "oldest_deleting_seconds": int(max(deleting_ages, default=0)),
                 # Killed rooms whose docker rm is pending (AB#863): out of resident
                 # quota, but their disk is still in use. removing_disk_gib is the
                 # disk above the default each slot already assumes, the part a

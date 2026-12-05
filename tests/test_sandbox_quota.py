@@ -347,7 +347,7 @@ def test_no_max_bytes_means_no_quota(fake, tmp_path, monkeypatch) -> None:
 
 def test_kit_turns_the_quota_on_and_lets_the_api_set_it() -> None:
     unit = (REPO / "room-kit/install.sh").read_text()
-    assert "AmbientCapabilities=CAP_SYS_ADMIN\nCapabilityBoundingSet=CAP_SYS_ADMIN" in unit
+    assert "AmbientCapabilities=CAP_SYS_ADMIN CAP_KILL\nCapabilityBoundingSet=CAP_SYS_ADMIN CAP_KILL" in unit
     profile = (REPO / "room-kit/profiles/v1.sh").read_text()
     assert "CATHEDRAL_SANDBOX_WORK_QUOTA=1" in profile
     assert "CATHEDRAL_WORKSPACE_MAX_BYTES=${ROOM_WORKSPACE_MAX_BYTES:-10737418240}" in profile

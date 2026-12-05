@@ -62,11 +62,13 @@ A dedicated machine with no rooms is idle capacity. Lending it to the shared poo
 | Step | How | Refused when |
 |---|---|---|
 | Lend | `PATCH /v1/broker/hotels/<id> {"lend": true}` | owner rooms or creates on it (`409 owner_rooms_active`); not reserved; not sealed; attestation fails or has no `REPORT_ID` |
-| Stop new pool rooms | `PATCH {"drain": true}` | |
+| Stop new pool rooms | `PATCH {"drain": true}`: the broker records the launch it sees now as `drain_launch_id` (`unknown` if the attestation fetch fails or a create is in flight: send it again) | |
 | Wait | Pool rooms end or are deleted | |
 | Destroy and re-seal | On the host: stop the sealed guest VM and launch a fresh one with the existing tooling | |
 | Re-admit | A joined hotel passes admission again (health and attestation) | |
-| Reclaim | `PATCH {"reserved_for": "<owner>", "drain": false}` | rooms or creates on it (`409 rooms_active`); same `REPORT_ID` as at lend (`409 reseal_required`) |
+| Reclaim | `PATCH {"reserved_for": "<owner>", "drain": false}` | rooms or creates on it (`409 rooms_active`); no drain set since a known `drain_launch_id` (`409 drain_required`); same `REPORT_ID` as `drain_launch_id` or as at lend (`409 reseal_required`) |
+
+A lent hotel can be relaunched while lent, and pool rooms then run in the new launch. The reclaim is therefore anchored on the drain, not on the lend (#952): a drained lent hotel starts no room, so any launch after `drain_launch_id` never held a pool room, and earlier rooms died with their launch. Restarts, relaunches the broker did not see and the order of attestation fetches do not matter. Un-drain and drain again starts over.
 
 The hotel document and the operator capacity catalog show `lent_from`; the hotel document also shows `lent_report_id` and, once attested, `admission.report_id`. Guests never see whose machine it is.
 

@@ -42,6 +42,9 @@ type claimFront struct {
 	claims  []string          // every claim body's room, in order
 	paths   []string          // every request, "METHOD path"
 	busy    []string          // every 409 room_busy, "METHOD path"
+	// poolHeader: a claim answer also carries this X-Room-Pool-Receipt, as
+	// a hotel that sends its own would ("": none).
+	poolHeader string
 }
 
 type frontClaim struct {
@@ -158,6 +161,11 @@ func (c *claimFront) claim(w http.ResponseWriter, r *http.Request, room string) 
 		if receipt != nil {
 			w.Header().Set("X-Room-Receipt", base64.URLEncoding.EncodeToString(receipt))
 		}
+		c.mu.Lock()
+		if c.poolHeader != "" {
+			w.Header().Set("X-Room-Pool-Receipt", c.poolHeader)
+		}
+		c.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write(body)

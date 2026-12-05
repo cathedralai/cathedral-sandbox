@@ -29,6 +29,7 @@ func (b *broker) hotelWentDown(h *hotel) {
 	h.guestWarm = nil
 	h.warmGen++
 	h.pullsOwed = false // the next come-up decides again
+	h.createPulls.forget()
 }
 
 // prewarms reports whether h pulls the catalog images when it comes up:
@@ -281,24 +282,7 @@ func (b *broker) markGuestWarm(h *hotel, guest, ref string, gen int, replay bool
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if replay {
-		if h.guestWant == nil {
-			h.guestWant = map[string]map[string]time.Time{}
-		}
-		want := h.guestWant[guest]
-		if want == nil {
-			want = map[string]time.Time{}
-			h.guestWant[guest] = want
-		}
-		want[ref] = time.Now()
-		for len(want) > guestWantMax { // drop the oldest
-			oldest, at := "", time.Time{}
-			for r, t := range want {
-				if oldest == "" || t.Before(at) {
-					oldest, at = r, t
-				}
-			}
-			delete(want, oldest)
-		}
+		b.keepWantLocked(h, guest, ref, time.Now()) // refill.go
 	}
 	if h.warmGen != gen {
 		return
@@ -330,6 +314,10 @@ func (b *broker) hotelHolds(h *hotel, g *guestState, ref string) bool {
 // needed a login are not replayed: the login is never kept.
 func (b *broker) replayGuestPrefetch(h *hotel) {
 	if trialSkips("guest prefetch replay") {
+		return
+	}
+	if h.refillImages() > 0 {
+		b.refillHotel(h) // the refill takes over: creates' images too, saved lists (refill.go)
 		return
 	}
 	b.mu.Lock()
@@ -424,6 +412,9 @@ func (b *broker) notePinned(h *hotel, guest, ref string, entry map[string]any) {
 		h.guestPinned[guest] = map[string]bool{}
 	}
 	h.guestPinned[guest][ref] = true
+	if h.refillImages() > 0 {
+		b.refill.dirty.Store(true) // the pin mark is saved with the list (refill.go)
+	}
 }
 
 // forgetPinned drops ref from h.guestPinned for guest after an unpin.
@@ -431,4 +422,7 @@ func (b *broker) forgetPinned(h *hotel, guest, ref string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(h.guestPinned[guest], ref)
+	if h.refillImages() > 0 {
+		b.refill.dirty.Store(true)
+	}
 }

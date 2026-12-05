@@ -84,6 +84,9 @@ func newHotel(hc hotelConfig, key string) *hotel {
 	// guest's long execs hold every data connection, the hotel must not look down.
 	ctl := &http.Transport{MaxIdleConns: 8, MaxIdleConnsPerHost: 8, MaxConnsPerHost: 8, IdleConnTimeout: 90 * time.Second}
 	h := &hotel{cfg: hc, key: key, client: &http.Client{Transport: tr}, ctl: &http.Client{Transport: ctl}, conns: newConnGate(hc), sem: make(chan struct{}, hc.Concurrency), rooms: map[string]*room{}}
+	// A POST a proxy kept from before this broker started is not in memory:
+	// until one create deadline has passed, a drain records no anchor (lend.go).
+	h.noteLostCreate(time.Now().Add(restartCreateWindow()))
 	h.tlsPinErr = pinMinerHotel(h)
 	return h
 }
@@ -422,7 +425,8 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 	hc.ReservationGeneration, hc.ReservationRef = 0, ""
 	if enroller {
 		if hc.MinerHotkey == "" || !hc.Sealed || (req.Verify != nil && !*req.Verify) ||
-			hc.ReservedFor != "" || hc.PinOnly || hc.Labels != nil || hc.DataConns != 0 || hc.DataConnWaitSeconds != 0 || hc.MemFullPct != nil ||
+			hc.ReservedFor != "" || hc.PinOnly || hc.Labels != nil || hc.DataConns != 0 || hc.DataConnWaitSeconds != 0 || hc.MemFullPct != nil || hc.PullOutsideSlot ||
+			hc.RefillImages != 0 || hc.RefillStopUsedPct != nil || hc.MemQuotaAdmit ||
 			!strings.HasPrefix(hc.API, "https://") || (hc.Health != "" && !strings.HasPrefix(hc.Health, "https://")) {
 			writeErr(w, 403, "enroller_scope", "miner enrollment requires a verified HTTPS sealed miner hotel without custom labels or reservation")
 			return
@@ -475,11 +479,15 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 	case !validAlertChat(hc.AlertChatID):
 		writeErr(w, 400, "invalid_hotel", "alert_chat_id must be a Telegram chat id (digits) or @channel")
 		return
-	case hc.LentFrom != "" || hc.LentReportID != "":
+	case hc.LentFrom != "" || hc.LentReportID != "" || hc.DrainLaunchID != "":
 		writeErr(w, 400, "invalid_hotel", `lent_from and lent_report_id are set by PATCH {"lend": true}, not at join`)
 		return
 	case hc.DrainNotice != nil:
 		writeErr(w, 400, "invalid_hotel", `drain_notice is set by PATCH {"drain": true, "drain_notice": ...}, not at join`)
+		return
+	case hc.RefillImages != 0 || hc.RefillStopUsedPct != nil:
+		// Its saved lists are read at start, before joined hotels (refill.go).
+		writeErr(w, 400, "invalid_hotel", "refill_images and refill_stop_used_pct are set in the config file, not at join")
 		return
 	}
 	if err := b.checkJoinCommitment(hc); err != nil {
@@ -970,6 +978,7 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 			h.cfg.DrainNotice = nil // the operator ended the maintenance
 		}
 	}
+	anchorFetch := h.setDrainAnchorLocked(oldCfg, req.Drain)
 	if newNotice != nil {
 		h.cfg.DrainNotice = newNotice
 	}
@@ -1041,7 +1050,7 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 	}
 	switch {
 	case err != nil:
-	case lc.lend || lc.reclaim:
+	case lc.lend || lc.reclaim || h.cfg.DrainLaunchID != oldCfg.DrainLaunchID:
 		err = b.saveLendStateLocked(h) // the lend state must survive a restart (lend.go)
 	case h.runtime:
 		err = b.saveRuntimeHotelsLocked()
@@ -1072,6 +1081,7 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 		h.cfg.CustomGuestHold = oldCfg.CustomGuestHold
 		h.cfg.LentFrom = oldCfg.LentFrom
 		h.cfg.LentReportID = oldCfg.LentReportID
+		h.cfg.DrainLaunchID = oldCfg.DrainLaunchID
 		h.cfg.AlertChatID = oldCfg.AlertChatID
 		h.cfg.MemFullPct = oldCfg.MemFullPct
 		h.cfgMu.Unlock()
@@ -1086,6 +1096,16 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 	}
 	afterHoldPatchApplied(h)
 	b.mu.Unlock()
+	if anchorFetch {
+		// After the drain is applied and saved, so a launch seen now began
+		// before or while no new room could start (lend.go). Answered after
+		// the id is on disk.
+		if err := b.anchorDrain(r.Context(), h); err != nil {
+			log.Printf("hotel %s: drain_launch_id not saved: %v", h.cfg.ID, err)
+			writeErr(w, 500, "state_write_failed", "the drain is set but its launch could not be saved; the reclaim refuses until drain is set again")
+			return
+		}
+	}
 	writeJSON(w, 200, b.hotelDoc(h))
 }
 
@@ -1178,12 +1198,15 @@ func (b *broker) hotelDoc(h *hotel) map[string]any {
 		labels = map[string]string{}
 	}
 	v := h.reservationView()
-	var reserved, lent, lentReport any
+	var reserved, lent, lentReport, drainLaunch any
 	if v.reservedFor != "" {
 		reserved = v.reservedFor
 	}
 	if v.lentFrom != "" {
 		lent, lentReport = v.lentFrom, v.lentReportID
+		if v.drainLaunchID != "" {
+			drainLaunch = v.drainLaunchID
+		}
 	}
 	var resRef any // null when none, like reserved_for
 	if v.ref != "" {
@@ -1192,7 +1215,7 @@ func (b *broker) hotelDoc(h *hotel) map[string]any {
 	now := time.Now()
 	d := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "drain": v.drain, "runtime": h.runtime,
 		"reserved_for": reserved, "reservation_generation": v.gen, "reservation_ref": resRef, "pin_only": v.pinOnly, // AB#982
-		"lent_from": lent, "lent_report_id": lentReport, "class": hotelClass(h), "up": h.ok, "slots": h.slots, "max_slots": h.cfg.MaxSlots,
+		"lent_from": lent, "lent_report_id": lentReport, "drain_launch_id": drainLaunch, "class": hotelClass(h), "up": h.ok, "slots": h.slots, "max_slots": h.cfg.MaxSlots,
 		"free_rooms": b.reportedFree(h, now), "miner_hotkey": h.cfg.MinerHotkey, "admission": b.admissionDoc(h, now),
 		"commitment": b.commitmentDoc(h), "drain_notice": h.drainNotice(),
 		// rooms_in_use: rooms the broker holds on the hotel, plus creates queued or in flight. A
@@ -1201,6 +1224,11 @@ func (b *broker) hotelDoc(h *hotel) map[string]any {
 		"mem_pct":      h.memPct, "mem_full_pct": b.memFullLimit(h), "mem_full": b.memFull(h),
 		"custom_guest_hold": holdDoc(v.hold)} // null when unset (custom_guest_hold.go)
 	diskDoc(h, d)
+	var mb *minerBudget // as reportedFree reads the miner caps
+	if h.cfg.MinerHotkey != "" {
+		mb = b.minerBudgetNow()
+	}
+	b.memQuotaDoc(h, now, mb, d) // memory quota rule (quota_mem.go)
 	if p := b.probationDoc(h); p != nil {
 		d["probation"] = p
 	}

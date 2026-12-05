@@ -586,6 +586,13 @@ read-write when its create has `"workspace": "<name>"` (or
   A room that fills `/work` gets ENOSPC. A create whose cap cannot be set
   fails 503 `work_quota_unavailable`. The API unit holds `CAP_SYS_ADMIN` for
   this only.
+- Wedged rooms (AB#1162): a deleted room whose docker kill is still not
+  confirmed `CATHEDRAL_SANDBOX_FORCE_KILL_AFTER` seconds (60) after its delete
+  gets its runsc sandbox (`runsc-sandbox`, `runsc-gofer` naming its container
+  id) killed by the API from the guest, which frees its slot without a guest
+  restart. The API unit holds `CAP_KILL` for this only. `GET /v1/quota` usage
+  carries `deleting_stuck_sandboxes` (rooms deleting over 10 minutes) and
+  `oldest_deleting_seconds`; alert on `deleting_stuck_sandboxes > 0`.
 - Sealed hotels: off by default. `SEALED_ROOM_WORKSPACES=1` in `sealed.env`
   turns them on. Without a data disk the workspaces are on the dm-crypt
   scratch whose key is made at boot in guest memory, so a workspace lives
@@ -644,6 +651,17 @@ daemon keeps the values and adds them to requests outside the room.
   `secrets.key`, root only, mode 0600). Sealed hotels set
   `ROOM_SECRETS_PERSIST=0`: values stay in SNP guest memory and a reboot
   loses them.
+- Runtime mode (G4): `ROOM_SECRETS_PERSIST=0` with `ROOM_SECRETS_RUNTIME=1`
+  also writes one plain file, `secrets.json` (mode 0600), in the egress
+  unit's systemd runtime directory `/run/pool-room-egress-secrets` (0700,
+  `RuntimeDirectoryPreserve=restart`). A crash or restart of the egress
+  unit keeps the values; a stop of the unit, of the docker unit, or of the
+  guest removes them. The start refuses unless `RUNTIME_DIRECTORY` is set,
+  it is on tmpfs, and no swap is on. An old kit ignores the name and stays
+  memory only. Sealed builds take it from `SEALED_ROOM_SECRETS_RUNTIME`
+  (default 0).
+- Every persisting store saves a put or a delete before it is visible; a
+  failed save answers 500 `secret_store_failed` and changes nothing.
 - Receipts sign the policy with the credential references (host, header
   name, secret name). No log line, answer or receipt has a value.
 

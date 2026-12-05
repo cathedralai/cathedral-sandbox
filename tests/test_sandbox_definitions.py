@@ -95,7 +95,7 @@ def test_real_docker_guest_is_a_linux_sandbox(monkeypatch: pytest.MonkeyPatch) -
             body_digest="g",
         )
         assert doc["guest"]["container_id"]
-        assert doc["runtime"] == "docker"
+        assert doc["runtime"] in {"runc", "runsc", "kata"}  # the runtime in use, not the engine name
         uname = provider.exec(doc["id"], ExecRequest(cmd=["uname", "-s"], timeout_seconds=30))
         assert uname.exit_code == 0 and uname.stdout.strip() == "Linux"
         provider.delete(doc["id"])

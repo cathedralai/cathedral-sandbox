@@ -339,6 +339,7 @@ func TestLendStateOfAJoinedHotelSurvivesARestart(t *testing.T) {
 	m := joinMiner(t, tc, "m1", 10, map[string]any{"reserved_for": "g2"})
 	m.setAttestation(snpAttestation(t, attestOpts{chip: chipOf("m1"), reportID: 0x11}))
 	lend(t, tc, "m1")
+	setDrain(t, tc, "m1", true) // the reclaim is anchored on the drain (lend.go)
 	raw, _ := os.ReadFile(filepath.Join(dir, runtimeHotelsFile))
 	if !strings.Contains(string(raw), `"lent_from": "g2"`) || !strings.Contains(string(raw), launchID(0x11)) {
 		t.Fatalf("hotels.json: %s", raw)
@@ -426,8 +427,9 @@ func TestLentConfigHotelStaysLentAcrossARestart(t *testing.T) {
 		t.Fatalf("hotel doc after restart: %v", doc)
 	}
 	reclaim := func() (int, map[string]any) {
-		return tc.call(t, "operator-key", "PATCH", "/v1/broker/hotels/a", map[string]any{"reserved_for": "g2"})
+		return tc.call(t, "operator-key", "PATCH", "/v1/broker/hotels/a", map[string]any{"reserved_for": "g2", "drain": false})
 	}
+	setDrain(t, tc, "a", true) // the reclaim is anchored on the drain (lend.go)
 	if status, doc := reclaim(); status != 409 || errCode(doc) != "reseal_required" {
 		t.Fatalf("reclaim after restart, same launch: %d %v", status, doc)
 	}
@@ -504,7 +506,7 @@ func TestReservedHotelWithForeignRoomsFailsClosedAtRestart(t *testing.T) {
 	f.mu.Unlock()
 	dropRoom(tc, "a", "a.sbx_pool")
 	reclaim := func() (int, map[string]any) {
-		return tc.call(t, "operator-key", "PATCH", "/v1/broker/hotels/a", map[string]any{"reserved_for": "g2"})
+		return tc.call(t, "operator-key", "PATCH", "/v1/broker/hotels/a", map[string]any{"reserved_for": "g2", "drain": false})
 	}
 	if status, doc := reclaim(); status != 409 || errCode(doc) != "reseal_required" {
 		t.Fatalf("reclaim with no baseline: %d %v", status, doc)
@@ -522,6 +524,7 @@ func TestReservedHotelWithForeignRoomsFailsClosedAtRestart(t *testing.T) {
 	if h.lentReportID() != launchID(0x11) {
 		t.Fatalf("baseline after sync: %q", h.lentReportID())
 	}
+	setDrain(t, tc, "a", true) // the reclaim is anchored on the drain (lend.go)
 	if status, doc := reclaim(); status != 409 || errCode(doc) != "reseal_required" {
 		t.Fatalf("reclaim in the launch pool rooms ran in: %d %v", status, doc)
 	}
@@ -623,6 +626,7 @@ func TestLendThatCannotBeSavedChangesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	lend(t, tc, "a")
+	setDrain(t, tc, "a", true)
 	setLaunch(t, tc, "a", 0x22)
 	if err := os.Mkdir(block, 0o700); err != nil {
 		t.Fatal(err)

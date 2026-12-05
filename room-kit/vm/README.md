@@ -286,7 +286,7 @@ cmdline and HOST_DATA from the identity on every launch.
   `build-bundle.sh` that build it, `BASE_PKGS`, the static tool inputs and mmdebstrap
   (`scripts/vm_bundle_build_summary.py recipe` prints each input). The byte check is the gate;
   the recipe check only fails earlier and names the input. The pin today is the base root of
-  run 46964237213, the first with rclone, fuse3 and the cathedral-storage units (AB#1142 step 3). A new base root (new snapshot, lock or recipe) means a
+  run 47076220990, the first with upstream rclone v1.76.0 (noble's 1.60.1 sent x-amz-acl, which Hippius refuses; AB#1142). A new base root (new snapshot, lock or recipe) means a
   new pin and a new first bundle: set `status` to `unpinned`, run the workflow, and commit
   the pin that its summary prints.
 - **Identity:** `vm-identity.json` (schema `cathedral.vm.identity/v1`): `vm_id`, a random

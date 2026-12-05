@@ -879,11 +879,16 @@ func TestNativeBackgroundExecAdmissionCapKeepsEveryRunningIDOnDisk(t *testing.T)
 		}
 	}
 	n.mu.Unlock()
+	first := n
 	tc.restart(t)
 	if status, _, doc := tc.rawCall(t, "key1", "GET", "/v1/sandboxes/"+bid+"/execs/run-000", nil); status != 200 || doc["state"] != "lost" {
 		t.Errorf("oldest running exec after restart: %d %v", status, doc)
 	}
 	release()
+	// The held command's worker saves native-execs.json when it ends. Wait for
+	// it, so no write lands after the test and its TempDir cleanup.
+	first.wg.Wait()
+	tc.b.nexec.wg.Wait()
 }
 
 func TestNativeBackgroundExecKilledSurvivesPruneAndRestart(t *testing.T) {
@@ -991,5 +996,43 @@ func TestNativeBackgroundExecFrozenAfterStartEndsLostWithReason(t *testing.T) {
 	finishNativeExecLocked(other, 409, http.Header{}, map[string]any{"error": map[string]any{"code": "sandbox_not_running"}}, nil)
 	if other.Result["reason"] != "hotel_error" {
 		t.Errorf("another 409 changed its reason: %v", other.Result)
+	}
+}
+
+// A guest's delete of a room drops that room's exec records, in memory and in
+// the saved file, and leaves every other room's records (AB#1171).
+func TestNativeExecDeletingARoomDropsItsRecordsOnly(t *testing.T) {
+	dir := t.TempDir()
+	tc, release := execChain(t, dir)
+	gone := tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
+	kept := tc.room(t, "key1", map[string]any{"image": "alpine:3.20"})
+	goneExec := startBG(t, tc, "key1", gone, "one")
+	keptExec := startBG(t, tc, "key1", kept, "two")
+	release()
+	for bid, eid := range map[string]string{gone: goneExec, kept: keptExec} {
+		if _, _, doc := tc.rawCall(t, "key1", "GET", "/v1/sandboxes/"+bid+"/execs/"+eid+"?wait=10", nil); doc["state"] != "exited" {
+			t.Fatalf("not finished: %v", doc)
+		}
+	}
+	if status, _, _ := tc.rawCall(t, "key1", "DELETE", "/v1/sandboxes/"+gone, nil); status != 204 {
+		t.Fatalf("delete: %d", status)
+	}
+	n := tc.b.nexec
+	n.mu.Lock()
+	_, hasGone := n.execs[goneExec]
+	_, hasKept := n.execs[keptExec]
+	n.mu.Unlock()
+	if hasGone || !hasKept {
+		t.Fatalf("after delete: deleted room's record held=%v, other room's record held=%v", hasGone, hasKept)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, nativeExecFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), goneExec) || strings.Contains(string(raw), "out-one") || !strings.Contains(string(raw), keptExec) {
+		t.Fatalf("saved file after delete: %s", raw)
+	}
+	if status, _, _ := tc.rawCall(t, "key1", "GET", "/v1/sandboxes/"+kept+"/execs/"+keptExec, nil); status != 200 {
+		t.Errorf("other room's exec: %d", status)
 	}
 }

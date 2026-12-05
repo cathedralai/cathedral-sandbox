@@ -97,6 +97,9 @@ type placement struct {
 	// noLent: a workspace create. A lent hotel is destroyed at reclaim, so it
 	// never holds a workspace (lend.go).
 	noLent bool
+	// hippius: a Hippius fallback room (room_storage.go), base local disk;
+	// it may use the hotel's hippius_admit_used_pct (disk.go diskFitsPlaced).
+	hippius bool
 	// ownHostsOnly: "own_hosts_only": true. No miner hotel (isMinerHotel)
 	// matches, whatever the guest policy says, so no retry, fallback or
 	// queue move can reach one either.
@@ -111,6 +114,10 @@ type placement struct {
 	// diskGiB: the create's resources.disk_gib (0: the hotel default). Above
 	// the base disk it must fit a hotel's disk budget (disk.go).
 	diskGiB int
+	// memGiB: the create's resources.memory_gib (0: the hotel default, 4).
+	// On a mem_quota_admit hotel it must fit the hotel's memory quota
+	// (quota_mem.go).
+	memGiB int
 	// registryAuth: the create carries the guest's own registry login
 	// (image.registry_auth, AB#817). Only a hotel whose create leg is
 	// encrypted to the room runtime matches (encryptedCreateLeg), on every
@@ -233,7 +240,7 @@ func (b *broker) noRoomReason(pl placement) createResult {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
-	var matching, down, draining, silent, resting, pending, full, free, capped int
+	var matching, down, draining, silent, resting, pending, full, free, capped, memFull int
 	mb := b.minerBudgetNow()
 	for _, h := range b.hotelList() {
 		if !pl.allows(h) {
@@ -254,6 +261,9 @@ func (b *broker) noRoomReason(pl placement) createResult {
 		case b.freeFor(h) > 0 && mb.limit(h) == 0:
 			full++ // a miner cap (placement.go) takes no more rooms here
 			capped++
+		case b.freeFor(h) > 0 && h.capByMemQuota(1, pl.memGiB, now) == 0:
+			full++ // its memory quota has no room of this size, or no good read (quota_mem.go)
+			memFull++
 		case b.freeFor(h) > 0:
 			free++
 		default:
@@ -265,6 +275,9 @@ func (b *broker) noRoomReason(pl placement) createResult {
 		"pending_admission": pending, "full": full}
 	if capped > 0 {
 		reason["miner_capped"] = capped
+	}
+	if memFull > 0 {
+		reason["quota_mem_full"] = memFull
 	}
 	ra := http.Header{"Retry-After": {"5"}}
 	answer := func(status int, code, msg string) createResult {
@@ -644,8 +657,9 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 		if !g.guestReaches(h) {
 			continue
 		}
-		free := b.freeFor(h)
-		if now := time.Now(); free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
+		now := time.Now()
+		free := h.capByMemQuota(b.freeFor(h), 0, now) // a 4 GiB room, as the capacity reads (quota_mem.go)
+		if free < 0 || !h.ok || h.drain() || h.listSilent || !b.admitted(h, now) || !b.freshAttestOK(h, now) {
 			free = 0
 		}
 		labels := h.labels()
@@ -653,6 +667,7 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 			labels = map[string]string{}
 		}
 		row := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent, "free_rooms": free, "down_since": downSince(h)}
+		addHotelState(row, h, now) // retry_after.go
 		if h.pinOnly() {
 			row["pin_only"] = true // listed for its owner; takes only marked dedicated creates (pin_only.go)
 		}

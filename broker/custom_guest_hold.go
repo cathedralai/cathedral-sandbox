@@ -65,17 +65,17 @@ func (h *hotel) held() bool { return h.customGuestHold() != nil }
 // b.mu, which every writer of these fields holds through its save and any
 // rollback.
 type reservationView struct {
-	reservedFor, ref, lentFrom, lentReportID string
-	gen                                      uint64
-	pinOnly, drain                           bool
-	hold                                     *customGuestHold
+	reservedFor, ref, lentFrom, lentReportID, drainLaunchID string
+	gen                                                     uint64
+	pinOnly, drain                                          bool
+	hold                                                    *customGuestHold
 }
 
 func (h *hotel) reservationView() reservationView {
 	h.cfgMu.RLock()
 	defer h.cfgMu.RUnlock()
 	c := h.cfg
-	return reservationView{reservedFor: c.ReservedFor, ref: c.ReservationRef, lentFrom: c.LentFrom, lentReportID: c.LentReportID,
+	return reservationView{reservedFor: c.ReservedFor, ref: c.ReservationRef, lentFrom: c.LentFrom, lentReportID: c.LentReportID, drainLaunchID: c.DrainLaunchID,
 		gen: c.ReservationGeneration, pinOnly: c.PinOnly, drain: c.Drain || c.CustomGuestHold != nil, hold: c.CustomGuestHold}
 }
 

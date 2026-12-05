@@ -208,6 +208,7 @@ def test_a_retry_during_the_ready_wait_answers_the_ready_room(fake, provider) ->
     threading.Thread(target=ready_soon, daemon=True).start()
     retry, first = _retry_during_the_wait(fake, provider)
     assert retry["first_done"], "the retry answered while the first create was still waiting"
+    assert "doc" in retry, f"the retry raised instead of answering: {retry.get('error')!r}; first: {first!r}"
     assert retry["doc"]["id"] == first[0]["id"]
     assert provider.get(first[0]["id"])["state"] == "running"
 
