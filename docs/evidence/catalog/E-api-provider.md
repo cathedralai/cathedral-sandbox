@@ -24,7 +24,7 @@ Deployment facts that set the blast radius:
 
 Module constants (trusts: process env, read live):
 - CATHEDRAL_API_URL/REGISTRY/SANDBOX_API_BASE (35-38). No side effects.
-- Resource bounds (65-67): VCPU 1-16, MEMORY_GIB 1-64, DISK_GIB 5-100.
+- Resource bounds (65-69): VCPU 1-16, MEMORY_GIB 1-64, DISK_GIB 5-200.
 - TTL (70-72): default 3600 s, max 48*3600 s, GC grace 300 s.
 - Fork (74-75): FORK_MAX_COUNT 16, FORK_SLO 15 s.
 - Snapshot (80-82): default 7 d, max 30 d, MIN_SNAPSHOTS 1000.
