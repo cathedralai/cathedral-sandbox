@@ -15,10 +15,13 @@ func isolationDoc(h *hotel, roomDoc map[string]any) map[string]any {
 		}
 	}
 	runtime, _ := roomDoc["runtime"].(string)
-	if runtime == "" {
-		// The hotel's room documents carry no runtime; the room kit reports
-		// it in /room/health, which syncHotel stores.
-		runtime = h.hotelRuntime()
+	if runtime == "" || runtime == "docker" {
+		// Older guests label every room "docker", the engine and not the
+		// runtime. The room kit reports the true runtime in /room/health,
+		// which syncHotel stores; a known value beats the generic label.
+		if known := h.hotelRuntime(); known != "" {
+			runtime = known
+		}
 	}
 	if runtime == "" {
 		runtime = "unknown"

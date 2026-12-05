@@ -2234,6 +2234,14 @@ class DockerGuestProvider:
                     raise SandboxOpError(exc.code, 409, str(exc)) from None
         raise AssertionError("unreachable")
 
+    def _room_runtime_label(self) -> str:
+        """The runtime the room actually runs under: kata, runsc (gVisor, any variant), else docker (runc).
+
+        "docker" names the engine, not the isolation, and the broker shows this as room_runtime."""
+        if self._use_kata:
+            return "kata"
+        return "runsc" if runtime_is_gvisor(self._oci_runtime) else "docker"
+
     def _owner_key(self, owner: str | None) -> str:
         return owner_hash(owner) if owner else ""
 
@@ -2701,7 +2709,7 @@ class DockerGuestProvider:
 
     def _enrich_doc(self, doc: dict[str, Any], guest: GuestRecord) -> dict[str, Any]:
         enriched = dict(doc)
-        enriched["runtime"] = "kata" if self._use_kata else "docker"
+        enriched["runtime"] = self._room_runtime_label()
         fail_closed = not self._egress_manages(guest) and canonical_network_mode(guest.network_mode) in {"allowlist", "deny_all"}
         enriched["guest"] = {
             "container_id": guest.container_id,
