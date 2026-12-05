@@ -19,6 +19,7 @@ import re
 import selectors
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -245,6 +246,122 @@ ROOM_KERNEL_OOM_GUARD = ("--oom-score-adj", "-1000")
 # under it, and how often it asks (DockerClient.container_death).
 ROOM_DEATH_SETTLE_SECONDS = 3.0
 ROOM_DEATH_POLL_SECONDS = 0.25
+
+# AB#1162: a room can hang its own sentry. On 2 Dec a room's FUSE server, run under
+# `unshare -Urm`, answered a rename cycle; from then on every exec and every docker kill of
+# that room timed out, as both reach the room through the sentry, and its delete never
+# confirmed until a guest restart 48 h later. The guest ends such a room without the sentry:
+# SIGKILL to the room's runsc host processes. runsc gives them these argv[0] names, and the
+# argv of each carries the room's full container id (the bundle path, the sandbox id).
+RUNSC_HOST_PROCESS_NAMES = ("runsc-sandbox", "runsc-gofer")
+_FULL_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+FORCE_KILL_POLL_SECONDS = 0.2
+
+
+def _proc_start_time(proc: Path, pid: int) -> str | None:
+    """Start time of a live process (field 22 of /proc/<pid>/stat); None once gone or a zombie.
+
+    A pid whose start time changed is another process: the one asked about is gone.
+    """
+    try:
+        line = (proc / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    # The command name (field 2) may hold spaces and ")": the fields after it follow the last ")".
+    fields = line.rpartition(")")[2].split()
+    if len(fields) < 20 or fields[0] in ("Z", "X"):
+        return None
+    return fields[19]
+
+
+def runsc_room_processes(container_id: str, *, proc: Path = Path("/proc")) -> dict[int, str]:
+    """pid -> start time of each runsc host process (sentry, gofer) of the room *container_id*.
+
+    Empty for anything but a full 64-hex container id, so a short ref never matches another
+    room, and empty where /proc cannot be read.
+    """
+    if not _FULL_CONTAINER_ID.fullmatch(container_id):
+        return {}
+    needle = container_id.encode()
+    try:
+        entries = [e for e in proc.iterdir() if e.name.isdigit()]
+    except OSError:
+        return {}
+    found: dict[int, str] = {}
+    for entry in entries:
+        pid = int(entry.name)
+        # The start time before and after the cmdline read: the same only when both reads saw
+        # one process, so a pid recycled mid-scan never pairs a sentry's argv with another start.
+        before = _proc_start_time(proc, pid)
+        if before is None:
+            continue
+        try:
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if os.path.basename(argv[0]).decode("utf-8", "replace") not in RUNSC_HOST_PROCESS_NAMES:
+            continue
+        if not any(needle in arg for arg in argv[1:]):
+            continue
+        if _proc_start_time(proc, pid) == before:
+            found[pid] = before
+    return found
+
+
+def _sigkill_pinned(proc: Path, pid: int, start: str) -> None:
+    """SIGKILL *pid* only while it is the process that started at *start*.
+
+    The pidfd pins one process: once it is open a recycled pid cannot take the signal, and
+    the start time read after the open proves the pinned process is the one scanned. A
+    process gone or replaced is skipped. PermissionError: the kernel refused the signal.
+    """
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        if _proc_start_time(proc, pid) != start:
+            return
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    finally:
+        os.close(fd)
+
+
+def kill_runsc_room(
+    container_id: str,
+    *,
+    timeout: float,
+    proc: Path = Path("/proc"),
+    kill: Callable[[Path, int, str], None] = _sigkill_pinned,
+) -> str:
+    """SIGKILL a room's runsc sentry and gofer from the guest, then wait up to *timeout* for them to go.
+
+    One word for the log: "killed" (found, signalled, all gone), "not_found" (no runsc
+    process names this container: not a gVisor room, or already gone), "refused" (the kernel
+    refused a signal: the API unit lacks CAP_KILL) or "outlived" (one still ran at *timeout*).
+    Only "killed" proves the room's CPU and memory are free.
+    """
+    targets = runsc_room_processes(container_id, proc=proc)
+    if not targets:
+        return "not_found"
+    refused = False
+    for pid, start in targets.items():
+        try:
+            kill(proc, pid, start)
+        except PermissionError:
+            refused = True
+    if refused:
+        return "refused"
+    deadline = time.monotonic() + timeout
+    while any(_proc_start_time(proc, pid) == start for pid, start in targets.items()):
+        if time.monotonic() >= deadline:
+            return "outlived"
+        time.sleep(FORCE_KILL_POLL_SECONDS)
+    return "killed"
+
 
 # The image probe (AB#732): the same checks as the single probes, in one sh.
 # bash: `bash -c :` runs. timeout: GNU `timeout 5 true` first, then BusyBox
@@ -2010,6 +2127,12 @@ class DockerGuestProvider:
         self._rm_timeout = _env_float("CATHEDRAL_SANDBOX_RM_TIMEOUT", 60.0, minimum=0.1)
         # docker kill before docker rm (AB#863): a killed room leaves quota at once.
         self._kill_timeout = _env_float("CATHEDRAL_SANDBOX_KILL_TIMEOUT", 10.0, minimum=0.1)
+        # AB#1162: a room still deleting this long after its delete, whose docker kill is not
+        # confirmed, gets its runsc sandbox killed from the guest; that kill waits this long.
+        self._force_kill_after = _env_float("CATHEDRAL_SANDBOX_FORCE_KILL_AFTER", 60.0)
+        self._force_kill_timeout = _env_float("CATHEDRAL_SANDBOX_FORCE_KILL_TIMEOUT", 10.0, minimum=0.1)
+        self._proc_root = Path("/proc")
+        self._kill_process: Callable[[Path, int, str], None] = _sigkill_pinned
         self._reconcile_interval = _env_float("CATHEDRAL_SANDBOX_RECONCILE_SECONDS", 60.0)
         self._last_reconcile: float | None = None
         # AB#920: GET, wait and list read every room's engine state from one docker ps, at most once
@@ -4422,12 +4545,38 @@ class DockerGuestProvider:
 
         After a confirmed kill the record moves to "stopped_deleting" and
         leaves quota (AB#863); it is dropped only when docker rm confirms. A
-        failed kill keeps it "deleting" and counted; the next drain retries.
+        failed kill keeps it "deleting" and counted; the next drain retries,
+        and once the room is old enough, kills its runsc sandbox (AB#1162).
         """
         if self._inner.state_of(sandbox_id) == "deleting":
-            if self._client.kill_confirmed(container_ref, timeout=self._kill_timeout):
+            if self._client.kill_confirmed(container_ref, timeout=self._kill_timeout) or self._force_kill(
+                sandbox_id, container_ref
+            ):
                 self._inner.mark_stopped(sandbox_id)
         return self._client.remove_confirmed(container_ref, timeout=self._rm_timeout)
+
+    def _force_kill(self, sandbox_id: str, container_ref: str) -> bool:
+        """Kill a leaving room's runsc sandbox from the guest when docker kill did not confirm (AB#1162).
+
+        Only once the room has been deleting for CATHEDRAL_SANDBOX_FORCE_KILL_AFTER: a DELETE
+        never waits on it, and a docker that is only slow gets a drain of its own first. True
+        when the room's runsc processes were found and are gone, so its CPU and memory are
+        free as after a confirmed docker kill. One try per drain, bounded by
+        CATHEDRAL_SANDBOX_FORCE_KILL_TIMEOUT; a miss stays "deleting" and counted.
+        """
+        age = self._inner.deleting_seconds(sandbox_id)
+        if age is None or age < self._force_kill_after:
+            return False
+        outcome = kill_runsc_room(
+            container_ref, timeout=self._force_kill_timeout, proc=self._proc_root, kill=self._kill_process
+        )
+        print(
+            f"cathedral-sandbox gc: docker kill of {sandbox_id} not confirmed {age:.0f} s after its delete; "
+            f"forced kill of its runsc sandbox: {outcome}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return outcome == "killed"
 
     def _remove_many(self, refs: list[str], *, on_done=None, sandbox_ids: list[str] | None = None) -> list[bool]:
         """Remove containers with bounded parallelism. Return one result per ref.

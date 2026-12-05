@@ -452,10 +452,12 @@ KillMode=mixed
 LimitNOFILE=1048576
 TasksMax=infinity
 NoNewPrivileges=yes
-# Only to set the xfs project limit that caps each room's /work and each
-# workspace (AB#396). The API already drives the room docker daemon.
-AmbientCapabilities=CAP_SYS_ADMIN
-CapabilityBoundingSet=CAP_SYS_ADMIN
+# CAP_SYS_ADMIN only to set the xfs project limit that caps each room's /work
+# and each workspace (AB#396). CAP_KILL only to SIGKILL the runsc sandbox of a
+# deleted room whose docker kill never confirms (AB#1162). The API already
+# drives the room docker daemon.
+AmbientCapabilities=CAP_SYS_ADMIN CAP_KILL
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_KILL
 ProtectSystem=full
 PrivateTmp=yes
 ReadWritePaths=$ROOM_DATA_DIR/work $ROOM_DATA_DIR/image-owners /var/lib/pool-room
