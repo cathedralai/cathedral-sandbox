@@ -60,6 +60,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -315,6 +316,11 @@ func (b *broker) roomStorageFallback(g *guestState, pl placement, body []byte) (
 	if err != nil || u.Hostname() == "" {
 		return nil, false
 	}
+	// The storage network opens port 443 only, so an endpoint on another port could not be reached.
+	if p := u.Port(); p != "" && p != "443" {
+		log.Printf("sandboxes: Hippius fallback not taken for guest %s: the endpoint %s is not on port 443", g.cfg.ID, endpoint)
+		return nil, false
+	}
 	foldNetworkAllow(payload)
 	netAdded := false
 	if !roomNetworkReaches(payload["network"], u.Hostname()) {
@@ -408,6 +414,19 @@ func foldNetworkAllow(payload map[string]any) {
 	delete(payload, "network_allow")
 }
 
+// canonAllowName is an allowlist entry as the hotel canonicalizes it for the
+// check of 443: lower case, no trailing dot, and no ":443" (which the hotel
+// also reads as ":0443"). Another port stays on the name, so it never matches.
+func canonAllowName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if i := strings.LastIndex(name, ":"); i > 0 {
+		if port, err := strconv.Atoi(name[i+1:]); err == nil && port == 443 {
+			name = name[:i]
+		}
+	}
+	return strings.TrimSuffix(name, ".")
+}
+
 // roomNetworkReaches: the room's network lets it reach host. internet does;
 // an allowlist does when it names host or a *.parent of it; deny_all never.
 func roomNetworkReaches(n any, host string) bool {
@@ -431,7 +450,7 @@ func roomNetworkReaches(n any, host string) bool {
 	case "allowlist":
 		for _, a := range allow {
 			name, _ := a.(string)
-			name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ":443")
+			name = canonAllowName(name)
 			if name == host || (strings.HasPrefix(name, "*.") && strings.HasSuffix(host, name[1:])) {
 				return true
 			}

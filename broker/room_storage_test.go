@@ -1305,3 +1305,24 @@ func TestRoomStorageNetworkFlagOnACompatCreate(t *testing.T) {
 		})
 	}
 }
+
+func TestRoomStorageNetworkGuardReadsAllowlistsLikeTheHotel(t *testing.T) {
+	for entry, reaches := range map[string]bool{
+		"s3.hippius.com": true, "S3.Hippius.com.": true, "s3.hippius.com:443": true, "s3.hippius.com:0443": true,
+		"*.hippius.com:443": true, "s3.hippius.com:80": false, "s3.hippius.com:8443": false, "example.com": false,
+	} {
+		if got := roomNetworkReaches(map[string]any{"mode": "allowlist", "allow": []any{entry}}, "s3.hippius.com"); got != reaches {
+			t.Errorf("%q: reaches %v, want %v", entry, got, reaches)
+		}
+	}
+}
+
+func TestRoomStorageFallbackNeedsEndpointOn443(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	rt.s.mu.Lock()
+	rt.s.st.cfg.S3Endpoint = "https://s3.hippius.com:8443"
+	rt.s.mu.Unlock()
+	body := roomStorageBody(50, "deny_all")
+	body["storage_network"] = true
+	wantDiskRefused(t, rt.testChain, body)
+}
