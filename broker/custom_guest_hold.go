@@ -244,14 +244,22 @@ type secretAdmission int
 const (
 	secretAdmitted secretAdmission = iota
 	secretNotAllowed
-	secretKitDown // the kit is stopped: skip the hotel
-	secretClosed  // admission closed for kit_down: status 0, no call
+	secretKitDown  // the kit is stopped: skip the hotel
+	secretClosed   // admission closed for kit_down: status 0, no call
+	secretWithheld // a PUT to a miner hotel: no call (G3)
 )
 
 // secretAdmit decides one hotel of a secret fanout in one b.mu hold: the
-// guest's limits (limitsAllow), the hold, and when admitted the in-flight
-// count, which secretCallEnded takes back.
-func (b *broker) secretAdmit(g *guestState, h *hotel) secretAdmission {
+// guest's limits (limitsAllow), the miner rule, the hold, and when admitted
+// the in-flight count, which secretCallEnded takes back.
+//
+// A secret value is never sent to a miner hotel, whatever the guest's policy
+// says: its operator is not Cathedral. Rooms may still be placed there. A
+// DELETE or a list still goes, so a copy stored before this rule, or before
+// the hotel became a miner hotel, can be seen and cleared. Any other method
+// is treated as a write. An own-hosts-only guest does not see miner hotels
+// (guestReaches), so a write skips them without naming them.
+func (b *broker) secretAdmit(g *guestState, h *hotel, method string) secretAdmission {
 	now := b.hotelByID(h.cfg.ID)
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -261,6 +269,12 @@ func (b *broker) secretAdmit(g *guestState, h *hotel) secretAdmission {
 		}
 	} else if !g.allowsHotel(now) {
 		return secretNotAllowed
+	}
+	if method != "GET" && method != "DELETE" && (isMinerHotel(h) || (now != nil && isMinerHotel(now))) {
+		if g.limits.OwnHostsOnly {
+			return secretNotAllowed
+		}
+		return secretWithheld
 	}
 	c := h.customGuestHold()
 	switch {
