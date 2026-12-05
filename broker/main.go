@@ -2838,7 +2838,7 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 	}
 	if r.Method == "DELETE" && tail == "" && (status == 204 || status == 404) {
 		b.roomDeleteAnswered(rm, status)
-		b.roomStorageDeleted(bid) // a Hippius room's folder ends (room_storage.go)
+		b.roomStorageDeleted(bid)    // a Hippius room's folder ends (room_storage.go)
 		b.dropNativeExecsOfRoom(bid) // its saved command output ends with it (nativeexec.go)
 	}
 	for _, k := range []string{"Content-Type", "Content-Range", "Content-Length", "Retry-After", "Accept-Ranges"} {
