@@ -879,11 +879,16 @@ func TestNativeBackgroundExecAdmissionCapKeepsEveryRunningIDOnDisk(t *testing.T)
 		}
 	}
 	n.mu.Unlock()
+	first := n
 	tc.restart(t)
 	if status, _, doc := tc.rawCall(t, "key1", "GET", "/v1/sandboxes/"+bid+"/execs/run-000", nil); status != 200 || doc["state"] != "lost" {
 		t.Errorf("oldest running exec after restart: %d %v", status, doc)
 	}
 	release()
+	// The held command's worker saves native-execs.json when it ends. Wait for
+	// it, so no write lands after the test and its TempDir cleanup.
+	first.wg.Wait()
+	tc.b.nexec.wg.Wait()
 }
 
 func TestNativeBackgroundExecKilledSurvivesPruneAndRestart(t *testing.T) {
