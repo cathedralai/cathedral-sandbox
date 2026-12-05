@@ -171,6 +171,7 @@ type vmStorage struct {
 	Guest        string `json:"-"`
 	LocalDiskGiB int    `json:"-"`
 	ClientSent   bool   `json:"-"` // the rclone binary is in the room
+	NetAdded     bool   `json:"-"` // the broker added the S3 endpoint to the room's network (storage_network)
 }
 
 type vmStorageDoc struct {

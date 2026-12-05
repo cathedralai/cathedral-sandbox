@@ -216,6 +216,15 @@ func diskSoldOut(diskGiB int) createResult {
 		doc: errDoc("disk_sold_out", fmt.Sprintf("no hotel has %d GiB of disk free; try a smaller disk_gib or retry later", diskGiB))}
 }
 
+// diskSoldOutNeedsStorageNetwork is the 429 for a create whose disk would fit
+// with Hippius, but whose network cannot reach it and did not allow the
+// storage network. The customer's network setting is never changed unasked.
+func diskSoldOutNeedsStorageNetwork(diskGiB int) createResult {
+	return createResult{status: 429, header: http.Header{"Retry-After": {strconv.Itoa(diskSoldOutRetryAfter)}},
+		doc: errDoc("disk_sold_out", fmt.Sprintf("no hotel has %d GiB of disk free. This size needs the encrypted storage network: "+
+			"set storage_network to true to allow this room to reach s3.hippius.com on port 443 only, or use a smaller disk_gib or retry later", diskGiB))}
+}
+
 // guestDiskDoc is the guest's view of h's disk (AB#860): how full the data
 // volume is and the line at which it takes no more rooms, null when unknown
 // or unset. The budget and its use stay operator only. Caller holds b.mu.

@@ -923,6 +923,13 @@ func (b *broker) compatSetNetwork(w http.ResponseWriter, r *http.Request, rm *ro
 		compatErr(w, 400, nerr.code, nerr.msg, 0)
 		return
 	}
+	// A room whose disk is on Hippius syncs through its network: a change that
+	// cuts the storage host is refused unless the caller says storage_network
+	// false (room_storage.go roomStorageNetworkGuard).
+	if msg := b.roomStorageNetworkGuard(rm.id, net, req["storage_network"]); msg != "" {
+		compatErr(w, 409, "storage_network_needed", msg, 0)
+		return
+	}
 	// Credential references (host, header, secret name) go to the hotel as
 	// sent: the hotel validates them against the allowlist and resolves the
 	// secret for the room's owner (sandbox_api.normalize_credentials).

@@ -100,6 +100,11 @@ type placement struct {
 	// hippius: a Hippius fallback room (room_storage.go), base local disk;
 	// it may use the hotel's hippius_admit_used_pct (disk.go diskFitsPlaced).
 	hippius bool
+	// storageNet: the create set "storage_network": true. If its disk overflows
+	// to Hippius, the room's network is widened to s3.hippius.com:443 only
+	// (room_storage.go); without it the overflow is refused for a room that
+	// cannot reach Hippius.
+	storageNet bool
 	// ownHostsOnly: "own_hosts_only": true. No miner hotel (isMinerHotel)
 	// matches, whatever the guest policy says, so no retry, fallback or
 	// queue move can reach one either.

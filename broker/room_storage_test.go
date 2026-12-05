@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -250,6 +251,14 @@ func TestRoomStorageNetworkMustReachHippius(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rt := newRoomStorageTest(t, "g1")
 			wantDiskRefused(t, rt.testChain, roomStorageBody(50, network))
+			// The 429 says why and how, and no key was minted.
+			_, _, doc := diskCall(t, rt.testChain, "key1", "POST", "/v1/sandboxes", roomStorageBody(50, network), "")
+			if e, _ := doc["error"].(map[string]any); !strings.Contains(fmt.Sprint(e["message"]), "storage_network") {
+				t.Fatalf("the 429 does not name storage_network: %v", doc)
+			}
+			if rt.api.minted() != 0 {
+				t.Fatal("a refused create called Hippius")
+			}
 		})
 	}
 	for _, allow := range []string{"s3.hippius.com", "*.hippius.com"} {
@@ -1095,4 +1104,132 @@ func TestRoomStorageBigRoomThatDoesNotFitLocallyTakesTheFallback(t *testing.T) {
 		t.Fatalf("the hotel was asked for %v GiB, want %d", sent, roomStorageLocalGiB)
 	}
 	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+}
+
+// networkSentToHotel is the network of the last create the hotel received.
+func networkSentToHotel(t *testing.T, tc *testChain) map[string]any {
+	t.Helper()
+	c := tc.lastCreate(t)
+	if _, has := c["storage_network"]; has {
+		t.Fatalf("storage_network reached the hotel: %v", c)
+	}
+	n, _ := c["network"].(map[string]any)
+	if n == nil {
+		n = map[string]any{"mode": c["network"]}
+	}
+	return n
+}
+
+func TestRoomStorageNetworkFlagWidensOnlyOnOverflow(t *testing.T) {
+	for name, tc := range map[string]struct {
+		network any
+		want    []any // allow list the hotel got
+	}{
+		"deny_all":  {"deny_all", []any{"s3.hippius.com:443"}},
+		"default":   {nil, []any{"s3.hippius.com:443"}},
+		"allowlist": {map[string]any{"mode": "allowlist", "allow": []any{"example.com"}}, []any{"example.com", "s3.hippius.com:443"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := newRoomStorageTest(t, "g1")
+			body := roomStorageBody(50, tc.network)
+			body["storage_network"] = true
+			status, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", body)
+			if status != 202 {
+				t.Fatalf("want 202, got %d %v", status, doc)
+			}
+			id, _ := doc["id"].(string)
+			net := networkSentToHotel(t, rt.testChain)
+			if net["mode"] != "allowlist" || !reflect.DeepEqual(net["allow"], tc.want) {
+				t.Fatalf("the hotel got network %v, want an allowlist of %v", net, tc.want)
+			}
+			sv, _ := doc["storage"].(map[string]any)
+			if sv["network_added"] != true || !strings.Contains(fmt.Sprint(sv["network_note"]), "443 only") {
+				t.Fatalf("the answer does not say the network was widened: %v", doc["storage"])
+			}
+			if e := rt.entry(id); e == nil || !e.NetAdded {
+				t.Fatalf("entry %+v", e)
+			}
+			waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+			rt.idle(t)
+		})
+	}
+}
+
+func TestRoomStorageNetworkFlagLeavesOtherCreatesAlone(t *testing.T) {
+	// Internet already reaches the endpoint: nothing is added.
+	rt := newRoomStorageTest(t, "g1")
+	body := roomStorageBody(50, "internet")
+	body["storage_network"] = true
+	status, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", body)
+	if status != 202 {
+		t.Fatalf("want 202, got %d %v", status, doc)
+	}
+	if sv, _ := doc["storage"].(map[string]any); sv["network_added"] != nil {
+		t.Fatalf("internet room was marked widened: %v", sv)
+	}
+	if n := networkSentToHotel(t, rt.testChain); n["mode"] != "internet" {
+		t.Fatalf("network changed: %v", n)
+	}
+	waitFor(t, "key written", func() bool { e := rt.entry(doc["id"].(string)); return e != nil && e.State == vmStorageAttached })
+	rt.idle(t)
+
+	// A create that fits on the local disk keeps deny_all, flag or not.
+	rt2 := newRoomStorageTest(t, "g1")
+	small := roomStorageBody(5, "deny_all")
+	small["storage_network"] = true
+	if status, doc := rt2.call(t, "key1", "POST", "/v1/sandboxes", small); status != 202 {
+		t.Fatalf("want 202, got %d %v", status, doc)
+	}
+	if n := networkSentToHotel(t, rt2.testChain); n["mode"] != "deny_all" {
+		t.Fatalf("a create with no overflow had its network changed: %v", n)
+	}
+
+	// Not a boolean: refused before any hotel is asked.
+	rt3 := newRoomStorageTest(t, "g1")
+	bad := roomStorageBody(50, "deny_all")
+	bad["storage_network"] = "yes"
+	if status, doc := rt3.call(t, "key1", "POST", "/v1/sandboxes", bad); status != 400 || errCode(doc) != "invalid_storage_network" {
+		t.Fatalf("want 400 invalid_storage_network, got %d %v", status, doc)
+	}
+}
+
+func TestRoomStorageNetworkChangeGuard(t *testing.T) {
+	rt := newRoomStorageTest(t, "g1")
+	body := roomStorageBody(50, "deny_all")
+	body["storage_network"] = true
+	status, doc := rt.call(t, "key1", "POST", "/v1/sandboxes", body)
+	if status != 202 {
+		t.Fatalf("want 202, got %d %v", status, doc)
+	}
+	id, _ := doc["id"].(string)
+	waitFor(t, "key written", func() bool { e := rt.entry(id); return e != nil && e.State == vmStorageAttached })
+	rt.idle(t)
+	put := func(req map[string]any) (int, map[string]any) {
+		return rt.call(t, "key1", "PUT", "/v1/sandboxes/"+id+"/network", req)
+	}
+	// Cutting the storage host is refused, and the hotel is not asked.
+	if status, doc := put(map[string]any{"mode": "deny_all"}); status != 409 || errCode(doc) != "storage_network_needed" {
+		t.Fatalf("want 409 storage_network_needed, got %d %v", status, doc)
+	}
+	if n := len(roomHotel(rt.testChain, id).networks); n != 0 {
+		t.Fatalf("a refused change reached the hotel (%d)", n)
+	}
+	if status, doc := put(map[string]any{"mode": "allowlist", "allow": []string{"example.com"}}); status != 409 {
+		t.Fatalf("want 409, got %d %v", status, doc)
+	}
+	// Keeping the host, or saying the storage may stop, goes through; the flag stays off the hotel.
+	if status, doc := put(map[string]any{"mode": "allowlist", "allow": []string{"s3.hippius.com:443", "pypi.org"}}); status != 200 {
+		t.Fatalf("want 200, got %d %v", status, doc)
+	}
+	if status, doc := put(map[string]any{"mode": "deny_all", "storage_network": false}); status != 200 {
+		t.Fatalf("want 200, got %d %v", status, doc)
+	}
+	for _, sent := range roomHotel(rt.testChain, id).networks {
+		if _, has := sent["storage_network"]; has {
+			t.Fatalf("storage_network reached the hotel: %v", sent)
+		}
+	}
+	if n := len(roomHotel(rt.testChain, id).networks); n != 2 {
+		t.Fatalf("hotel got %d network changes, want 2", n)
+	}
 }
