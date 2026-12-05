@@ -574,6 +574,11 @@ type hotel struct {
 	// ("runsc"...), or "" when it reported none. Atomic because isolationDoc
 	// reads it with or without b.mu held.
 	healthRuntime atomic.Value // string
+	// healthIsolated: the same answer's kernel_isolation probe passed (a
+	// throwaway guest under the hotel's default runtime ran under gVisor).
+	// isolationDoc needs it before a known runtime replaces an old guest's
+	// generic "docker" label.
+	healthIsolated atomic.Bool
 	// poolStart: pool_start of the last good /room/health (spec 2a): the
 	// hotel takes a pool create with a start and its ready probe. 0: absent,
 	// so the pool sends it no start key's create.
@@ -3628,6 +3633,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		// the last known value, and a good answer without one clears it (the
 		// hotel may have rebooted into a kit that does not report it).
 		h.healthRuntime.Store(hd.Runtime)
+		h.healthIsolated.Store(hd.KernelIsolation != nil && *hd.KernelIsolation)
 		h.kernelIsolation = hd.KernelIsolation
 		// A good answer without the field clears it: a hotel that rebooted into
 		// a kit without the route must stop being offered the socket.

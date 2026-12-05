@@ -69,7 +69,7 @@ def test_real_guest_create_exec_file_delete() -> None:
     provider = DockerGuestProvider(use_kata=False)
     try:
         doc = provider.create(_req(), api_key="k", idempotency=None, body_digest="b")
-        assert doc["runtime"] == "docker"
+        assert doc["runtime"] in {"runc", "runsc"}
         assert doc["guest"]["container_id"]
         assert doc["guest"]["dind"] is False
         sid = doc["id"]

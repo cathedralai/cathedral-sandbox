@@ -2234,6 +2234,26 @@ class DockerGuestProvider:
                     raise SandboxOpError(exc.code, 409, str(exc)) from None
         raise AssertionError("unreachable")
 
+    def _room_runtime_label(self, guest: GuestRecord) -> str:
+        """The runtime this room runs under: kata, runsc (gVisor, any variant), else the OCI runtime's name (runc).
+
+        Follows the runtime create_and_start chose for the room: a tunables variant, else the DinD
+        runtime for a DinD room, else the hotel's guest runtime. "docker" names the engine, not the
+        isolation, so it is never the label; the broker shows this as room_runtime and treats a "docker"
+        label as an older guest's generic one."""
+        if self._use_kata:
+            return "kata"
+        chosen = ""
+        if guest.tunables is not None:
+            chosen = str(guest.tunables.get("runtime") or "")
+        if not chosen and guest.dind:
+            chosen = self._client.dind.runtime or ""
+        if not chosen:
+            chosen = self._oci_runtime
+        if runtime_is_gvisor(chosen):
+            return "runsc"
+        return chosen.strip() or "runc"
+
     def _owner_key(self, owner: str | None) -> str:
         return owner_hash(owner) if owner else ""
 
@@ -2701,7 +2721,7 @@ class DockerGuestProvider:
 
     def _enrich_doc(self, doc: dict[str, Any], guest: GuestRecord) -> dict[str, Any]:
         enriched = dict(doc)
-        enriched["runtime"] = "kata" if self._use_kata else "docker"
+        enriched["runtime"] = self._room_runtime_label(guest)
         fail_closed = not self._egress_manages(guest) and canonical_network_mode(guest.network_mode) in {"allowlist", "deny_all"}
         enriched["guest"] = {
             "container_id": guest.container_id,
