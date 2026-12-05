@@ -1174,6 +1174,11 @@ still reach miner hotels, so a copy stored before this rule can be cleared.
 Before labelling a hotel `miner=true`, list each guest's secrets and delete
 any held on it: the label stops new puts, not old copies.
 
+The rule has no opt-in: no guest, a miner's own included, stores a secret
+on a miner hotel. An `own_hosts_only` guest never has a room on a miner
+hotel (placement skips them), so its put skips them without naming them,
+as every other view of that guest does.
+
 ## Image prefetch
 
 `POST /v1/images/prefetch` with `{"images": [...]}` pulls the images on
