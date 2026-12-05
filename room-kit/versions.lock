@@ -134,7 +134,13 @@ RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
 # pyproject.toml since 0a3ef4d, so hotels allow 5807abd7 only once a guest build seals this pin. Same
 # make-dist.sh; f95c109 builds to the same sha twice (on the staging host, which also rebuilds 0a3ef4d to
 # its pinned 99e05133...).
-CATHEDRAL_COMMIT=f95c109
-CATHEDRAL_TARBALL=dist/cathedral-f95c109.tar.gz
-CATHEDRAL_TARBALL_SHA256=404780096295845e7aa7394f08ee649be40caba95d12fedd7b05ff46481e4b1e
+# Pinned 2026-12-05 to fce3851: main after #973 (the API SIGKILLs the runsc sandbox of a deleted room whose
+# docker kill never confirms, cathedral/sandbox_guest.py and sandbox_provider.py, AB#1162; install.sh in the
+# same kit gives the API unit CAP_KILL for it, so the kit and the API must move together) and #948 (a room's
+# disk_gib may be up to 200, cathedral/sandbox_api.py, AB#1156). These are the only changes to cathedral/ and
+# pyproject.toml since f95c109. Same make-dist.sh; fce3851 builds to the same sha twice (on the staging host,
+# which also rebuilds f95c109 to its pinned 40478009...).
+CATHEDRAL_COMMIT=fce3851
+CATHEDRAL_TARBALL=dist/cathedral-fce3851.tar.gz
+CATHEDRAL_TARBALL_SHA256=d64049abe2b62ae8cbde9583e7e719fb3916b459df52f40c463fa1bbd0151b4e
 PROBE_IMAGE=alpine:3.20
