@@ -79,6 +79,9 @@ func b64urlDecode(s string) ([]byte, error) {
 // secret under 32 bytes refuses the start.
 func loadRoomTokenSecrets(c config) (roomTokenSecrets, error) {
 	if c.RoomTokenKeyID == "" && c.RoomTokenSecretFile == "" {
+		if c.RoomTokenEnabled {
+			return nil, errors.New("config: room_token_enabled needs room_token_key_id and room_token_secret_file")
+		}
 		return nil, nil
 	}
 	if c.RoomTokenKeyID == "" || c.RoomTokenSecretFile == "" {
