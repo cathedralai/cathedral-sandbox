@@ -20,20 +20,20 @@ import (
 // swap needs no ALLOW_CATALOG_DIGEST (spec 2a 3.3 item 1).
 const catalogDigestBeforeSpec2a = "sha256:f06611e898219a1593d7d6f49b1864c8ee46100917049d96c13a37af661be1a6"
 
-// The catalog less the pool desktop key still hashes to the digest before spec 2a: that key is the only
-// template this change adds, and the only one with a start. No template sets DefaultNetwork.
+// The catalog less the pool desktop keys still hashes to the digest before spec 2a: those keys are the only
+// templates that set a start, and the only one with a start. No template sets DefaultNetwork.
 func TestCatalogDigestUnchangedBySpec2aFields(t *testing.T) {
 	var rest []catalogTemplate
 	for _, tp := range catalogTemplates {
-		if tp.Name == "desktop-pool-4x8" {
+		if tp.Name == "desktop-pool-4x8" || tp.Name == "desktop-x11-pool-4x8" {
 			if tp.Start != "image" {
-				t.Fatalf("desktop-pool-4x8 start %q", tp.Start)
+				t.Fatalf("%s start %q", tp.Name, tp.Start)
 			}
 			continue
 		}
 		rest = append(rest, tp)
 		if tp.Start != "" || tp.DefaultNetwork != "" {
-			t.Fatalf("template %s sets start %q, default_network %q; only desktop-pool-4x8 sets a start", tp.Name, tp.Start, tp.DefaultNetwork)
+			t.Fatalf("template %s sets start %q, default_network %q; only the two desktop pool keys set a start", tp.Name, tp.Start, tp.DefaultNetwork)
 		}
 		view := tp.catalogView()
 		if _, ok := view["start"]; ok {
@@ -44,7 +44,7 @@ func TestCatalogDigestUnchangedBySpec2aFields(t *testing.T) {
 		}
 	}
 	if got := catalogDigestOf(rest); got != catalogDigestBeforeSpec2a {
-		t.Fatalf("catalog digest without desktop-pool-4x8 is %s, want %s: another template changed", got, catalogDigestBeforeSpec2a)
+		t.Fatalf("catalog digest without the desktop pool keys is %s, want %s: another template changed", got, catalogDigestBeforeSpec2a)
 	}
 }
 
