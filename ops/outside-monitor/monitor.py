@@ -186,7 +186,7 @@ def check_railway(http, token, workspace_id):
         ceiling = limit.get("softLimit") or limit.get("hardLimit")
         if ustatus == 200 and isinstance(usage, (int, float)) and isinstance(ceiling, (int, float)) \
                 and ceiling > 0 and usage >= NEAR_LIMIT_FRACTION * ceiling:
-            return result(AMBER, "hosting is near its usage limit")
+            return result(AMBER, "near the hosting limit")
     except (OSError, KeyError, TypeError):
         pass
     return result(GREEN)
