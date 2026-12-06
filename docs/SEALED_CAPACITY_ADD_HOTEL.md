@@ -63,6 +63,8 @@ a broker change: plan it, do not improvise it.
 sudo ./install.sh --sealed sealed.env
 ```
 
+The install writes `/etc/needrestart/conf.d/zz-cathedral-no-autorestart.conf` (`$nrconf{restart} = 'l';`) so an automatic package update never restarts the guest; on 2 Dec 2026 it did that to the Chicago hotels and ended 46 customer rooms. On a host the kit did not install, write the same file by hand.
+
 With `SEALED_SKIP_BUILD=1` in `sealed.env` and `images/current` in place the install skips the build
 (`install-sealed.sh` step 3); without them it builds a new image, which needs a new pin.
 It prints the expected measurement, boots the guest, compares the
