@@ -8,7 +8,10 @@ package main
 // (ready_rooms.go claimReady, claim_record.go answerClaimWin): the same
 // placement, share, limits, journal and billing. Only the answer differs:
 // 202 in the cold native shape with id <hotel>.<room>, plus run_id, the
-// attempt id the meter and the claim receipt name (nativeClaimAnswerOf).
+// attempt id the meter names (nativeClaimAnswerOf). The claim names the
+// create's cathedral_sandbox_id label when it is a lower-case UUID, so its
+// receipt links the room to that sandbox as a cold create's does, and the
+// attempt id otherwise (claimSandboxIDOf).
 //
 // Replay (spec 2c section 2). A keyed native create of a guest with
 // ready_rooms on runs compat's idempotency runner (compat.go idemRun) on the
@@ -38,7 +41,7 @@ import (
 
 // nativeReadyFields is every field a native ready-room create may carry
 // after template expansion (spec 2c rule 4; template is gone by then): the
-// claim sends the front only the attempt id and the lifetime, so any other
+// claim sends the front only its id and the lifetime, so any other
 // field (env, entrypoint, user, workdir, registry_auth, workspace,
 // snapshot_id, hotel_labels, tunables) sends the create cold. A field added
 // to the native create later goes cold until it is listed here.

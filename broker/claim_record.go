@@ -355,9 +355,11 @@ const poolReceiptHeader = "X-Room-Pool-Receipt"
 // nativeClaimAnswerOf is the 202 of claim win c on the native door (spec 2c
 // 3.3): the cold native create's shape, with id the broker room id
 // <hotel>.<room>, plus run_id, the winning attempt id. The usage meter's run
-// and the claim receipt's cathedral_sandbox_id name run_id, never the room
-// id, so the customer needs it to match usage rows and receipts. Byte for
-// byte what writeJSON would send.
+// names run_id, never the room id, so the customer needs it to match usage
+// rows. The claim receipt's cathedral_sandbox_id names the create's
+// cathedral_sandbox_id label when it is a lower-case UUID
+// (claimSandboxIDOf), as a cold create's receipt does, and run_id otherwise.
+// Byte for byte what writeJSON would send.
 //
 // X-Room-Pool-Receipt is the room's receipt 1, the one the broker verified
 // at pool create or recovery and the claim receipt's pooled_from names, so

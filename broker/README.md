@@ -865,8 +865,10 @@ Every other create goes cold with today's answer, unchanged.
   is the hotel's default (vcpu 1, memory_gib 4, disk_gib 10; a test reads
   them from `cathedral/sandbox_api.py`).
 - **The answer:** 202 in the cold shape, with `id` `<hotel>.<room>` and
-  `run_id`, the claim's attempt id. `run_id` names the room's usage rows and
-  receipts (`verify_receipts.py --cathedral-sandbox <run_id>`). A cold answer
+  `run_id`, the claim's attempt id. `run_id` names the room's usage rows. The
+  claim receipt names the create's `cathedral_sandbox_id` label when it is a
+  lower-case UUID, as a cold create's receipt does, and `run_id` otherwise
+  (`verify_receipts.py --cathedral-sandbox <that id>`). A cold answer
   has no `run_id`. The receipt headers (`X-Room-*`) are the claim's, plus
   `X-Room-Pool-Receipt`: the room's receipt 1 (base64url, as
   `X-Room-Receipt`), which the claim receipt's `pooled_from` names. The
