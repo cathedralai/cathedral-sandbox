@@ -113,6 +113,10 @@ if [ ${#need[@]} -gt 0 ]; then
   fi
 fi
 [ -S /run/containerd/containerd.sock ] || systemctl enable --now containerd
+# An apt upgrade must never restart this host's room daemon or guests (2 Dec 2026: 46 rooms ended).
+# shellcheck disable=SC1091
+source "$KIT/lib/needrestart-conf.sh"
+write_needrestart_conf || { echo "room-kit: could not write the needrestart config" >&2; exit 1; }
 
 # ---------------------------------------------------------------- 1. assess (read-only)
 python3 "$KIT/assess.py" --data-dir "$ROOM_DATA_DIR" --room-socket "$SOCK" --out "$ROOM_ETC/machine.json"
