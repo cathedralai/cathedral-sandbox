@@ -54,3 +54,14 @@ def test_protected_units_stay_killable_as_a_last_resort():
     for name in ("$ROOM_ID-docker.service", "$ROOM_ID.service"):
         score = int(service_keys(unit_text(name))["OOMScoreAdjust"][0])
         assert -1000 < score < 0
+
+
+def test_rooms_rank_ahead_of_the_protected_units_in_the_oom_killer():
+    from cathedral.sandbox_guest import ROOM_KERNEL_OOM_GUARD, ROOM_OOM_SCORE_ADJ
+
+    assert ROOM_KERNEL_OOM_GUARD == ("--oom-score-adj", ROOM_OOM_SCORE_ADJ)
+    room = int(ROOM_OOM_SCORE_ADJ)
+    daemon = int(service_keys(unit_text("$ROOM_ID-docker.service"))["OOMScoreAdjust"][0])
+    api = int(service_keys(unit_text("$ROOM_ID.service"))["OOMScoreAdjust"][0])
+    assert room > daemon and room > api  # a room is killed first
+    assert room > -1000  # -1000 is never killed, which left dockerd as the victim

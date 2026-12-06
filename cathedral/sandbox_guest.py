@@ -245,7 +245,15 @@ def runtime_is_gvisor(runtime: str | None) -> bool:
 # oom_score_adj to the sentry and the gofer only; the stubs keep their own
 # (1), so with -1000 the host kills the runaway application's stub, gVisor
 # ends that process, and the room lives on.
-ROOM_KERNEL_OOM_GUARD = ("--oom-score-adj", "-1000")
+#
+# That -1000 also made every room unkillable when the whole guest runs out of
+# memory, which left dockerd and the hotel API the only candidates (they ran at
+# 0), and killing dockerd ends every room. Rooms now start at
+# ROOM_OOM_SCORE_ADJ and dockerd and the API at -900 (room-kit/install.sh), so a
+# guest OOM ends the largest room, not all of them. The price: at its own memory
+# limit a room is again a candidate as a whole, as before AB#238.
+ROOM_OOM_SCORE_ADJ = "0"  # Toby's decision: 0, +300 (rooms die before guest daemons), or -1000 (AB#238 behaviour)
+ROOM_KERNEL_OOM_GUARD = ("--oom-score-adj", ROOM_OOM_SCORE_ADJ)
 # How long an exec answer waits for docker to catch up with a room killed
 # under it, and how often it asks (DockerClient.container_death).
 ROOM_DEATH_SETTLE_SECONDS = 3.0
