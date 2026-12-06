@@ -83,3 +83,9 @@ the broker kept sending creates, and the hotel refused each one.
 - Out of scope: a guest whose quota overstates its real memory (overcommit
   above 1.0) can still run out of memory. This rule enforces the hotel's own
   quota; it guards memory only as well as that quota is sized.
+
+## Second rule: the sum of room limits (mem_limit_reserve_gib)
+
+The quota rule reads what the hotel sized. It does not stop a hotel taking rooms whose memory limits add up to more than the guest has. On 4 Dec 2026 nc-sealed-2 (128 GiB guest) took 35 rooms with 228 GiB of limits and the guest ran out of memory.
+
+A hotel with `mem_limit_reserve_gib: N` (and `ram_gib`) takes a room only while `sum(limits of its rooms and in-flight creates) + new limit <= ram_gib - N`. Off when the field is absent. Fails closed after a start until the first room list answers. Stacks with `mem_quota_admit` (the smaller room count wins). Set by config file and reload; a miner enroller cannot set it. Source: broker/mem_limits.go.
