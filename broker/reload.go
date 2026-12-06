@@ -654,6 +654,9 @@ func applyGuestLimits(g *guestState, was, now guestLimits) bool {
 	if was.NativeIdempotency != now.NativeIdempotency {
 		g.limits.NativeIdempotency, changed = now.NativeIdempotency, true
 	}
+	if was.ClaimNamesSandbox != now.ClaimNamesSandbox {
+		g.limits.ClaimNamesSandbox, changed = now.ClaimNamesSandbox, true
+	}
 	return changed
 }
 

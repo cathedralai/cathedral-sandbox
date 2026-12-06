@@ -45,6 +45,10 @@ type claimFront struct {
 	// poolHeader: a claim answer also carries this X-Room-Pool-Receipt, as
 	// a hotel that sends its own would ("": none).
 	poolHeader string
+	// signAs: a claim is answered and signed naming this sandbox id, not
+	// the one the claim sent, as a front that mixed up its claims would
+	// ("": the one sent).
+	signAs string
 }
 
 type frontClaim struct {
@@ -192,6 +196,7 @@ func (c *claimFront) claim(w http.ResponseWriter, r *http.Request, room string) 
 	c.claims = append(c.claims, room)
 	held, hold, code, delay, drop := c.claimed[room], c.hold[room], c.refuse[room], c.delay, c.drop[room]
 	delete(c.drop, room)
+	signAs := c.signAs
 	c.mu.Unlock()
 	if drop {
 		// R's handler runs on after its client is gone and keeps the room's
@@ -233,6 +238,9 @@ func (c *claimFront) claim(w http.ResponseWriter, r *http.Request, room string) 
 	}
 	var rc1 signedReceipt
 	_ = json.Unmarshal(rm.receipts[0], &rc1)
+	if signAs != "" {
+		cid = signAs
+	}
 	expires := time.Now().Add(time.Duration(life) * time.Second).UTC().Format(time.RFC3339)
 	rm.expires = time.Now().Add(time.Duration(life) * time.Second)
 	answer := mustMarshal(map[string]any{"sandbox_id": room, "cathedral_sandbox_id": cid, "lifetime_seconds": int(life),

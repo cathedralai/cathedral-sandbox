@@ -6,12 +6,13 @@ package main
 // A compat create on the phase 2 path (claim_record.go) whose request is a
 // ready-room create (readyKeyOf) is served by claiming a ready pool room
 // through its hotel's receipts front: POST /v1/sandboxes/<room>/claim with
-// the attempt id and the clamped lifetime, proven by the front's signed
-// claim receipt. At most two attempts, each on another hotel; before the
-// second, and before the hand-off after any attempt, the allowance of that
-// moment is checked again (retryRefusalLocked). When the claim path gives
-// up, the request goes on to today's createMany with the reservation it
-// holds, unchanged, and nothing is written to the claim journal for it.
+// the claim's id (claimSandboxIDOf) and the clamped lifetime, proven by the
+// front's signed claim receipt. At most two attempts, each on another
+// hotel; before the second, and before the hand-off after any attempt, the
+// allowance of that moment is checked again (retryRefusalLocked). When the
+// claim path gives up, the request goes on to today's createMany with the
+// reservation it holds, unchanged, and nothing is written to the claim
+// journal for it.
 //
 // One reservation owner (design 2.2). The one admitCreate of the request
 // reserves one room in g.pending; claimReservation owns it until it is
@@ -61,6 +62,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -460,11 +462,13 @@ func (b *broker) brakeInternetClaims(h *hotel) {
 }
 
 // claimOnce sends one claim attempt (design 2.2 steps 4 and 5): exactly
-// {"cathedral_sandbox_id", "lifetime_seconds"}, a 2 s deadline from the
-// send, one resend of the same body on a transport error inside it (the same
-// front process replays its stored answer), and the proof of a 200.
-func (b *broker) claimOnce(ctx context.Context, t *claimTake, attempt string, ttl int) claimAttemptResult {
-	body, _ := json.Marshal(map[string]any{"cathedral_sandbox_id": attempt, "lifetime_seconds": ttl})
+// {"cathedral_sandbox_id": named, "lifetime_seconds"}, a 2 s deadline from
+// the send, one resend of the same body on a transport error inside it (the
+// same front process replays its stored answer), and the proof of a 200
+// whose receipt names named: the attempt id, or on the native door the
+// create's sandbox id (claimSandboxIDOf).
+func (b *broker) claimOnce(ctx context.Context, t *claimTake, named string, ttl int) claimAttemptResult {
+	body, _ := json.Marshal(map[string]any{"cathedral_sandbox_id": named, "lifetime_seconds": ttl})
 	cctx, cancel := context.WithTimeout(ctx, claimAttemptDeadline)
 	defer cancel()
 	path := "/v1/sandboxes/" + url.PathEscape(t.hid) + "/claim"
@@ -486,7 +490,7 @@ func (b *broker) claimOnce(ctx context.Context, t *claimTake, attempt string, tt
 	}
 	raw, err := decodeReceiptHeader(hdr.Get("X-Room-Receipt"))
 	if err == nil {
-		err = verifyClaimReceipt(raw, t.att, t.hid, attempt, ttl, t.pooledFrom)
+		err = verifyClaimReceipt(raw, t.att, t.hid, named, ttl, t.pooledFrom)
 	}
 	if err != nil {
 		return claimAttemptResult{err: fmt.Errorf("not proven: %w", err)}
@@ -508,9 +512,10 @@ type claimStatement struct {
 }
 
 // verifyClaimReceipt checks a claim's receipt (design 2.2 step 5): signed
-// under the hotel's attested key and binding, action claim, the room, the
-// attempt id, the lifetime sent, pooled_from the room's receipt 1, a 2xx.
-func verifyClaimReceipt(raw []byte, att poolAttest, hid, attempt string, ttl int, pooledFrom string) error {
+// under the hotel's attested key and binding, action claim, the room, the id
+// the claim sent (named), the lifetime sent, pooled_from the room's receipt
+// 1, a 2xx.
+func verifyClaimReceipt(raw []byte, att poolAttest, hid, named string, ttl int, pooledFrom string) error {
 	var st claimStatement
 	if _, err := openReceipt(raw, att, &st); err != nil {
 		return err
@@ -522,8 +527,8 @@ func verifyClaimReceipt(raw []byte, att poolAttest, hid, attempt string, ttl int
 		return fmt.Errorf("action %q, not claim", st.Action)
 	case st.SandboxID == nil || *st.SandboxID != hid:
 		return fmt.Errorf("the receipt names another room")
-	case st.CathedralID == nil || *st.CathedralID != attempt:
-		return fmt.Errorf("the receipt names another attempt")
+	case st.CathedralID == nil || *st.CathedralID != named:
+		return fmt.Errorf("the receipt names another sandbox than the claim sent")
 	case st.LifetimeSeconds == nil || *st.LifetimeSeconds != ttl:
 		return fmt.Errorf("the receipt names another lifetime")
 	case pooledFrom == "" || st.PooledFrom == nil || !strings.EqualFold(*st.PooledFrom, pooledFrom):
@@ -532,6 +537,39 @@ func verifyClaimReceipt(raw []byte, att poolAttest, hid, attempt string, ttl int
 		return fmt.Errorf("not a successful claim")
 	}
 	return nil
+}
+
+// sandboxLinkRE is the front's grammar of a claim's cathedral_sandbox_id, a
+// lower-case UUID (room-kit/room_receipts.py SANDBOX_LINK_RE). The front
+// refuses any other value with 400 claim_request_invalid.
+var sandboxLinkRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// claimSandboxIDOf is the id a claim names in place of its attempt id: on
+// the native door of a guest with claim_names_sandbox on (trusted), the
+// create's cathedral_sandbox_id label when it is in the front's grammar; ""
+// otherwise, and always on the compat door.
+//
+// trusted: the broker checks the label against no account, and any guest
+// may send any label, so only the guest that owns the sandbox ids it sends
+// (the Polaris API's) may have its claims name one. Another guest's claim
+// keeps the attempt id.
+//
+// Why (AB#894): the console and ctcli seal a command to a sandbox only once
+// the claim receipt of its room names that sandbox (cathedral-pool
+// cli/sealed_secrets.py check_room_link), as a cold create's receipt does
+// through the same label. The run id stays the attempt id: the journal, the
+// meter and recovery key on it, and a rebooked sandbox sends the same label
+// again. The front binds claims per room, so two attempts of one create on
+// two hotels may both name the sandbox; the losing room is deleted as before
+// (loseClaim, abandonClaim).
+func claimSandboxIDOf(native, trusted bool, labels map[string]string) string {
+	if !native || !trusted {
+		return ""
+	}
+	if id := labels["cathedral_sandbox_id"]; sandboxLinkRE.MatchString(id) {
+		return id
+	}
+	return ""
 }
 
 // claimReady runs the claim path of ready-room create req (design 2.2 steps
@@ -549,6 +587,10 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 			labels[kk] = fmt.Sprint(v)
 		}
 	}
+	b.mu.Lock()
+	trusted := g.limits.ClaimNamesSandbox
+	b.mu.Unlock()
+	claimID := claimSandboxIDOf(rq.native, trusted, labels)
 	sent, _ := json.Marshal(native)
 	size := createSizeOf(sent)
 	internet := claimWantsInternet(native)
@@ -586,9 +628,15 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 			b.untakeReadyRoom(t)
 			continue
 		}
+		// attempt is the run id (journal, meter, recovery); the claim
+		// names the create's sandbox when claimSandboxIDOf found one.
 		attempt := newUUID()
+		named := attempt
+		if claimID != "" {
+			named = claimID
+		}
 		sentAt := time.Now()
-		res := b.claimOnce(ctx, t, attempt, ttl)
+		res := b.claimOnce(ctx, t, named, ttl)
 		var switchErr error
 		if res.err == nil && internet {
 			// Before the win, inside the attempt's deadline (spec 2a): the

@@ -248,7 +248,7 @@ limits without a restart:
 | Route (operator key) | What it does |
 |---|---|
 | `GET /v1/broker/guests` | Every guest with its limits and active rooms. No key hashes. |
-| `PATCH /v1/broker/guests/<id>` | Sets `max_rooms`, `max_creates_per_minute`, `default_sealed`, `hotels`, `policy` (`"policy": null` removes it) `own_hosts_only`, `ready_rooms` and `native_idempotency`. `max_rooms: 0` and `hotels: []` get 400: in config they mean 1,000 rooms and every non-miner hotel. A bad policy gets 400 `invalid_policy`. |
+| `PATCH /v1/broker/guests/<id>` | Sets `max_rooms`, `max_creates_per_minute`, `default_sealed`, `hotels`, `policy` (`"policy": null` removes it) `own_hosts_only`, `ready_rooms`, `native_idempotency` and `claim_names_sandbox`. `max_rooms: 0` and `hotels: []` get 400: in config they mean 1,000 rooms and every non-miner hotel. A bad policy gets 400 `invalid_policy`. |
 
 A runtime change stays in memory. A restart goes back to the config file.
 A PATCH of a self-serve guest gets 409 `self_serve_guest` (below).
@@ -865,8 +865,14 @@ Every other create goes cold with today's answer, unchanged.
   is the hotel's default (vcpu 1, memory_gib 4, disk_gib 10; a test reads
   them from `cathedral/sandbox_api.py`).
 - **The answer:** 202 in the cold shape, with `id` `<hotel>.<room>` and
-  `run_id`, the claim's attempt id. `run_id` names the room's usage rows and
-  receipts (`verify_receipts.py --cathedral-sandbox <run_id>`). A cold answer
+  `run_id`, the claim's attempt id. `run_id` names the room's usage rows. For
+  a guest with `claim_names_sandbox` on (config or `PATCH`; off by default,
+  never on a self-serve guest), the claim receipt names the create's
+  `cathedral_sandbox_id` label when it is a lower-case UUID, as a cold
+  create's receipt does; otherwise it names `run_id`
+  (`verify_receipts.py --cathedral-sandbox <that id>`). The broker checks the
+  label against no account, so only the guest that owns the sandbox ids it
+  sends (the Polaris API's) should have the flag. A cold answer
   has no `run_id`. The receipt headers (`X-Room-*`) are the claim's, plus
   `X-Room-Pool-Receipt`: the room's receipt 1 (base64url, as
   `X-Room-Receipt`), which the claim receipt's `pooled_from` names. The

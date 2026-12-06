@@ -77,6 +77,14 @@ type guestLimits struct {
 	// or off at runtime. With ready_rooms on, the ready-room path's own
 	// replay applies instead.
 	NativeIdempotency bool `json:"native_idempotency,omitempty"`
+	// ClaimNamesSandbox lets the guest's native ready-room claims name the
+	// create's cathedral_sandbox_id label instead of the attempt id
+	// (ready_rooms.go claimSandboxIDOf), so the claim receipt links the room
+	// to that sandbox. Off unless set. The broker checks the label against no
+	// account, so only the guest that owns the sandbox ids it sends (the
+	// Polaris API's) gets it. A self-serve guest never has it. A PATCH turns
+	// it on or off at runtime.
+	ClaimNamesSandbox bool `json:"claim_names_sandbox,omitempty"`
 }
 
 func (l guestLimits) maxRooms() int {
@@ -241,6 +249,9 @@ func (b *broker) guestView(g *guestState) map[string]any {
 	if lim.NativeIdempotency { // the same
 		v["native_idempotency"] = true
 	}
+	if lim.ClaimNamesSandbox { // the same
+		v["claim_names_sandbox"] = true
+	}
 	return v
 }
 
@@ -280,12 +291,13 @@ func (b *broker) patchGuest(w http.ResponseWriter, r *http.Request, id string) {
 		OwnHostsOnly        *bool           `json:"own_hosts_only"`
 		ReadyRooms          *bool           `json:"ready_rooms"`
 		NativeIdempotency   *bool           `json:"native_idempotency"`
+		ClaimNamesSandbox   *bool           `json:"claim_names_sandbox"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		writeErr(w, 400, "invalid_json", "body must be a JSON object with max_rooms, max_creates_per_minute, default_sealed, hotels, policy, own_hosts_only, ready_rooms or native_idempotency")
+		writeErr(w, 400, "invalid_json", "body must be a JSON object with max_rooms, max_creates_per_minute, default_sealed, hotels, policy, own_hosts_only, ready_rooms, native_idempotency or claim_names_sandbox")
 		return
 	}
 	if req.ReadyRooms != nil && *req.ReadyRooms && b.pool == nil {
@@ -365,6 +377,9 @@ func (b *broker) patchGuest(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	if req.NativeIdempotency != nil {
 		g.limits.NativeIdempotency = *req.NativeIdempotency
+	}
+	if req.ClaimNamesSandbox != nil {
+		g.limits.ClaimNamesSandbox = *req.ClaimNamesSandbox
 	}
 	writeJSON(w, 200, b.guestView(g))
 }
