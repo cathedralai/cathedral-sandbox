@@ -318,7 +318,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		newHotelCfg[hc.ID] = true
 		if o, ok := oldHotels[hc.ID]; ok {
 			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "hippius_admit_used_pct": true,
-				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_quota_admit": true}) {
+				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_quota_admit": true, "mem_limit_reserve_gib": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
 		}
@@ -555,6 +555,21 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		}
 		h.cfgMu.Lock()
 		h.cfg.MemQuotaAdmit = hc.MemQuotaAdmit
+		h.cfgMu.Unlock()
+		sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
+	}
+	// mem_limit_reserve_gib: read under b.mu like mem_quota_admit.
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || sameReserve(o.MemLimitReserveGiB, hc.MemLimitReserveGiB) {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.MemLimitReserveGiB = copyDiskLine(hc.MemLimitReserveGiB)
 		h.cfgMu.Unlock()
 		sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
 	}

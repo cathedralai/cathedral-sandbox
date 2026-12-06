@@ -156,6 +156,10 @@ func (h *hotel) quotaMemFree(now time.Time) (free float64, ok bool) {
 // that h's memory quota still takes: 0 with no good read, f unchanged when
 // h is not a mem_quota_admit hotel. Caller holds b.mu.
 func (h *hotel) capByMemQuota(f, memGiB int, now time.Time) int {
+	if f <= 0 {
+		return f
+	}
+	f = h.capByMemLimits(f, memGiB) // the limit rule, when set (mem_limits.go)
 	if !h.cfg.MemQuotaAdmit || f <= 0 {
 		return f
 	}

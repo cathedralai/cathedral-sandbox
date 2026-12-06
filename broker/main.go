@@ -176,6 +176,11 @@ type hotelConfig struct {
 	// own /v1/quota has left (quota_mem.go). Off by default: free slots alone,
 	// as before. Config file or operator join; a config reload changes it.
 	MemQuotaAdmit bool `json:"mem_quota_admit,omitempty"`
+	// MemLimitReserveGiB: take a room only while the memory limits of the
+	// hotel's rooms plus the new room's fit ram_gib less this reserve
+	// (mem_limits.go). Nil (the default): no limit rule, as before. Needs
+	// ram_gib. Config file or reload; a miner enroller cannot set it.
+	MemLimitReserveGiB *float64 `json:"mem_limit_reserve_gib,omitempty"`
 }
 
 type guestConfig struct {
@@ -490,6 +495,7 @@ type room struct {
 	since    time.Time
 	vanished time.Time
 	diskGiB  int // resources.disk_gib; 0: unknown, the hotel default (disk.go)
+	memGiB   int // resources.memory_gib; 0: unknown, the hotel default (mem_limits.go)
 	// deleteSent: the guest asked for the delete. A room marked deleting by
 	// the sync loop alone may be listed again (a late list) and come back.
 	deleteSent bool
@@ -1123,6 +1129,9 @@ func prepareConfigHotel(c config, hc hotelConfig) (*hotel, error) {
 	if err := checkMemFullPct(hc.MemFullPct); err != nil {
 		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
 	}
+	if err := checkMemLimitReserve(hc); err != nil {
+		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
+	}
 	k, err := os.ReadFile(hc.KeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("hotel %s key: %w", hc.ID, err)
@@ -1694,7 +1703,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		}
 		b.mu.Unlock()
 		tDispatch := time.Now()
-		rm := &room{h: h, guest: g.cfg.ID, state: stCreating, since: tDispatch, diskGiB: pl.diskGiB}
+		rm := &room{h: h, guest: g.cfg.ID, state: stCreating, since: tDispatch, diskGiB: pl.diskGiB, memGiB: pl.memGiB}
 		b.mu.Lock()
 		if h.drain() && h.lentFrom() != "" {
 			// Drained while this create waited for its slot. A lent hotel's
@@ -3678,6 +3687,9 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 			if d := diskGiBOf(s.Resources); d > 0 {
 				rm.diskGiB = d
 			}
+			if m := memGiBOf(s.Resources); m > 0 {
+				rm.memGiB = m
+			}
 			rm.noteListed(s.Labels, s.ExpiresAt, s.State, s.EndReason)
 			b.noteListedExpiryLocked(rm, s.ExpiresAt, listAsked) // a claimed room's billing deadline (claims_deadline.go)
 			if rm.state == stDeleting && !rm.deleteSent {
@@ -3690,7 +3702,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 			}
 			continue
 		}
-		rm := &room{hid: s.ID, id: h.cfg.ID + "." + s.ID, h: h, guest: s.Labels[guestLabel], state: stRunning, since: now, born: now, diskGiB: diskGiBOf(s.Resources)}
+		rm := &room{hid: s.ID, id: h.cfg.ID + "." + s.ID, h: h, guest: s.Labels[guestLabel], state: stRunning, since: now, born: now, diskGiB: diskGiBOf(s.Resources), memGiB: memGiBOf(s.Resources)}
 		rm.noteListed(s.Labels, s.ExpiresAt, s.State, s.EndReason)
 		h.rooms[s.ID] = rm
 		if b.adoptMappedLocked(h, rm) { // a claimed room after a restart: the journal's customer (claims_state.go)
