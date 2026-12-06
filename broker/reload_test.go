@@ -777,3 +777,36 @@ func TestReloadSummaryCountsADiskLineChange(t *testing.T) {
 		t.Fatal("a summary with a changed disk line must not be empty")
 	}
 }
+
+// A file change of only claim_names_sandbox reloads live (it answered 409
+// needs_restart while guestLimitFields lacked it), and a restart-only field
+// still answers 409.
+func TestReloadAppliesClaimNamesSandboxLive(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	rg := newReloadRig(t, c)
+	g1 := rg.b.guestByID("g1")
+	if g1.limits.ClaimNamesSandbox {
+		t.Fatal("claim_names_sandbox starts on")
+	}
+	c.Guests[0].ClaimNamesSandbox = true
+	code, doc := rg.reload(c, "operator-key")
+	if code != 200 {
+		t.Fatalf("reload %d %v, want 200", code, doc)
+	}
+	changed, _ := doc["guest_limits_changed"].([]any)
+	if len(changed) != 1 || changed[0] != "g1" {
+		t.Fatalf("guest_limits_changed = %v, want [g1]", doc["guest_limits_changed"])
+	}
+	if !g1.limits.ClaimNamesSandbox {
+		t.Fatal("the runtime claim_names_sandbox did not flip on")
+	}
+	c.Guests[0].ClaimNamesSandbox = false
+	if code, doc := rg.reload(c, "operator-key"); code != 200 || g1.limits.ClaimNamesSandbox {
+		t.Fatalf("reload off %d %v, flag %v", code, doc, g1.limits.ClaimNamesSandbox)
+	}
+	c.Guests[0].Ops = true
+	code, doc = rg.reload(c, "operator-key")
+	if code != 409 || rlCode(doc) != "needs_restart" || !strings.Contains(rlMsg(doc), "guests[g1].ops") {
+		t.Fatalf("got %d %v, want 409 needs_restart naming guests[g1].ops", code, doc)
+	}
+}
