@@ -10,6 +10,7 @@
 
 //	DELETE /v1/broker/hotels/<id>   (only a hotel with no rooms; drain it first)
 //	GET    /v1/broker/hotels/<id>/restart-check   200 only when a restart or roll may go (restart_guard.go)
+//	GET    /v1/broker/hotels/<id>/snapshots       every guest's snapshots on the hotel (hotel_snapshots.go)
 //
 // A hotel added at runtime is kept in state_dir/hotels.json, and its key in
 // state_dir/hotel-keys/<id>.key (mode 0600). A hotel from the config file
@@ -367,6 +368,14 @@ func (b *broker) handleHotelAdmin(w http.ResponseWriter, r *http.Request, id str
 			return
 		}
 		b.handleRestartCheck(w, hotelID)
+		return
+	}
+	if hadAction && action == "snapshots" && hotelID != "" && r.Method == "GET" {
+		if !operator {
+			writeErr(w, 403, "enroller_scope", "miner enrollment cannot list a hotel's snapshots")
+			return
+		}
+		b.handleHotelSnapshots(w, r, hotelID)
 		return
 	}
 	if hadAction && action == "escape-destroy" && hotelID != "" && r.Method == "POST" {

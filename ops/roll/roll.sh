@@ -5,10 +5,12 @@
 #   roll.sh stage <commit> <hotel...>   build and measure the new image next to each hotel. No live change.
 #   roll.sh pin-patch <commit>          write the add-only broker pin patch for the staged hotels.
 #   roll.sh apply <hotel>               preflight, then drain, install, admit, undrain. Detached, resumable.
+#   roll.sh apply <hotel> --check       every preflight check, read only, before anyone drains or closes Escape.
+#   roll.sh apply <hotel> --accept-snapshot-loss   go on although the hotel holds snapshots (a roll loses them).
 #   roll.sh status                      plans, state files, systemd units. Local only.
 #
-# apply refuses unless the site list AND the broker pins contain the new measurement and the hotel has
-# 0 rooms. It never deletes a room. Any failure after the drain runs recovery: roll the host back if the
+# apply refuses unless the site list AND the broker pins contain the new measurement, the hotel has
+# 0 rooms and holds no snapshot (a roll loses every snapshot; the refusal lists owners and ids). It never deletes a room. Any failure after the drain runs recovery: roll the host back if the
 # new build is not good, wait until the broker admits a known build, undrain. Only when no build is
 # admitted does the hotel stay drained (state stuck_drained, logged loudly).
 #
@@ -21,6 +23,8 @@
 #   ROLL_BROKER_URL, ROLL_BROKER_HOST, ROLL_SITE_URL, ROLL_ESCAPE_OPEN_URL, ROLL_ATTEST_URL_BASE
 #   ROLL_FOREGROUND=1                      do not detach with systemd-run (tests, debugging)
 #   HOLD_DRAINED=1                         apply stops after admission, hotel left drained
+#   ROLL_ACCEPT_SNAPSHOT_LOSS=1            same as --accept-snapshot-loss
+#   ROLL_MIN_FREE_GIB (default 20)         apply refuses when the hotel host has less free disk under its directory
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -42,6 +46,10 @@ DRAIN_SETTLE=${ROLL_DRAIN_SETTLE:-5}
 UNDRAIN_SETTLE=${ROLL_UNDRAIN_SETTLE:-20}
 STAGE_TIMEOUT=${ROLL_STAGE_TIMEOUT:-2400}
 STAGE_ROOT=${ROLL_STAGE_ROOT:-/root}   # on the hotel host: stage dirs and kit bundles
+MIN_FREE_GIB=${ROLL_MIN_FREE_GIB:-20}
+CHECK_ONLY=0                           # apply --check: run the preflight, change nothing, fail at the end
+ACCEPT_SNAPSHOT_LOSS=${ROLL_ACCEPT_SNAPSHOT_LOSS:-0}
+CHECK_FAILS=0
 # The host lock protocol and the custom guest hold marker (AB#1008; spec r9 5.3, 5.10). This copy of
 # the kit's host-lock.sh is sent ahead of every host step, so the roll.sh an operator runs carries
 # the guard whatever kit commit is staged. A host step runs under timeout: a killed step frees the
@@ -65,14 +73,14 @@ detach_env() {
     -E ROLL_ATTEST_URL_BASE="$ATTEST_BASE" -E ROLL_OPERATOR_KEY_FILE="$OPKEY_FILE" -E ROLL_SSH_KEY="$SSH_KEY"
     -E ROLL_GUARD="$GUARD" -E ROLL_REPO="$REPO" -E ROLL_ADMIT_TIMEOUT="$ADMIT_TIMEOUT" -E ROLL_POLL_SLEEP="$POLL"
     -E ROLL_DRAIN_SETTLE="$DRAIN_SETTLE" -E ROLL_UNDRAIN_SETTLE="$UNDRAIN_SETTLE" -E ROLL_STAGE_TIMEOUT="$STAGE_TIMEOUT"
-    -E ROLL_STAGE_ROOT="$STAGE_ROOT")
+    -E ROLL_STAGE_ROOT="$STAGE_ROOT" -E ROLL_ACCEPT_SNAPSHOT_LOSS="$ACCEPT_SNAPSHOT_LOSS" -E ROLL_MIN_FREE_GIB="$MIN_FREE_GIB")
   [ -n "${ROLL_REMOTE_LOGDIR:-}" ] && DETACH_ENV+=(-E ROLL_REMOTE_LOGDIR="$ROLL_REMOTE_LOGDIR")
   return 0
 }
 SSHO=(-F /dev/null -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -i "$SSH_KEY")
 
 log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [$CTX] $*" | tee -a "$LOG"; }
-usage() { sed -n '2,12p' "$SELF" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 opkey() { tr -d '\n\r' < "$OPKEY_FILE"; }
 valid_hotel() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; }
 valid_commit() { [[ "$1" =~ ^[0-9a-f]{7,40}$ ]]; }
@@ -254,6 +262,43 @@ except Exception:
     print("? False False")' "$CUR" "$NEW"
 }
 
+# What the hotel holds in snapshots, from the broker (broker/hotel_snapshots.go): the hotel's own API
+# lists a snapshot only to its owner, so the host cannot ask it. First line: "<n>" when the broker
+# counted every guest, else "unknown <why>"; then one "<guest> <snapshot id>" line per snapshot.
+hotel_snapshots() {
+  curl -s -m 120 -w '\n%{http_code}' -H "Authorization: Bearer $(opkey)" "$BROKER/v1/broker/hotels/$HOTEL/snapshots" |
+    python3 -I -c '
+import json, sys
+raw = sys.stdin.read().rsplit("\n", 1)
+code = raw[-1].strip() if len(raw) == 2 else ""
+try:
+    d = json.loads(raw[0])
+except Exception:
+    d = None
+if code != "200" or not isinstance(d, dict) or not isinstance(d.get("snapshots"), list):
+    print("unknown http=" + (code or "none") + " (a broker without the snapshots route answers 404)"); sys.exit()
+if d.get("count_known") is not True:
+    print("unknown the hotel did not answer for guest(s): " + ", ".join(map(str, d.get("unanswered_guests") or ["?"]))); sys.exit()
+print(len(d["snapshots"]))
+for s in d["snapshots"]:
+    print(s.get("guest"), s.get("snapshot_id"))'
+}
+# snapshot_gate: 0 when the hotel holds no snapshot, or the operator accepted the loss; else 1 with the
+# reason in SNAP_WHY. A count the broker could not make is not 0. Not run in $(...): it logs.
+SNAP_WHY=
+snapshot_gate() {
+  local out n; out=$(hotel_snapshots); n=$(head -1 <<< "$out")
+  if [ "$n" = 0 ]; then log "snapshots: none on $HOTEL"; return 0; fi
+  local what
+  if [[ "$n" =~ ^[0-9]+$ ]]; then
+    what="$HOTEL holds $n snapshot(s) and a roll loses them: $(tail -n +2 <<< "$out" | awk '{printf "%s%s", sep, $1 " " $2; sep="; "}') (owner id; export or delete them first)"
+  else
+    what="the snapshots on $HOTEL could not be listed: ${n#unknown }"
+  fi
+  if [ "$ACCEPT_SNAPSHOT_LOSS" = 1 ]; then log "snapshots: --accept-snapshot-loss given: $what"; return 0; fi
+  SNAP_WHY="$what. Pass --accept-snapshot-loss to roll anyway"; return 1
+}
+
 # ---- host steps -------------------------------------------------------------------------------
 host_check() {
   { cat "$HOST_LOCK_LIB"; cat <<'REMOTE'
@@ -268,6 +313,7 @@ else echo "custom_guest_hold=none"; fi
 # image reads empty, never the link's own name.
 img() { local p; p=$(readlink -e "$1") && basename "$p"; }
 echo "current=$(img "$D/images/current") booted=$(img "$D/run/booted-image") unit=$(systemctl is-active "$UNIT")"
+echo "host_free_gib=$(df -BG --output=avail "$D" 2>/dev/null | tail -1 | tr -dc 0-9)"
 I=$S/images/$NEWIMG
 [ -d "$I" ] || { echo "STAGED_MISSING"; exit 0; }
 python3 -I - "$I" <<'PY'
@@ -457,7 +503,11 @@ recover() {
 }
 die() { log "STOP: $*"; recover; exit 1; }
 # Refusals before any change to the hotel: no recovery needed.
-refuse() { log "REFUSE: $*"; exit 1; }
+# In --check mode a refusal is counted and the run goes on, so one run names every problem.
+refuse() {
+  if [ "$CHECK_ONLY" = 1 ]; then log "CHECK FAIL: $*"; CHECK_FAILS=$((CHECK_FAILS + 1)); return 0; fi
+  log "REFUSE: $*"; exit 1
+}
 
 load_plan() {
   [ -f "$PLANS/$HOTEL.env" ] || { echo "no plan for $HOTEL: run roll.sh stage <commit> $HOTEL first" >&2; return 1; }
@@ -492,14 +542,21 @@ preflight() {  # fresh run only; read only
   case "$pins" in *" True True") ;; *) refuse "the broker does not pin both builds yet (roll.sh pin-patch, then the broker swap)" ;; esac
   site=$(site_list); log "site approved list (rows, current, new): $site"
   case "$site" in *" True True") ;; *) refuse "the site list does not approve both builds yet" ;; esac
-  [ "$R0" = 0 ] || refuse "$HOTEL has rooms=$R0; it must be 0"
+  # Rooms and Escape are the two steps an operator does BEFORE apply (drain, close Escape): --check runs
+  # before them, so it only reports them. The apply preflight still refuses on both.
+  if [ "$CHECK_ONLY" = 1 ]; then log "check: rooms=$R0 (apply needs 0: drain the hotel first)"
+  else [ "$R0" = 0 ] || refuse "$HOTEL has rooms=$R0; it must be 0"; fi
   if [[ ",$FLAGS," == *,escape,* ]]; then
     local live maxr popen
     read -r live maxr popen <<< "$(escape_open)"
     log "contest: Escape Open live_rooms=$live max_rooms=$maxr public_open=$popen"
-    [ "$live" = 0 ] || refuse "Escape Open live_rooms=$live; wait for the Open room to end"
-    [ "$maxr" = 0 ] || refuse "Escape Open max_rooms=$maxr; set CATHEDRAL_ESCAPE_OPEN_MAX_ROOMS=0 on the API first (never CATHEDRAL_ESCAPE_OPEN=false)"
+    if [ "$CHECK_ONLY" = 1 ]; then log "check: Escape Open live_rooms=$live max_rooms=$maxr (apply needs both 0: set CATHEDRAL_ESCAPE_OPEN_MAX_ROOMS=0 and wait for the Open room to end)"
+    else
+      [ "$live" = 0 ] || refuse "Escape Open live_rooms=$live; wait for the Open room to end"
+      [ "$maxr" = 0 ] || refuse "Escape Open max_rooms=$maxr; set CATHEDRAL_ESCAPE_OPEN_MAX_ROOMS=0 on the API first (never CATHEDRAL_ESCAPE_OPEN=false)"
+    fi
   fi
+  snapshot_gate || refuse "$SNAP_WHY"
   local chk; chk=$(host_check)
   while read -r l; do log "host: $l"; done <<< "$chk"
   case "$chk" in *"custom_guest_hold=none"*) ;; *) refuse "a custom guest holds $HOTEL ($(grep -o 'custom_guest_hold=.*' <<< "$chk" || echo 'no marker answer')); nothing changed. Roll it after that launch's return finishes" ;; esac
@@ -508,9 +565,13 @@ preflight() {  # fresh run only; read only
   case "$chk" in *"remeasured=$NEW"*) ;; *) refuse "the staged image no longer measures ${NEW:0:16}" ;; esac
   case "$chk" in *"env: hotel and staged differ only"*) ;; *) refuse "the hotel's sealed.env changed since staging; restage" ;; esac
   case "$chk" in *"kit=${COMMIT:0:7} clean=yes"*) ;; *) refuse "the staged kit is not a clean ${COMMIT:0:7}" ;; esac
+  local free; free=$(sed -n 's/^host_free_gib=\([0-9]*\)$/\1/p' <<< "$chk" | head -1)
+  if [ -z "$free" ]; then log "host disk: free space not read (host unreachable or df unavailable)"
+  elif [ "$free" -lt "$MIN_FREE_GIB" ]; then refuse "the hotel host has ${free} GiB free under its directory; need at least $MIN_FREE_GIB (ROLL_MIN_FREE_GIB)"
+  else log "host disk: ${free} GiB free"; fi
   OLDIMG=$(sed -n 's/^current=\([^ ]*\) .*/\1/p' <<< "$chk")
   [ -n "$OLDIMG" ] || refuse "could not read images/current"
-  st_set OLDIMG "$OLDIMG"
+  [ "$CHECK_ONLY" = 1 ] || st_set OLDIMG "$OLDIMG"
 }
 
 run_apply() {
@@ -552,6 +613,8 @@ run_apply() {
   if [ "$phase" = drained ]; then
     # Checked again right before the install, which restarts the guest.
     local why; why=$(restart_ok) || die "$HOTEL is not empty before the install ($why); nothing installed"
+    # A snapshot made since the preflight is lost by the install the same way.
+    snapshot_gate || die "$SNAP_WHY; undrained, nothing installed"
     local guard; guard=$(restart_check)
     st_set PHASE installing; phase=installing
     local out; out=$(host_install "$TS" "${guard%% *}")
@@ -605,8 +668,25 @@ PY
 }
 
 cmd_apply() {
-  HOTEL=${1:-}; valid_hotel "$HOTEL" || usage
+  local a pos=()
+  for a in "$@"; do
+    case "$a" in
+      --check) CHECK_ONLY=1 ;;
+      --accept-snapshot-loss) ACCEPT_SNAPSHOT_LOSS=1 ;;
+      -*) usage ;;
+      *) pos+=("$a") ;;
+    esac
+  done
+  HOTEL=${pos[0]:-}; valid_hotel "$HOTEL" || usage
+  [ "${#pos[@]}" = 1 ] || usage
   load_plan || exit 1
+  if [ "$CHECK_ONLY" = 1 ]; then
+    # Read only: no lock, no state, no drain, no detach. Run it before the drain and before Escape is closed.
+    CTX="check $HOTEL"; log "check: $HOTEL image $NEWIMG, current ${CUR:0:16}, new ${NEW:0:16}"
+    preflight
+    if [ "$CHECK_FAILS" = 0 ]; then log "CHECK OK: every preflight check passed (rooms and Escape are checked again by apply)"; exit 0; fi
+    log "CHECK FAILED: $CHECK_FAILS problem(s); fix them before anyone drains $HOTEL or closes Escape"; exit 1
+  fi
   if [ "${ROLL_FOREGROUND:-0}" != 1 ] && [ "${ROLL_DETACHED:-0}" != 1 ]; then
     # Read-only refusals first so the caller sees them; then the mutating part detaches so a killed
     # turn cannot strand a drained hotel.
