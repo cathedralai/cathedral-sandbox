@@ -167,6 +167,19 @@ var catalogTemplates = []catalogTemplate{
 		Image: pinnedImage(desktopRepo, desktopPoolSwayDigest), Live: true, Sealed: sealedReady, SealedOnly: true,
 		Start: "image",
 	},
+	// desktop-x11-pool-4x8 is the X11 twin of desktop-pool-4x8: the TigerVNC pool image (:pool-e8821b0d, publish
+	// run 47067342595) the hotels allowlist with its ready probe (start_commands.json, kit 0a3ef4d or later).
+	// Same size, same start mode, so a customer pinned to it claims a room whose desktop speaks X11. It is inert:
+	// no ready-rooms key names it until an operator adds one (keys load at start, targets are runtime), and the
+	// API pin (CATHEDRAL_DESKTOP_POOL_START_PIN) must name this digest and size before any claim matches it.
+	// Both keys stay so a rollback to Sway is an API pin change only.
+	{
+		Name: "desktop-x11-pool-4x8", DisplayName: "Desktop X11 pool 4x8",
+		Description: "4 vCPU, 8 GiB room that boots the Cathedral desktop (X11, TigerVNC) at start. Ready-room key for Desktop orders that need X11.",
+		CPU:         4, MemoryGiB: 8, DiskGiB: 10,
+		Image: pinnedImage(desktopRepo, desktopPoolX11Digest), Live: true, Sealed: sealedReady, SealedOnly: true,
+		Start: "image",
+	},
 }
 
 // desktopRepo and desktopPoolSwayDigest: cathedral-desktop's Sway pool variant (:pool-sway-b857953c, publish
@@ -174,6 +187,8 @@ var catalogTemplates = []catalogTemplate{
 const (
 	desktopRepo           = "ghcr.io/cathedralai/cathedral-desktop"
 	desktopPoolSwayDigest = "sha256:5807abd7b65996da5e8e31ce0c67d690a94a8c181ab6274394c2cc45e0360b39"
+	// desktopPoolX11Digest: the TigerVNC pool variant (:pool-e8821b0d, publish run 47067342595).
+	desktopPoolX11Digest = "sha256:2bbb6194a63caba5448ff5d42bca369100aa77cc275725cef094cc4e53eca24c"
 )
 
 // nodeDigest is node:22-slim (22-bookworm-slim).
