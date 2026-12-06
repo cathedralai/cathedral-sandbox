@@ -1,11 +1,12 @@
 package main
 
 // Tests of the claim's id (AB#894; ready_rooms.go claimSandboxIDOf): a
-// native claim names the create's cathedral_sandbox_id label when it is a
-// lower-case UUID, and the attempt id when the label is missing, malformed
-// or upper-case, and always on the compat door. The receipt must name what
-// the claim sent. run_id stays the attempt id in the answer, the journal,
-// the meter and recovery.
+// native claim of a guest with claim_names_sandbox on names the create's
+// cathedral_sandbox_id label when it is a lower-case UUID, and the attempt id
+// when the label is missing, malformed or upper-case, for any other guest
+// (self-serve guests included), and always on the compat door. The receipt
+// must name what the claim sent. run_id stays the attempt id in the answer,
+// the journal, the meter and recovery.
 
 import (
 	"context"
@@ -16,6 +17,9 @@ import (
 )
 
 const linkedSandbox = "0f1e2d3c-4b5a-4968-8776-655443322110"
+
+// namesSandbox turns claim_names_sandbox on for g1 in the config file.
+func namesSandbox(c *config) { c.Guests[0].ClaimNamesSandbox = true }
 
 // nativeLinkedBody is nativeBody("a") with label cathedral_sandbox_id link.
 func nativeLinkedBody(link string) []byte {
@@ -94,8 +98,12 @@ func TestClaimSandboxIDOf(t *testing.T) {
 		{"compat, lower-case UUID", false, map[string]string{"cathedral_sandbox_id": linkedSandbox}, ""},
 	}
 	for _, c := range cases {
-		if got := claimSandboxIDOf(c.native, c.labels); got != c.want {
-			t.Errorf("%s: claimSandboxIDOf = %q, want %q", c.name, got, c.want)
+		if got := claimSandboxIDOf(c.native, true, c.labels); got != c.want {
+			t.Errorf("%s, trusted: claimSandboxIDOf = %q, want %q", c.name, got, c.want)
+		}
+		// A guest without claim_names_sandbox never names a sandbox.
+		if got := claimSandboxIDOf(c.native, false, c.labels); got != "" {
+			t.Errorf("%s, not trusted: claimSandboxIDOf = %q, want the attempt id", c.name, got)
 		}
 	}
 }
@@ -106,7 +114,7 @@ func TestClaimSandboxIDOf(t *testing.T) {
 // answer's run_id, the meter's run, the won's run and winner, and the
 // mapping recovery rebuilds after a restart.
 func TestNativeClaimNamesSandboxID(t *testing.T) {
-	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	cc := newClaimChain(t, []string{"a"}, 1, namesSandbox)
 	hid := cc.readyHids("a")[0]
 	r := cc.native(context.Background(), "key1", "K1", nativeLinkedBody(linkedSandbox))
 	doc := docOf(r)
@@ -157,7 +165,7 @@ func TestNativeClaimFallsBackToAttemptID(t *testing.T) {
 		"upper-case": nativeLinkedBody(strings.ToUpper(linkedSandbox)),
 	} {
 		t.Run(name, func(t *testing.T) {
-			cc := newClaimChain(t, []string{"a"}, 1, nil)
+			cc := newClaimChain(t, []string{"a"}, 1, namesSandbox)
 			hid := cc.readyHids("a")[0]
 			r := cc.native(context.Background(), "key1", "K1", body)
 			run, _ := docOf(r)["run_id"].(string)
@@ -172,10 +180,10 @@ func TestNativeClaimFallsBackToAttemptID(t *testing.T) {
 	}
 }
 
-// The compat door keeps the attempt id, whatever the label: the claim names
-// the 201's id, never the label's sandbox.
+// The compat door keeps the attempt id, whatever the label and the flag:
+// the claim names the 201's id, never the label's sandbox.
 func TestCompatClaimKeepsAttemptID(t *testing.T) {
-	cc := newClaimChain(t, []string{"a"}, 1, nil)
+	cc := newClaimChain(t, []string{"a"}, 1, namesSandbox)
 	hid := cc.readyHids("a")[0]
 	r := cc.create(context.Background(), "key1", "K", compatLinkedBody(linkedSandbox))
 	id, _ := docOf(r)["id"].(string)
@@ -210,7 +218,7 @@ func TestClaimReceiptMustNameWhatTheClaimSent(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			cc := newClaimChain(t, []string{"a"}, 1, nil)
+			cc := newClaimChain(t, []string{"a"}, 1, namesSandbox)
 			hid := cc.readyHids("a")[0]
 			fr := cc.fronts["a"]
 			fr.mu.Lock()
@@ -233,5 +241,72 @@ func TestClaimReceiptMustNameWhatTheClaimSent(t *testing.T) {
 				t.Fatalf("%d wons, want none", n)
 			}
 		})
+	}
+}
+
+// Only a guest with claim_names_sandbox on names a sandbox: any guest may
+// send any cathedral_sandbox_id label, and the broker checks it against no
+// account. g1 without the flag claims under its attempt id; the operator's
+// PATCH turns the flag on (shown in the guest view) and the next claim names
+// the label's sandbox; turned off again, the next claim is back on the
+// attempt id.
+func TestClaimNamesSandboxOnlyForTrustedGuest(t *testing.T) {
+	cc := newClaimChain(t, []string{"a"}, 3, nil)
+	claim := func(idem string) (frontClaim, string) {
+		t.Helper()
+		hid := cc.readyHids("a")[0]
+		r := cc.native(context.Background(), "key1", idem, nativeLinkedBody(linkedSandbox))
+		run, _ := docOf(r)["run_id"].(string)
+		if r.status != 202 || run == "" || docOf(r)["id"] != "a."+hid {
+			t.Fatalf("native create %s: %d %s; want a claim of a.%s", idem, r.status, r.body, hid)
+		}
+		return cc.frontClaimOf("a", hid), run
+	}
+	if fc, run := claim("K1"); fc.cid != run {
+		t.Fatalf("flag off: the front claimed %q; want the attempt id %s", fc.cid, run)
+	}
+	if st, doc := cc.operator("PATCH", "/v1/broker/guests/g1", map[string]any{"claim_names_sandbox": true}); st != 200 || doc["claim_names_sandbox"] != true {
+		t.Fatalf("PATCH claim_names_sandbox on: %d %v", st, doc)
+	}
+	if fc, run := claim("K2"); fc.cid != linkedSandbox || run == linkedSandbox {
+		t.Fatalf("flag on: the front claimed %q (run_id %s); want the label's sandbox", fc.cid, run)
+	}
+	if st, doc := cc.operator("PATCH", "/v1/broker/guests/g1", map[string]any{"claim_names_sandbox": false}); st != 200 || doc["claim_names_sandbox"] != nil {
+		t.Fatalf("PATCH claim_names_sandbox off: %d %v", st, doc)
+	}
+	if fc, run := claim("K3"); fc.cid != run {
+		t.Fatalf("flag off again: the front claimed %q; want the attempt id %s", fc.cid, run)
+	}
+}
+
+// A self-serve guest (a customer's direct broker key) never gets the flag,
+// nor ready_rooms: it is built without them (newSelfServeGuest) and the
+// operator's PATCH of the flag is refused with 409 self_serve_guest, so its
+// creates never reach the claim path and never name a sandbox there.
+func TestSelfServeGuestNeverNamesSandbox(t *testing.T) {
+	tc := selfServeChain(t, nil)
+	tc.putSelfServe(t, ssID, ssBody("ss-key-1", 5), 201)
+	if status, doc := tc.call(t, "operator-key", "PATCH", "/v1/broker/guests/"+ssID, map[string]any{"claim_names_sandbox": true}); status != 409 || errCode(doc) != "self_serve_guest" {
+		t.Fatalf("PATCH claim_names_sandbox of a self-serve guest: %d %v; want 409 self_serve_guest", status, doc)
+	}
+	g := tc.b.guestByID(ssID)
+	tc.b.mu.Lock()
+	lim := g.limits
+	tc.b.mu.Unlock()
+	if lim.ClaimNamesSandbox || lim.ReadyRooms {
+		t.Fatalf("self-serve guest limits %+v: want claim_names_sandbox and ready_rooms off", lim)
+	}
+}
+
+// A config reload sets claim_names_sandbox when the file changes it, and
+// leaves a runtime PATCH alone when the file did not change it.
+func TestReloadAppliesClaimNamesSandbox(t *testing.T) {
+	g := &guestState{}
+	if !applyGuestLimits(g, guestLimits{}, guestLimits{ClaimNamesSandbox: true}) || !g.limits.ClaimNamesSandbox {
+		t.Fatalf("the file turned the flag on: limits %+v", g.limits)
+	}
+	g.limits.ClaimNamesSandbox = false // a PATCH turned it off
+	if applyGuestLimits(g, guestLimits{ClaimNamesSandbox: true}, guestLimits{ClaimNamesSandbox: true}) || g.limits.ClaimNamesSandbox {
+		t.Fatalf("a reload that did not change the flag undid the PATCH: limits %+v", g.limits)
 	}
 }

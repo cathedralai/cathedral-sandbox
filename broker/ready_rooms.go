@@ -545,8 +545,14 @@ func verifyClaimReceipt(raw []byte, att poolAttest, hid, named string, ttl int, 
 var sandboxLinkRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // claimSandboxIDOf is the id a claim names in place of its attempt id: on
-// the native door, the create's cathedral_sandbox_id label when it is in the
-// front's grammar; "" otherwise, and always on the compat door.
+// the native door of a guest with claim_names_sandbox on (trusted), the
+// create's cathedral_sandbox_id label when it is in the front's grammar; ""
+// otherwise, and always on the compat door.
+//
+// trusted: the broker checks the label against no account, and any guest
+// may send any label, so only the guest that owns the sandbox ids it sends
+// (the Polaris API's) may have its claims name one. Another guest's claim
+// keeps the attempt id.
 //
 // Why (AB#894): the console and ctcli seal a command to a sandbox only once
 // the claim receipt of its room names that sandbox (cathedral-pool
@@ -556,8 +562,8 @@ var sandboxLinkRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 // again. The front binds claims per room, so two attempts of one create on
 // two hotels may both name the sandbox; the losing room is deleted as before
 // (loseClaim, abandonClaim).
-func claimSandboxIDOf(native bool, labels map[string]string) string {
-	if !native {
+func claimSandboxIDOf(native, trusted bool, labels map[string]string) string {
+	if !native || !trusted {
 		return ""
 	}
 	if id := labels["cathedral_sandbox_id"]; sandboxLinkRE.MatchString(id) {
@@ -581,7 +587,10 @@ func (b *broker) claimReady(ctx context.Context, w http.ResponseWriter, g *guest
 			labels[kk] = fmt.Sprint(v)
 		}
 	}
-	claimID := claimSandboxIDOf(rq.native, labels)
+	b.mu.Lock()
+	trusted := g.limits.ClaimNamesSandbox
+	b.mu.Unlock()
+	claimID := claimSandboxIDOf(rq.native, trusted, labels)
 	sent, _ := json.Marshal(native)
 	size := createSizeOf(sent)
 	internet := claimWantsInternet(native)
