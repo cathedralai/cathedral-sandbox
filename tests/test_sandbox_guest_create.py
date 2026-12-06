@@ -292,12 +292,11 @@ def test_status_reports_kernel_isolation_for_runsc_and_kata(
 def test_gvisor_room_shields_its_kernel_from_the_host_oom_killer(
     fake: FakeDocker, monkeypatch, default_runtime: str, explicit: str | None, guarded: bool
 ) -> None:
-    """Under runsc the room's sentry and gofer get an explicit oom_score_adj.
+    """AB#238: under runsc the room's sentry and gofer get oom_score_adj -1000.
 
-    It is 0 (ROOM_OOM_SCORE_ADJ), no longer AB#238's -1000: a guest OOM must be
-    able to end a room, because dockerd and the hotel API sit at -900 and are
-    protected instead. Passed explicitly so a room never inherits another value.
-    A runc room gets no such flag: there every process would inherit it.
+    The host OOM killer then ends the runaway application's stub, not the
+    room. A runc room gets no such flag: there every process would inherit
+    it and nothing in the room could be OOM-killed.
     """
     fake.set(default_runtime=default_runtime)
     if explicit:
@@ -308,7 +307,7 @@ def test_gvisor_room_shields_its_kernel_from_the_host_oom_killer(
         _create(provider)
         (run,) = fake.calls_of("run")
         if guarded:
-            assert run[run.index("--oom-score-adj") + 1] == "0"
+            assert run[run.index("--oom-score-adj") + 1] == "-1000"
         else:
             assert "--oom-score-adj" not in run
     finally:
