@@ -56,6 +56,7 @@ def test_both_host_installers_call_the_writer():
     for rel in ("room-kit/sealed/install-sealed.sh", "room-kit/install.sh"):
         text = (ROOT / rel).read_text()
         assert 'source "$KIT/lib/needrestart-conf.sh"' in text, rel
+        assert text.index("# <<< host lock") < text.index("write_needrestart_conf ||") if "sealed" in rel else True
         assert "write_needrestart_conf ||" in text, rel
 
 

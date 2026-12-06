@@ -18,8 +18,6 @@ source "$ENV_FILE"
 source "$KIT/sealed/guest-constants.sh"
 # shellcheck disable=SC1091
 source "$KIT/sealed/host-lock.sh"
-# shellcheck disable=SC1091
-source "$KIT/lib/needrestart-conf.sh"
 log() { echo "[sealed] $*"; }
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 # Same cap as launch-guest.sh and guest-boot.sh, checked before the image build.
@@ -129,7 +127,10 @@ if [ ${#need[@]} -gt 0 ]; then
   log "apt install ${need[*]}"
   DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "${need[@]}"
 fi
-# An apt upgrade must never restart this host's guests (2 Dec 2026: 46 rooms ended).
+# An apt upgrade must never restart this host's guests (2 Dec 2026: 46 rooms ended). Sourced here, after the
+# host lock and the custom guest refusal, so a refused install changes nothing.
+# shellcheck disable=SC1091
+source "$KIT/lib/needrestart-conf.sh"
 write_needrestart_conf || { echo "could not write the needrestart config" >&2; exit 1; }
 qemu-system-x86_64 -object help | grep -qx '  sev-snp-guest' || { echo "this QEMU has no sev-snp-guest" >&2; exit 1; }
 # Not every release ships the AmdSev build in the ovmf package. Check before
