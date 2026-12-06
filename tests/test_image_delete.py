@@ -167,3 +167,77 @@ def test_the_pins_route_still_wins_over_the_delete(env) -> None:
     status, doc = call(app, "DELETE", "/v1/images/pins/alpine:3.20", "ga")
     assert status == 200 and doc == {"ref": "alpine:3.20", "pinned": False}
     assert "alpine:3.20" in listed(app, "ga")
+
+
+def test_a_missing_image_or_odd_ref_is_404_never_500(env) -> None:
+    fake, _provider, app, _ = env
+    prefetch(app, "ga", ["alpine:3.20"])
+    for ref in ("nothing:1", "sha256:" + "ab" * 32, "-f", "--force", "a b"):
+        status, doc = call(app, "DELETE", "/v1/images/" + ref.replace(" ", "%20"), "ga")
+        assert status == 404 and code(doc) == "image_not_found", (ref, status, doc)
+    assert "alpine:3.20" in fake._load()["images"]
+
+
+def test_a_pull_in_flight_blocks_the_delete_with_409(env) -> None:
+    """Another guest is authorizing the image (its grant lands after the pull): the image must stay."""
+    import threading
+
+    fake, provider, app, _ = env
+    prefetch(app, "ga", ["alpine:3.20"])
+    inside, release = threading.Event(), threading.Event()
+    real = provider._authorize_image_unmarked  # noqa: SLF001
+
+    def slow(image, owner, **kw):
+        inside.set()
+        assert release.wait(10)
+        return real(image, owner, **kw)
+
+    provider._authorize_image_unmarked = slow  # noqa: SLF001
+    t = threading.Thread(target=lambda: prefetch(app, "gb", ["alpine:3.20"]))
+    t.start()
+    try:
+        assert inside.wait(10)
+        status, doc = call(app, "DELETE", "/v1/images/alpine:3.20", "ga")
+        assert status == 409 and code(doc) == "image_in_use"
+        assert "alpine:3.20" in fake._load()["images"]
+    finally:
+        release.set()
+        t.join(10)
+    # gb's grant landed: now it is held by another guest, still 409.
+    status, doc = call(app, "DELETE", "/v1/images/alpine:3.20", "ga")
+    assert status == 409 and code(doc) == "image_held_by_other_guest"
+    assert "alpine:3.20" in listed(app, "gb")
+
+
+def test_a_pull_that_starts_during_the_removal_waits_and_gets_the_image(env) -> None:
+    """The delete holds its check and rm as one step: a prefetch by another guest in between lands after it."""
+    import threading
+
+    fake, provider, app, _ = env
+    prefetch(app, "ga", ["alpine:3.20"])
+    removing, release = threading.Event(), threading.Event()
+    real_run = provider._client.run  # noqa: SLF001
+
+    def run(argv, **kw):
+        if argv[:3] == ["docker", "image", "rm"]:
+            removing.set()
+            assert release.wait(10)
+        return real_run(argv, **kw)
+
+    provider._client.run = run  # noqa: SLF001
+    out: dict = {}
+    d = threading.Thread(target=lambda: out.update(d=call(app, "DELETE", "/v1/images/alpine:3.20", "ga")))
+    d.start()
+    assert removing.wait(10)
+    p = threading.Thread(target=lambda: out.update(p=prefetch(app, "gb", ["alpine:3.20"])))
+    p.start()
+    p.join(0.5)
+    assert p.is_alive(), "the prefetch ran inside the delete's check and removal"
+    release.set()
+    d.join(10)
+    p.join(10)
+    provider._client.run = real_run  # noqa: SLF001
+    assert out["d"][0] == 200 and out["p"][0] == 202
+    # gb pulled it again after the removal and holds it; nothing dangling.
+    assert "alpine:3.20" in fake._load()["images"]
+    assert "alpine:3.20" in listed(app, "gb") and listed(app, "ga") == {}
