@@ -305,6 +305,10 @@ ExecStopPost=$ROOM_OPT/bin/room-net.sh down $ROOM_ETC/room.env
 ExecReload=/bin/kill -s HUP \$MAINPID
 TimeoutStartSec=120
 Restart=on-failure
+# The daemon holds every room: when the guest runs out of memory the kernel
+# must pick a room before it picks dockerd, or every room ends with it
+# (tests/test_room_oom_order.py).
+OOMScoreAdjust=-900
 LimitNOFILE=1048576
 TasksMax=infinity
 Delegate=yes
@@ -445,6 +449,8 @@ ExecStart=$(profile_exec)
 Restart=on-failure
 # The API is on every create path: keep it ahead of the rooms (#298).
 CPUWeight=1000
+# Same for the OOM killer: a guest out of memory ends a room, not the hotel API.
+OOMScoreAdjust=-900
 # A stop removes every room's container and work directory; on a full hotel
 # that takes minutes, and the default 90 s ended in SIGKILL mid-pass.
 TimeoutStopSec=600
