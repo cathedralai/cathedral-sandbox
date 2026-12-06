@@ -1,0 +1,17 @@
+[Unit]
+Description=Cathedral outside monitor (one run)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/outside-monitor/outside-monitor.env
+ExecStart=/usr/bin/python3 /opt/outside-monitor/monitor.py
+StateDirectory=outside-monitor
+# Worst case: create 60 s + poll about 100 s + delete 30 s + page checks, under the 5 min timer.
+TimeoutStartSec=210
+# Secrets are root-only files named in the env file; nothing secret is in this unit.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
