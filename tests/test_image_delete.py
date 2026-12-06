@@ -209,7 +209,7 @@ def test_a_pull_in_flight_blocks_the_delete_with_409(env) -> None:
     assert "alpine:3.20" in listed(app, "gb")
 
 
-def test_a_pull_that_starts_during_the_removal_waits_and_gets_the_image(env) -> None:
+def test_a_pull_of_the_same_image_during_the_removal_waits_and_gets_it_again(env) -> None:
     """The delete holds its check and rm as one step: a prefetch by another guest in between lands after it."""
     import threading
 
@@ -241,3 +241,54 @@ def test_a_pull_that_starts_during_the_removal_waits_and_gets_the_image(env) -> 
     # gb pulled it again after the removal and holds it; nothing dangling.
     assert "alpine:3.20" in fake._load()["images"]
     assert "alpine:3.20" in listed(app, "gb") and listed(app, "ga") == {}
+
+
+def test_a_slow_removal_does_not_stall_other_images(env) -> None:
+    """No hotel-wide lock is held across docker image rm: another image's authorize runs while it is held."""
+    import threading
+
+    fake, provider, app, _ = env
+    prefetch(app, "ga", ["alpine:3.20"])
+    removing, release = threading.Event(), threading.Event()
+    real_run = provider._client.run  # noqa: SLF001
+
+    def run(argv, **kw):
+        if argv[:3] == ["docker", "image", "rm"] and "alpine" in argv[-1]:
+            removing.set()
+            assert release.wait(10)
+        return real_run(argv, **kw)
+
+    provider._client.run = run  # noqa: SLF001
+    d = threading.Thread(target=lambda: call(app, "DELETE", "/v1/images/alpine:3.20", "ga"))
+    d.start()
+    try:
+        assert removing.wait(10)
+        done: dict = {}
+        p = threading.Thread(target=lambda: done.update(r=prefetch(app, "gb", ["busybox:1"])))
+        p.start()
+        p.join(5)
+        assert not p.is_alive() and done["r"][0] == 202, "another image's prefetch waited for the removal"
+        # A delete of another image by another guest is not held up either.
+        assert call(app, "DELETE", "/v1/images/busybox:1", "gb")[0] == 200
+    finally:
+        release.set()
+        d.join(10)
+        provider._client.run = real_run  # noqa: SLF001
+    assert "alpine:3.20" not in fake._load()["images"]
+
+
+def test_an_authorize_under_any_name_of_the_image_blocks_the_delete(env) -> None:
+    """A create by tag is seen by a delete that names the image another way, and the reverse."""
+    fake, provider, app, _ = env
+    prefetch(app, "ga", ["alpine:3.20"])
+    digest = "alpine:3.20@sha256:" + "cd" * 32  # a name the image carries (RepoDigests)
+    provider._authorizing[digest] = 1  # noqa: SLF001 a create by digest is in flight
+    status, doc = call(app, "DELETE", "/v1/images/alpine:3.20", "ga")
+    assert status == 409 and code(doc) == "image_in_use"
+    del provider._authorizing[digest]  # noqa: SLF001
+    assert "alpine:3.20" in fake._load()["images"]
+    # A removal already running under the digest name makes a second delete by tag a 409.
+    provider._deleting.add(digest)  # noqa: SLF001
+    assert call(app, "DELETE", "/v1/images/alpine:3.20", "ga")[0] == 409
+    provider._deleting.discard(digest)  # noqa: SLF001
+    assert call(app, "DELETE", "/v1/images/alpine:3.20", "ga")[0] == 200
