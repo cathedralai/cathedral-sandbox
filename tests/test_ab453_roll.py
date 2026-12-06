@@ -31,6 +31,10 @@ while [ $# -gt 0 ]; do
 done
 case "$url" in
   */v1/broker/capacity) cat "$F/capacity.json" ;;
+  */snapshots) echo "GET snapshots" >> "$F/calls.log"
+    # snapshots.later.json: what the broker answers from the second read on (a snapshot made after the preflight)
+    if [ -f "$F/snapshots.later.json" ] && [ "$(grep -c '^GET snapshots' "$F/calls.log")" -ge 2 ]; then cat "$F/snapshots.later.json"; else cat "$F/snapshots.json"; fi
+    printf '\n%s' "$(cat "$F/snapshots.code")" ;;
   */restart-check) echo "GET restart-check" >> "$F/calls.log"; cat "$F/restart.json"; printf '\n%s' "$(cat "$F/restart.code")" ;;
   */v1/broker/hotels/*) if [ "$method" = GET ]; then echo "GET hotel" >> "$F/calls.log"; cat "$F/hotel.json"; exit 0; fi
     echo "$method $url $data" >> "$F/calls.log"
@@ -145,6 +149,9 @@ def env(tmp_path):
     # exercise the hotel document fallback; the guard tests below set it.
     (fake / "restart.json").write_text(json.dumps({"error": {"code": "hotel_not_found", "message": "no hotel x"}}))
     (fake / "restart.code").write_text("404")  # what a broker from before the guard answers
+    # GET .../snapshots: the broker's list of what the hotel holds (broker/hotel_snapshots.go); none by default
+    (fake / "snapshots.json").write_text(json.dumps({"hotel": HOTEL, "count": 0, "count_known": True, "snapshots": [], "unanswered_guests": []}))
+    (fake / "snapshots.code").write_text("200")
     (fake / "check.out").write_text(CHECK_OK)
     (fake / "install.out").write_text("current now new\nRESULT=installed\n")
     (fake / "attestation.json").write_text(attestation())
@@ -1275,3 +1282,117 @@ def test_host_steps_run_under_the_roll_deadline():
     for fn in ("host_install() {", "host_rollback() {", "host_check() {"):
         body = text[text.index(fn):]
         assert body.index('cat "$HOST_LOCK_LIB"') < body.index("REMOTE")
+
+
+# ---- snapshots: a roll loses every snapshot the hotel holds --------------------------------------
+# 3 Dec (nc-sealed-4 rebuild) 4 snapshots were written off; 5 Dec an update lost 4 snapshots of one user.
+
+def snapshots_doc(*pairs, known=True, unanswered=()):
+    return json.dumps({
+        "hotel": HOTEL, "count": len(pairs), "count_known": known, "unanswered_guests": list(unanswered),
+        "snapshots": [{"guest": g, "snapshot_id": i, "name": "n"} for g, i in pairs]})
+
+
+def test_refuses_while_the_hotel_holds_snapshots_and_lists_owners_and_ids(env):
+    e, fake, _ = env
+    (fake / "snapshots.json").write_text(snapshots_doc(("guest-a", f"{HOTEL}.snap_1"), ("guest-b", f"{HOTEL}.snap_2")))
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "holds 2 snapshot(s)" in r.stdout
+    assert f"guest-a {HOTEL}.snap_1" in r.stdout and f"guest-b {HOTEL}.snap_2" in r.stdout
+    assert "--accept-snapshot-loss" in r.stdout
+    no_mutation(fake)
+    assert "ssh check" not in calls(fake)  # refused before it reached the host
+
+
+def test_accept_snapshot_loss_goes_on_and_logs_what_is_lost(env):
+    e, fake, _ = env
+    (fake / "snapshots.json").write_text(snapshots_doc(("guest-a", f"{HOTEL}.snap_1")))
+    r = run(e, "apply", HOTEL, "--accept-snapshot-loss")
+    assert "holds 1 snapshot(s)" in r.stdout and "--accept-snapshot-loss given" in r.stdout
+    assert "ssh check" in calls(fake)  # the preflight went past the snapshot gate
+
+
+def test_an_unreadable_snapshot_list_is_not_read_as_empty(env):
+    e, fake, _ = env
+    # a broker from before the route answers 404 with an error body
+    (fake / "snapshots.json").write_text(json.dumps({"error": {"code": "hotel_not_found", "message": "x"}}))
+    (fake / "snapshots.code").write_text("404")
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1 and "could not be listed" in r.stdout and "http=404" in r.stdout
+    # a hotel that did not answer for one guest
+    (fake / "snapshots.json").write_text(snapshots_doc(known=False, unanswered=["guest-a"]))
+    (fake / "snapshots.code").write_text("200")
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1 and "did not answer for guest(s): guest-a" in r.stdout
+    no_mutation(fake)
+
+
+def test_no_snapshots_passes_the_gate(env):
+    e, fake, _ = env
+    r = run(e, "apply", HOTEL)
+    assert "snapshots: none on" in r.stdout
+    assert "ssh check" in calls(fake)
+
+
+def test_a_snapshot_made_after_the_preflight_stops_the_install(env):
+    e, fake, _ = env
+    # empty at the preflight; by the second read (hotel drained, install next) a snapshot exists
+    (fake / "snapshots.later.json").write_text(snapshots_doc(("guest-a", f"{HOTEL}.snap_9")))
+    (fake / "hotel.json").write_text(json.dumps({"id": HOTEL, "drain": True, "rooms_in_use": 0}))
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "holds 1 snapshot(s)" in r.stdout and f"guest-a {HOTEL}.snap_9" in r.stdout
+    assert "nothing installed" in r.stdout
+    assert "ssh install" not in calls(fake)
+
+
+# ---- apply --check: every preflight check before anyone drains or closes Escape -----------------
+
+def test_check_mode_changes_nothing_and_passes_on_a_ready_hotel(env):
+    e, fake, home = env
+    (fake / "rooms.txt").write_text("7")  # still open for customers: --check runs before the drain
+    r = run(e, "apply", HOTEL, "--check")
+    assert r.returncode == 0, r.stdout
+    assert "CHECK OK" in r.stdout and "rooms=7" in r.stdout
+    no_mutation(fake)
+    assert not (home / "state" / f"{HOTEL}.env").exists()
+
+
+def test_check_mode_names_every_problem_in_one_run(env):
+    e, fake, _ = env
+    (fake / "site.json").write_text(json.dumps({"measurements": [{"measurement": CUR}]}))
+    (fake / "pins.txt").write_text("32 True False\n")
+    (fake / "snapshots.json").write_text(snapshots_doc(("guest-a", f"{HOTEL}.snap_1")))
+    r = run(e, "apply", HOTEL, "--check")
+    assert r.returncode == 1
+    for text in ("the broker does not pin both builds", "the site list does not approve both builds",
+                 "holds 1 snapshot(s)", "CHECK FAILED: 3 problem(s)"):
+        assert text in r.stdout, (text, r.stdout)
+    no_mutation(fake)
+
+
+def test_check_mode_does_not_stop_on_escape_that_is_still_open(env):
+    e, fake, home = env
+    (home / "plans" / "esc-hotel.env").write_text((home / "plans" / f"{HOTEL}.env").read_text())
+    (fake / "capacity.json").write_text(capacity(CUR).replace(HOTEL, "esc-hotel"))
+    (fake / "open.json").write_text(json.dumps({"live_rooms": 2, "max_rooms": 5, "public_open": True}))
+    r = run(e, "apply", "esc-hotel", "--check")
+    assert "check: Escape Open live_rooms=2 max_rooms=5" in r.stdout
+    assert "wait for the Open room to end" not in r.stdout.replace("(apply needs both 0: set CATHEDRAL_ESCAPE_OPEN_MAX_ROOMS=0 and wait for the Open room to end)", "")
+
+
+def test_check_mode_reads_host_disk_and_fails_when_it_is_low(env):
+    e, fake, _ = env
+    (fake / "check.out").write_text(CHECK_OK + "host_free_gib=3\n")
+    r = run(e, "apply", HOTEL, "--check")
+    assert r.returncode == 1 and "3 GiB free" in r.stdout
+    (fake / "check.out").write_text(CHECK_OK + "host_free_gib=400\n")
+    r = run(e, "apply", HOTEL, "--check")
+    assert r.returncode == 0 and "host disk: 400 GiB free" in r.stdout
+
+
+def test_unknown_apply_option_prints_usage(env):
+    e, _, _ = env
+    r = run(e, "apply", HOTEL, "--nope")
+    assert r.returncode == 2
