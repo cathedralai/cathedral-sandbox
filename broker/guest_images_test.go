@@ -21,6 +21,9 @@ type kitHotel struct {
 	pinMax   []string // X-Pin-Max-Bytes of every prefetch
 	bodies   []map[string]any
 	unpinned []string // escaped path of every unpin
+	deleted  []string // escaped path of every image delete
+	delCode  int      // status of an image delete; 0: 200
+	delBody  map[string]any
 	hang     time.Duration
 }
 
@@ -62,6 +65,15 @@ func newKitHotel(t *testing.T, tc *testChain, id string) *kitHotel {
 			k.unpinned = append(k.unpinned, r.URL.EscapedPath())
 			k.mu.Unlock()
 			writeJSON(w, 200, map[string]any{"ref": strings.TrimPrefix(p, "/v1/images/pins/"), "pinned": false})
+		case r.Method == "DELETE":
+			k.mu.Lock()
+			k.deleted = append(k.deleted, r.URL.EscapedPath())
+			code, doc := k.delCode, k.delBody
+			k.mu.Unlock()
+			if code == 0 {
+				code, doc = 200, map[string]any{"removed": true}
+			}
+			writeJSON(w, code, doc)
 		default:
 			writeErr(w, 404, "route_not_found", p)
 		}
@@ -302,5 +314,165 @@ func TestReplayAfterARebootPinsAgain(t *testing.T) {
 	n = len(ka.bodies)
 	if _, pinned := ka.bodies[n-1]["pin"]; n != 3 || pinned || ka.pinMax[n-1] != "" {
 		t.Fatalf("replay after unpin: %d prefetches, last %v cap %q; want a plain pull", n, ka.bodies[n-1], ka.pinMax[n-1])
+	}
+}
+
+// The list shows each hotel's image store from its last good health, and the
+// cleanup rule as the hotel reported it. No reading: nulls, no made-up rule.
+func TestImageListShowsTheStoreAndTheCleanupRule(t *testing.T) {
+	tc := newChain(t)
+	newKitHotel(t, tc, "a")
+	newKitHotel(t, tc, "b")
+	tc.b.mu.Lock()
+	var imgBytes, total int64 = 51_600_000_000, 800_000_000_000
+	count, pct := 43, 71.3
+	tc.b.hotelByID("a").imageStore = &imageStoreView{ImagesBytes: &imgBytes, ImagesCount: &count, TotalBytes: &total, UsedPct: &pct,
+		GC: &imageGCRule{Enabled: true, HighPct: 75, LowPct: 60, MinIdleMinutes: 20}}
+	tc.b.mu.Unlock()
+
+	status, doc := tc.call(t, "key1", "GET", "/v1/images?hotel=a", nil)
+	store, _ := doc["store"].(map[string]any)
+	if status != 200 || store["images_bytes"] != 51_600_000_000.0 || store["images_count"] != 43.0 ||
+		store["volume_total_bytes"] != 800_000_000_000.0 || store["volume_used_pct"] != 71.3 {
+		t.Fatalf("store: %d %v", status, doc)
+	}
+	c, _ := store["cleanup"].(map[string]any)
+	if c["enabled"] != true || c["starts_at_used_pct"] != 75.0 || c["frees_down_to_used_pct"] != 60.0 || c["min_idle_minutes"] != 20.0 {
+		t.Fatalf("cleanup numbers are not the hotel's: %v", c)
+	}
+	if rule, _ := c["rule"].(string); !strings.Contains(rule, "75%") || !strings.Contains(rule, "60%") || !strings.Contains(rule, "20 minutes") {
+		t.Fatalf("rule text: %v", c["rule"])
+	}
+
+	// Hotel b has no reading yet: every field null, and no cleanup rule invented.
+	status, doc = tc.call(t, "key1", "GET", "/v1/images?hotel=b", nil)
+	store, _ = doc["store"].(map[string]any)
+	if status != 200 || store == nil || store["images_bytes"] != nil || store["volume_used_pct"] != nil || store["cleanup"] != nil {
+		t.Fatalf("no reading: %d %v", status, doc)
+	}
+
+	// The fan-out carries the block on every entry, an old kit's too.
+	_, doc = tc.call(t, "key1", "GET", "/v1/images", nil)
+	for _, x := range doc["hotels"].([]any) {
+		if x.(map[string]any)["store"] == nil {
+			t.Fatalf("entry without store: %v", x)
+		}
+	}
+
+	// A hotel that does not run the cleanup says so.
+	tc.b.mu.Lock()
+	tc.b.hotelByID("a").imageStore.GC = &imageGCRule{Enabled: false, HighPct: 85, LowPct: 70, MinIdleMinutes: 60}
+	tc.b.mu.Unlock()
+	_, doc = tc.call(t, "key1", "GET", "/v1/images?hotel=a", nil)
+	c = doc["store"].(map[string]any)["cleanup"].(map[string]any)
+	if c["enabled"] != false || !strings.Contains(c["rule"].(string), "off") {
+		t.Fatalf("cleanup off: %v", c)
+	}
+}
+
+// The health document's store fields reach the hotel record on a sync.
+func TestHealthDocFeedsTheImageStore(t *testing.T) {
+	var hd healthDoc
+	raw := `{"live":{"room_data_used_pct":50.5,"images_bytes":10,"images_count":2,"room_data_total_bytes":100},"image_gc":{"enabled":true,"high_pct":85,"low_pct":70,"min_idle_minutes":60}}`
+	if err := json.Unmarshal([]byte(raw), &hd); err != nil {
+		t.Fatal(err)
+	}
+	v := imageStoreOf(hd)
+	if *v.ImagesBytes != 10 || *v.ImagesCount != 2 || *v.TotalBytes != 100 || *v.UsedPct != 50.5 || v.GC == nil || v.GC.HighPct != 85 {
+		t.Fatalf("store view: %+v", v)
+	}
+	if v := imageStoreOf(healthDoc{}); v.GC != nil || v.ImagesBytes != nil {
+		t.Fatalf("an older kit reports no rule: %+v", v)
+	}
+}
+
+// DELETE /v1/images/<ref>?hotel=<id> is routed as the guest, in scope only.
+func TestImageDeleteIsRoutedAsTheGuestInScope(t *testing.T) {
+	tc := newChain(t)
+	ka := newKitHotel(t, tc, "a")
+	tc.b.mu.Lock()
+	tc.b.guests["g2"].limits.Hotels = []string{"b"}
+	tc.b.mu.Unlock()
+
+	status, doc := tc.call(t, "key1", "DELETE", "/v1/images/ghcr.io/acme/x:1?hotel=a", nil)
+	if status != 200 || doc["removed"] != true {
+		t.Fatalf("delete: %d %v", status, doc)
+	}
+	if len(ka.deleted) != 1 || ka.deleted[0] != "/v1/images/ghcr.io%2Facme%2Fx:1" || ka.guests[0] != "g1" {
+		t.Fatalf("hotel a got %v as %v", ka.deleted, ka.guests)
+	}
+	// Out of scope: not found, and the hotel is not called.
+	if status, doc := tc.call(t, "key2", "DELETE", "/v1/images/alpine:3.20?hotel=a", nil); status != 404 || errCode(doc) != "hotel_not_found" {
+		t.Fatalf("foreign hotel: %d %v", status, doc)
+	}
+	if status, _ := tc.call(t, "key1", "DELETE", "/v1/images/alpine:3.20?hotel=nope", nil); status != 404 {
+		t.Fatalf("unknown hotel: %d", status)
+	}
+	if status, doc := tc.call(t, "key1", "DELETE", "/v1/images/alpine:3.20", nil); status != 400 || errCode(doc) != "invalid_delete" {
+		t.Fatalf("no hotel: %d %v", status, doc)
+	}
+	if len(ka.deleted) != 1 {
+		t.Fatalf("refused deletes reached the hotel: %v", ka.deleted)
+	}
+}
+
+// A 409 from the hotel reaches the caller as it is and does not forget the
+// pin; a delete that went through forgets it, so a reboot replay does not
+// pin the image again.
+func TestImageDeleteRefusalPassesThroughAndSuccessForgetsThePin(t *testing.T) {
+	tc := newChain(t)
+	ka := newKitHotel(t, tc, "a")
+	h := tc.b.hotelByID("a")
+	tc.b.mu.Lock()
+	h.guestPinned = map[string]map[string]bool{"g1": {"alpine:3.20": true}}
+	tc.b.mu.Unlock()
+	pinned := func() bool {
+		tc.b.mu.Lock()
+		defer tc.b.mu.Unlock()
+		return len(h.guestPinned["g1"]) > 0
+	}
+
+	ka.mu.Lock()
+	ka.delCode = 409
+	ka.delBody = map[string]any{"error": map[string]any{"code": "image_in_use", "message": "a room on this hotel runs from this image"}}
+	ka.mu.Unlock()
+	status, doc := tc.call(t, "key1", "DELETE", "/v1/images/alpine:3.20?hotel=a", nil)
+	if status != 409 || errCode(doc) != "image_in_use" {
+		t.Fatalf("refusal: %d %v", status, doc)
+	}
+	if !pinned() {
+		t.Fatalf("a refused delete forgot the pin")
+	}
+
+	ka.mu.Lock()
+	ka.delCode, ka.delBody = 0, nil
+	ka.mu.Unlock()
+	if status, _ := tc.call(t, "key1", "DELETE", "/v1/images/alpine:3.20?hotel=a", nil); status != 200 {
+		t.Fatalf("delete: %d", status)
+	}
+	if pinned() {
+		t.Fatalf("a delete that went through kept the pin for the replay")
+	}
+}
+
+// A room kit without the delete route answers route_not_found: say so.
+func TestImageDeleteOnAnOldKitIsNotSupported(t *testing.T) {
+	tc := newChain(t)
+	ka := newKitHotel(t, tc, "a")
+	ka.mu.Lock()
+	ka.delCode = 404
+	ka.delBody = map[string]any{"error": map[string]any{"code": "route_not_found", "message": "no route"}}
+	ka.mu.Unlock()
+	status, doc := tc.call(t, "key1", "DELETE", "/v1/images/alpine:3.20?hotel=a", nil)
+	if status != 501 || errCode(doc) != "image_delete_not_supported" {
+		t.Fatalf("old kit: %d %v", status, doc)
+	}
+	// An image the hotel does not hold is a plain 404 from the hotel.
+	ka.mu.Lock()
+	ka.delBody = map[string]any{"error": map[string]any{"code": "image_not_found", "message": "none"}}
+	ka.mu.Unlock()
+	status, doc = tc.call(t, "key1", "DELETE", "/v1/images/alpine:3.20?hotel=a", nil)
+	if status != 404 || errCode(doc) != "image_not_found" {
+		t.Fatalf("missing image: %d %v", status, doc)
 	}
 }

@@ -212,6 +212,26 @@ def workspaces_storage(env: dict, status: Path | None = None) -> dict | None:
     return {k: doc.get(k) for k in ("state", "persistent", "key_id", "detail")}
 
 
+def image_gc_rule(env: dict) -> dict:
+    """The image cleanup rule this hotel runs (room_image_gc.py), for tenants (AB#860).
+
+    Read from room.env with the installer's defaults, so it is what the GC
+    timer was started with. A value that is not a number gives the default.
+    """
+    def num(key: str, default: float) -> float:
+        try:
+            return float(env.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "enabled": str(env.get("ROOM_IMAGE_GC", "1")) == "1",
+        "high_pct": num("ROOM_IMAGE_GC_HIGH_PCT", 85.0),
+        "low_pct": num("ROOM_IMAGE_GC_LOW_PCT", 70.0),
+        "min_idle_minutes": num("ROOM_IMAGE_GC_MIN_IDLE_MIN", 60.0),
+    }
+
+
 def document() -> dict:
     env = _cached(ETC / "room.env", _parse_env)
     machine = _cached(ETC / "machine.json", json.loads)
@@ -258,10 +278,12 @@ def document() -> dict:
             "host_cpu_pct": live["cpu_pct"],
             "load1": round(os.getloadavg()[0], 1),
             "room_data_used_pct": round(100 * du.used / du.total, 1),
+            "room_data_total_bytes": du.total,
             "host_root_used_pct": round(100 * root.used / root.total, 1),
             "images_count": live["images_count"],
             "images_bytes": live["images_bytes"],
         },
+        "image_gc": image_gc_rule(env),
         "workspaces_storage": workspaces_storage(env),
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }

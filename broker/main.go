@@ -608,7 +608,8 @@ type hotel struct {
 	cpuPct          float64
 	memPct          float64
 	memGiB          float64
-	roomDataPct     *float64 // live.room_data_used_pct of the last good health; nil: no reading (disk.go)
+	imageStore      *imageStoreView // image store of the last good health (guest_images.go); nil: none yet
+	roomDataPct     *float64        // live.room_data_used_pct of the last good health; nil: no reading (disk.go)
 	load1           float64
 	containers      int
 	apiRunning      int
@@ -3494,7 +3495,13 @@ type healthDoc struct {
 		Load1  float64  `json:"load1"`
 		// RoomDataPct: use of the scratch that holds the room disks (disk.go).
 		RoomDataPct *float64 `json:"room_data_used_pct"`
+		// The image store as the hotel reports it (guest_images.go shows it to tenants).
+		ImagesBytes    *int64 `json:"images_bytes"`
+		ImagesCount    *int   `json:"images_count"`
+		DataTotalBytes *int64 `json:"room_data_total_bytes"`
 	} `json:"live"`
+	// ImageGC: the cleanup rule the hotel runs; absent on an older room kit.
+	ImageGC *imageGCRule `json:"image_gc"`
 
 	// PoolStart: the hotel takes a pool create with start and a ready probe
 	// (spec 2a); absent: no.
@@ -3636,6 +3643,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		}
 		h.memPct, h.memGiB, h.load1 = hd.Live.MemPct, hd.Live.MemGiB, hd.Live.Load1
 		h.roomDataPct = hd.Live.RoomDataPct
+		h.imageStore = imageStoreOf(hd)
 		if hd.SandboxesRunning != nil {
 			h.containers = *hd.SandboxesRunning
 		}
@@ -4215,6 +4223,8 @@ func (b *broker) serveNative(w http.ResponseWriter, r *http.Request, g *guestSta
 			b.handleImageList(w, r, g) // guest_images.go
 		case p == "/v1/images/pins" && r.Method == "DELETE":
 			b.handleUnpin(w, r, g)
+		case strings.HasPrefix(p, "/v1/images/") && r.Method == "DELETE" && p != "/v1/images/prefetch" && !strings.HasPrefix(p, "/v1/images/prefetch/"):
+			b.handleImageDelete(w, r, g, strings.TrimPrefix(p, "/v1/images/"))
 		case p == "/v1/images/prefetch" && r.Method == "POST":
 			b.handlePrefetch(w, r, g)
 		case strings.HasPrefix(p, "/v1/images/prefetch/") && r.Method == "GET":

@@ -3914,6 +3914,8 @@ SIGNED_SLICE3 = [
     ("POST", re.compile(r"^/v1/images/prefetch$"), "image_prefetch"),
     ("POST", re.compile(r"^/v1/images/build$"), "image_build"),
     ("DELETE", re.compile(r"^/v1/images/pins/.+$"), "image_unpin"),
+    # Anything else under /v1/images/ is an image ref; the pins route above wins at the API too.
+    ("DELETE", re.compile(r"^/v1/images/(?!pins/).+$"), "image_delete"),
     ("POST", re.compile(r"^/v1/affline/validate-rerun$"), "affline_rerun"),
 ]
 SIGNED += SIGNED_SLICE3

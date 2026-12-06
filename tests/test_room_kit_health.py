@@ -287,3 +287,31 @@ def test_the_health_document_does_not_wait_for_a_pool_start_check(monkeypatch, t
         release.set()
         stop.set()
         loop.join(5)
+
+
+def test_health_reports_the_data_volume_size_and_the_image_cleanup_rule(monkeypatch, tmp_path) -> None:
+    """Tenants see these through the broker's image list (the cleanup rule and how full the store is)."""
+    monkeypatch.setenv("ROOM_DOCKER_SOCK", "/nonexistent.sock")
+    health = _load("room_health")
+    base = {
+        "machine.json": {"cpu": {"model": "m", "threads": 4}, "memory": {"total_bytes": 2**34}, "kernel": "k",
+                         "os": {}, "tee": None, "assessed_at": "t"},
+        "size.json": {"already_used": {}, "shape": {}, "slots": 1, "limiting": "ram", "slots_by_resource": {}},
+    }
+    monkeypatch.setattr(health, "meminfo", lambda: {"MemTotal": 2**34, "MemAvailable": 2**33})
+    health._live.update(containers=0, containers_at=1.0)
+
+    def doc_with(room_env):
+        files = {**base, "room.env": {"ROOM_DATA_DIR": str(tmp_path), **room_env}}
+        monkeypatch.setattr(health, "_cached", lambda path, parse: files[path.name])
+        return health.document()
+
+    # The installer's defaults when room.env names none.
+    doc = doc_with({})
+    assert doc["image_gc"] == {"enabled": True, "high_pct": 85.0, "low_pct": 70.0, "min_idle_minutes": 60.0}
+    assert doc["live"]["room_data_total_bytes"] > 0
+    # What room.env sets is what shows; a sealed hotel runs 75/60.
+    doc = doc_with({"ROOM_IMAGE_GC_HIGH_PCT": "75", "ROOM_IMAGE_GC_LOW_PCT": "60", "ROOM_IMAGE_GC_MIN_IDLE_MIN": "20", "ROOM_IMAGE_GC": "0"})
+    assert doc["image_gc"] == {"enabled": False, "high_pct": 75.0, "low_pct": 60.0, "min_idle_minutes": 20.0}
+    # A value that is not a number falls back to the default rather than breaking health.
+    assert doc_with({"ROOM_IMAGE_GC_HIGH_PCT": "lots"})["image_gc"]["high_pct"] == 85.0

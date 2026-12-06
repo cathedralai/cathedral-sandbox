@@ -70,6 +70,7 @@ added `GET /v1/images` and `DELETE /v1/images/pins/{ref}` (71 rows).
 | POST | `/v1/images/prefetch` | `image_prefetch` | 3 |
 | POST | `/v1/images/build` | `image_build` (still owner-gated on a dedicated machine) | 3 |
 | DELETE | `/v1/images/pins/{ref}` | `image_unpin` | after #642 |
+| DELETE | `/v1/images/{ref}` | `image_delete` | after #642 |
 | POST | `/v1/affline/validate-rerun` | `affline_rerun` | 3 |
 
 Served by the front itself, signed there: `POST /v1/sandboxes/{id}/sealed-secrets`

@@ -194,6 +194,16 @@ class ImageOwnerStore:
             entry = self._grants.get(nid)
             return bool(entry and scope in entry["owners"])
 
+    def held_by_others(self, image_id: str, owner: str) -> bool:
+        """True when a scope other than *owner* holds a grant on the image."""
+        nid = normalize_image_id(image_id)
+        if nid is None:
+            return False
+        scope = self._scope(owner)
+        with self._lock:
+            entry = self._grants.get(nid)
+            return bool(entry and any(o != scope for o in entry["owners"]))
+
     def provenance(self, image_id: str) -> str | None:
         nid = normalize_image_id(image_id)
         if nid is None:

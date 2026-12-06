@@ -5135,6 +5135,46 @@ class DockerGuestProvider:
         if not self._image_pins.unpin(owner, ref):
             raise SandboxOpError("pin_not_found", 404, f"no pin of {ref} for this key")
 
+    def delete_image(self, owner: str, ref: str) -> dict[str, Any]:
+        """Remove *owner*'s image from this hotel's store, when nobody else needs it.
+
+        404 image_not_found when Docker has no such image or *owner* holds no
+        grant on it (one answer, so a guest cannot probe another's images).
+        409 when another guest holds or pinned it, a room runs from it, or it
+        is a snapshot or build image. Never forced: Docker refuses an image a
+        container uses, and that refusal is a 409 too.
+        """
+        inspected = self._client.image_inspect(ref)
+        nid = normalize_image_id(str(inspected.get("Id") or ""))
+        if nid is None or not self._image_owners.owns(nid, owner):
+            raise SandboxOpError("image_not_found", 404, f"no image {ref} held by this key on this hotel")
+        refs = [*(inspected.get("RepoTags") or []), *(inspected.get("RepoDigests") or [])]
+        if self._image_owners.provenance(nid) != "registry":
+            raise SandboxOpError(
+                "image_not_removable", 409,
+                "this image was committed or built on this hotel; delete the snapshot that holds it instead",
+            )
+        if self._image_owners.held_by_others(nid, owner):
+            raise SandboxOpError("image_held_by_other_guest", 409, "another guest on this hotel uses this image")
+        if self._image_pins is not None and self._image_pins.pinned_by_others(owner, nid, [ref, *refs]):
+            raise SandboxOpError("image_pinned_by_other_guest", 409, "another guest on this hotel pinned this image")
+        with self._inner._lock:  # noqa: SLF001
+            running = [g.image for g in self._guests.values()]
+        for image in running:
+            if self._image_id_of(image) == nid:
+                raise SandboxOpError("image_in_use", 409, "a room on this hotel runs from this image")
+        # Every reference, so the image itself goes (as room_image_gc.py does).
+        for name in dict.fromkeys([*refs, ref]):
+            result = self._client.run(["docker", "image", "rm", name], timeout=120.0)
+            if result.returncode != 0 and "No such image" not in (result.stderr or ""):
+                if "conflict" in (result.stderr or "") or "being used" in (result.stderr or ""):
+                    raise SandboxOpError("image_in_use", 409, "a room on this hotel runs from this image")
+                raise SandboxOpError("image_remove_failed", 502, "this hotel could not remove the image")
+        if self._image_pins is not None:
+            self._image_pins.drop_image(owner, nid, [ref, *refs])
+        self._image_owners.drop_owner(nid, owner)
+        return {"ref": ref, "image_id": nid, "removed": True, "freed_bytes": int(inspected.get("Size") or 0)}
+
     def terminal_write(self, sandbox_id: str, terminal_id: str, data: str | bytes) -> dict[str, Any]:
         # The inner provider keeps the terminal's buffers; each complete line
         # runs through this provider's exec, in the room's container (B154).
