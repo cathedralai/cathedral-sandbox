@@ -111,7 +111,50 @@ def auth_headers(key_text):
     return {"Authorization": "Bearer " + key_text}
 
 
-def check_create(http, key_text, base=SITE):
+POLL_EVERY_SECONDS = 5
+POLL_MAX_SECONDS = 90
+FAILED_STATUSES = {"failed", "error", "errored", "stopped", "terminated", "deleted", "deleting",
+                   "exited", "dead", "killed", "cancelled", "canceled", "expired", "crashed"}
+
+
+def status_of(body):
+    """Read the sandbox status defensively: 'status' or 'state', string only."""
+    try:
+        data = json.loads(body or b"{}")
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    for field in ("status", "state"):
+        if isinstance(data.get(field), str):
+            return data[field].strip().lower()
+    return ""
+
+
+def wait_until_running(http, url, headers, sleep, clock, secrets):
+    """Poll until running. An accepted create that never works is the failure we care about."""
+    deadline = clock() + POLL_MAX_SECONDS
+    status = ""
+    while True:
+        try:
+            code, _, body = http("GET", url, headers, None, 10)
+        except OSError:
+            code, body = 0, b""
+        if code == 404:
+            return result(RED, "a test sandbox vanished before it was running")
+        if code == 200:
+            status = status_of(body)
+            if status == "running":
+                return result(GREEN)
+            if status in FAILED_STATUSES:
+                return result(RED, "a test sandbox was accepted but ended as: %s" % (
+                    clean(status, secrets, 40) or "unknown"))
+        if clock() + POLL_EVERY_SECONDS > deadline:
+            return result(AMBER, "create accepted but not running after %d s" % POLL_MAX_SECONDS)
+        sleep(POLL_EVERY_SECONDS)
+
+
+def check_create(http, key_text, base=SITE, sleep=time.sleep, clock=time.monotonic):
     if not key_text:
         return result(AMBER, "the monitor has no probe key, so create is not being checked")
     headers = auth_headers(key_text)
@@ -119,7 +162,7 @@ def check_create(http, key_text, base=SITE):
                     "Idempotency-Key": str(uuid.uuid4())})
     try:
         status, _, body = http("POST", base + "/v1/sandboxes", headers,
-                               json.dumps(CREATE_BODY).encode(), 90)
+                               json.dumps(CREATE_BODY).encode(), 60)
     except OSError:
         return result(RED, "a live sandbox create did not answer")
     # A refused key is a fault of this monitor, not of production: amber, not red.
@@ -137,17 +180,22 @@ def check_create(http, key_text, base=SITE):
         err = (detail.get("error") if isinstance(detail, dict) else None) or data.get("error") or ""
         return result(RED, "a live sandbox create was refused: %s" % (
             clean(err, [key_text]) or "status %d" % status))
-    del_headers = dict(headers)
-    del_headers["Idempotency-Key"] = str(uuid.uuid4())
-    del_headers.pop("Content-Type", None)
+    url = base + "/v1/sandboxes/" + clean(sandbox_id, [], 200)
+    poll_headers = {k: v for k, v in headers.items() if k not in ("Content-Type", "Idempotency-Key")}
+    outcome = None
     try:
-        dstatus, _, _ = http("DELETE", base + "/v1/sandboxes/" + clean(sandbox_id, [], 200),
-                             del_headers, None, 40)
-    except OSError:
-        dstatus = 0
-    if dstatus not in (200, 202, 204, 404):
+        outcome = wait_until_running(http, url, poll_headers, sleep, clock, [key_text])
+    finally:
+        # Always delete, whatever the poll found, so a red or amber run leaves nothing behind.
+        del_headers = dict(poll_headers)
+        del_headers["Idempotency-Key"] = str(uuid.uuid4())
+        try:
+            dstatus, _, _ = http("DELETE", url, del_headers, None, 30)
+        except OSError:
+            dstatus = 0
+    if outcome["state"] == GREEN and dstatus not in (200, 202, 204, 404):
         return result(AMBER, "a test sandbox was created but not removed (it ends on its own timer)")
-    return result(GREEN)
+    return outcome
 
 
 def graphql(http, token, query, workspace_id):

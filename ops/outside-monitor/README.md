@@ -4,7 +4,7 @@ Runs on an ops box outside Railway and outside our hotels. Every 5 minutes it ch
 
 - `https://cathedral.computer/` and `/console/` return 200 and are not the Railway fallback page
 - `https://api.polaris.computer/health` returns 200
-- a real create of the smallest sandbox, then a delete
+- a real create of the smallest sandbox, then a poll every 5 s for up to 90 s until it is running (red if it fails or vanishes, amber if still not running), then always a delete
 - the Railway workspace usage limit (red when over the limit, amber when near it, if Railway exposes current usage)
 
 It posts to Telegram only when a check changes state, and once an hour while anything stays red.

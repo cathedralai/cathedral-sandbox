@@ -49,6 +49,7 @@ def gql_ok(over=False, usage=None, soft=100, hard=200):
 
 def healthy_routes(over=None):
     routes = {
+        ("GET", "https://cathedral.computer/v1/sandboxes/"): (200, {}, b'{"status": "running"}'),
         ("GET", "https://cathedral.computer/console/"): ok(),
         ("GET", "https://cathedral.computer/"): ok(),
         ("GET", "https://api.polaris.computer/health"): ok(),
@@ -107,11 +108,99 @@ def test_health_cases():
 
 # ---- create check
 
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+        self.sleeps = 0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+        self.sleeps += 1
+
+
+def create_with(routes, clock=None):
+    clock = clock or Clock()
+    f = Fake(routes)
+    return f, m.check_create(f, KEY, sleep=clock.sleep, clock=clock.now), clock
+
+
+class Seq:
+    """GET answers one response per call, repeating the last."""
+
+    def __init__(self, *bodies):
+        self.bodies = list(bodies)
+
+    def __call__(self, body):
+        item = self.bodies.pop(0) if len(self.bodies) > 1 else self.bodies[0]
+        if isinstance(item, Exception):
+            raise item
+        return item if isinstance(item, tuple) else (200, {}, json.dumps({"status": item}).encode())
+
+
+GET_SB = ("GET", "https://cathedral.computer/v1/sandboxes/")
+DEL_SB = ("DELETE", "https://cathedral.computer/v1/sandboxes/")
+
+
+def deletes(f):
+    return [c for c in f.calls if c[0] == "DELETE"]
+
+
+def test_create_running_after_two_polls_is_green():
+    f, r, clock = create_with(healthy_routes({GET_SB: Seq("pending", "starting", "running")}))
+    assert r["state"] == m.GREEN
+    assert [c[0] for c in f.calls] == ["POST", "GET", "GET", "GET", "DELETE"]
+    assert clock.sleeps == 2
+
+
+def test_create_state_field_also_read():
+    f, r, _ = create_with(healthy_routes({GET_SB: (200, {}, b'{"state": "running"}')}))
+    assert r["state"] == m.GREEN
+
+
+def test_create_failed_is_red_and_still_deleted():
+    f, r, _ = create_with(healthy_routes({GET_SB: Seq("pending", "failed")}))
+    assert r["state"] == m.RED and "failed" in r["detail"]
+    assert len(deletes(f)) == 1
+
+
+def test_create_404_before_running_is_red_and_deleted():
+    f, r, _ = create_with(healthy_routes({GET_SB: Seq((404, {}, b"{}"))}))
+    assert r["state"] == m.RED
+    assert len(deletes(f)) == 1
+
+
+def test_create_never_running_is_amber_after_90s_and_deleted():
+    f, r, clock = create_with(healthy_routes({GET_SB: Seq("starting")}))
+    assert r["state"] == m.AMBER and "not running after 90 s" in r["detail"]
+    assert 85 <= clock.t <= 90
+    assert len(deletes(f)) == 1
+
+
+def test_create_poll_network_errors_keep_polling():
+    f, r, _ = create_with(healthy_routes({GET_SB: Seq(OSError("x"), "running")}))
+    assert r["state"] == m.GREEN
+
+
+def test_create_status_word_is_cleaned_and_secret_free():
+    body = json.dumps({"status": "failed " + KEY + "<b>"}).encode()
+    f, r, _ = create_with(healthy_routes({GET_SB: (200, {}, body)}))
+    assert KEY not in r["detail"] and "<" not in r["detail"]
+
+
+def test_create_poll_uses_same_auth_header():
+    f, _, _ = create_with(healthy_routes())
+    get = [c for c in f.calls if c[0] == "GET"][0]
+    assert get[2]["Authorization"] == "Bearer " + KEY
+
+
 def test_create_ok_creates_then_deletes():
-    f = Fake(healthy_routes())
-    assert m.check_create(f, KEY)["state"] == m.GREEN
+    f, r, _ = create_with(healthy_routes())
+    assert r["state"] == m.GREEN
     methods = [c[0] for c in f.calls]
-    assert methods == ["POST", "DELETE"]
+    assert methods == ["POST", "GET", "DELETE"]
     assert json.loads(f.calls[0][3])["template"] == "sealed-1x2"
     assert f.calls[1][1].endswith("/v1/sandboxes/sbx_1")
 
