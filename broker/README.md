@@ -606,8 +606,9 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   hotel's own `/room/health` block as sent, null when its kit does not send it:
   `memory` total, available, free, `kernel_held_free_bytes` (free CMA, such as
   KHO scratch), `headroom_bytes` (free minus kernel-held), `room_limits_bytes`;
-  `disk` measured as df, split into `rooms_bytes`, `images_bytes`,
-  `snapshots_bytes`, `other_bytes` and `free_bytes`; `images` with
+  `disk` measured as df, split into `rooms_bytes` (an estimate: what is left
+  after images, snapshots, other and free), `images_bytes`, `snapshots_bytes`,
+  `other_bytes` (build cache) and `free_bytes`; `images` with
   `idle_15m_count`; `snapshots` with `count` and `oldest_age_seconds`) and
   `deletes` (`open`, `stuck`, `oldest_age_seconds` from the hotel's
   `/v1/quota`; null before the first good read). Shown only; nothing places by

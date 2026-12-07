@@ -241,8 +241,9 @@ def image_gc_rule(env: dict) -> dict:
 # AB#1186: real guest memory and a disk split, in a "resources" block of this document.
 # Off unless room.env says ROOM_HEALTH_RESOURCES=1: with it off the document is byte for byte
 # what it was and no extra call reaches the room daemon. Docker figures are sampled in the
-# background (memory limits every 30 s, the disk split every 300 s: /system/df walks every
-# room's writable layer), so a request never waits on the daemon.
+# background (memory limits every 30 s, the disk split every 300 s), so a request never waits
+# on the daemon. The disk read never walks a room's files: it asks Docker for image and build
+# cache sizes only (layer metadata) and counts the rooms as what is left of the volume.
 RESOURCES_LIMITS_SECONDS = 30.0
 RESOURCES_DISK_SECONDS = 300.0
 IDLE_IMAGE_SECONDS = 15 * 60  # the 70% tier's rule: no room used the image for 15 minutes
@@ -329,21 +330,36 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock.connect(self._path)
 
 
-def docker_system_df(timeout: float = 120.0) -> dict | None:
-    """GET /system/df from the room daemon: byte counts, not the CLI's rounded strings."""
+# API 1.42 (Docker 23) is the first to take ?type= on /system/df. Pinned, so an older daemon
+# answers 400 (the split is then null) and never computes every container's and volume's size.
+DOCKER_API = "/v1.42"
+
+
+def _docker_get(path: str, timeout: float = 120.0):
+    """GET a Docker Engine API path on the room socket: byte counts, not the CLI's rounded strings."""
     conn = _UnixHTTPConnection(SOCK, timeout)
     try:
-        conn.request("GET", "/system/df")
+        conn.request("GET", DOCKER_API + path)
         r = conn.getresponse()
         body = r.read()
-        if r.status != 200:
-            return None
-        doc = json.loads(body)
-        return doc if isinstance(doc, dict) else None
+        return json.loads(body) if r.status == 200 else None
     except (OSError, ValueError, http.client.HTTPException):
         return None
     finally:
         conn.close()
+
+
+def docker_system_df(timeout: float = 120.0) -> dict | None:
+    """Image and build cache sizes, and the image of every container, running or stopped.
+
+    No container or volume sizes: Docker gets those by walking each room's files. The
+    container list is asked without size=1, for the same reason.
+    """
+    df = _docker_get("/system/df?type=image&type=build-cache", timeout)
+    containers = _docker_get("/containers/json?all=1", timeout)
+    if not isinstance(df, dict) or not isinstance(containers, list):
+        return None
+    return {**df, "Containers": [{"ImageID": c.get("ImageID")} for c in containers if isinstance(c, dict)]}
 
 
 def _gc_state(env: dict) -> dict | None:
@@ -391,7 +407,6 @@ def disk_split(df: dict, gc_state: dict | None, now: float) -> dict:
                 idle.append(i)
         idle_count = len(idle)
         idle_bytes = sum(max(_num(i.get("Size")) - _num(i.get("SharedSize")), 0) for i in idle)
-    volumes = sum(_num((v.get("UsageData") or {}).get("Size")) for v in (df.get("Volumes") or []) if isinstance(v, dict))
     cache = sum(_num(b.get("Size")) for b in (df.get("BuildCache") or []) if isinstance(b, dict))
     return {
         "images_bytes": max(layers - snap_bytes, 0),
@@ -401,8 +416,7 @@ def disk_split(df: dict, gc_state: dict | None, now: float) -> dict:
         "snapshots_bytes": snap_bytes,
         "snapshots_count": len(snaps),
         "snapshots_oldest_age_seconds": int(max(ages)) if ages else None,
-        "room_layers_bytes": sum(_num(c.get("SizeRw")) for c in containers),
-        "docker_other_bytes": volumes + cache,
+        "docker_other_bytes": cache,
     }
 
 
@@ -451,16 +465,17 @@ def resources(env: dict, mi: dict[str, int], data_dir: str) -> dict:
     split = {"size_bytes": vol["size"], "used_bytes": vol["used"], "free_bytes": vol["free"],
              "used_pct": round(100 * vol["used"] / vol["size"], 1) if vol["size"] else None,
              "measure": "df", "rooms_bytes": None, "images_bytes": None, "snapshots_bytes": None,
-             "other_bytes": None, "room_layers_bytes": None, "split_at": None}
+             "other_bytes": None, "rooms_measure": "estimate: size - images - snapshots - other - free",
+             "split_at": None}
     if disk is not None:
-        # Rooms: every byte on the volume the daemon's images, snapshots, volumes and build cache
-        # do not hold. That is the rooms' writable layers (room_layers_bytes, measured) plus their
-        # /work trees and file system metadata, which a health process without CAP_SYS_ADMIN cannot
-        # read per room. Clamped at 0: the volume and the daemon are read minutes apart.
+        # Rooms, an estimate: what is left of the volume once images, snapshots, other (build
+        # cache) and free are taken out. It holds the rooms' writable layers, /work trees and
+        # volumes, and file system metadata. Nothing walks a room's files to measure them.
+        # Clamped at 0: the volume and the daemon are read up to 300 s apart.
         known = disk["images_bytes"] + disk["snapshots_bytes"] + disk["docker_other_bytes"]
         split.update(rooms_bytes=max(vol["used"] - known, 0), images_bytes=disk["images_bytes"],
                      snapshots_bytes=disk["snapshots_bytes"], other_bytes=disk["docker_other_bytes"],
-                     room_layers_bytes=disk["room_layers_bytes"], split_at=disk["at"])
+                     split_at=disk["at"])
     images = {k: None if disk is None else disk[k] for k in ("images_count", "images_idle_15m_count", "images_idle_15m_bytes")}
     snaps = {"count": None if disk is None else disk["snapshots_count"],
              "bytes": None if disk is None else disk["snapshots_bytes"],

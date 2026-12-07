@@ -66,9 +66,8 @@ def _df() -> dict:
             {"Id": "snap2", "RepoTags": ["cathedral-snap-def:latest"], "Size": 2 * GIB + GIB // 2,
              "SharedSize": 2 * GIB, "Created": NOW - 60},
         ],
-        "Containers": [{"Id": "c1", "ImageID": "base", "SizeRw": GIB}, {"Id": "c2", "ImageID": "busy", "SizeRw": 0}],
-        "Volumes": [{"UsageData": {"Size": GIB // 4}}],
-        "BuildCache": [{"Size": GIB // 4}],
+        "Containers": [{"ImageID": "base"}, {"ImageID": "busy"}],
+        "BuildCache": [{"Size": GIB // 2}],
     }
 
 
@@ -126,7 +125,7 @@ def test_disk_split_counts_unique_bytes_once_and_names_idle_images_and_snapshots
     assert split["images_count"] == 3
     # Idle over 15 min: "idle" only. "base" is in use, "fresh" was first seen 5 min ago, snapshots never count.
     assert split["images_idle_15m_count"] == 1 and split["images_idle_15m_bytes"] == 3 * GIB
-    assert split["room_layers_bytes"] == GIB and split["docker_other_bytes"] == GIB // 2
+    assert split["docker_other_bytes"] == GIB // 2 and "room_layers_bytes" not in split
 
 
 def test_idle_count_is_unknown_without_the_cleanup_state(health) -> None:
@@ -136,7 +135,7 @@ def test_idle_count_is_unknown_without_the_cleanup_state(health) -> None:
 
 def test_positive_control_an_image_in_use_is_never_idle(health) -> None:
     df = _df()
-    df["Containers"].append({"Id": "c3", "ImageID": "idle", "SizeRw": 0})
+    df["Containers"].append({"ImageID": "idle"})
     assert health.disk_split(df, GC_STATE, NOW)["images_idle_15m_count"] == 0
 
 
@@ -150,7 +149,8 @@ def test_disk_parts_add_up_to_the_df_size(health, monkeypatch) -> None:
     assert disk["measure"] == "df" and disk["used_pct"] == 40.0
     parts = disk["rooms_bytes"] + disk["images_bytes"] + disk["snapshots_bytes"] + disk["other_bytes"] + disk["free_bytes"]
     assert parts == disk["size_bytes"] == used + free
-    assert disk["rooms_bytes"] >= disk["room_layers_bytes"]
+    assert disk["rooms_bytes"] == used - disk["images_bytes"] - disk["snapshots_bytes"] - disk["other_bytes"]
+    assert disk["rooms_measure"].startswith("estimate")
 
 
 def test_no_daemon_answer_leaves_the_split_unknown_but_reports_the_volume(health, monkeypatch) -> None:
@@ -183,3 +183,18 @@ def test_the_switch_reaches_room_env_on_both_installs(tmp_path) -> None:
         subprocess.run(["bash", "-c", body], check=True, env={"PATH": "/usr/bin:/bin", "R": str(tmp_path),
                                                               "SEALED_ROOM_HEALTH_RESOURCES": value})
         assert (root / "room.env").read_text().splitlines() == want
+
+
+def test_the_disk_read_never_asks_docker_to_walk_room_files(health, monkeypatch) -> None:
+    """Q4 (7 Dec): no container or volume sizes, no size=1; an old daemon gives null, not a walk."""
+    asked = []
+    answers = {"/system/df?type=image&type=build-cache": {"LayersSize": 0, "Images": []},
+               "/containers/json?all=1": [{"ImageID": "x", "SizeRw": 5}]}
+    monkeypatch.setattr(health, "_docker_get", lambda path, timeout=120.0: asked.append(path) or answers.get(path))
+    df = health.docker_system_df()
+    assert df["Containers"] == [{"ImageID": "x"}]
+    assert all("size=1" not in p and "container" not in p.split("?")[1:] for p in asked)
+    assert all("type=container" not in p and "type=volume" not in p for p in asked)
+    assert health.DOCKER_API == "/v1.42"
+    monkeypatch.setattr(health, "_docker_get", lambda path, timeout=120.0: None)  # 400 from an old daemon
+    assert health.docker_system_df() is None
