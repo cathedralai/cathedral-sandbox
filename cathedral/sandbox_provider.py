@@ -1564,16 +1564,18 @@ class InMemorySandboxProvider:
             # Bound by compressed size as a conservative pre-check; post-extract
             # recheck catches expansion past disk_gib.
             self._check_disk_room(sandbox, extra_bytes=len(tarball), replacing=None)
-            target = self._host(sandbox, path)
-            target.mkdir(parents=True, exist_ok=True)
-            import io
+            self._host(sandbox, path)
 
             added = 0
-            with _disk_full_is_413(sandbox), tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as tf:
-                if self._disk_background:
-                    # AB#1204: a cached size does not hold what this call unpacks; count it.
-                    added = sum(m.size for m in tf.getmembers() if m.isreg())
-                _safe_extract(tf, target)
+            base_fd = _ensure_dir_beneath(sandbox.root, path, create=True)
+            try:
+                with _disk_full_is_413(sandbox), tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as tf:
+                    if self._disk_background:
+                        # AB#1204: a cached size does not hold what this call unpacks; count it.
+                        added = sum(m.size for m in tf.getmembers() if m.isreg())
+                    _extract_tar_to_dirfd(tf, base_fd)
+            finally:
+                os.close(base_fd)
             with self._lock:
                 sandbox = self._require_active(sandbox_id)
             self._check_disk_room(sandbox, extra_bytes=0, replacing=None, added_bytes=added)
@@ -1583,21 +1585,20 @@ class InMemorySandboxProvider:
     def read_tar(self, sandbox_id: str, spec: TarGet) -> bytes:
         with self._lock:
             sandbox = self._require_active(sandbox_id)
-        source = self._host(sandbox, spec.path)
-        if not source.is_dir():
-            raise SandboxOpError("dir_not_found", 404, f"no directory {spec.path}")
-        import io
+        self._host(sandbox, spec.path)
+        try:
+            source_fd = _ensure_dir_beneath(sandbox.root, spec.path, create=False)
+        except FileNotFoundError:
+            raise SandboxOpError("dir_not_found", 404, f"no directory {spec.path}") from None
 
         buf = io.BytesIO()
         excludes = set(spec.exclude)
         includes = set(spec.include)
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for child in sorted(source.iterdir()):
-                if child.name in excludes:
-                    continue
-                if includes and child.name not in includes:
-                    continue
-                tf.add(child, arcname=child.name)
+        try:
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                _archive_dirfd_to_tar(tf, source_fd, "", excludes=excludes, includes=includes)
+        finally:
+            os.close(source_fd)
         return buf.getvalue()
 
     def stat(self, sandbox_id: str, path: str) -> StatResult:
@@ -3028,6 +3029,208 @@ def _open_beneath(root: Path, path: str, flags: int, *, make_dirs: bool = False)
             raise SandboxOpError("path_escape", 400, f"path ends in a link or cannot be opened: {path}") from exc
     finally:
         os.close(dirfd)
+
+
+def _ensure_dir_beneath(root: Path, path: str, *, create: bool) -> int:
+    """Open root/path as a directory fd one component at a time with O_NOFOLLOW."""
+    parts = [part for part in path.strip("/").split("/") if part not in ("", ".")]
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    dirfd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for name in parts:
+            try:
+                next_fd = os.open(name, dir_flags, dir_fd=dirfd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(name, 0o755, dir_fd=dirfd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(name, dir_flags, dir_fd=dirfd)
+                except OSError as exc:
+                    raise SandboxOpError("path_escape", 400, f"path is not a plain directory chain: {path}") from exc
+            except OSError as exc:
+                raise SandboxOpError("path_escape", 400, f"path is not a plain directory chain: {path}") from exc
+            os.close(dirfd)
+            dirfd = next_fd
+        result = dirfd
+        dirfd = -1
+        return result
+    finally:
+        if dirfd >= 0:
+            os.close(dirfd)
+
+
+def _walk_dirfd_chain(base_fd: int, parts: list[str], *, create: bool) -> int:
+    """Walk relative directory parts from base_fd without following any symlink.
+    Caller must close the returned fd (always a distinct fd from base_fd)."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    cur = os.dup(base_fd)
+    try:
+        for name in parts:
+            try:
+                nxt = os.open(name, dir_flags, dir_fd=cur)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(name, 0o755, dir_fd=cur)
+                except FileExistsError:
+                    pass
+                try:
+                    nxt = os.open(name, dir_flags, dir_fd=cur)
+                except OSError as exc:
+                    raise SandboxOpError("path_escape", 400, f"tar parent is not a plain directory: {name}") from exc
+            except OSError as exc:
+                raise SandboxOpError("path_escape", 400, f"tar parent is a symlink or invalid: {name}") from exc
+            os.close(cur)
+            cur = nxt
+        out = cur
+        cur = -1
+        return out
+    finally:
+        if cur >= 0:
+            os.close(cur)
+
+
+def _extract_tar_to_dirfd(tf: tarfile.TarFile, base_fd: int) -> None:
+    """Extract tar members relative to an open dirfd using O_NOFOLLOW at every hop."""
+    members = tf.getmembers()
+    for member in members:
+        name = member.name
+        if name.startswith("/") or ".." in Path(name).parts:
+            raise SandboxOpError("unsafe_tar", 400, f"tar member escapes target: {name}")
+        if member.issym() or member.islnk():
+            link = member.linkname or ""
+            if link.startswith("/") or ".." in Path(link).parts:
+                raise SandboxOpError(
+                    "unsafe_tar", 400, f"tar link escapes target: {name} -> {link}"
+                )
+        elif not (member.isfile() or member.isdir()):
+            raise SandboxOpError("unsafe_tar", 400, f"tar member type unsupported: {name}")
+
+    for member in members:
+        parts = [p for p in Path(member.name).parts if p not in ("", ".")]
+        if not parts:
+            continue
+        parent_fd = _walk_dirfd_chain(base_fd, parts[:-1], create=True)
+        leaf = parts[-1]
+        try:
+            if member.isdir():
+                try:
+                    os.mkdir(leaf, (member.mode & 0o777) or 0o755, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    chk = os.open(
+                        leaf,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW,
+                        dir_fd=parent_fd,
+                    )
+                except OSError as exc:
+                    raise SandboxOpError("path_escape", 400, f"tar directory target is not a plain directory: {member.name}") from exc
+                os.close(chk)
+            elif member.isfile():
+                mode = (member.mode & 0o777) or 0o644
+                try:
+                    fd = os.open(
+                        leaf,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                        mode,
+                        dir_fd=parent_fd,
+                    )
+                except OSError as exc:
+                    raise SandboxOpError("path_escape", 400, f"tar file target is a symlink or invalid: {member.name}") from exc
+                try:
+                    src = tf.extractfile(member)
+                    with os.fdopen(fd, "wb") as dst:
+                        fd = -1
+                        if src is not None:
+                            shutil.copyfileobj(src, dst, 65536)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            elif member.issym():
+                try:
+                    os.unlink(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                os.symlink(member.linkname, leaf, dir_fd=parent_fd)
+            elif member.islnk():
+                raise SandboxOpError("unsafe_tar", 400, f"tar hard links are not allowed: {member.name}")
+        finally:
+            os.close(parent_fd)
+
+
+def _archive_dirfd_to_tar(
+    tf: tarfile.TarFile,
+    dir_fd: int,
+    prefix: str,
+    *,
+    excludes: set[str],
+    includes: set[str],
+) -> None:
+    """Recursively archive a directory fd into tf without ever following symlinks."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    for name in sorted(os.listdir(dir_fd)):
+        if not prefix:
+            if name in excludes:
+                continue
+            if includes and name not in includes:
+                continue
+        arcname = f"{prefix}/{name}" if prefix else name
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            link = os.readlink(name, dir_fd=dir_fd)
+            if link.startswith("/") or ".." in Path(link).parts:
+                raise SandboxOpError("path_escape", 400, f"symlink escapes sandbox root: {arcname}")
+            info = tarfile.TarInfo(name=arcname)
+            info.type = tarfile.SYMTYPE
+            info.linkname = link
+            info.mtime = int(st.st_mtime)
+            tf.addfile(info)
+        elif stat.S_ISDIR(st.st_mode):
+            info = tarfile.TarInfo(name=arcname)
+            info.type = tarfile.DIRTYPE
+            info.mode = st.st_mode & 0o7777
+            info.mtime = int(st.st_mtime)
+            tf.addfile(info)
+            try:
+                child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise SandboxOpError("path_escape", 400, f"directory swapped with symlink during read_tar: {arcname}") from exc
+            try:
+                _archive_dirfd_to_tar(tf, child_fd, arcname, excludes=set(), includes=set())
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(st.st_mode):
+            try:
+                file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise SandboxOpError("path_escape", 400, f"file swapped with symlink during read_tar: {arcname}") from exc
+            try:
+                fst = os.fstat(file_fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise SandboxOpError("path_escape", 400, f"entry is not a plain file: {arcname}")
+                info = tarfile.TarInfo(name=arcname)
+                info.size = fst.st_size
+                info.mode = fst.st_mode & 0o7777
+                info.mtime = int(fst.st_mtime)
+                with os.fdopen(file_fd, "rb") as fobj:
+                    file_fd = -1
+                    tf.addfile(info, fileobj=fobj)
+            finally:
+                if file_fd >= 0:
+                    os.close(file_fd)
 
 
 def _render_cmd(request: ExecRequest) -> str:
