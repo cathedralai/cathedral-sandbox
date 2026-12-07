@@ -284,7 +284,20 @@ func (b *broker) checkFresh(ctx context.Context, h *hotel, t freshTarget) error 
 	case err != nil:
 		return err
 	}
-	return checkGenoaTCBFloor(base64.StdEncoding.EncodeToString(report), amd, b.cfg.MinGenoaSNPSPL, b.cfg.MinGenoaMicrocodeSPL)
+	if err := checkGenoaTCBFloor(base64.StdEncoding.EncodeToString(report), amd, b.cfg.MinGenoaSNPSPL, b.cfg.MinGenoaMicrocodeSPL); err != nil {
+		return err
+	}
+	// strict_signed_measurements (strict_admission.go): the report rules on
+	// the fresh report too. The list rules ran at admission.
+	if st := b.strict(); st.mode != strictOff {
+		if err := strictReportProblem(report, amd, st.minTCB); err != nil {
+			if st.mode == strictEnforce {
+				return err
+			}
+			noteStrictWouldRefuse("fresh report", h.cfg.ID, err, time.Now())
+		}
+	}
+	return nil
 }
 
 // freshAnswerReport reads the report out of a POST /room/attest answer and

@@ -98,7 +98,8 @@ func (b *broker) keyGuest(hash string) *guestState {
 // hotels are compared entry by entry.
 var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_measurements": true,
 	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true, "placement_mem_strategy": true,
-	"autopilot_alarms": true} // autopilot_alarms: read from fileCfg each pass (autopilot_alarms.go)
+	"autopilot_alarms":           true, // autopilot_alarms: read from fileCfg each pass (autopilot_alarms.go)
+	"strict_signed_measurements": true, "min_tcb": true, "signed_measurements_max_age_seconds": true}
 
 // guestLimitFields are the guest fields a reload applies one by one.
 var guestLimitFields = map[string]bool{"key_sha256": true, "next_key_sha256": true, "max_rooms": true,
@@ -127,11 +128,14 @@ type reloadSummary struct {
 	HotelsDiskDeclaredChanged []string `json:"hotels_disk_declared_admit_changed"`
 	MemStrategyChanged        bool     `json:"placement_mem_strategy_changed"`
 	AutopilotAlarmsChanged    bool     `json:"autopilot_alarms_changed"`
+	// strict_signed_measurements, min_tcb or signed_measurements_max_age_seconds
+	// changed (strict_admission.go).
+	StrictChanged bool `json:"strict_changed"`
 }
 
 func (s reloadSummary) empty() bool {
 	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
-		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.AutopilotAlarmsChanged
+		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.AutopilotAlarmsChanged && !s.StrictChanged
 }
 
 // reloadErr is a refused reload.
@@ -634,6 +638,15 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		s := nc.PlacementMemStrategy
 		b.memStrategy.Store(&s)
 		sum.MemStrategyChanged = true
+	}
+	// Strict admission (strict_admission.go): swapped like memStrategy. Every
+	// gated hotel is asked again at once; passes stand until that check.
+	if strictChanged(*old, nc) {
+		b.strictCfg.Store(strictSettingsOf(nc))
+		sum.StrictChanged = true
+		b.admissionListsChangedLocked(false)
+		log.Printf("config reload: strict_signed_measurements is now %s", b.strict().mode)
+		noteStrictWithoutList(b.strict().mode, b.cfg.SignedMeasurementsURL)
 	}
 	reservationsChanged := false
 	for _, h := range added {

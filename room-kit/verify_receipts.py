@@ -751,7 +751,7 @@ def verify_fresh_report(answer, report_data_hex: str, prod: str | None, cache: s
                         ark_sha256: str | list[str] | None, min_tcb: dict | None = None,
                         expected_chip_id: str | None = None, approved_list: dict | None = None,
                         certs: dict | None = None, *, current_certificates: bool = False,
-                        ark_crl: bytes | None = None) -> dict:
+                        ark_crl: bytes | None = None, strict_report: bool = False) -> dict:
     """One POST /room/attest answer: REPORT_DATA is the caller's, debug is off, the AMD chain signs the report.
 
     Only the signed report is read. The answer's other members (binding_sha256, measurement) are the hotel's
@@ -769,6 +769,8 @@ def verify_fresh_report(answer, report_data_hex: str, prod: str | None, cache: s
     need(rep["report_data"] == bytes.fromhex(report_data_hex), "REPORT_DATA is not the value sent")
     need(not rep["policy"] & (1 << 19), "guest policy allows debug")
     need(not rep["policy"] & MIGRATION_AGENT_BIT, "guest policy allows a migration agent (bit 18)")
+    if strict_report:
+        check_vmpl_and_version(report, rep, "strict report")
     need(bool(ark_sha256), "a fresh report needs --ark-sha256: an unpinned chain proves nothing")
     amd = verify_amd(report, rep, product(rep, prod), cache, ark_sha256, certs,
                      current_certificates=current_certificates, ark_crl=ark_crl)
@@ -927,7 +929,7 @@ def verify_hotel_attestation(att: dict) -> dict:
 def verify_attestation(att: dict, expected_measurement: str | list[str] | None, prod: str | None, cache: str,
                        ark_sha256: str | list[str] | None, skip_amd: bool, certs: dict | None = None,
                        min_genoa_snp_spl: int = 0, min_tcb: dict | None = None,
-                       expected_chip_id: str | None = None) -> dict:
+                       expected_chip_id: str | None = None, strict_report: bool = False) -> dict:
     binding = att["binding"]
     bsha = sha(canonical(binding))
     need(bsha == att["binding_sha256"], "binding_sha256 does not match the binding")
@@ -943,6 +945,9 @@ def verify_attestation(att: dict, expected_measurement: str | list[str] | None, 
     cmdline = binding.get("kernel_cmdline") or ""
     problem = sealed_policy_problem(rep["policy"], cmdline)
     need(problem is None, problem)
+    if strict_report:
+        # --strict-report: VMPL 0 and a version 3+ report on every check, not only under a floor or a list.
+        check_vmpl_and_version(report, rep, "strict report")
     if expected_measurement:
         allowed = [expected_measurement] if isinstance(expected_measurement, str) else list(expected_measurement)
         allowed = [m.lower() for m in allowed]
@@ -2918,6 +2923,9 @@ def main() -> int:
                     help="pin the AMD ARK certificate (sha256 of its DER); repeat to accept any of several")
     ap.add_argument("--min-genoa-snp-spl", type=int, metavar="N",
                     help="require Genoa current/reported/committed/launch SNP TCB components >= N (e.g. 30 for AMD-SB-3059); requires AMD chain")
+    ap.add_argument("--strict-report", action="store_true",
+                    help="fail unless the SNP report is from VMPL 0 and version 3 or later (always checked under "
+                         "--min-tcb and --approved-list; this flag checks it on every attestation and fresh report)")
     ap.add_argument("--min-tcb", action="append", default=[], metavar="SPEC",
                     help="TCB floor per generation: " + MIN_TCB_HELP + " (repeat per generation). "
                          "Every component of the current, reported, committed and launch TCB must "
@@ -3031,10 +3039,11 @@ def main() -> int:
                  if flag not in ("fresh_report", "report_data_hex", "ark_sha256", "kds_cache", "product", "min_tcb",
                                  "min_tcb_floors", "expected_chip_id", "approved_list", "approved_list_schema",
                                  "approved_list_pins", "at", "previous_release", "previous_digest",
-                                 "require_release", "hotel", "list_opts")
+                                 "require_release", "hotel", "list_opts", "strict_report")
                  and value is not None and value is not False and value != []]
         if clash:
             ap.error("--fresh-report takes only --report-data-hex, --ark-sha256, --kds-cache, --product, --min-tcb, "
+                     "--strict-report, "
                      "--expected-chip-id and --approved-list with --hotel and its options; not "
                      + ", ".join("--" + f.replace("_", "-") for f in clash))
         if a.hotel is not None and a.approved_list is None:
@@ -3044,7 +3053,8 @@ def main() -> int:
         try:
             out = verify_fresh_report(read_document(a.fresh_report, "fresh report answer"), a.report_data_hex,
                                       a.product, a.kds_cache or os.path.expanduser("~/.cache/amd-kds"),
-                                      a.ark_sha256, a.min_tcb_floors, a.expected_chip_id, a.list_opts)
+                                      a.ark_sha256, a.min_tcb_floors, a.expected_chip_id, a.list_opts,
+                                      strict_report=a.strict_report)
         except Fail as exc:
             print(json.dumps({"verdict": "FAIL", "reason": str(exc)}))
             return 1
@@ -3071,7 +3081,8 @@ def main() -> int:
             ("--key-file", a.key_file), ("--ingress-spki-sha256", a.ingress_spki_sha256),
             ("--approved-list", a.approved_list), ("--approved-list-schema", a.approved_list_schema),
             ("--approved-list-pins", a.approved_list_pins), ("--at", a.at), ("--previous-release", a.previous_release),
-            ("--previous-digest", a.previous_digest), ("--require-release", a.require_release))
+            ("--previous-digest", a.previous_digest), ("--require-release", a.require_release),
+            ("--strict-report", a.strict_report))
             if value is not None and value is not False and value != []]
         if clash:
             ap.error(f"--oneshot checks one file; it takes no {', '.join(clash)}")
@@ -3143,7 +3154,7 @@ def main() -> int:
         owner = owner_key_bytes(a.owner_pubkey) if a.owner_pubkey else None
         sealed_asked = (a.require_sealed or a.expected_measurement or a.ark_sha256 or a.product
                         or a.min_genoa_snp_spl or owner or a.min_tcb or a.expected_chip_id is not None
-                        or a.approved_list is not None)
+                        or a.approved_list is not None or a.strict_report)
         if is_hotel_level(att) and sealed_asked:
             # A sealed guest whose TSM is missing runs level 1 under the same
             # hotel name. Asking for a measurement means asking for SNP.
@@ -3171,7 +3182,8 @@ def main() -> int:
             attestation_out = verify_attestation(att, a.expected_measurement, a.product, a.kds_cache,
                                                  a.ark_sha256, a.skip_amd,
                                                  min_genoa_snp_spl=a.min_genoa_snp_spl or 0,
-                                                 min_tcb=a.min_tcb_floors, expected_chip_id=a.expected_chip_id)
+                                                 min_tcb=a.min_tcb_floors, expected_chip_id=a.expected_chip_id,
+                                                 strict_report=a.strict_report)
             if a.list_opts:
                 live_report = base64.b64decode(att["report_b64"])
                 attestation_out["approved_list"] = check_approved_list(a.list_opts, live_report,
