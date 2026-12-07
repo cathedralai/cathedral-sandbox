@@ -131,6 +131,37 @@ class XfsProjectQuota:
         """Drop the limit of *project_id* on the file system that holds *path*."""
         self._run(path, f"limit -p bhard=0 {int(project_id)}")
 
+    def used_bytes(self, path: Path, project_id: int, *, timeout: float = 5.0) -> int:
+        """Bytes in use by *project_id* on the file system that holds *path* (AB#1204).
+
+        The kernel's own count (allocated blocks): no walk of the tree.
+        ``report -p -b -n -N`` prints one line per project, ``#<id> <used KiB>
+        <soft> <hard> ...``. Raises QuotaUnavailable when the id has no line or
+        the tool fails; the message names no customer path.
+        """
+        mount = mount_of(path, self.mountinfo)
+        argv = [self.binary, "-x", "-c", "report -p -b -n -N", mount]
+        try:
+            result = self.runner(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise QuotaUnavailable(f"xfs_quota did not run: {type(exc).__name__}") from None
+        if result.returncode != 0:
+            raise QuotaUnavailable(f"xfs_quota failed (exit {result.returncode})")
+        return parse_project_used(result.stdout, project_id)
+
+
+def parse_project_used(report: str, project_id: int) -> int:
+    """Used bytes of *project_id* from ``xfs_quota report -p -b -n -N`` output (1 KiB blocks)."""
+    want = f"#{int(project_id)}"
+    for line in report.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] == want:
+            try:
+                return int(fields[1]) * 1024
+            except ValueError:
+                break
+    raise QuotaUnavailable("no usage line for the project")
+
 
 __all__ = [
     "GIB",
@@ -139,5 +170,6 @@ __all__ = [
     "WORKSPACE_IDS",
     "XfsProjectQuota",
     "mount_of",
+    "parse_project_used",
     "pick_id",
 ]

@@ -26,6 +26,7 @@ from cathedral.sandbox_quota import (
     QuotaUnavailable,
     XfsProjectQuota,
     mount_of,
+    parse_project_used,
     pick_id,
 )
 from cathedral.sandbox_server import SandboxApplication
@@ -382,6 +383,12 @@ def test_real_xfs_write_past_the_cap_is_enospc(tmp_path) -> None:
         quota.assign(room, project, 4 * 1024 * 1024)
         # A file made later, deep in /work, inherits the project.
         (room / "work" / "deep").mkdir()
+        # AB#1204: the kernel's usage number for the project, read with no walk.
+        (room / "work" / "deep" / "one").write_bytes(b"\1" * 1024 * 1024)
+        os.sync()
+        used = quota.used_bytes(room, project)
+        assert 1024 * 1024 <= used < 2 * 1024 * 1024
+        (room / "work" / "deep" / "one").unlink()
         with pytest.raises(OSError) as caught:
             with open(room / "work" / "deep" / "fill", "wb") as fh:
                 for _ in range(8):
@@ -395,3 +402,72 @@ def test_real_xfs_write_past_the_cap_is_enospc(tmp_path) -> None:
         quota.clear(mnt / "work", project)
     finally:
         subprocess.run(["umount", str(mnt)], check=False)
+
+
+# ---------------------------------------------------------------- AB#1204 usage number
+
+REPORT = """\
+#0                  12          0          0     00 [--------]
+#1073741825       2048          0       5120     00 [--------]
+#1073741826          0          0       5120     00 [--------]
+"""
+
+
+def test_parse_project_used_reads_kib_blocks_of_that_id() -> None:
+    assert parse_project_used(REPORT, 1073741825) == 2048 * 1024
+    assert parse_project_used(REPORT, 1073741826) == 0
+    with pytest.raises(QuotaUnavailable):
+        parse_project_used(REPORT, 1073741827)
+    with pytest.raises(QuotaUnavailable):
+        parse_project_used("#5 lots 0 0\n", 5)
+
+
+def test_used_bytes_runs_one_report_on_the_mount(mountinfo) -> None:
+    seen = []
+
+    def runner(argv, **kwargs):
+        seen.append((argv, kwargs.get("timeout")))
+        return subprocess.CompletedProcess(argv, 0, REPORT, "")
+
+    quota = XfsProjectQuota(runner=runner, mountinfo=mountinfo)
+    assert quota.used_bytes(Path("/srv/room/work/b"), 1073741825) == 2048 * 1024
+    assert seen == [(["xfs_quota", "-x", "-c", "report -p -b -n -N", "/srv/room"], 5.0)]
+
+    def failing(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 1, "", "/srv/room/work/secret-name: nope")
+
+    with pytest.raises(QuotaUnavailable) as caught:
+        XfsProjectQuota(runner=failing, mountinfo=mountinfo).used_bytes(Path("/srv/room/x"), 7)
+    assert "secret-name" not in str(caught.value)
+
+
+class UsageQuota(RecordingQuota):
+    def __init__(self, used: dict[int, int]) -> None:
+        super().__init__()
+        self.used = used
+
+    def used_bytes(self, path, project_id, *, timeout=5.0):
+        self._do("used_bytes", Path(path), project_id)
+        if project_id not in self.used:
+            raise QuotaUnavailable("no usage line for the project")
+        return self.used[project_id]
+
+
+def test_guest_hands_the_room_quota_number_to_the_write_check(fake, monkeypatch) -> None:
+    monkeypatch.setenv("CATHEDRAL_SANDBOX_DISK_BACKGROUND", "1")
+    quota = UsageQuota({})
+    provider = _provider(monkeypatch, quota)
+    try:
+        doc = provider.create(_req(5), api_key="k", idempotency=None, body_digest="a")
+        sid = doc["id"]
+        project = provider._work_quota_ids[sid][0]  # noqa: SLF001
+        assert provider._inner.disk_used_probe(sid) is None  # no line yet: the cached size is used  # noqa: SLF001
+        provider.write_file(sid, "/work/a.txt", b"hello", None)
+        quota.used[project] = 5 * GIB - 2  # the kernel says the room is full
+        with pytest.raises(SandboxOpError) as caught:
+            provider.write_file(sid, "/work/b.txt", b"hello", None)
+        assert caught.value.code == "disk_quota_exceeded"
+        assert ("used_bytes", Path(provider._inner._sandboxes[sid].root).parent, project) in quota.calls  # noqa: SLF001
+        assert provider._room_disk_used("sbx_none") is None  # noqa: SLF001
+    finally:
+        provider.close()

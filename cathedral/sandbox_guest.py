@@ -2531,6 +2531,10 @@ class DockerGuestProvider:
                 enforce_disk=True,
                 runtime_label=runtime_label,
             )
+        if self._work_quota is not None:
+            # AB#1204: in background disk mode a write checks the room's quota
+            # number instead of walking its files.
+            self._inner.disk_used_probe = self._room_disk_used
         self._capabilities_dind = False
         self._runtimes: dict[str, Any] | None = None  # daemon runtimes, read on the first tunables create
         if os.environ.get("CATHEDRAL_SANDBOX_SWEEP_STALE_BASES", "") == "1":
@@ -3583,6 +3587,20 @@ class DockerGuestProvider:
                 f"the hotel could not cap this room's /work: {exc}; nothing started",
                 retry_after=30,
             ) from None
+
+    def _room_disk_used(self, sandbox_id: str) -> int | None:
+        """Bytes the room's directory uses, from its xfs project quota; None without one (AB#1204)."""
+        if self._work_quota is None:
+            return None
+        with self._work_quota_lock:
+            held = self._work_quota_ids.get(sandbox_id)
+        if held is None:
+            return None
+        project, base = held
+        try:
+            return self._work_quota.used_bytes(base, project)
+        except QuotaUnavailable:
+            return None
 
     def _finish_delete(self, sandbox_id: str) -> None:
         """Drop the record (and its directory), then the room's /work cap."""

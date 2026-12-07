@@ -25,6 +25,7 @@ reference and is not treated as an isolation boundary.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import contextlib
 import hashlib
 import errno
@@ -327,6 +328,67 @@ def _disk_full_is_413(sandbox: "_Sandbox"):
 
 # AB#534: how stale a room's disk_bytes may be in a list answer.
 _DISK_LIST_MAX_AGE = 10.0
+# AB#1204: background disk sizes. Off unless CATHEDRAL_SANDBOX_DISK_BACKGROUND=1
+# (the room kit sets it). Then a list or GET never walks a room itself: it
+# returns the last known size and asks a small worker pool to measure stale
+# rooms, one walk per room at a time, each with a time limit.
+DISK_BACKGROUND_ENV = "CATHEDRAL_SANDBOX_DISK_BACKGROUND"
+DISK_MAX_AGE_ENV = "CATHEDRAL_SANDBOX_DISK_MAX_AGE"
+DISK_WALK_SECONDS_ENV = "CATHEDRAL_SANDBOX_DISK_WALK_SECONDS"
+_DISK_BG_MAX_AGE = 90.0  # a list re-measures a room at most this often
+_DISK_BG_GET_MAX_AGE = 2.0  # a GET re-measures a room at most this often
+_DISK_BG_WALK_SECONDS = 20.0  # one walk stops after this; the old size stays
+_DISK_BG_LIST_WAIT = 0.25  # a list waits at most this long, in total, for walks it started
+_DISK_BG_GET_WAIT = 1.0  # a GET waits at most this long for its room's walk
+_DISK_BG_WORKERS = 2  # walks that run at once, whatever the number of list calls
+
+
+class _DiskWalkTimeout(Exception):
+    """A disk walk passed its time limit (AB#1204)."""
+
+
+def _env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _walk_size(root: Path, deadline: float | None) -> int:
+    """Sum of the sizes of the regular files under *root* (AB#1204).
+
+    os.scandir, no symlink is followed, and a file or folder that goes away
+    mid-walk is skipped. Raises _DiskWalkTimeout past *deadline*
+    (time.monotonic()) and OSError when *root* itself cannot be read.
+    """
+    total = 0
+    seen = 0
+    stack = [os.fspath(root)]
+    first = True
+    while stack:
+        path = stack.pop()
+        try:
+            it = os.scandir(path)
+        except OSError:
+            if first:
+                raise
+            continue
+        first = False
+        with it:
+            for entry in it:
+                seen += 1
+                if deadline is not None and seen % 256 == 0 and time.monotonic() > deadline:
+                    raise _DiskWalkTimeout(path)
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    return total
 # States of a record on its way out (AB#863). "deleting": the container may
 # still run. "stopped_deleting": killed, docker rm not yet confirmed. Both are
 # hidden from the API and keep the record (AB#815 leak guard).
@@ -377,6 +439,11 @@ class _Sandbox:
     # outside the provider lock so a big /work never stalls other calls.
     disk_bytes: int = 0
     disk_bytes_at: float | None = None  # time.monotonic() when that walk started
+    # AB#1204 background mode: when the last walk started (also one that timed
+    # out or failed, so a slow room is not walked again at once), and the wall
+    # time of the size shown.
+    disk_tried_at: float | None = None
+    disk_measured_at: datetime | None = None
     # A fork room whose files are being unpacked outside the lock (AB#604): nothing may run in it or
     # write to its folder until the unpack is published.
     unpacking: bool = False
@@ -493,8 +560,26 @@ class InMemorySandboxProvider:
         region: str | None = None,
         enforce_disk: bool = False,
         runtime_label: str = "memory",
+        disk_background: bool | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        # AB#1204: never block a list or GET on a disk walk. Default: today's
+        # behaviour unless CATHEDRAL_SANDBOX_DISK_BACKGROUND=1.
+        if disk_background is None:
+            disk_background = os.environ.get(DISK_BACKGROUND_ENV, "").strip() == "1"
+        self._disk_background = disk_background
+        self._disk_max_age = _env_seconds(DISK_MAX_AGE_ENV, _DISK_BG_MAX_AGE)
+        self._disk_walk_seconds = _env_seconds(DISK_WALK_SECONDS_ENV, _DISK_BG_WALK_SECONDS)
+        self._disk_list_wait = _DISK_BG_LIST_WAIT
+        self._disk_get_wait = _DISK_BG_GET_WAIT
+        self._disk_pool: concurrent.futures.ThreadPoolExecutor | None = None  # made on the first walk
+        self._disk_walks: dict[str, concurrent.futures.Future] = {}  # sandbox id -> its one running walk
+        self._disk_walks_started = 0
+        self._disk_walk_timeouts = 0
+        # AB#1204: the hotel's own per-room usage number (the xfs project quota
+        # of the room's directory), set by the guest provider when it caps /work.
+        # Returns bytes, or None when it has no number for that room.
+        self.disk_used_probe: Callable[[str], int | None] | None = None
         self._base = Path(tempfile.mkdtemp(prefix="cathedral-sandbox-"))
         self._sandboxes: dict[str, _Sandbox] = {}
         self._snapshots: dict[str, tuple[Path, SnapshotRecord]] = {}  # id -> (tar path, record)
@@ -692,17 +777,146 @@ class InMemorySandboxProvider:
                     sandbox.disk_bytes = size
                     sandbox.disk_bytes_at = started
 
+    def _measure_disk(self, sandbox: _Sandbox, deadline: float | None) -> int:
+        """One background walk of the room (AB#1204). Tests replace it to fake a slow room."""
+        return _walk_size(sandbox.root, deadline)
+
+    def _start_disk_walks(
+        self, sandboxes: Iterable[_Sandbox], max_age: float
+    ) -> list[concurrent.futures.Future]:
+        """Queue a walk for each room last tried more than *max_age* seconds ago.
+
+        At most one walk per room: a room whose walk still runs gets that walk
+        back, not a second one. Never walks in the calling thread.
+        """
+        now = time.monotonic()
+        futures: list[concurrent.futures.Future] = []
+        with self._lock:
+            if self._closed:
+                return futures
+            for sandbox in sandboxes:
+                running = self._disk_walks.get(sandbox.id)
+                if running is not None:
+                    futures.append(running)
+                    continue
+                if self._sandboxes.get(sandbox.id) is not sandbox:
+                    continue
+                tried = sandbox.disk_tried_at
+                if tried is not None and now - tried < max_age:
+                    continue
+                if self._disk_pool is None:
+                    self._disk_pool = concurrent.futures.ThreadPoolExecutor(
+                        max_workers=_DISK_BG_WORKERS, thread_name_prefix="cathedral-disk-walk"
+                    )
+                sandbox.disk_tried_at = now
+                # Registered under the same lock hold as the submit, so the job
+                # (which takes the lock to finish) always finds its own entry.
+                future = self._disk_pool.submit(self._disk_walk_job, sandbox)
+                self._disk_walks[sandbox.id] = future
+                self._disk_walks_started += 1
+                futures.append(future)
+        return futures
+
+    def _disk_walk_job(self, sandbox: _Sandbox) -> None:
+        started = time.monotonic()
+        size: int | None = None
+        timed_out = False
+        try:
+            size = self._measure_disk(sandbox, started + self._disk_walk_seconds)
+        except _DiskWalkTimeout:
+            timed_out = True
+        except Exception:  # noqa: BLE001 - a walk error keeps the old size
+            size = None
+        with self._lock:
+            self._disk_walks.pop(sandbox.id, None)
+            if timed_out:
+                self._disk_walk_timeouts += 1
+            if size is None or self._sandboxes.get(sandbox.id) is not sandbox:
+                return
+            if sandbox.disk_bytes_at is None or sandbox.disk_bytes_at < started:
+                sandbox.disk_bytes = size
+                sandbox.disk_bytes_at = started
+                sandbox.disk_measured_at = _now()
+
+    def _disk_for_read(self, sandboxes: list[_Sandbox], *, max_age: float, wait: float) -> None:
+        """Fresh-enough sizes for a list or GET. Call WITHOUT ``self._lock``.
+
+        Background mode (AB#1204): start walks, wait at most *wait* seconds in
+        total, then go on with whatever size is known. Otherwise today's walk.
+        """
+        if not self._disk_background:
+            self._refresh_disk(sandboxes, max_age=max_age)
+            return
+        futures = self._start_disk_walks(sandboxes, max_age)
+        if futures and wait > 0:
+            concurrent.futures.wait(futures, timeout=wait)
+
+    def disk_walk_stats(self) -> dict[str, Any]:
+        """Background disk walk counters (AB#1204); for tests and operators."""
+        with self._lock:
+            return {
+                "background": self._disk_background,
+                "running": len(self._disk_walks),
+                "started": self._disk_walks_started,
+                "timed_out": self._disk_walk_timeouts,
+                "max_age_seconds": self._disk_max_age,
+                "walk_seconds": self._disk_walk_seconds,
+            }
+
+    def _disk_used_for_write(self, sandbox: _Sandbox) -> tuple[int, bool]:
+        """Background mode (AB#1204): the room's usage for a write check, with no walk.
+
+        The hotel's per-room quota number when it has one, else the last
+        measured size. Either way a fresh walk is queued in the background.
+        Returns (bytes, True when the number is live usage from the quota).
+        Call WITHOUT ``self._lock``.
+        """
+        self._start_disk_walks([sandbox], _DISK_BG_GET_MAX_AGE)
+        probe = self.disk_used_probe
+        if probe is not None:
+            try:
+                used = probe(sandbox.id)
+            except Exception:  # noqa: BLE001 - no number: fall back to the cached size
+                used = None
+            if used is not None and used >= 0:
+                return int(used), True
+        return sandbox.disk_bytes, False
+
+    def _check_disk_room(
+        self, sandbox: _Sandbox, *, extra_bytes: int, replacing: str | None, added_bytes: int = 0
+    ) -> None:
+        """The write path's disk check. Call WITHOUT ``self._lock``.
+
+        Background mode (AB#1204) never walks the room: it uses the quota
+        number or the cached size plus *added_bytes* (bytes this call already
+        wrote that a cached size cannot hold yet). The xfs cap on /work still
+        stops a write that this check lets through (_disk_full_is_413).
+        Otherwise today's walk under the lock.
+        """
+        if not self._enforce_disk:
+            return
+        if not self._disk_background:
+            with self._lock:
+                self._assert_disk_room(sandbox, extra_bytes=extra_bytes, replacing=replacing)
+            return
+        used, live = self._disk_used_for_write(sandbox)
+        if not live:
+            used += max(added_bytes, 0)
+        self._assert_disk_room(sandbox, extra_bytes=extra_bytes, replacing=replacing, used=used)
+
     def _assert_disk_room(
-        self, sandbox: _Sandbox, *, extra_bytes: int, replacing: str | None
+        self, sandbox: _Sandbox, *, extra_bytes: int, replacing: str | None, used: int | None = None
     ) -> None:
         """Customer checklist §3.6: refuse writes that would exceed the sandbox's disk_gib.
 
-        Callers must already hold ``self._lock``.  When *replacing* is a path that
+        Callers must already hold ``self._lock``, unless they pass *used* (AB#1204:
+        then nothing here walks the room).  When *replacing* is a path that
         already exists, its current size is subtracted so overwrites are fair.
         """
         if not self._enforce_disk:
             return
-        used = self._disk_bytes(sandbox)
+        if used is None:
+            used = self._disk_bytes(sandbox)
         if replacing is not None:
             existing = self._host(sandbox, replacing)
             if existing.is_file():
@@ -962,7 +1176,10 @@ class InMemorySandboxProvider:
                 if ended is None:
                     raise
                 raise SandboxOpError(exc.code, exc.http_status, str(exc), detail=ended) from None
-        self._refresh_disk([sandbox], max_age=0.0)
+        if self._disk_background:
+            self._disk_for_read([sandbox], max_age=_DISK_BG_GET_MAX_AGE, wait=self._disk_get_wait)
+        else:
+            self._refresh_disk([sandbox], max_age=0.0)
         with self._lock:
             return self._get_doc(self._require_active(sandbox_id))
 
@@ -1008,6 +1225,14 @@ class InMemorySandboxProvider:
             "env_keys": sorted(sandbox.env),  # §3.17: names only, never values
             "metrics": metrics.to_document(),
         }
+        if self._disk_background:
+            # AB#1204: disk_bytes may be up to CATHEDRAL_SANDBOX_DISK_MAX_AGE
+            # seconds old (longer for a room whose walk passes its time limit);
+            # this says when it was measured. None: not measured yet (disk_bytes 0).
+            doc["metrics"] = {
+                **doc["metrics"],
+                "disk_bytes_measured_at": sandbox.disk_measured_at.isoformat() if sandbox.disk_measured_at else None,
+            }
         if sandbox.exposed:
             doc["exposed"] = {str(p): u for p, u in sandbox.exposed.items()}
         return doc
@@ -1186,7 +1411,7 @@ class InMemorySandboxProvider:
         try:
             with self._lock:
                 self._touch(sandbox)
-                self._assert_disk_room(sandbox, extra_bytes=len(data), replacing=path)
+            self._check_disk_room(sandbox, extra_bytes=len(data), replacing=path)
             self._host(sandbox, path)
             with _disk_full_is_413(sandbox):
                 fd = _open_beneath(sandbox.root, path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, make_dirs=True)
@@ -1336,18 +1561,22 @@ class InMemorySandboxProvider:
         try:
             with self._lock:
                 self._touch(sandbox)
-                # Bound by compressed size as a conservative pre-check; post-extract
-                # recheck catches expansion past disk_gib.
-                self._assert_disk_room(sandbox, extra_bytes=len(tarball), replacing=None)
+            # Bound by compressed size as a conservative pre-check; post-extract
+            # recheck catches expansion past disk_gib.
+            self._check_disk_room(sandbox, extra_bytes=len(tarball), replacing=None)
             target = self._host(sandbox, path)
             target.mkdir(parents=True, exist_ok=True)
             import io
 
+            added = 0
             with _disk_full_is_413(sandbox), tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as tf:
+                if self._disk_background:
+                    # AB#1204: a cached size does not hold what this call unpacks; count it.
+                    added = sum(m.size for m in tf.getmembers() if m.isreg())
                 _safe_extract(tf, target)
             with self._lock:
                 sandbox = self._require_active(sandbox_id)
-                self._assert_disk_room(sandbox, extra_bytes=0, replacing=None)
+            self._check_disk_room(sandbox, extra_bytes=0, replacing=None, added_bytes=added)
         finally:
             self._end_api_write(sandbox_id)
 
@@ -1988,7 +2217,12 @@ class InMemorySandboxProvider:
             picked = [s for s in self._sandboxes.values() if matches(s)]
         # Sizes are re-measured outside the lock, at most every
         # _DISK_LIST_MAX_AGE seconds per room (the broker lists every 2 s).
-        self._refresh_disk(picked, max_age=_DISK_LIST_MAX_AGE)
+        # AB#1204 background mode: never waits on a walk past _DISK_BG_LIST_WAIT.
+        self._disk_for_read(
+            picked,
+            max_age=self._disk_max_age if self._disk_background else _DISK_LIST_MAX_AGE,
+            wait=self._disk_list_wait,
+        )
         with self._lock:
             # Re-check: a room may be gone or changed while the lock was free.
             return [
@@ -2726,6 +2960,9 @@ class InMemorySandboxProvider:
             if self._closed:
                 return
             self._closed = True
+            pool, self._disk_pool = self._disk_pool, None
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
             for sandbox in self._sandboxes.values():
                 shutil.rmtree(sandbox.root, ignore_errors=True)
             shutil.rmtree(self._base, ignore_errors=True)
