@@ -401,6 +401,7 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			diskDoc(e.h, d) // disk budget (disk.go, AB#831)
 			b.diskFullDoc(e.h, d)
 			b.memQuotaDoc(e.h, now, docs, d) // memory quota rule (quota_mem.go)
+			resourcesDoc(e.h, d)             // real RAM, disk split, open deletes (hotel_resources.go)
 			out = append(out, d)
 			b.addTotals(totals, e, now, sum)
 			continue

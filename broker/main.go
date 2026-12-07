@@ -614,7 +614,9 @@ type hotel struct {
 	containers      int
 	apiRunning      int
 	apiDeleting     int
-	removingDiskGiB int // usage.removing_disk_gib: disk of killed rooms not yet removed (AB#863, disk.go); 0 from an old hotel
+	removingDiskGiB int             // usage.removing_disk_gib: disk of killed rooms not yet removed (AB#863, disk.go); 0 from an old hotel
+	resources       json.RawMessage // "resources" of the last good health (hotel_resources.go, AB#1186); nil: none
+	deletes         *hotelDeletes   // open deletes of the last good quota (hotel_resources.go); nil: none yet
 	created         int
 	failed          int
 	rejected        int
@@ -3530,6 +3532,9 @@ type healthDoc struct {
 	} `json:"live"`
 	// ImageGC: the cleanup rule the hotel runs; absent on an older room kit.
 	ImageGC *imageGCRule `json:"image_gc"`
+	// Resources: real guest RAM and the data disk split (AB#1186), kept as
+	// sent; absent when the kit's ROOM_HEALTH_RESOURCES is off.
+	Resources json.RawMessage `json:"resources"`
 
 	// PoolStart: the hotel takes a pool create with start and a ready probe
 	// (spec 2a); absent: no.
@@ -3672,6 +3677,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.memPct, h.memGiB, h.load1 = hd.Live.MemPct, hd.Live.MemGiB, hd.Live.Load1
 		h.roomDataPct = hd.Live.RoomDataPct
 		h.imageStore = imageStoreOf(hd)
+		h.resources = resourcesOf(hd.Resources)
 		if hd.SandboxesRunning != nil {
 			h.containers = *hd.SandboxesRunning
 		}
@@ -3692,6 +3698,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.apiRunning = int(quota.Usage["running_sandboxes"] + quota.Usage["frozen_sandboxes"])
 		h.apiDeleting = int(quota.Usage["deleting_sandboxes"])
 		h.removingDiskGiB = int(quota.Usage["removing_disk_gib"])
+		h.deletes = deletesOf(quota.Usage)
 	}
 	h.noteQuotaMem(quota.Limits, quota.Usage, qerr == nil, quotaAsked, now)
 	// Slot delivery credits only a trusted health report this tick (AB#331).
