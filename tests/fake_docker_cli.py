@@ -122,7 +122,12 @@ def main(argv):
                 "Entrypoint": cfg.get("Entrypoint"),
                 "Cmd": cfg.get("Cmd"),
             }
-            print(json.dumps({"Id": image_id, "Size": size, "RepoDigests": digests, "Config": config}))
+            doc = {"Id": image_id, "Size": size, "RepoDigests": digests, "Config": config}
+            # image_repo_tags: {ref: [tags]} gives the image more tags (docker inspect's RepoTags).
+            tags = (b.get("image_repo_tags") or {}).get(ref)
+            if tags is not None:
+                doc["RepoTags"] = tags
+            print(json.dumps(doc))
         return 0
 
     if cmd == "image" and argv[1] == "rm":

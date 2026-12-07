@@ -5293,7 +5293,15 @@ class DockerGuestProvider:
         if self._image_pins is not None:
             self._image_pins.drop_image(owner, nid, [ref, *refs])
         self._image_owners.drop_owner(nid, owner)
-        return {"ref": ref, "image_id": nid, "removed": True, "freed_bytes": int(inspected.get("Size") or 0)}
+        # "names": every name that went with the image, so the broker forgets each (a delete by id or by one
+        # of two tags must not leave the other names in its replay and pin lists).
+        return {
+            "ref": ref,
+            "image_id": nid,
+            "names": list(dict.fromkeys([*refs, ref])),
+            "removed": True,
+            "freed_bytes": int(inspected.get("Size") or 0),
+        }
 
     def terminal_write(self, sandbox_id: str, terminal_id: str, data: str | bytes) -> dict[str, Any]:
         # The inner provider keeps the terminal's buffers; each complete line

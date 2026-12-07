@@ -249,10 +249,32 @@ func (b *broker) handleImageDelete(w http.ResponseWriter, r *http.Request, g *gu
 		writeErr(w, 501, "image_delete_not_supported", "hotel "+id+" has an older room kit that cannot delete images")
 		return
 	}
-	if status == 200 || status == 404 {
+	switch status {
+	case 200:
+		b.forgetImage(h, g.cfg.ID, append([]string{ref}, removedImageNames(out)...)...)
+	case 404:
 		b.forgetImage(h, g.cfg.ID, ref)
 	}
 	writeRaw(w, status, out)
+}
+
+// removedImageNames is every name the hotel's 200 body says went with the
+// image: its "names" (tags and digests) and its "image_id". A delete by id
+// or by one of two tags must also forget the other names. An older hotel
+// sends neither: nothing beyond the ref.
+func removedImageNames(body []byte) []string {
+	var doc struct {
+		Names   []string `json:"names"`
+		ImageID string   `json:"image_id"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return nil
+	}
+	out := doc.Names
+	if doc.ImageID != "" {
+		out = append(out, doc.ImageID)
+	}
+	return out
 }
 
 // normalizeImageRef is Docker's reference normalization, so two spellings of
@@ -284,25 +306,31 @@ func normalizeImageRef(ref string) string {
 	return out
 }
 
-// forgetImage drops ref, under any spelling, from guest's replay list, pin
-// marks and warm marks on h after the hotel removed the image (or no longer
-// has it), so a hotel-up replay or a refill does not pull or pin it again.
-func (b *broker) forgetImage(h *hotel, guest, ref string) {
-	want := normalizeImageRef(ref)
+// forgetImage drops each of refs, under any spelling, from guest's replay
+// list, pin marks and warm marks on h after the hotel removed the image (or
+// no longer has it), so a hotel-up replay or a refill does not pull or pin
+// it again.
+func (b *broker) forgetImage(h *hotel, guest string, refs ...string) {
+	want := map[string]bool{}
+	for _, ref := range refs {
+		if ref != "" {
+			want[normalizeImageRef(ref)] = true
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for r := range h.guestWant[guest] {
-		if normalizeImageRef(r) == want {
+		if want[normalizeImageRef(r)] {
 			delete(h.guestWant[guest], r)
 		}
 	}
 	for r := range h.guestPinned[guest] {
-		if normalizeImageRef(r) == want {
+		if want[normalizeImageRef(r)] {
 			delete(h.guestPinned[guest], r)
 		}
 	}
 	for r := range h.guestWarm[guest] {
-		if normalizeImageRef(r) == want {
+		if want[normalizeImageRef(r)] {
 			delete(h.guestWarm[guest], r)
 		}
 	}

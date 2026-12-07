@@ -565,3 +565,62 @@ func TestNormalizeImageRefMatchesDocker(t *testing.T) {
 		}
 	}
 }
+
+// A delete by the image id, or by one of the image's two tags, forgets every
+// name the hotel says went with it (its 200 body's "names" and "image_id"),
+// so the other tag is not pulled or pinned again by a replay or a refill.
+func TestImageDeleteByIDOrOneTagForgetsEveryName(t *testing.T) {
+	const id = "sha256:" + "ab0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd"
+	for _, ref := range []string{id, "alpine:3.20"} {
+		t.Run(ref[:6], func(t *testing.T) {
+			tc := newChain(t)
+			ka := newKitHotel(t, tc, "a")
+			h := tc.b.hotelByID("a")
+			now := time.Now()
+			tc.b.mu.Lock()
+			h.guestWant = map[string]map[string]time.Time{
+				"g1": {"alpine:3.20": now, "mirror.local/alpine:3.20": now, id: now, "busybox:1": now},
+			}
+			h.guestPinned = map[string]map[string]bool{"g1": {"alpine:3.20": true, "mirror.local/alpine:3.20": true}}
+			h.guestWarm = map[string]map[string]bool{"g1": {"docker.io/library/alpine:3.20": true, "mirror.local/alpine:3.20": true}}
+			tc.b.mu.Unlock()
+			ka.mu.Lock()
+			ka.delBody = map[string]any{
+				"ref": ref, "image_id": id, "removed": true, "freed_bytes": 7,
+				"names": []string{"alpine:3.20", "mirror.local/alpine:3.20", "alpine@sha256:" + strings.Repeat("cd", 32)},
+			}
+			ka.delCode = 200
+			ka.mu.Unlock()
+			if status, doc := tc.call(t, "key1", "DELETE", "/v1/images/"+ref+"?hotel=a", nil); status != 200 {
+				t.Fatalf("delete: %d %v", status, doc)
+			}
+			tc.b.mu.Lock()
+			defer tc.b.mu.Unlock()
+			if len(h.guestWant["g1"]) != 1 || !h.guestWant["g1"]["busybox:1"].Equal(now) {
+				t.Fatalf("replay list kept a name of the deleted image or lost another: %v", h.guestWant["g1"])
+			}
+			if len(h.guestPinned["g1"]) != 0 || len(h.guestWarm["g1"]) != 0 {
+				t.Fatalf("pin or warm marks kept: %v %v", h.guestPinned["g1"], h.guestWarm["g1"])
+			}
+		})
+	}
+}
+
+// An older hotel's 200 body has no "names": the ref alone is forgotten.
+func TestImageDeleteWithoutNamesForgetsTheRefOnly(t *testing.T) {
+	tc := newChain(t)
+	newKitHotel(t, tc, "a")
+	h := tc.b.hotelByID("a")
+	now := time.Now()
+	tc.b.mu.Lock()
+	h.guestWant = map[string]map[string]time.Time{"g1": {"alpine:3.20": now, "mirror.local/alpine:3.20": now}}
+	tc.b.mu.Unlock()
+	if status, _ := tc.call(t, "key1", "DELETE", "/v1/images/alpine:3.20?hotel=a", nil); status != 200 {
+		t.Fatalf("delete: %d", status)
+	}
+	tc.b.mu.Lock()
+	defer tc.b.mu.Unlock()
+	if _, ok := h.guestWant["g1"]["mirror.local/alpine:3.20"]; !ok || len(h.guestWant["g1"]) != 1 {
+		t.Fatalf("old hotel body: %v", h.guestWant["g1"])
+	}
+}

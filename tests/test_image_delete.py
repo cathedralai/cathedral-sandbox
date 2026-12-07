@@ -156,6 +156,33 @@ def test_the_callers_own_pin_goes_with_the_image(env) -> None:
     assert [p["ref"] for p in pins] == ["busybox:1"]
 
 
+def test_the_200_body_lists_every_name_that_went(env) -> None:
+    # The broker forgets each name in its replay and pin lists, so a delete by one of two tags, or by the
+    # image id, must name the other tag and the digests too.
+    fake, _provider, app, _ = env
+    digest = "alpine@sha256:" + "ab" * 32
+    fake.set(
+        image_repo_tags={"alpine:3.20": ["alpine:3.20", "mirror.local/alpine:3.20"]},
+        image_digests={"alpine:3.20": [digest]},
+    )
+    prefetch(app, "ga", ["alpine:3.20"])
+    status, doc = call(app, "DELETE", "/v1/images/alpine:3.20", "ga")
+    assert status == 200, doc
+    assert sorted(doc["names"]) == sorted(["alpine:3.20", "mirror.local/alpine:3.20", digest])
+    assert doc["image_id"].startswith("sha256:") and doc["ref"] == "alpine:3.20"
+
+
+def test_a_delete_by_image_id_lists_the_tags_it_removed(env) -> None:
+    fake, provider, app, _ = env
+    fake.set(image_repo_tags={"alpine:3.20": ["alpine:3.20"]})
+    prefetch(app, "ga", ["alpine:3.20"])
+    image_id = provider._client.image_inspect("alpine:3.20")["Id"]  # noqa: SLF001
+    status, doc = call(app, "DELETE", f"/v1/images/{image_id}", "ga")
+    assert status == 200, doc
+    assert "alpine:3.20" in doc["names"] and image_id in doc["names"] and doc["image_id"] == image_id
+    assert "alpine:3.20" not in fake._load()["images"]
+
+
 def test_a_second_delete_is_404(env) -> None:
     _fake, _provider, app, _ = env
     prefetch(app, "ga", ["alpine:3.20"])
