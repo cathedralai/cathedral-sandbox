@@ -2,7 +2,9 @@ package main
 
 import (
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // Admission by declared disk (disk.go disk_declared_admit, AB#1185).
@@ -100,6 +102,96 @@ func TestDeclaredDiskConfigChecked(t *testing.T) {
 	} {
 		if got := checkDiskConfig(c.hc) == nil; got != c.want {
 			t.Errorf("%s: accepted %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+func declPending(tc *testChain, id string) (n int) {
+	setHotel(tc, id, func(h *hotel) { n = h.declPending })
+	return
+}
+
+// Two creates race for the last 47 GiB: each declares 40 GiB. The first
+// holds its disk from pick until its create ends, so the second is refused
+// as disk_sold_out, and the hold is given back when the create ends.
+func TestDeclaredDiskTwoCreatesRaceForTheLastSpace(t *testing.T) {
+	tc := newChain(t)
+	onB := map[string]any{"hotels": []string{"b"}}
+	setAdmitByUse(tc, "b", 86, pctp(70.2)) // 300 GiB scratch: 47 GiB left
+	setScratch(tc, "b", 300)
+	setDeclaredAdmit(tc, "b", true)
+	tc.hotels["b"].createDelay = 400 * time.Millisecond
+	type res struct {
+		status int
+		doc    map[string]any
+	}
+	out := make(chan res, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			status, _, doc := diskCall(t, tc, "key1", "POST", "/v1/sandboxes", diskBody(40, onB), "")
+			out <- res{status, doc}
+		}()
+		time.Sleep(50 * time.Millisecond) // the first is picked and in flight
+	}
+	wg.Wait()
+	close(out)
+	won, lost := 0, 0
+	for r := range out {
+		switch {
+		case r.status == 202:
+			won++
+		case r.status == 429 && errCode(r.doc) == "disk_sold_out":
+			lost++
+		default:
+			t.Fatalf("create: %d %v", r.status, r.doc)
+		}
+	}
+	if won != 1 || lost != 1 {
+		t.Fatalf("won %d lost %d, want exactly one of each", won, lost)
+	}
+	if n := declPending(tc, "b"); n != 0 {
+		t.Fatalf("declared disk held after both creates ended: %d, want 0", n)
+	}
+}
+
+// A failed create gives its declared disk back.
+func TestDeclaredDiskFailedCreateGivesItsHoldBack(t *testing.T) {
+	tc := newChain(t)
+	onB := map[string]any{"hotels": []string{"b"}}
+	setAdmitByUse(tc, "b", 86, pctp(70.2))
+	setScratch(tc, "b", 300)
+	setDeclaredAdmit(tc, "b", true)
+	tc.hotels["b"].mu.Lock()
+	tc.hotels["b"].createFail = 503
+	tc.hotels["b"].mu.Unlock()
+	if status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", diskBody(40, onB)); status != 503 {
+		t.Fatalf("failing hotel: got %d %v", status, doc)
+	}
+	if n := declPending(tc, "b"); n != 0 {
+		t.Fatalf("after a failed create: held %d, want 0", n)
+	}
+}
+
+// disk_declared_admit changes on a config reload, no restart.
+func TestReloadSetsAndClearsDiskDeclaredAdmit(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	line, scratch := 86.0, 300
+	c.Hotels[0].DiskAdmitUsedPct, c.Hotels[0].ScratchGiB = &line, &scratch
+	rg := newReloadRig(t, c)
+	on := func() bool {
+		rg.b.mu.Lock()
+		defer rg.b.mu.Unlock()
+		return rg.b.hotelByID("h1").cfg.DiskDeclaredAdmit
+	}
+	for _, want := range []bool{true, false} {
+		c.Hotels[0].DiskDeclaredAdmit = want
+		code, doc := rg.reload(c, "operator-key")
+		got, _ := doc["hotels_disk_declared_admit_changed"].([]any)
+		if code != 200 || len(got) != 1 || got[0] != "h1" || on() != want {
+			t.Fatalf("reload to %v: %d %v, live %v", want, code, doc, on())
 		}
 	}
 }

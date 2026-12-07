@@ -39,7 +39,7 @@ func TestBestFitOffKeepsTheSpread(t *testing.T) {
 // On, every pick goes to the hotel with the least memory left after the room.
 func TestBestFitSendsTheRoomToTheTightestHotel(t *testing.T) {
 	tc := newChain(t)
-	tc.b.cfg.PlacementBestFit = true
+	tc.b.cfg.PlacementMemStrategy = memStrategyBestFit
 	for _, id := range []string{"a", "b", "c"} {
 		limitRuleOn(tc, id, 128, 13)
 	}
@@ -62,7 +62,7 @@ func TestBestFitLeavesHotelsWithoutTheRuleAsToday(t *testing.T) {
 	limitRuleOn(tc, "b", 128, 13)
 	holdLimits(tc, "b", 90)
 	off := shareMem(tc, 4000, 8)
-	tc.b.cfg.PlacementBestFit = true
+	tc.b.cfg.PlacementMemStrategy = memStrategyBestFit
 	on := shareMem(tc, 4000, 8)
 	if on["a"] != 0 || on["b"] == 0 {
 		t.Fatalf("on: %v, want a (loose fit) 0 and b (tight fit) the rule hotels' share", on)
@@ -79,7 +79,7 @@ func TestBestFitLeavesHotelsWithoutTheRuleAsToday(t *testing.T) {
 // Equal memory left: the pick is shared, not stuck on one hotel.
 func TestBestFitSharesATie(t *testing.T) {
 	tc := newChain(t)
-	tc.b.cfg.PlacementBestFit = true
+	tc.b.cfg.PlacementMemStrategy = memStrategyBestFit
 	for _, id := range []string{"a", "b", "c"} {
 		limitRuleOn(tc, id, 128, 13)
 	}
@@ -94,7 +94,7 @@ func TestBestFitSharesATie(t *testing.T) {
 // A CPU-busy hotel is not a best-fit target; it keeps its own weight.
 func TestBestFitSkipsACPUBusyHotel(t *testing.T) {
 	tc := newChain(t)
-	tc.b.cfg.PlacementBestFit = true
+	tc.b.cfg.PlacementMemStrategy = memStrategyBestFit
 	for _, id := range []string{"a", "b", "c"} {
 		limitRuleOn(tc, id, 128, 13)
 	}
@@ -113,7 +113,7 @@ func TestBestFitSkipsACPUBusyHotel(t *testing.T) {
 // fewest guests, and a 16 GiB room and a 64 GiB room still find a hotel.
 func TestBestFitPacksThe4DecBurstAndKeepsRoomForBigRooms(t *testing.T) {
 	tc := newChain(t)
-	tc.b.cfg.PlacementBestFit = true
+	tc.b.cfg.PlacementMemStrategy = memStrategyBestFit
 	for _, id := range []string{"a", "b", "c"} {
 		limitRuleOn(tc, id, 128, 13) // 115 GiB for limits on each
 	}
@@ -175,5 +175,45 @@ func TestBestFitReadbackShowsMemoryLeft(t *testing.T) {
 	setHotel(tc, "b", func(h *hotel) { bestFitDoc(h, d) })
 	if d["mem_limit_free_gib"] != 25.0 {
 		t.Fatalf("mem_limit_free_gib %v, want 25", d["mem_limit_free_gib"])
+	}
+}
+
+// most_free: every pick goes to the hotel with the most memory left.
+func TestMostFreeSendsTheRoomToTheLoosestHotel(t *testing.T) {
+	tc := newChain(t)
+	tc.b.cfg.PlacementMemStrategy = memStrategyMostFree
+	for _, id := range []string{"a", "b", "c"} {
+		limitRuleOn(tc, id, 128, 13)
+	}
+	holdLimits(tc, "a", 40)
+	holdLimits(tc, "b", 90)
+	if got := shareMem(tc, 2000, 8); got["c"] != 2000 {
+		t.Fatalf("8 GiB rooms: %v, want all 2000 on c", got)
+	}
+}
+
+func TestMemStrategyConfigChecked(t *testing.T) {
+	for s, want := range map[string]bool{"": true, "best_fit": true, "most_free": true, "bestfit": false, "BEST_FIT": false, "spread": false} {
+		if got := checkMemStrategy(s) == nil; got != want {
+			t.Errorf("%q: accepted %v, want %v", s, got, want)
+		}
+	}
+}
+
+// placement_mem_strategy changes on a config reload: best_fit, most_free,
+// then off again, each in force for the next pick.
+func TestReloadChangesTheMemStrategy(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	rg := newReloadRig(t, c)
+	for _, want := range []string{memStrategyBestFit, memStrategyMostFree, ""} {
+		c.PlacementMemStrategy = want
+		code, doc := rg.reload(c, "operator-key")
+		if code != 200 || doc["placement_mem_strategy_changed"] != true || rg.b.memStrategyNow() != want {
+			t.Fatalf("reload to %q: %d %v, live %q", want, code, doc, rg.b.memStrategyNow())
+		}
+	}
+	c.PlacementMemStrategy = "spread"
+	if code, _ := rg.reload(c, "operator-key"); code != 400 || rg.b.memStrategyNow() != "" {
+		t.Fatalf("bad strategy: %d, live %q; want 400 and no change", code, rg.b.memStrategyNow())
 	}
 }

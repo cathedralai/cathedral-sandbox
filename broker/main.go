@@ -153,7 +153,8 @@ type hotelConfig struct {
 	// declared disk (resources.disk_gib, the base 10 GiB when absent) fits in
 	// the scratch left under the admit line beside the hotel's big rooms
 	// (disk.go, AB#1185). Off by default: rooms up to bigRoomDiskGiB are
-	// admitted by use alone, as before. Restart only.
+	// admitted by use alone, as before. Creates in flight hold their declared
+	// disk from pick to create end. A config reload changes it.
 	DiskDeclaredAdmit bool `json:"disk_declared_admit,omitempty"`
 	// PullOutsideSlot: a create's image is pulled on this hotel before the
 	// create takes a create slot (create_pull.go). Off by default: the hotel
@@ -406,12 +407,14 @@ type config struct {
 	// hotel (placement_pack.go, sweeper spec PR 8). Off by default. Tier A
 	// needs host_probe_seconds and the host watch. A change needs a restart.
 	PlacementPack bool `json:"placement_pack,omitempty"`
-	// PlacementBestFit: among the hotels with mem_limit_reserve_gib that can
-	// take a room, the room goes to the one with the least memory left after
-	// it (placement_bestfit.go, AB#1185), so big rooms still find space.
-	// Hotels without the limit rule keep their share. Off by default. A
-	// change needs a restart.
-	PlacementBestFit bool `json:"placement_best_fit,omitempty"`
+	// PlacementMemStrategy: how the hotels with mem_limit_reserve_gib that
+	// can take a room share their picks (placement_bestfit.go, AB#1185).
+	// "best_fit": the one with the least memory left after the room, so big
+	// rooms still find space. "most_free": the one with the most, so no
+	// guest runs hot. "" (the default): the weighted spread, as before.
+	// Hotels without the limit rule keep their share. A config reload
+	// changes it.
+	PlacementMemStrategy string `json:"placement_mem_strategy,omitempty"`
 	// VMPool is the premade VM pool (vm_pool_state.go, vm_pool_keeper.go, AB
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
 	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
@@ -568,6 +571,7 @@ type hotel struct {
 	claims       int // prefetch, workspace create and prewarm calls selected here and not ended (pin_only.go)
 	diskPending  int // extra disk GiB of the creates in queued and creating (disk.go)
 	bigPending   int // whole disk GiB of the creates above bigRoomDiskGiB in queued and creating (disk.go)
+	declPending  int // declared disk GiB of the other creates queued and creating, for disk_declared_admit (disk.go)
 	memPending   int // memory GiB of the creates in queued and creating (quota_mem.go)
 	backoffUntil time.Time
 	secretCalls  int             // secret calls admitted here and not ended (custom_guest_hold.go)
@@ -842,6 +846,10 @@ type broker struct {
 
 	reservations map[string]reservationRecord
 
+	// memStrategy: placement_mem_strategy as a reload set it (nil: the
+	// start's b.cfg), placement_bestfit.go.
+	memStrategy atomic.Pointer[string]
+
 	// selfServe: the self-serve guests (self_serve.go). nil: no self_serve
 	// config.
 	selfServe *selfServeState
@@ -1015,6 +1023,9 @@ func loadBroker(path string) (*broker, error) {
 // validateTopConfig is the start's check of the config file's top-level
 // fields. A live reload (reload.go) runs it on the new file too.
 func validateTopConfig(c config) error {
+	if err := checkMemStrategy(c.PlacementMemStrategy); err != nil {
+		return err
+	}
 	if err := validateVMConfig(c); err != nil {
 		return err
 	}
@@ -1475,7 +1486,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 	total = b.preferWarm(hotels, weight, total, pl.image, pl.guest)
 	total = preferChip(hotels, weight, total, pl.preferChipID)
 	total = b.packWeights(hotels, weight, total)
-	total = b.bestFitWeights(hotels, weight, total, pl.memGiB)
+	total = b.memStrategyWeights(hotels, weight, total, pl.memGiB)
 	if total <= 0 {
 		return nil
 	}

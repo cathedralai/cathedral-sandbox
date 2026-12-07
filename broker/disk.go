@@ -33,10 +33,12 @@
 // (AB#1185) applies that whole-disk test to every room: a room of any size
 // is taken only while its declared disk (the base 10 GiB when the create
 // sends none) fits in the scratch left under the admit line, less the big
-// rooms' disk. A room up to bigRoomDiskGiB holds no disk once placed (its
-// writes show in room_data_used_pct), so the test is per room: no hotel
-// takes a room it could not hold if that room filled its disk now. Off (the
-// default), rooms up to bigRoomDiskGiB keep the admit-by-use rule.
+// rooms' disk and less the declared disk of the creates queued or creating
+// (declPending, held from pick to create end or failure, so two creates
+// cannot both take the last of it). A room up to bigRoomDiskGiB holds no
+// disk once its create ends (its writes show in room_data_used_pct). Off
+// (the default), rooms up to bigRoomDiskGiB keep the admit-by-use rule. A
+// config reload switches it.
 //
 // The check runs in pickIn, under b.mu, with the queue and slot counts, so
 // two big creates can never both take the last of one hotel's budget.
@@ -116,6 +118,10 @@ func (h *hotel) holdCreate(pl placement, sign int) {
 	h.memPending += sign * roomMemGiB(pl.memGiB)
 	if pl.diskGiB > bigRoomDiskGiB {
 		h.bigPending += sign * pl.diskGiB
+	} else if pl.diskGiB >= 0 {
+		// Held whether disk_declared_admit is on or off, so a reload that
+		// switches it never unbalances a hold.
+		h.declPending += sign * max(pl.diskGiB, baseRoomDiskGiB)
 	}
 	extra := diskExtra(pl.diskGiB)
 	if extra == 0 {
@@ -184,6 +190,9 @@ func (b *broker) diskFits(h *hotel, diskGiB int) bool {
 				return false
 			}
 			free, _ := h.bigRoomFree()
+			if h.cfg.DiskDeclaredAdmit {
+				free -= h.declPending // the smaller creates in flight hold their disk too
+			}
 			return free >= max(diskGiB, baseRoomDiskGiB) // 0: the base disk (disk_declared_admit)
 		}
 		return true

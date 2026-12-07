@@ -185,8 +185,9 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   `scratch_gib` and `"disk_declared_admit": true`, the big-room test above
   applies to every room: a room of any `disk_gib` (10 GiB when absent) is
   taken only while its whole disk fits in the scratch left under the admit
-  line, less the big rooms' disk. Off (the default): rooms of 50 GiB or less
-  are admitted by use. Needs a restart.
+  line, less the big rooms' disk and the declared disk of creates queued or
+  in flight (held from pick to create end or failure). Off (the default):
+  rooms of 50 GiB or less are admitted by use. A config reload changes it.
 - A create a hotel fails (502 `hotel_unreachable`, or the hotel's own 5xx
   passed through, such as 504 `docker_timeout`) rests that hotel for 10 s,
   and a create in that window gets 503 `hotels_unavailable`. The 5xx carries
