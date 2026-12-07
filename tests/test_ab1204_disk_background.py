@@ -205,6 +205,125 @@ def test_close_stops_the_pool(monkeypatch) -> None:
     assert p._disk_pool is None  # noqa: SLF001
 
 
+# ------------------------------------------------------------------ writes (AB#1204 part 2)
+LIMIT = 5 * 1024**3  # _sid rooms have disk_gib=5
+
+
+@pytest.fixture
+def bgw() -> InMemorySandboxProvider:
+    p = InMemorySandboxProvider(disk_background=True, enforce_disk=True)
+    try:
+        yield p
+    finally:
+        p.close()
+
+
+def _old_walk_is_slow(p: InMemorySandboxProvider, monkeypatch, seconds: float, calls: list[str]) -> None:
+    real = p._disk_bytes
+
+    def slow(sandbox):
+        calls.append(sandbox.id)
+        time.sleep(seconds)
+        return real(sandbox)
+
+    monkeypatch.setattr(p, "_disk_bytes", slow)
+
+
+def _other_call_time(p: InMemorySandboxProvider, during) -> tuple[float, float]:
+    """Run *during* in a thread; time a call that takes the provider lock while it runs."""
+    t = threading.Thread(target=during)
+    t0 = time.monotonic()
+    t.start()
+    time.sleep(0.2)
+    q0 = time.monotonic()
+    p.has_record("sbx_other")  # takes the provider lock, like every API call
+    other = time.monotonic() - q0
+    t.join(10)
+    return time.monotonic() - t0, other
+
+
+def test_a_write_to_a_slow_room_never_walks_and_blocks_no_other_call(bgw, monkeypatch) -> None:
+    sid = _sid(bgw)
+    old_calls, release, bg_calls = [], threading.Event(), []
+    _old_walk_is_slow(bgw, monkeypatch, 3.0, old_calls)
+    _slow_walk(bgw, monkeypatch, release=release, calls=bg_calls)  # the background walk is slow too
+    took, other = _other_call_time(bgw, lambda: bgw.write_file(sid, "/work/a.txt", b"hi", None))
+    release.set()
+    assert old_calls == []  # no walk in the request, under the lock or not
+    assert took < 1.0 and other < 0.5, (took, other)
+    took, other = _other_call_time(bgw, lambda: bgw.write_tar(sid, "/work/t", _tarball({"f": b"x" * 10})))
+    assert old_calls == [] and took < 1.0 and other < 0.5, (took, other)
+
+
+def test_positive_control_old_write_walks_under_the_lock(monkeypatch) -> None:
+    p = InMemorySandboxProvider(disk_background=False, enforce_disk=True)
+    try:
+        sid = _sid(p)
+        calls: list[str] = []
+        _old_walk_is_slow(p, monkeypatch, 1.5, calls)
+        took, other = _other_call_time(p, lambda: p.write_file(sid, "/work/a.txt", b"hi", None))
+        assert calls == [sid] and other >= 1.0, other  # quota() waited for the walk
+    finally:
+        p.close()
+
+
+def test_write_check_uses_the_cached_size(bgw) -> None:
+    sid = _sid(bgw)
+    bgw._sandboxes[sid].disk_bytes = LIMIT - 10  # noqa: SLF001
+    bgw._sandboxes[sid].disk_tried_at = time.monotonic()  # noqa: SLF001 - no walk replaces it
+    with pytest.raises(sp.SandboxOpError) as caught:
+        bgw.write_file(sid, "/work/a.txt", b"x" * 100, None)
+    assert caught.value.code == "disk_quota_exceeded"
+    bgw.write_file(sid, "/work/a.txt", b"x" * 5, None)
+
+
+def test_write_check_prefers_the_quota_number(bgw) -> None:
+    sid = _sid(bgw)
+    bgw._sandboxes[sid].disk_bytes = LIMIT - 10  # noqa: SLF001 - stale cache says full
+    bgw._sandboxes[sid].disk_tried_at = time.monotonic()  # noqa: SLF001
+    asked: list[str] = []
+    bgw.disk_used_probe = lambda room: asked.append(room) or 0
+    bgw.write_file(sid, "/work/a.txt", b"x" * 100, None)  # the live number says empty
+    bgw.disk_used_probe = lambda room: LIMIT
+    with pytest.raises(sp.SandboxOpError):
+        bgw.write_file(sid, "/work/b.txt", b"x", None)
+
+    def broken(room):
+        raise RuntimeError("no number")
+
+    bgw.disk_used_probe = broken  # falls back to the cached size
+    with pytest.raises(sp.SandboxOpError):
+        bgw.write_file(sid, "/work/b.txt", b"x" * 100, None)
+    bgw.disk_used_probe = lambda room: None
+    with pytest.raises(sp.SandboxOpError):
+        bgw.write_file(sid, "/work/b.txt", b"x" * 100, None)
+    assert asked == [sid]
+
+
+def test_tar_recheck_counts_what_it_unpacked_against_a_cached_size(bgw) -> None:
+    sid = _sid(bgw)
+    bgw._sandboxes[sid].disk_bytes = LIMIT - 4096  # noqa: SLF001
+    bgw._sandboxes[sid].disk_tried_at = time.monotonic()  # noqa: SLF001
+    tarball = _tarball({"zeros": b"\0" * 100_000})  # compresses far below 4096
+    assert len(tarball) < 4096
+    with pytest.raises(sp.SandboxOpError) as caught:
+        bgw.write_tar(sid, "/work/t", tarball)
+    assert caught.value.code == "disk_quota_exceeded"
+
+
+def _tarball(files: dict[str, bytes]) -> bytes:
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
 def test_kit_turns_background_disk_sizes_on() -> None:
     profile = (REPO / "room-kit/profiles/v1.sh").read_text()
     assert "CATHEDRAL_SANDBOX_DISK_BACKGROUND=1" in profile

@@ -576,6 +576,10 @@ class InMemorySandboxProvider:
         self._disk_walks: dict[str, concurrent.futures.Future] = {}  # sandbox id -> its one running walk
         self._disk_walks_started = 0
         self._disk_walk_timeouts = 0
+        # AB#1204: the hotel's own per-room usage number (the xfs project quota
+        # of the room's directory), set by the guest provider when it caps /work.
+        # Returns bytes, or None when it has no number for that room.
+        self.disk_used_probe: Callable[[str], int | None] | None = None
         self._base = Path(tempfile.mkdtemp(prefix="cathedral-sandbox-"))
         self._sandboxes: dict[str, _Sandbox] = {}
         self._snapshots: dict[str, tuple[Path, SnapshotRecord]] = {}  # id -> (tar path, record)
@@ -859,17 +863,60 @@ class InMemorySandboxProvider:
                 "walk_seconds": self._disk_walk_seconds,
             }
 
+    def _disk_used_for_write(self, sandbox: _Sandbox) -> tuple[int, bool]:
+        """Background mode (AB#1204): the room's usage for a write check, with no walk.
+
+        The hotel's per-room quota number when it has one, else the last
+        measured size. Either way a fresh walk is queued in the background.
+        Returns (bytes, True when the number is live usage from the quota).
+        Call WITHOUT ``self._lock``.
+        """
+        self._start_disk_walks([sandbox], _DISK_BG_GET_MAX_AGE)
+        probe = self.disk_used_probe
+        if probe is not None:
+            try:
+                used = probe(sandbox.id)
+            except Exception:  # noqa: BLE001 - no number: fall back to the cached size
+                used = None
+            if used is not None and used >= 0:
+                return int(used), True
+        return sandbox.disk_bytes, False
+
+    def _check_disk_room(
+        self, sandbox: _Sandbox, *, extra_bytes: int, replacing: str | None, added_bytes: int = 0
+    ) -> None:
+        """The write path's disk check. Call WITHOUT ``self._lock``.
+
+        Background mode (AB#1204) never walks the room: it uses the quota
+        number or the cached size plus *added_bytes* (bytes this call already
+        wrote that a cached size cannot hold yet). The xfs cap on /work still
+        stops a write that this check lets through (_disk_full_is_413).
+        Otherwise today's walk under the lock.
+        """
+        if not self._enforce_disk:
+            return
+        if not self._disk_background:
+            with self._lock:
+                self._assert_disk_room(sandbox, extra_bytes=extra_bytes, replacing=replacing)
+            return
+        used, live = self._disk_used_for_write(sandbox)
+        if not live:
+            used += max(added_bytes, 0)
+        self._assert_disk_room(sandbox, extra_bytes=extra_bytes, replacing=replacing, used=used)
+
     def _assert_disk_room(
-        self, sandbox: _Sandbox, *, extra_bytes: int, replacing: str | None
+        self, sandbox: _Sandbox, *, extra_bytes: int, replacing: str | None, used: int | None = None
     ) -> None:
         """Customer checklist §3.6: refuse writes that would exceed the sandbox's disk_gib.
 
-        Callers must already hold ``self._lock``.  When *replacing* is a path that
+        Callers must already hold ``self._lock``, unless they pass *used* (AB#1204:
+        then nothing here walks the room).  When *replacing* is a path that
         already exists, its current size is subtracted so overwrites are fair.
         """
         if not self._enforce_disk:
             return
-        used = self._disk_bytes(sandbox)
+        if used is None:
+            used = self._disk_bytes(sandbox)
         if replacing is not None:
             existing = self._host(sandbox, replacing)
             if existing.is_file():
@@ -1364,7 +1411,7 @@ class InMemorySandboxProvider:
         try:
             with self._lock:
                 self._touch(sandbox)
-                self._assert_disk_room(sandbox, extra_bytes=len(data), replacing=path)
+            self._check_disk_room(sandbox, extra_bytes=len(data), replacing=path)
             self._host(sandbox, path)
             with _disk_full_is_413(sandbox):
                 fd = _open_beneath(sandbox.root, path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, make_dirs=True)
@@ -1514,18 +1561,22 @@ class InMemorySandboxProvider:
         try:
             with self._lock:
                 self._touch(sandbox)
-                # Bound by compressed size as a conservative pre-check; post-extract
-                # recheck catches expansion past disk_gib.
-                self._assert_disk_room(sandbox, extra_bytes=len(tarball), replacing=None)
+            # Bound by compressed size as a conservative pre-check; post-extract
+            # recheck catches expansion past disk_gib.
+            self._check_disk_room(sandbox, extra_bytes=len(tarball), replacing=None)
             target = self._host(sandbox, path)
             target.mkdir(parents=True, exist_ok=True)
             import io
 
+            added = 0
             with _disk_full_is_413(sandbox), tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as tf:
+                if self._disk_background:
+                    # AB#1204: a cached size does not hold what this call unpacks; count it.
+                    added = sum(m.size for m in tf.getmembers() if m.isreg())
                 _safe_extract(tf, target)
             with self._lock:
                 sandbox = self._require_active(sandbox_id)
-                self._assert_disk_room(sandbox, extra_bytes=0, replacing=None)
+            self._check_disk_room(sandbox, extra_bytes=0, replacing=None, added_bytes=added)
         finally:
             self._end_api_write(sandbox_id)
 
