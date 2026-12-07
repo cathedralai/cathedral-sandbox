@@ -445,6 +445,10 @@ type config struct {
 	// weighted spread, as before. Hotels without the limit rule keep their
 	// share. A config reload changes it.
 	PlacementMemStrategy string `json:"placement_mem_strategy,omitempty"`
+	// SnapshotHold: how a create from a snapshot waits for a room on its one
+	// hotel, and the rooms other creates leave for it (snapshot_hold.go).
+	// Absent: the defaults there.
+	SnapshotHold *snapshotHoldConfig `json:"snapshot_hold,omitempty"`
 	// VMPool is the premade VM pool (vm_pool_state.go, vm_pool_keeper.go, AB
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
 	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
@@ -593,11 +597,15 @@ type hotel struct {
 	conns    *connGate // data connection slots (hotelconns.go)
 
 	// Guarded by broker.mu.
-	slots        int
-	grid         []*room
-	rooms        map[string]*room // by hotel room id
-	queued       int
-	creating     int
+	slots    int
+	grid     []*room
+	rooms    map[string]*room // by hotel room id
+	queued   int
+	creating int
+	// forkLine: the forks waiting for a room here, first come first
+	// served; forkSeen: when a fork last came for this hotel (snapshot_hold.go).
+	forkLine     []*forkTicket
+	forkSeen     time.Time
 	claims       int // prefetch, workspace create and prewarm calls selected here and not ended (pin_only.go)
 	diskPending  int // extra disk GiB of the creates in queued and creating (disk.go)
 	bigPending   int // whole disk GiB of the creates above bigRoomDiskGiB in queued and creating (disk.go)
@@ -886,6 +894,10 @@ type broker struct {
 	// start's b.cfg), placement_bestfit.go.
 	memStrategy atomic.Pointer[string]
 
+	// snapHold: snapshot_hold as a reload set it (nil: the start's b.cfg),
+	// snapshot_hold.go.
+	snapHold atomic.Pointer[snapshotHold]
+
 	// strictCfg: strict_signed_measurements, min_tcb and
 	// signed_measurements_max_age_seconds as a reload set them (nil: the
 	// start's b.cfg), strict_admission.go.
@@ -1074,6 +1086,9 @@ func loadBroker(path string) (*broker, error) {
 // fields. A live reload (reload.go) runs it on the new file too.
 func validateTopConfig(c config) error {
 	if err := checkMemStrategy(c.PlacementMemStrategy); err != nil {
+		return err
+	}
+	if err := checkSnapshotHold(c.SnapshotHold); err != nil {
 		return err
 	}
 	if err := validateVMConfig(c); err != nil {
@@ -1517,11 +1532,24 @@ func (b *broker) pick(exclude map[*hotel]bool, pl placement) *hotel {
 		for _, t := range []string{tierPrefer, tierAllow} {
 			tp := pl
 			tp.tier = t
-			if h := b.pickIn(exclude, tp, mb); h != nil {
+			if h := b.pickReserving(exclude, tp, mb); h != nil {
 				return h
 			}
 		}
 		return nil
+	}
+	return b.pickReserving(exclude, pl, mb)
+}
+
+// pickReserving: a create that may go to any hotel first tries the hotels
+// without leaving their fork reserve (snapshot_hold.go), then all as before.
+func (b *broker) pickReserving(exclude map[*hotel]bool, pl placement, mb *minerBudget) *hotel {
+	if pl.only == nil && pl.hotelSnap == "" {
+		rp := pl
+		rp.forkReserve = true
+		if h := b.pickIn(exclude, rp, mb); h != nil {
+			return h
+		}
 	}
 	return b.pickIn(exclude, pl, mb)
 }
@@ -1541,7 +1569,11 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 		if pl.requireChipID && !strings.EqualFold(h.adm.chipFull, pl.preferChipID) {
 			continue
 		}
-		if f := h.capByMemQuota(b.admissibleFreeIn(h, now, mb), pl.memGiB, now); f > 0 {
+		f := h.capByMemQuota(b.admissibleFreeIn(h, now, mb), pl.memGiB, now)
+		if pl.forkReserve {
+			f -= b.reservedForForks(h, now) // keep rooms for forks (snapshot_hold.go)
+		}
+		if f > 0 {
 			weight[i] = h.weight(f)
 			total += weight[i]
 		}
@@ -1672,7 +1704,13 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			s := createSizeOf(origBody) // the ordered size, also after a Hippius fallback
 			size = &s
 		}
-		b.mu.Lock()
+		// Takes b.mu; a fork on a full hotel first waits its turn (snapshot_hold.go).
+		if r := b.lockForkTurn(ctx, pl, tried); r != nil {
+			if last.status != 0 {
+				return finish(last)
+			}
+			return finish(*r)
+		}
 		if size != nil {
 			// A retry is a new admission for a metered guest (allowance.go).
 			if e, retry := b.retryRefusalLocked(g, *size); e != nil {
