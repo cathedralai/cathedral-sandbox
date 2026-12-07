@@ -217,6 +217,10 @@ type config struct {
 	// MaxQueueWaitSeconds: a create that waits longer than this for a create
 	// slot at its hotel moves to another eligible hotel (default 10; -1: never).
 	MaxQueueWaitSeconds float64 `json:"max_queue_wait_seconds"`
+	// CreateBudgetSeconds: with a guest's honest_refusals on, the most time
+	// one create may take across all the hotels it tries (refusal.go,
+	// AB#1184). 0 or absent: 120. A restart applies a change.
+	CreateBudgetSeconds float64 `json:"create_budget_seconds,omitempty"`
 	// UncertainCreateHoldSeconds: how long a metered guest's create attempt
 	// whose answer was lost, and whose reap found no room, still counts
 	// against its cap (allowance.go). 0 or absent: the create timeout to a
@@ -1015,6 +1019,9 @@ func validateTopConfig(c config) error {
 	if err := validateMinerFreshAttest(c.MinerFreshAttestSeconds); err != nil {
 		return err
 	}
+	if c.CreateBudgetSeconds < 0 || c.CreateBudgetSeconds > maxCreateTimeoutSeconds {
+		return fmt.Errorf("config: create_budget_seconds must be absent (120) or 1 to %d", maxCreateTimeoutSeconds)
+	}
 	if c.MinGenoaSNPSPL < 0 || c.MinGenoaSNPSPL > 255 {
 		return errors.New("config: min_genoa_snp_spl must be an 8-bit SNP component value")
 	}
@@ -1561,12 +1568,28 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 	honest, maxAttempts := g.limits.HonestRefusals, b.createMaxAttempts(g)
 	b.mu.Unlock()
 	reasons := map[*hotel]string{}
+	// The create budget (refusal.go): with honest_refusals, the create's
+	// deadline is the earlier of its own and the budget's end. Every wait
+	// (pull, slot, connection) already ends at the deadline; each hotel call
+	// is cut at it too (budgetCallTimeoutLocked).
+	var budget time.Duration
+	budgetBinds := false
+	if honest {
+		budget = b.createBudget()
+		if end := time.Now().Add(budget); pl.deadline.IsZero() || end.Before(pl.deadline) {
+			pl.deadline, budgetBinds = end, true
+		}
+	}
 	finish := func(r createResult) createResult {
 		r.lost, r.lostUntil, r.lostGuarded = lost, lostUntil, lostGuarded
 		if honest && pl.fresh == nil && (r.status == 429 || r.status >= 500) {
 			also := ""
 			if e, _ := r.doc["error"].(map[string]string); e["code"] == "create_timeout" {
 				also = refusalCreateTimeout
+				if budgetBinds && !time.Now().Before(pl.deadline) {
+					bt := budgetTimedOut(budget) // the budget, not the guest's own create_timeout_seconds, ran out
+					r.status, r.header, r.doc, r.body = bt.status, bt.header, bt.doc, nil
+				}
 			}
 			b.mu.Lock()
 			refusal := b.refusalDoc(pl, reasons, also)
@@ -1747,6 +1770,10 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		// Decided once, at send time: whether this attempt must leave a fence if
 		// its reply is lost, whatever the hotel's flag is by then (pin_only.go).
 		guarded := h.pinGuardedLocked()
+		callTimeout := hotelCreateTimeout
+		if honest {
+			callTimeout = b.budgetCallTimeoutLocked(tried, pl, budget)
+		}
 		h.place(rm)
 		b.mu.Unlock()
 
@@ -1764,7 +1791,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				extra[k] = v
 			}
 		}
-		status, hdr, out, err := h.doHeaders(withCreateDeadline(context.WithoutCancel(ctx), pl), h.cfg.API, "POST", "/v1/sandboxes", nil, body, hotelCreateTimeout, extra)
+		status, hdr, out, err := h.doHeaders(withCreateDeadline(context.WithoutCancel(ctx), pl), h.cfg.API, "POST", "/v1/sandboxes", nil, body, callTimeout, extra)
 		<-h.sem
 		tDone := time.Now()
 		// A Hippius room's folder is recorded before the room is placed, outside

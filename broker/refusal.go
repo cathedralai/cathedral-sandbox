@@ -13,9 +13,20 @@
 //   - createOne tries every hotel the create may use before it refuses
 //     (at least 3 attempts, as before, else one per hotel of the broker;
 //     each hotel is tried once, as before).
+//
 //   - Every refused create (429 or 5xx) carries a "refusal" object next to
 //     "error": the one reason code that explains it, whether the pool is
 //     truly sold out, and the count of the create's hotels in each reason.
+//
+//   - The create has one time budget across all hotels (create_budget_seconds,
+//     default 120 s): its deadline is the earlier of its own
+//     create_timeout_seconds and the budget's end. Every wait ends at it,
+//     and each hotel call is cut at it, and at a quarter of the budget while
+//     another hotel could still take the create, so hotels that hang leave
+//     time for a healthy one. Hotels the broker marks resting, list-silent,
+//     draining or down are never called (pick skips them, as before). When
+//     the budget runs out the answer is 503 create_timeout with the counts
+//     until then.
 //
 // Nothing else of the answer changes: the status, error.code, error.message,
 // Retry-After and the other fields are as before, so a client that reads only
@@ -29,6 +40,9 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -57,9 +71,11 @@ var refusalCapacity = map[string]bool{refusalNoSlots: true, refusalMemory: true,
 // that any hotel gave. Faults come before capacity, so a create that one
 // hotel failed is never called sold out; among faults, the one an operator
 // must act on first.
+// create_timeout comes first: when the create ran out of time, that is the
+// answer, and the counts say what the hotels did until then.
 var refusalOrder = []string{
-	refusalHotelUnreachable, refusalHotelError, refusalImagePullFailed, refusalHotelBusy,
-	refusalKitMismatch, refusalHotelsUpdating, refusalCreateTimeout, refusalNotTried,
+	refusalCreateTimeout, refusalHotelUnreachable, refusalHotelError, refusalImagePullFailed, refusalHotelBusy,
+	refusalKitMismatch, refusalHotelsUpdating, refusalNotTried,
 	refusalDiskFull, refusalMemory, refusalNoSlots,
 }
 
@@ -71,6 +87,41 @@ func (b *broker) createMaxAttempts(g *guestState) int {
 		return 3
 	}
 	return max(3, len(b.hotelList()))
+}
+
+// defaultCreateBudget is create_budget_seconds when it is absent or 0.
+const defaultCreateBudget = 120 * time.Second
+
+// createBudget is the most time one create of an honest_refusals guest may
+// take across all the hotels it tries.
+func (b *broker) createBudget() time.Duration {
+	if s := b.cfg.CreateBudgetSeconds; s > 0 {
+		return time.Duration(s * float64(time.Second))
+	}
+	return defaultCreateBudget
+}
+
+// budgetCallTimeoutLocked bounds one hotel call of a budgeted create: the
+// time left to the create's deadline, and at most a quarter of the budget
+// while another hotel could still take the create, so a hotel that hangs
+// leaves time for the next. The last candidate gets all the time left.
+// Never more than hotelCreateTimeout, never under 1 s. A call cut this way
+// is a hotel that did not answer: rested, its rooms of this request reaped,
+// as for any other lost answer. pl.deadline is set (createOne). Caller holds
+// b.mu; tried already holds the hotel being called.
+func (b *broker) budgetCallTimeoutLocked(tried map[*hotel]bool, pl placement, budget time.Duration) time.Duration {
+	d := time.Until(pl.deadline)
+	if b.pick(tried, pl) != nil {
+		d = min(d, budget/4)
+	}
+	return min(max(d, time.Second), hotelCreateTimeout)
+}
+
+// budgetTimedOut is the answer when the create budget ran out before any
+// hotel started the room (refusal carries the counts until then).
+func budgetTimedOut(budget time.Duration) createResult {
+	return createResult{status: 503, header: http.Header{"Retry-After": {strconv.Itoa(createTimeoutRetryAfter)}},
+		doc: errDoc("create_timeout", fmt.Sprintf("no hotel started the room within the create budget (%d s); no room was kept. Retry after Retry-After seconds", int(budget.Seconds())))}
 }
 
 // hotelRefusalReason is the reason code of one hotel's answer to a create

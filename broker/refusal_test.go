@@ -18,7 +18,11 @@ type refusals struct {
 	mu   sync.Mutex
 	by   map[string]refusalAnswer
 	seen map[string]int
+	hang chan struct{} // closed at the test's end: a hotel set to hangStatus waits for it
 }
+
+// hangStatus makes a hotel take a create and never answer it (until the test ends).
+const hangStatus = -1
 
 type refusalAnswer struct {
 	status int
@@ -52,6 +56,13 @@ func (rf *refusals) wrap(id string, next http.Handler) http.Handler {
 			rf.seen[id]++
 			a, ok := rf.by[id]
 			rf.mu.Unlock()
+			if ok && a.status == hangStatus {
+				select {
+				case <-rf.hang:
+				case <-r.Context().Done():
+				}
+				return
+			}
 			if ok {
 				w.Header().Set("Content-Type", "application/json")
 				if a.status == 429 {
@@ -71,6 +82,11 @@ var fiveHotels = []string{"a", "b", "c", "d", "e"}
 // honestChain is a broker over fake sealed hotels ids, each behind rf, with
 // guest g1 (key1) honest_refusals as given.
 func honestChain(t *testing.T, ids []string, rf *refusals, honest bool) *testChain {
+	return honestChainBudget(t, ids, rf, honest, 0)
+}
+
+// honestChainBudget is honestChain with create_budget_seconds.
+func honestChainBudget(t *testing.T, ids []string, rf *refusals, honest bool, budget float64) *testChain {
 	t.Helper()
 	dir := t.TempDir()
 	key := filepath.Join(dir, "hotel.key")
@@ -80,7 +96,7 @@ func honestChain(t *testing.T, ids []string, rf *refusals, honest bool) *testCha
 	tc := &testChain{hotels: map[string]*fakeHotel{}}
 	g1 := guestConfig{ID: "g1", KeySHA256: sha("key1")}
 	g1.HonestRefusals = honest
-	cfg := config{OperatorKeySHA256: sha("operator-key"), InsecureCookie: true, Guests: []guestConfig{g1}}
+	cfg := config{OperatorKeySHA256: sha("operator-key"), InsecureCookie: true, Guests: []guestConfig{g1}, CreateBudgetSeconds: budget}
 	for _, id := range ids {
 		f := &fakeHotel{t: t, snaps: map[string]map[string]any{}}
 		hs := httptest.NewServer(rf.wrap(id, f))
@@ -94,11 +110,14 @@ func honestChain(t *testing.T, ids []string, rf *refusals, honest bool) *testCha
 		t.Fatal(err)
 	}
 	tc.start(t)
+	// Registered last, so it runs first: the hanging hotels answer before
+	// their servers close (Close waits for every open request).
+	t.Cleanup(func() { close(rf.hang) })
 	return tc
 }
 
 func newRefusals() *refusals {
-	return &refusals{by: map[string]refusalAnswer{}, seen: map[string]int{}}
+	return &refusals{by: map[string]refusalAnswer{}, seen: map[string]int{}, hang: make(chan struct{})}
 }
 
 func full429() any {
@@ -373,5 +392,101 @@ func TestWithRefusalKeepsTheAnswer(t *testing.T) {
 	out = withRefusal(createResult{status: 502, body: []byte("<html>bad gateway</html>")}, ref)
 	if string(out.body) != "<html>bad gateway</html>" {
 		t.Fatalf("a non-JSON body changed: %s", out.body)
+	}
+}
+
+var eightHotels = []string{"h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8"}
+
+// Eight hotels: three hang on the create, four are full, one is healthy.
+// With a 4 s budget each hanging hotel is cut at 1 s (a quarter), so the
+// create always reaches the healthy hotel and ends within the budget.
+func TestCreateBudgetGetsPastHangingHotels(t *testing.T) {
+	for round := 0; round < 3; round++ {
+		rf := newRefusals()
+		for _, id := range eightHotels[:3] {
+			rf.set(id, hangStatus, nil)
+		}
+		for _, id := range eightHotels[3:7] {
+			rf.set(id, 429, full429())
+		}
+		tc := honestChainBudget(t, eightHotels, rf, true, 4)
+		start := time.Now()
+		status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20"})
+		took := time.Since(start)
+		if status != 202 || doc["hotel"] != "h8" {
+			t.Fatalf("round %d: got %d %v, want a room on h8", round, status, doc)
+		}
+		if took > 4500*time.Millisecond {
+			t.Fatalf("round %d: the create took %s, over its 4 s budget", round, took)
+		}
+	}
+}
+
+// Every hotel hangs: the budget runs out, and the answer is 503
+// create_timeout with the counts until then, within the budget.
+func TestCreateBudgetRunsOut(t *testing.T) {
+	rf := newRefusals()
+	for _, id := range eightHotels {
+		rf.set(id, hangStatus, nil)
+	}
+	tc := honestChainBudget(t, eightHotels, rf, true, 3)
+	start := time.Now()
+	status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20"})
+	took := time.Since(start)
+	if status != 503 || errCode(doc) != "create_timeout" {
+		t.Fatalf("got %d %v, want 503 create_timeout", status, doc)
+	}
+	if took > 4*time.Second {
+		t.Fatalf("the create took %s, over its 3 s budget", took)
+	}
+	reason, sold, hotels := refusalOf(t, doc)
+	if reason != refusalCreateTimeout || sold || hotels[refusalHotelUnreachable] == nil {
+		t.Fatalf("refusal = %v %v %v, want create_timeout with the hotels that did not answer", reason, sold, hotels)
+	}
+}
+
+// Hotels the broker marks resting, list-silent or draining are never called;
+// the refusal counts them as hotels_unavailable.
+func TestCreateBudgetNeverCallsRestingSilentOrDrainedHotels(t *testing.T) {
+	rf := newRefusals()
+	for _, id := range eightHotels[3:] {
+		rf.set(id, 429, full429())
+	}
+	tc := honestChainBudget(t, eightHotels, rf, true, 4)
+	setHotel(tc, "h1", func(h *hotel) { h.backoffUntil = time.Now().Add(time.Minute) })
+	setHotel(tc, "h2", func(h *hotel) { h.listSilent = true })
+	setHotel(tc, "h3", func(h *hotel) { h.cfg.Drain = true })
+	status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20"})
+	if status != 429 {
+		t.Fatalf("got %d %v", status, doc)
+	}
+	tried := rf.tried()
+	for _, id := range eightHotels[:3] {
+		if tried[id] != 0 {
+			t.Fatalf("hotel %s was called (%v)", id, tried)
+		}
+	}
+	if len(tried) != 5 {
+		t.Fatalf("tried %v, want the 5 open hotels", tried)
+	}
+	reason, sold, hotels := refusalOf(t, doc)
+	if reason != refusalHotelsUpdating || sold || hotels[refusalHotelsUpdating] != float64(3) || hotels[refusalNoSlots] != float64(5) {
+		t.Fatalf("refusal = %v %v %v", reason, sold, hotels)
+	}
+}
+
+func TestCreateBudgetConfig(t *testing.T) {
+	for _, v := range []float64{-1, maxCreateTimeoutSeconds + 1} {
+		if err := validateTopConfig(config{CreateBudgetSeconds: v}); err == nil {
+			t.Fatalf("create_budget_seconds %v accepted", v)
+		}
+	}
+	b := &broker{}
+	if b.createBudget() != defaultCreateBudget || defaultCreateBudget != 120*time.Second {
+		t.Fatalf("default budget %s", b.createBudget())
+	}
+	b.cfg.CreateBudgetSeconds = 30
+	if b.createBudget() != 30*time.Second {
+		t.Fatalf("budget %s", b.createBudget())
 	}
 }
