@@ -251,6 +251,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import contextlib
 import hashlib
 import http.client
 import ipaddress
@@ -260,6 +261,7 @@ import os
 import re
 import ssl
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -613,14 +615,29 @@ def fetch(url: str, cache: str, name: str) -> bytes:
     with urllib.request.urlopen(url, timeout=30) as resp:
         data = resp.read()
     os.makedirs(cache, exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(data)
+    fd, tmp_path = tempfile.mkstemp(prefix=".kds-", dir=cache)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
     return data
 
 
 def pss_verify(issuer: x509.Certificate, cert: x509.Certificate) -> None:
-    issuer.public_key().verify(cert.signature, cert.tbs_certificate_bytes,
-                               padding.PSS(mgf=padding.MGF1(hashes.SHA384()), salt_length=48), hashes.SHA384())
+    try:
+        issuer.public_key().verify(cert.signature, cert.tbs_certificate_bytes,
+                                   padding.PSS(mgf=padding.MGF1(hashes.SHA384()), salt_length=48), hashes.SHA384())
+    except InvalidSignature as exc:
+        raise Fail("an AMD certificate is not signed by the one above") from exc
 
 
 def ext_int(cert: x509.Certificate, oid: str) -> int:
@@ -673,8 +690,11 @@ def verify_certificate_status(ark, ask, vcek, crl_der: bytes) -> dict:
 
 def verify_amd(report: bytes, rep: dict, prod: str, cache: str, ark_sha256: str | list[str] | None,
                certs: dict | None = None, *, current_certificates: bool = False,
-               ark_crl: bytes | None = None) -> dict:
+               ark_crl: bytes | None = None, require_vmpl0: bool = False) -> dict:
     """The AMD chain. certs (base64 DER vcek, ask, ark) replace the KDS fetch; every other check is the same."""
+    if require_vmpl0:
+        vmpl = int.from_bytes(report[0x30:0x34], "little")
+        need(vmpl == 0, f"the report is from VMPL {vmpl}, not VMPL 0")
     tcb = rep["reported_tcb"]
     need(prod in ("Genoa", "Milan", "Turin"), "only Milan, Genoa and Turin TCB layouts are handled")
     turin = prod == "Turin"
