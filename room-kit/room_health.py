@@ -43,6 +43,8 @@ _doc: dict = {"body": None, "at": 0.0}
 _files: dict = {}  # path -> (mtime, parsed); room.env, machine.json and size.json change only on install
 # Written once per boot by the sealed guest's sealed-data.sh (sealed/README.md).
 SEALED_DATA_STATUS = Path(os.environ.get("ROOM_SEALED_DATA_STATUS", "/run/sealed-data.status"))
+# Written by the sealed guest's sealed-integrity-watch.py when ROOM_DISK_INTEGRITY is on (AB#1176).
+SEALED_INTEGRITY_STATUS = Path(os.environ.get("ROOM_SEALED_INTEGRITY_STATUS", "/run/sealed-integrity.status"))
 
 
 # Version of private-port WebSocket forwarding this hotel's API serves
@@ -216,6 +218,25 @@ def workspaces_storage(env: dict, status: Path | None = None) -> dict | None:
     except (OSError, ValueError):
         return {"state": "unknown", "persistent": False, "key_id": None, "detail": f"no readable {path}"}
     return {k: doc.get(k) for k in ("state", "persistent", "key_id", "detail")}
+
+
+def disk_integrity(env: dict, status: Path | None = None) -> dict | None:
+    """Tamper alarm of a sealed build with ROOM_DISK_INTEGRITY on (AB#1176), else None.
+
+    alerts > 0: a disk block failed its integrity check, so the host changed disk
+    bytes; reads of it return I/O errors. No readable status (the watcher is not
+    running) is reported, never shown as zero alerts.
+    """
+    mode = env.get("ROOM_DISK_INTEGRITY", "")
+    if mode not in ("data", "all"):
+        return None
+    path = SEALED_INTEGRITY_STATUS if status is None else status
+    try:
+        doc = json.loads(path.read_text())
+        alerts = int(doc.get("alerts", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"mode": mode, "watching": False, "alerts": None, "devices": {}, "detail": f"no readable {path}"}
+    return {"mode": mode, "watching": True, "alerts": alerts, "devices": doc.get("devices") or {}}
 
 
 def image_gc_rule(env: dict) -> dict:
@@ -542,6 +563,7 @@ def document() -> dict:
         },
         "image_gc": image_gc_rule(env),
         "workspaces_storage": workspaces_storage(env),
+        **({"disk_integrity": di} if (di := disk_integrity(env)) is not None else {}),
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     if resources_on(env):  # AB#1186: added only when on, so an off hotel sends today's document

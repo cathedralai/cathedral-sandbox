@@ -157,6 +157,17 @@ if [ "$DATA_GIB" != 0 ]; then
   DATA_WS=/srv/sealed-data/workspaces
 fi
 
+# Tamper check on the guest's disks (AB#1176, docs/SEALED_DISK_INTEGRITY.md). off (default):
+# nothing changes. data: a NEW data volume is LUKS2 with hmac-sha256 integrity. all: the
+# scratch too, at every boot. One line in the measured room.env, only when on.
+# >>> disk integrity (tests/test_sealed_disk_integrity.py runs this block)
+DISK_INTEGRITY=${SEALED_DISK_INTEGRITY:-off}
+case "$DISK_INTEGRITY" in off|data|all) ;; *) echo "SEALED_DISK_INTEGRITY must be off, data or all" >&2; exit 1 ;; esac
+if [ "$DISK_INTEGRITY" = data ] && [ "$DATA_GIB" = 0 ]; then
+  echo "SEALED_DISK_INTEGRITY=data needs the data volume (SEALED_DATA_GIB > 0); all covers the scratch too" >&2; exit 1
+fi
+# <<< disk integrity
+
 # G4: egress secrets kept across an egress restart, in the egress unit's tmpfs runtime
 # directory (room_egress.py). Off by default until its activation checks pass on the test
 # hotel (hold, revoke and restore; the start limit); part of the measured room.env.
@@ -327,6 +338,12 @@ overlay
 br_netfilter
 EOF
 [ "$ALLOW_TUN" != 1 ] || echo tun >> "$R/etc/modules-load.d/sealed.conf"
+if [ "$DISK_INTEGRITY" != off ]; then
+  # The kernel must have dm-integrity: without it the first format fails inside the guest.
+  [ -n "$(find "$R/lib/modules/$KVER" -name 'dm-integrity.ko*' -print -quit 2>/dev/null)" ] \
+    || { echo "SEALED_DISK_INTEGRITY=$DISK_INTEGRITY needs dm-integrity in kernel $KVER; it is not in the base rootfs" >&2; exit 1; }
+  printf '%s\n' dm-integrity authenc >> "$R/etc/modules-load.d/sealed.conf"
+fi
 
 DEBUG=0; [ -n "${SEALED_DEBUG_SSH_PUBKEY:-}" ] && DEBUG=1
 # Guest firewall on the uplink: replies, the hotel API from the host, nothing else.
@@ -380,6 +397,24 @@ install -m 0755 "$KIT/sealed/guest-boot.sh" "$R/usr/local/sbin/sealed-hotel-boot
 install -m 0755 "$KIT/sealed/guest-link.sh" "$R/usr/local/sbin/sealed-link.sh"
 install -m 0755 "$KIT/sealed/sealed-data.sh" "$R/usr/local/sbin/sealed-data.sh"
 install -m 0755 "$KIT/sealed/sealed_data_key.py" "$R/usr/local/sbin/sealed_data_key.py"
+if [ "$DISK_INTEGRITY" != off ]; then
+  install -m 0755 "$KIT/sealed/sealed-integrity-watch.py" "$R/usr/local/sbin/sealed-integrity-watch.py"
+  cat > "$R/etc/systemd/system/sealed-integrity-watch.service" <<'EOF'
+[Unit]
+Description=Sealed hotel: alarm on disk blocks that fail their integrity check (AB#1176)
+DefaultDependencies=no
+After=systemd-journald.service
+Before=sealed-hotel.service
+[Service]
+ExecStart=/usr/local/sbin/sealed-integrity-watch.py
+Restart=always
+RestartSec=2
+StandardOutput=journal+console
+StandardError=journal+console
+[Install]
+WantedBy=multi-user.target
+EOF
+fi
 cat > "$R/etc/systemd/system/sealed-hotel.service" <<'EOF'
 [Unit]
 Description=Sealed hotel: encrypt scratch, then install the room kit
@@ -499,6 +534,8 @@ fi
 [ "${SEALED_ROOM_HEALTH_RESOURCES:-0}" != 1 ] || echo "ROOM_HEALTH_RESOURCES=1" >> "$R/opt/room-kit/room.env"
 # AB 1033: appended, never in the heredoc above, so a build with the signer off measures as before.
 [ "$VM_SIGNER" != 1 ] || echo "ROOM_VM_SIGNER=1" >> "$R/opt/room-kit/room.env"
+# AB#1176: appended only when on, so an off build writes room.env byte for byte as before.
+[ "$DISK_INTEGRITY" = off ] || echo "ROOM_DISK_INTEGRITY=$DISK_INTEGRITY" >> "$R/opt/room-kit/room.env"
 if [ -n "$VOLUME_ENV" ]; then
   { echo "# Synced volumes (AB#789): install.sh fetches the pinned restic and the receipts front runs the"
     echo "# guest volume agent against this registry and gateway, trusting only these registry keys."
@@ -532,6 +569,7 @@ in_root() { chroot "$R" "$@"; }
 in_root systemctl mask -q docker.service docker.socket serial-getty@ttyS0.service getty@tty1.service \
   console-getty.service getty.target apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
 in_root systemctl enable -q systemd-networkd.service sealed-guard.service sealed-hotel.service containerd.service
+[ "$DISK_INTEGRITY" = off ] || in_root systemctl enable -q sealed-integrity-watch.service
 in_root passwd -l root >/dev/null
 if [ $DEBUG = 1 ]; then
   install -d -m 0700 "$R/root/.ssh"

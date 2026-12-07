@@ -97,7 +97,8 @@ func (b *broker) keyGuest(hash string) *guestState {
 // configReloadable are the top-level fields a reload may change. Guests and
 // hotels are compared entry by entry.
 var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_measurements": true,
-	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true, "placement_mem_strategy": true}
+	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true, "placement_mem_strategy": true,
+	"autopilot_alarms": true} // autopilot_alarms: read from fileCfg each pass (autopilot_alarms.go)
 
 // guestLimitFields are the guest fields a reload applies one by one.
 var guestLimitFields = map[string]bool{"key_sha256": true, "next_key_sha256": true, "max_rooms": true,
@@ -125,11 +126,12 @@ type reloadSummary struct {
 	// placement_mem_strategy did.
 	HotelsDiskDeclaredChanged []string `json:"hotels_disk_declared_admit_changed"`
 	MemStrategyChanged        bool     `json:"placement_mem_strategy_changed"`
+	AutopilotAlarmsChanged    bool     `json:"autopilot_alarms_changed"`
 }
 
 func (s reloadSummary) empty() bool {
 	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
-		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged
+		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.AutopilotAlarmsChanged
 }
 
 // reloadErr is a refused reload.
@@ -664,6 +666,11 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		b.startSync(b.loopsContext(), h)
 		sum.HotelsAdded = append(sum.HotelsAdded, h.cfg.ID)
 	}
+	sum.AutopilotAlarmsChanged = len(changedFields(struct {
+		A *autopilotAlarmsConfig `json:"a"`
+	}{old.AutopilotAlarms}, struct {
+		A *autopilotAlarmsConfig `json:"a"`
+	}{nc.AutopilotAlarms}, nil)) > 0
 	b.fileCfg.Store(&nc)
 	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged, sum.HotelsDiskTierChanged} {
 		sort.Strings(l)
