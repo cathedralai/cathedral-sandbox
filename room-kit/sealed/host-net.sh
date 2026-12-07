@@ -179,7 +179,9 @@ link_clash() {
 # only when neither can be put in place.
 V6_CONF=${SEALED_IPV6_CONF_DIR:-/proc/sys/net/ipv6/conf}
 v6_rules() { echo "INPUT -i $TAP"; echo "FORWARD -i $TAP"; echo "FORWARD -o $TAP"; }
-v6_off() { [ "$(cat "$V6_CONF/$TAP/disable_ipv6" 2>/dev/null)" = 1 ]; }
+# A kernel booted with ipv6.disable=1 has no IPv6 stack (no $V6_CONF at all): nothing
+# to shut, so that counts as off rather than failing the hotel's start.
+v6_off() { [ ! -d "$V6_CONF" ] || [ "$(cat "$V6_CONF/$TAP/disable_ipv6" 2>/dev/null)" = 1 ]; }
 v6_rules_in() {
   command -v ip6tables >/dev/null 2>&1 || return 1
   local c m

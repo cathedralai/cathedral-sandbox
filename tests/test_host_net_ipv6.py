@@ -131,6 +131,7 @@ def net_harness(tmp_path: Path):
         }
         return subprocess.run(
             ["bash", str(HOST_NET), action, str(env_file)],
+            check=False,
             capture_output=True,
             text=True,
             env=env,
@@ -140,7 +141,7 @@ def net_harness(tmp_path: Path):
 
 
 def test_host_net_up_check_down_enforces_both_ipv6_layers(net_harness) -> None:
-    run, _bin, _ipv6, log_file, ipt_state = net_harness
+    run, _bin, _ipv6, log_file, _ipt_state = net_harness
     up = run("up")
     assert up.returncode == 0, up.stderr
     log = log_file.read_text()
@@ -195,3 +196,29 @@ def test_host_net_check_restores_when_ipv6_rules_wiped(net_harness) -> None:
     state_after = json.loads(ipt_state.read_text())
     assert len(state_after["ip6tables:filter"]["INPUT"]) == 1
     assert len(state_after["ip6tables:filter"]["FORWARD"]) == 2
+
+
+def test_host_net_up_passes_on_a_host_without_an_ipv6_stack(net_harness) -> None:
+    # ipv6.disable=1: no /proc/sys/net/ipv6 and ip6tables cannot load. Nothing to shut,
+    # so the hotel must still start and "check" must not loop on "restoring".
+    run, bin_dir, ipv6_dir, _log, _ipt = net_harness
+    _write_exec(bin_dir / "ip6tables", "#!/bin/sh\nexit 1\n")
+    (ipv6_dir / "sealed0" / "disable_ipv6").unlink()
+    (ipv6_dir / "sealed0").rmdir()
+    ipv6_dir.rmdir()
+    up = run("up")
+    assert up.returncode == 0, up.stderr
+    chk = run("check")
+    assert chk.returncode == 0, chk.stderr
+    assert "restoring" not in chk.stderr
+
+
+def test_host_net_fails_closed_when_stack_present_but_tap_conf_missing(net_harness) -> None:
+    # Positive control for the rule above: the stack exists (conf dir present) but the
+    # tap's disable_ipv6 cannot be read and ip6tables fails -> still refuse.
+    run, bin_dir, ipv6_dir, _log, _ipt = net_harness
+    _write_exec(bin_dir / "ip6tables", "#!/bin/sh\nexit 1\n")
+    (ipv6_dir / "sealed0" / "disable_ipv6").unlink()
+    failed = run("up")
+    assert failed.returncode != 0
+    assert "could not shut IPv6 on sealed0" in failed.stderr
