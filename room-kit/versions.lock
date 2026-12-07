@@ -144,7 +144,12 @@ RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
 # without its login, cathedral/sandbox_guest.py) and #978 (a room reports its real runtime instead of docker,
 # cathedral/sandbox_guest.py, AB#1170). These are the only changes to cathedral/ and pyproject.toml since
 # fce3851. Same make-dist.sh; d3021ad builds to the same sha twice (on the staging host).
-CATHEDRAL_COMMIT=d3021ad
-CATHEDRAL_TARBALL=dist/cathedral-d3021ad.tar.gz
-CATHEDRAL_TARBALL_SHA256=d8a86149d72ac24d3478be8ccb521cb6ba93398eaeaa485e44360f0b3f722807
+# Pinned 2026-12-07 to c8403a9: main after #1001 (the slot of a room stuck in deleting is freed without a guest
+# restart) and #1000 (the API half of tenant image delete: the image store is shown to tenants and they can delete
+# an image). These are the only changes to cathedral/ and pyproject.toml since d3021ad. Same make-dist.sh;
+# c8403a9 builds to the same sha twice (on the ops host, and locally with git 2.43.0, which also rebuilds d3021ad
+# to its pinned d8a86149...).
+CATHEDRAL_COMMIT=c8403a9
+CATHEDRAL_TARBALL=dist/cathedral-c8403a9.tar.gz
+CATHEDRAL_TARBALL_SHA256=0a5fa3a65204bc43afa55f3fb32b263176e7b54b2165ca4881bdcd79f783e3ea
 PROBE_IMAGE=alpine:3.20
