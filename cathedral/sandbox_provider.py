@@ -52,7 +52,7 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Any, Iterable, Mapping, Protocol
+from typing import Callable, Any, Iterable, Iterator, Mapping, Protocol
 
 from cathedral import sandbox_api as api
 from cathedral import agent_interactive as agent_ux
@@ -359,35 +359,66 @@ def _env_seconds(name: str, default: float) -> float:
 def _walk_size(root: Path, deadline: float | None) -> int:
     """Sum of the sizes of the regular files under *root* (AB#1204).
 
-    os.scandir, no symlink is followed, and a file or folder that goes away
-    mid-walk is skipped. Raises _DiskWalkTimeout past *deadline*
-    (time.monotonic()) and OSError when *root* itself cannot be read.
+    No symlink is followed, and a file or folder that goes away mid-walk is
+    skipped. Raises _DiskWalkTimeout past *deadline* (time.monotonic()) and
+    OSError when *root* itself cannot be read.
+
+    The walk holds an open fd for each folder on its way down and opens each
+    child with O_NOFOLLOW beneath it: the room writes /work while the walk
+    runs, and a folder it swaps for a link to a hotel folder between the
+    listing and the descent is then skipped, not walked.
     """
     total = 0
     seen = 0
-    stack = [os.fspath(root)]
-    first = True
-    while stack:
-        path = stack.pop()
-        try:
-            it = os.scandir(path)
-        except OSError:
-            if first:
-                raise
-            continue
-        first = False
-        with it:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+
+    def list_dir(fd: int) -> Iterator[str]:
+        nonlocal total, seen
+        names: list[str] = []
+        with os.scandir(fd) as it:
             for entry in it:
                 seen += 1
                 if deadline is not None and seen % 256 == 0 and time.monotonic() > deadline:
-                    raise _DiskWalkTimeout(path)
+                    raise _DiskWalkTimeout(os.fspath(root))
                 try:
                     if entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
+                        names.append(entry.name)
                     elif entry.is_file(follow_symlinks=False):
                         total += entry.stat(follow_symlinks=False).st_size
                 except OSError:
                     continue
+        return iter(names)
+
+    root_fd = os.open(root, dir_flags)
+    stack: list[tuple[int, Iterator[str]]] = []
+    try:
+        stack.append((root_fd, list_dir(root_fd)))
+    except BaseException:
+        os.close(root_fd)
+        raise
+    try:
+        while stack:
+            fd, names = stack[-1]
+            name = next(names, None)
+            if name is None:
+                stack.pop()
+                os.close(fd)
+                continue
+            try:
+                child = os.open(name, dir_flags | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError:
+                continue
+            try:
+                stack.append((child, list_dir(child)))
+            except OSError:
+                os.close(child)
+                continue
+            except BaseException:
+                os.close(child)
+                raise
+    finally:
+        for fd, _ in stack:
+            os.close(fd)
     return total
 # States of a record on its way out (AB#863). "deleting": the container may
 # still run. "stopped_deleting": killed, docker rm not yet confirmed. Both are
@@ -656,11 +687,12 @@ class InMemorySandboxProvider:
 
     def _host(self, sandbox: _Sandbox, path: str) -> Path:
         api._validated_abs_path(path)
-        host = (sandbox.root / path.lstrip("/")).resolve()
-        root = sandbox.root.resolve()
         try:
+            # Python 3.12 resolve() raises RuntimeError on a symlink loop.
+            host = (sandbox.root / path.lstrip("/")).resolve()
+            root = sandbox.root.resolve()
             host.relative_to(root)
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             raise SandboxOpError(
                 "path_escape",
                 400,
@@ -748,11 +780,12 @@ class InMemorySandboxProvider:
             raise SandboxOpError("unauthorized", 401, "unknown API key")
 
     def _disk_bytes(self, sandbox: _Sandbox) -> int:
-        total = 0
-        for p in sandbox.root.rglob("*"):
-            if p.is_file():
-                total += p.stat().st_size
-        return total
+        # The same no-follow walk as the background measure: a link the room
+        # points at a hotel file counts as nothing, not as that file's size.
+        try:
+            return _walk_size(sandbox.root, None)
+        except FileNotFoundError:
+            return 0  # no room folder yet: nothing written, as before
 
     def _refresh_disk(self, sandboxes: Iterable[_Sandbox], max_age: float) -> None:
         """Re-measure rooms whose cached size is older than *max_age* seconds.
@@ -1414,7 +1447,18 @@ class InMemorySandboxProvider:
             self._check_disk_room(sandbox, extra_bytes=len(data), replacing=path)
             self._host(sandbox, path)
             with _disk_full_is_413(sandbox):
-                fd = _open_beneath(sandbox.root, path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, make_dirs=True)
+                # O_NONBLOCK: a FIFO the room planted at *path* must not hold this
+                # thread until a reader appears. With no reader the open fails with
+                # ENXIO; with one it opens and the S_ISREG check below refuses it.
+                try:
+                    fd = _open_beneath(
+                        sandbox.root, path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK, make_dirs=True
+                    )
+                except SandboxOpError as exc:
+                    cause = exc.__cause__
+                    if isinstance(cause, OSError) and cause.errno == errno.ENXIO:
+                        raise SandboxOpError("not_a_file", 400, f"{path} is not a regular file") from None
+                    raise
                 with os.fdopen(fd, "wb") as fh:
                     if not stat.S_ISREG(os.fstat(fd).st_mode):
                         raise SandboxOpError("not_a_file", 400, f"{path} is not a regular file")
