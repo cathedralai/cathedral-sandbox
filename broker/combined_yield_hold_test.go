@@ -61,3 +61,23 @@ func TestYieldMinFreeRoomsAndForkReserveTogether(t *testing.T) {
 	c.forkLine = nil
 	tc.b.mu.Unlock()
 }
+
+// A fork that a yield rule matches (our CI) is never held: its rule may keep
+// it off the hotel for the whole wait, and while it waits it would hold the
+// hotel's free rooms from customers. It is answered at once, as before.
+func TestYieldingForkIsNotHeld(t *testing.T) {
+	tc, snapID := holdSetup(t, snapshotHoldConfig{WaitSeconds: ip(30)})
+	setYield(tc, yieldRule{Labels: map[string]string{"purpose": "ci"}, Hotels: []string{"a"}})
+	t0 := time.Now()
+	s, doc, _ := holdCall(context.Background(), t, tc, map[string]any{"snapshot_id": snapID, "labels": map[string]any{"purpose": "ci"}})
+	if s == 202 || time.Since(t0) > 2*time.Second || lineLen(tc, "c") != 0 {
+		t.Fatalf("CI fork pinned off its hotel: %d %v after %s, line %d; want an answer at once and no hold", s, doc, time.Since(t0), lineLen(tc, "c"))
+	}
+	// Same with the hotel only full: still not held (a customer fork would be).
+	setYield(tc, yieldRule{Labels: map[string]string{"purpose": "ci"}, MinFreeRooms: 1})
+	t0 = time.Now()
+	s, doc, _ = holdCall(context.Background(), t, tc, map[string]any{"snapshot_id": snapID, "labels": map[string]any{"purpose": "ci"}})
+	if s == 202 || time.Since(t0) > 2*time.Second || lineLen(tc, "c") != 0 {
+		t.Fatalf("CI fork on a full hotel: %d %v after %s; want an answer at once", s, doc, time.Since(t0))
+	}
+}
