@@ -100,9 +100,13 @@ none and is the layout the custom guest already ships and checks. The cost is
   match, and that block would then read as tampered forever. The scratch
   never outlives a boot, so it runs with `--integrity-no-journal`: one write
   per block plus the HMAC.
-  Measured on the CI runner (loop device on the runner's disk, not an SNP
-  guest; see the job log of `sealed-disk-integrity-root` for each run): see the
-  pull request. Measure inside an SNP guest on the canary before a large disk.
+  Measured on the GitHub runner (512 MiB loop device on the runner's disk, not
+  an SNP guest, cryptsetup 2.8.4, four runs, noisy), direct 64 MiB writes:
+  data volume with integrity 83 to 207 MiB/s against 154 to 691 MiB/s plain
+  (about 0.3x to 0.75x); scratch without journal 176 to 585 MiB/s. First boot
+  of a 512 MiB data volume (blank read, tags, mkfs) 2.7 to 5.1 s against 0.8 to
+  1.2 s plain; scratch tags 1.7 to 3.5 s per 512 MiB. Measure inside an SNP
+  guest on the canary before a large disk.
 - **Read speed.** Every read checks its tag: one HMAC per 4 KiB.
 - **First format time (data volume).** `virgin_disk()` already reads the
   whole blank disk before the first format, before the room API starts. With
