@@ -411,10 +411,26 @@ def parse_image_probe(code: int, out: str) -> tuple[bool, str] | None:
     return match.group(1) == "1", match.group(2)
 
 
+_OFFICIAL_DIND_IMAGE_RE = re.compile(
+    r"^(?:(?:docker\.io|index\.docker\.io)/)?(?:library/)?docker:"
+    r"(?:dind(?:-rootless)?|[0-9][0-9a-z._-]*-dind(?:-rootless)?)"
+    r"(?:@sha256:[0-9a-f]{64})?$"
+)
+
+
 def is_dind_image(image: str) -> bool:
-    """True when the image is a Docker-in-Docker base used for compose tasks."""
-    lowered = image.lower()
-    return "docker:" in lowered and "dind" in lowered
+    """True only for official Docker-in-Docker library images or explicit operator allowlist."""
+    lowered = image.strip().lower()
+    if not lowered:
+        return False
+    if _OFFICIAL_DIND_IMAGE_RE.fullmatch(lowered) is not None:
+        return True
+    allow_raw = os.environ.get("CATHEDRAL_DIND_IMAGE_ALLOWLIST", "").strip()
+    if allow_raw:
+        allowed = {entry.strip().lower() for entry in allow_raw.split(",") if entry.strip()}
+        if lowered in allowed:
+            return True
+    return False
 
 
 class RoomNetworkPool:
