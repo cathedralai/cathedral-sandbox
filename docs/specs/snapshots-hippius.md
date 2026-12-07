@@ -1,6 +1,7 @@
 # Room snapshots on Hippius, with expiry and restore (tech spec r1, AB#1187)
 
-**Status:** r1, 7 Dec 2026. Spec for review; step 1 code (a sealing module, not wired, switch off) is in the same PR.
+**Status:** r2, 7 Dec 2026. Spec for review; step 1 code (a sealing module, not wired, switch off) is in the same PR.
+**r2:** Toby's decisions (Core 22618/22619) on the four open questions: the 54 snapshots on nc-sealed-2 get both an owner note and a no-early-wipe update rule (9.1); banner + email 24 h before expiry (4); offload after 24 h unused or at 75% disk (2.3); escrow for cross-hotel restore is Fred's call (3.2). The 54 were read (0.13): their own bytes are small, the base images they pin are not.
 **Base:** main 61e2f87.
 **Asks:** Toby (reliability plan item 5, the 75% disk tier), msg3 "nc-sealed-2's disk is held by 54 customer snapshots".
 **Later:** restore on another hotel is AB#897; this spec leaves room for it (8).
@@ -22,8 +23,10 @@
 | 10 | The image GC never removes a snapshot image (owner label), so image cleanup cannot free snapshot bytes | `room_image_gc.py:139` [V] |
 | 11 | Hippius already serves VMs (`vm/<id>/`) and sandbox extra disks (`sbx/<room>/`): spaces, the btauth signer (`gamma_pay` hotkey, root-only on the broker host), the master S3 key and its rotation, scoped sub-tokens (prefix-gated, 29 of 29, max 7 days), teardown by prefix. rclone 1.76.0 (upstream zip, sha256 pinned) is the client that works with Hippius (1.60.1 fails on `x-amz-acl`) | `broker/hippius.go`, `vm_storage*.go`, `room_storage.go`, `room-kit/vm/build-bundle.sh:35-43`, `docs/VM_HIPPIUS_STORAGE_SPEC.md` [V] |
 | 12 | Encryption pieces in the guest already: AES-256-GCM and X25519 envelopes (`room_receipts.py:887-920`, `volume_agent.py:212-225`), the SNP derived key (`sealed_data_key.py`), the proposed attested rekey of the data volume before a roll (`SEALED_DATA_VOLUME.md` phase 2, not built) | [V] |
+| 13 | **The 54 on nc-sealed-2** (read-only GETs, 7 Dec ~10:50Z: broker `GET /v1/broker/hotels/nc-sealed-2/snapshots`, then the customer guest's `GET /v1/snapshots`): all 54 belong to broker guest `cathedral-customer-sealed` (the customer API, environment `production`), all made by the API (names `cts-<row>`) between 6 Dec 22:59Z and 7 Dec 05:36Z, all with a TTL of 7 days + 1 h. So all end on their own by **14 Dec 06:36Z**. Their own bytes (commit layers + `/work` tars) total about 0.14 GiB. What holds the disk is the **base images they pin**: about 45 distinct bases, about 141 GiB (an image a snapshot was committed from cannot lose its layers while the snapshot image exists, and the image GC skips snapshot images, `room_image_gc.py:139`). The per-snapshot list (ids, API row ids, expiry) is kept outside this repo | [V] read |
+| 14 | The customer API keeps its own snapshot rows, expiring 1 h before the hotel's TTL (`HOTEL_TTL_MARGIN_SECONDS`), and its sweeper deletes them first; a fork the broker answers `snapshot_not_found` marks the row `snapshot_lost` | polariscomputer `polaris/services/cathedral_sealed_snapshots.py` [V] |
 
-So the real gap is wider than "disk": a snapshot is lost at any hotel API restart. Hippius with a durable catalog fixes both: it frees the disk and it lets a snapshot outlive the boot that made it.
+Two consequences of 0.13: offloading must free the snapshot **image** (so its base layers can go), which is why the upload saves the whole image (2.2); and the freed space is mostly base images, not snapshot bytes. So the real gap is wider than "disk": a snapshot is lost at any hotel API restart. Hippius with a durable catalog fixes both: it frees the disk and it lets a snapshot outlive the boot that made it.
 
 ## 1. Goals and limits
 
@@ -53,6 +56,7 @@ A worker thread in the hotel API (`sandbox_guest.py`), one upload at a time per 
 ### 2.3 Free the local copy (the 75% tier)
 In the existing sweep (`sandbox_guest.py:5092`), when the switch is on:
 - A `stored` snapshot not used by a fork for `snapshot_cold_after` (default 24 h) is made `cold`: its tar is deleted and its image removed (`_remove_snapshot_image`). The record stays, with sizes, so list and delete answer as before.
+- Decided (Toby, Core 22618/22619): offload after 24 h unused, or at 75% disk.
 - At or over `snapshot_offload_pct` of the data disk (default 75, bounded 60 to 90 in code), `stored` snapshots are made `cold` oldest-used first regardless of age, until 70%.
 - Never: a snapshot in `local`, `uploading` or `failed`; a snapshot a fork is unpacking or pinned (`_ForkPin`); a snapshot whose verify (3.3) has not passed in this boot or, after an import, whose manifest has not been read back.
 - The 100 GiB store cap counts local bytes only. A `cold` snapshot counts 0 locally; a separate remote cap (default 500 GiB per hotel [E], 10) refuses new snapshots with 429 as today when Hippius is full for this hotel.
@@ -113,7 +117,15 @@ The hotel forgets everything at a restart (0.3). The **broker** keeps a catalog,
 
 - **Rule:** a snapshot lives `ttl_seconds` from its creation (default 7 days, max 30), on the hotel and on Hippius alike. No change to the API contract.
 - **List answer gains** (additive): `expires_at`, and `storage: {"copy": "none|uploading|stored|failed", "local": true|false}`. A `cold` snapshot forks more slowly; the field lets a customer see why.
-- **Notice:** the API (polariscomputer) already knows each snapshot's owner. Proposed [D Toby]: one console banner and one email 24 h before expiry, only for snapshots with `ttl_seconds` of 3 days or more, with the snapshot name, the date and "fork it and take a new snapshot to keep it". Not built in this card; the field above is what it needs.
+- **Notice (decided, Toby, Core 22618/22619):** one console banner and one email 24 h before a snapshot expires, for snapshots with `ttl_seconds` of 3 days or more, with the snapshot name, the date and "fork it to keep it". The API (polariscomputer) owns it: it holds the owner and its own expiry (0.14).
+  - **How:** reuse the pre-expiry email pattern of AB#1188 if it is merged when this step starts (none was open on 7 Dec). Otherwise a hook in the API's snapshot sweeper: on each pass, rows with `expires_at` inside the next 24 h and no `expiry_notice_at` get one banner and one email, then `expiry_notice_at` is set in the same transaction, so a restart never sends twice. Switch off by default.
+  - Text (one issue only, plain words):
+    ```
+    Subject: Your snapshot <name> expires on <date>
+
+    Your snapshot <name> will be deleted on <date, time UTC>, when its keep time ends.
+    To keep its files, start a sandbox from it before then.
+    ```
 - **Docs line** (customer docs, one issue only): "Snapshots now survive hotel updates. A snapshot is kept for its ttl_seconds (default 7 days, up to 30 days), then deleted. A fork of a snapshot not used for a day can take up to a minute longer to start."
 
 ## 5. What changes in the measured guest
@@ -168,10 +180,15 @@ The objects and the manifest are already hotel-neutral except for `snap/<hotel>/
 
 ### 9.1 The 54 snapshots on nc-sealed-2
 They live on that hotel's disk under today's code. Any code that could upload them must reach the hotel through a measured-image update, and that update ends the boot that holds them (0.3). So no code path can migrate them in place. Rule: never delete a customer snapshot without a verified copy.
-- **M1 (proposed): let them run out.** Every snapshot ends at most 30 days after creation (0.5). Read their `created_at` and `ttl_seconds` through the broker route (operator read) to get the date the last one ends; nc-sealed-2 is updated after that date, or earlier for any snapshot whose owner says so. Meanwhile the disk is held by the broker's 85/86% lines (new rooms go to other hotels) and image cleanup (#1000, #1002).
-- **M2 (with each owner's yes): fork and re-snapshot after the update.** The owner forks the snapshot before the update and keeps the room, or takes a new snapshot on an updated hotel. Customer note, one issue only, per owner.
+**Decided (Toby, Core 22618/22619): both.**
+- **Owner note now.** Toby sends it. Owners are the customer API's row owners for the API row ids in the list (0.13); account ids, never emails, in any shared place. Text (one issue only, plain words, sent alone):
+  ```
+  Your snapshot <name> on Cathedral is kept until <date, time UTC>.
+  To keep its files after that, start a sandbox from it before then.
+  ```
+- **No early wipe.** nc-sealed-2 takes its measured-image update only when `GET /v1/broker/hotels/nc-sealed-2/snapshots` answers `count: 0` with `count_known: true`, that is, every snapshot there was forked and deleted by its owner or has expired. All 54 end by 14 Dec 06:36Z (0.13), so the earliest date is **14 Dec 2026, after 07:36Z** (one sweep plus the API's 1 h margin), and the 30-day cap bounds the wait for any snapshot made later. `roll.sh` already refuses a roll while the count is not 0 (#991); `--accept-snapshot-loss` is not used for this hotel.
+- **Meanwhile:** new rooms spill to other hotels at the broker's 85/86% lines, and image cleanup (#1000, #1002) frees what the snapshots do not pin. New snapshots on nc-sealed-2 keep coming and each lives up to 30 days, so the count may not reach 0 on 14 Dec by itself. If it does not, the next step is Toby's call: stop new snapshots on that hotel (a broker refusal, off by default, not built) or wait.
 - **Not proposed:** an operator export (fork into a room and copy `/work` out). It reads customer data outside the guest.
-- [D Toby] M1, M2, or both; and the date nc-sealed-2 may update.
 
 ## 10. Size of work
 
@@ -189,10 +206,10 @@ Sizes: Hippius at about $6 per TB-month (`VM_HIPPIUS_STORAGE_SPEC.md` STEP0 8): 
 
 ## 11. Open questions
 
-1. [D Toby] Migration of the 54: M1, M2 or both, and nc-sealed-2's update date (9.1).
-2. [D Fred] K3 escrow custody, only when AB#897 starts (3.2).
-3. [D Toby] The expiry notice (4): banner + email 24 h before, for TTLs of 3 days or more.
+1. Decided (Toby): both; update only at count 0, never early (9.1). Open: whether to stop new snapshots on nc-sealed-2 if the count does not reach 0 (9.1).
+2. [D Fred] K3 escrow custody, only when AB#897 starts (3.2). Toby: Fred's call.
+3. Decided (Toby): banner + email 24 h before expiry (4); AB#1188 pattern or a sweeper hook.
 4. [U] Hippius sub-token `actions ["read"]` (needed for AB#897, not v1).
 5. [U] Upload speed from each hotel to Hippius (the VM spec's gate 11.10 was Frankfurt and Chicago A only): needed to size the "restart before upload" window.
 6. [U] Is the S3 storage billed from the shared gamma balance (`VM_HIPPIUS_STORAGE_SPEC.md` 11.3)? Same answer applies here.
-7. [D Toby] `snapshot_cold_after` 24 h and the 75% mark are the space plan's proposal; confirm.
+7. Decided (Toby): 24 h unused or 75% disk (2.3).
