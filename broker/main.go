@@ -348,6 +348,9 @@ type config struct {
 	// Alerts: where the missed heartbeat and customer drop alerts go
 	// (alerts.go). Absent: log lines only.
 	Alerts *alertsConfig `json:"alerts,omitempty"`
+	// AutopilotAlarms: capacity floor and silent hotel alarms
+	// (autopilot_alarms.go, AB#1183). Absent: off. A reload applies it.
+	AutopilotAlarms *autopilotAlarmsConfig `json:"autopilot_alarms,omitempty"`
 	// UsageMeterEverySeconds: a running room gets a usage reading this
 	// often while hotel lists show it (usage_meter.go). 0: 60. The meter
 	// needs state_dir; without one it is off.
@@ -1003,6 +1006,13 @@ func loadBroker(path string) (*broker, error) {
 // fields. A live reload (reload.go) runs it on the new file too.
 func validateTopConfig(c config) error {
 	if err := validateVMConfig(c); err != nil {
+		return err
+	}
+	guestIDs := map[string]bool{}
+	for _, gc := range c.Guests {
+		guestIDs[gc.ID] = true
+	}
+	if err := c.AutopilotAlarms.validate(guestIDs); err != nil {
 		return err
 	}
 	if err := validateFreshMeasurements(c); err != nil {
@@ -4408,6 +4418,7 @@ func main() {
 		close(saved)
 	}()
 	go b.alerts.run(ctx)
+	go b.runAlarms(ctx) // autopilot alarms; idle without the config block (autopilot_alarms.go)
 	go b.usageMeter.run(ctx)
 	for _, h := range b.hotelList() {
 		b.startSync(ctx, h)

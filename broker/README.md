@@ -1913,6 +1913,22 @@ one from that hotel. The record is replaced as a whole (TTL 60).
   The miner enrollment key cannot change it. It is not in any hotel document.
 - An alert names the hotel id, name and miner hotkey, how long health has
   been missing and a room count. No guest, room id, label, image or key.
+- Autopilot alarms (AB#1183, `autopilot_alarms.go`), off without the block,
+  turned on, changed or off by a config reload:
+  `"autopilot_alarms": {"floor_guests": ["<customer guest>"], "floor_free_rooms": 8,
+  "floor_free_pct": 20, "floor_hold_seconds": 60, "silent_page_seconds": 900}`.
+  - Capacity floor: free rooms (the capacity catalog's `free_rooms`) summed
+    over the hotels the floor guests reach (not reserved for another guest,
+    not lent away from them, not pin_only), against their slots. Under
+    `floor_free_rooms` or under `floor_free_pct` of the slots for
+    `floor_hold_seconds`: `[OPS-ALERT] CAPACITY FLOOR`, with each hotel's
+    free/slots; the same hold over the floor: `CAPACITY FLOOR CLEAR`. Slots are
+    room places, not RAM. Not read in the first 2 minutes after a start.
+  - Silent hotel: a hotel whose room list is silent (out of placement after 3
+    failed lists over 120 s, `list_silence.go`) for `silent_page_seconds`
+    (default 900, -1 off): `[OPS-ALERT] HOTEL LIST SILENT`, once per silence;
+    `HOTEL LIST ANSWERS` when it answers again.
+  - Alarms only: nothing is moved, drained or ended.
 
 ## Secrets
 

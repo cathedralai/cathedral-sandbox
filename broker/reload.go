@@ -92,7 +92,8 @@ func (b *broker) keyGuest(hash string) *guestState {
 // configReloadable are the top-level fields a reload may change. Guests and
 // hotels are compared entry by entry.
 var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_measurements": true,
-	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true}
+	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true,
+	"autopilot_alarms": true} // read from fileCfg each pass (autopilot_alarms.go)
 
 // guestLimitFields are the guest fields a reload applies one by one.
 var guestLimitFields = map[string]bool{"key_sha256": true, "next_key_sha256": true, "max_rooms": true,
@@ -101,25 +102,26 @@ var guestLimitFields = map[string]bool{"key_sha256": true, "next_key_sha256": tr
 
 // reloadSummary is the reload answer: ids and counts only.
 type reloadSummary struct {
-	SHA256                string   `json:"sha256"`
-	GuestsAdded           []string `json:"guests_added"`
-	GuestKeysChanged      []string `json:"guest_keys_changed"`
-	GuestLimitsChanged    []string `json:"guest_limits_changed"`
-	MeasurementsAdded     int      `json:"sealed_measurements_added"`
-	MeasurementsGone      int      `json:"sealed_measurements_removed"`
-	HostDataChanged       bool     `json:"sealed_host_data_changed"`
-	MinerCapsChanged      bool     `json:"miner_caps_changed"`
-	HotelsAdded           []string `json:"hotels_added"`
-	HotelsDrainChanged    []string `json:"hotels_drain_changed"`
-	HotelsDiskLineChanged []string `json:"hotels_disk_admit_changed"`
-	HotelsPullChanged     []string `json:"hotels_pull_outside_slot_changed"`
-	HotelsRefillChanged   []string `json:"hotels_refill_changed"`
-	HotelsMemQuotaChanged []string `json:"hotels_mem_quota_admit_changed"`
+	SHA256                 string   `json:"sha256"`
+	GuestsAdded            []string `json:"guests_added"`
+	GuestKeysChanged       []string `json:"guest_keys_changed"`
+	GuestLimitsChanged     []string `json:"guest_limits_changed"`
+	MeasurementsAdded      int      `json:"sealed_measurements_added"`
+	MeasurementsGone       int      `json:"sealed_measurements_removed"`
+	HostDataChanged        bool     `json:"sealed_host_data_changed"`
+	MinerCapsChanged       bool     `json:"miner_caps_changed"`
+	HotelsAdded            []string `json:"hotels_added"`
+	HotelsDrainChanged     []string `json:"hotels_drain_changed"`
+	HotelsDiskLineChanged  []string `json:"hotels_disk_admit_changed"`
+	HotelsPullChanged      []string `json:"hotels_pull_outside_slot_changed"`
+	HotelsRefillChanged    []string `json:"hotels_refill_changed"`
+	HotelsMemQuotaChanged  []string `json:"hotels_mem_quota_admit_changed"`
+	AutopilotAlarmsChanged bool     `json:"autopilot_alarms_changed"`
 }
 
 func (s reloadSummary) empty() bool {
 	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
-		!s.HostDataChanged && !s.MinerCapsChanged
+		!s.HostDataChanged && !s.MinerCapsChanged && !s.AutopilotAlarmsChanged
 }
 
 // reloadErr is a refused reload.
@@ -604,6 +606,11 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		b.startSync(b.loopsContext(), h)
 		sum.HotelsAdded = append(sum.HotelsAdded, h.cfg.ID)
 	}
+	sum.AutopilotAlarmsChanged = len(changedFields(struct {
+		A *autopilotAlarmsConfig `json:"a"`
+	}{old.AutopilotAlarms}, struct {
+		A *autopilotAlarmsConfig `json:"a"`
+	}{nc.AutopilotAlarms}, nil)) > 0
 	b.fileCfg.Store(&nc)
 	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged} {
 		sort.Strings(l)
