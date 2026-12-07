@@ -65,7 +65,7 @@ def decode_token(header: str | None) -> dict:
         padded = password + "=" * (-len(password) % 4)
         token = json.loads(base64.urlsafe_b64decode(padded))
     except (ValueError, binascii.Error, UnicodeDecodeError):
-        raise VolumeRefused("malformed") from None
+        raise VolumeRefused("bad_length") from None
     if not isinstance(token, dict):
         raise VolumeRefused("malformed")
     return token
@@ -139,6 +139,8 @@ def make_handler(gateway: Gateway):
         def _refuse(self, refused: VolumeRefused) -> None:
             code = 401 if refused.code in ("no_token", "malformed", "bad_signature", "wrong_schema",
                                            "token_expired") else 403
+            if refused.code in ("bad_length", "truncated"):
+                code = 400  # a broken request body, not a token problem
             if refused.code == "outside_prefix":
                 code = 404 if self.command in ("GET", "HEAD") else 403
             self._send(code, json.dumps({"error": refused.code}).encode(), "application/json")
@@ -150,7 +152,7 @@ def make_handler(gateway: Gateway):
             try:
                 length = int(raw_len.strip())
             except ValueError:
-                raise VolumeRefused("malformed") from None
+                raise VolumeRefused("bad_length") from None
             if length < 0 or length > MAX_BODY:
                 raise VolumeRefused("too_large")
             if length == 0:

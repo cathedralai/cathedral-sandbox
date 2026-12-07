@@ -173,7 +173,7 @@ def test_invalid_content_length_and_truncated_body_rejected(tmp_path: Path) -> N
     srv, _gw, auth = _start_gateway(tmp_path)
     try:
         port = srv.server_address[1]
-        # Malformed Content-Length returns 401 cleanly.
+        # Malformed Content-Length: 400 bad_length (not a token error).
         with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
             req = (
                 f"POST /volumes/vol-1/data/{OBJ_ID} HTTP/1.1\r\n"
@@ -183,7 +183,7 @@ def test_invalid_content_length_and_truncated_body_rejected(tmp_path: Path) -> N
             ).encode()
             s.sendall(req)
             resp = s.recv(4096)
-            assert b"401" in resp or b"403" in resp
+            assert resp.startswith(b"HTTP/1.1 400") and b'"bad_length"' in resp
 
         # Truncated body must not create target file.
         with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
@@ -197,7 +197,7 @@ def test_invalid_content_length_and_truncated_body_rejected(tmp_path: Path) -> N
             s.sendall(req)
             s.shutdown(socket.SHUT_WR)
             resp = s.recv(4096)
-            assert b"403" in resp
+            assert resp.startswith(b"HTTP/1.1 400") and b'"truncated"' in resp
         assert not (tmp_path / "volumes" / "vol-1" / "data" / OBJ_ID).exists()
     finally:
         srv.shutdown()
