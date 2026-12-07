@@ -265,3 +265,78 @@ def test_pipe_keeps_asymmetric_stream_alive_and_closes_fully_idle_tunnel() -> No
         assert w1.closed and w2.closed
 
     asyncio.run(run())
+
+
+def test_idle_timeout_is_off_by_default() -> None:
+    """An idle SSH, websocket or database connection out of a room stays open unless the hotel opts in."""
+    assert eg.PROXY_IDLE_TIMEOUT == 0
+    assert eg.egress_limits({})["PROXY_IDLE_TIMEOUT"] == 0
+    assert eg.egress_limits({"ROOM_EGRESS_IDLE_TIMEOUT_SECONDS": ""})["PROXY_IDLE_TIMEOUT"] == 0
+    assert eg.egress_limits({"ROOM_EGRESS_IDLE_TIMEOUT_SECONDS": "3600"})["PROXY_IDLE_TIMEOUT"] == 3600
+    assert eg.egress_limits({"ROOM_EGRESS_IDLE_TIMEOUT_SECONDS": "0"})["PROXY_IDLE_TIMEOUT"] == 0
+    for bad in ("nope", "-5", "nan", "inf"):
+        assert eg.egress_limits({"ROOM_EGRESS_IDLE_TIMEOUT_SECONDS": bad})["PROXY_IDLE_TIMEOUT"] == 0
+    p = eg.Proxy(eg.Table(eg.Rules("room-test", ["10.214.0.0/22"], 15353, 15080, 15443, run=Runner()), FakeDocker(), None))
+    assert p.idle_timeout == 0
+
+    async def main():
+        # With the default (off), a silent tunnel is still open after a wait.
+        r1, r2 = asyncio.StreamReader(), asyncio.StreamReader()
+
+        class W:
+            closed = False
+
+            def write(self, data):
+                pass
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+            def write_eof(self):
+                pass
+
+        w1, w2 = W(), W()
+        task = asyncio.ensure_future(asyncio.gather(eg.pipe(r1, w1), eg.pipe(r2, w2)))
+        await asyncio.sleep(0.15)
+        assert not task.done() and not w1.closed and not w2.closed
+        r1.feed_eof()
+        r2.feed_eof()
+        await asyncio.wait_for(task, 1)
+
+    asyncio.run(main())
+
+
+def test_dns_bounds_defaults_are_generous_and_configurable() -> None:
+    lim = eg.egress_limits({})
+    assert lim["DNS_UDP_PER_ROOM_MAX"] >= 512 and lim["DNS_UDP_GLOBAL_MAX"] >= 8192
+    assert lim["DNS_TCP_PER_ROOM_MAX"] >= 128 and lim["DNS_TCP_GLOBAL_MAX"] >= 2048
+    # Outer query bound above Resolver.forward's own per-upstream wait.
+    assert lim["DNS_QUERY_TIMEOUT"] >= 30 and lim["DNS_TCP_READ_TIMEOUT"] >= 30
+    env = {
+        "ROOM_EGRESS_DNS_UDP_MAX": "100", "ROOM_EGRESS_DNS_UDP_PER_ROOM": "10",
+        "ROOM_EGRESS_DNS_TCP_MAX": "50", "ROOM_EGRESS_DNS_TCP_PER_ROOM": "5",
+        "ROOM_EGRESS_DNS_TCP_READ_TIMEOUT_SECONDS": "2.5", "ROOM_EGRESS_DNS_QUERY_TIMEOUT_SECONDS": "7",
+    }
+    lim = eg.egress_limits(env)
+    assert (lim["DNS_UDP_GLOBAL_MAX"], lim["DNS_UDP_PER_ROOM_MAX"]) == (100, 10)
+    assert (lim["DNS_TCP_GLOBAL_MAX"], lim["DNS_TCP_PER_ROOM_MAX"]) == (50, 5)
+    assert (lim["DNS_TCP_READ_TIMEOUT"], lim["DNS_QUERY_TIMEOUT"]) == (2.5, 7.0)
+    # Bad or zero values keep the default; a cap never becomes 0 (which would shed every query).
+    lim = eg.egress_limits({"ROOM_EGRESS_DNS_UDP_PER_ROOM": "0", "ROOM_EGRESS_DNS_TCP_MAX": "x",
+                            "ROOM_EGRESS_DNS_QUERY_TIMEOUT_SECONDS": "0"})
+    assert lim["DNS_UDP_PER_ROOM_MAX"] == eg.DNS_UDP_PER_ROOM_MAX
+    assert lim["DNS_TCP_GLOBAL_MAX"] == eg.DNS_TCP_GLOBAL_MAX
+    assert lim["DNS_QUERY_TIMEOUT"] == eg.DNS_QUERY_TIMEOUT
+
+
+def test_install_writes_the_egress_settings_into_room_env() -> None:
+    import pathlib
+    text = (pathlib.Path(__file__).resolve().parents[1] / "room-kit" / "install.sh").read_text()
+    keys_line = next(line for line in text.splitlines() if line.startswith("ROOM_KEYS="))
+    for key in ("ROOM_EGRESS_IDLE_TIMEOUT_SECONDS", "ROOM_EGRESS_DNS_UDP_MAX", "ROOM_EGRESS_DNS_UDP_PER_ROOM",
+                "ROOM_EGRESS_DNS_TCP_MAX", "ROOM_EGRESS_DNS_TCP_PER_ROOM",
+                "ROOM_EGRESS_DNS_TCP_READ_TIMEOUT_SECONDS", "ROOM_EGRESS_DNS_QUERY_TIMEOUT_SECONDS"):
+        assert key in keys_line.split('"')[1].split()

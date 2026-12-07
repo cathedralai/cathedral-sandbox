@@ -1002,14 +1002,22 @@ class Resolver:
 
 
 # Bounded concurrency and timeouts for the hotel DNS listeners. Without these,
-# one room flooding UDP or opening slow TCP DNS sockets can exhaust FDs or RAM.
-DNS_UDP_GLOBAL_MAX = 512
-DNS_UDP_PER_ROOM_MAX = 64
-DNS_TCP_GLOBAL_MAX = 256
-DNS_TCP_PER_ROOM_MAX = 32
-DNS_TCP_HEAD_TIMEOUT = 30.0
-DNS_TCP_READ_TIMEOUT = 5.0
-DNS_QUERY_TIMEOUT = 10.0
+# one room flooding UDP or opening slow TCP DNS sockets can grow tasks and
+# sockets without end. Each bound is a room.env setting read once at start
+# (egress_limits); a missing, empty or bad value keeps the default here.
+# The defaults sit far above normal use: a room's resolver sends A and AAAA
+# for each name, so even a 64-job parallel build has about 128 lookups in
+# flight; 512 per room is 4x that. A query over the cap is dropped silently
+# and the room's resolver retries, as it does for any lost UDP packet.
+DNS_UDP_GLOBAL_MAX = 8192      # ROOM_EGRESS_DNS_UDP_MAX
+DNS_UDP_PER_ROOM_MAX = 512     # ROOM_EGRESS_DNS_UDP_PER_ROOM
+DNS_TCP_GLOBAL_MAX = 2048      # ROOM_EGRESS_DNS_TCP_MAX
+DNS_TCP_PER_ROOM_MAX = 128     # ROOM_EGRESS_DNS_TCP_PER_ROOM
+DNS_TCP_HEAD_TIMEOUT = 30.0    # unchanged from before: idle wait for the next query on a TCP DNS socket
+DNS_TCP_READ_TIMEOUT = 30.0    # ROOM_EGRESS_DNS_TCP_READ_TIMEOUT_SECONDS: query body after its length, and the reply drain
+# Resolver.forward gives each upstream 3 s, so a real answer comes well inside
+# 30 s; this outer bound only ends a query that would otherwise never end.
+DNS_QUERY_TIMEOUT = 30.0       # ROOM_EGRESS_DNS_QUERY_TIMEOUT_SECONDS
 
 
 class DNSGate:
@@ -1282,9 +1290,44 @@ def http_error(status: int, reason: str, text: str) -> bytes:
 # DNS and the proxy for every room on the hotel; without a cap one room could
 # use every file descriptor it has.
 PROXY_PER_ROOM_MAX = 256
-# Generous bidirectional idle timeout so long-lived SSE/LLM streams stay open
-# while completely silent abandoned tunnels eventually free their FDs.
-PROXY_IDLE_TIMEOUT = float(os.environ.get("ROOM_EGRESS_IDLE_TIMEOUT_SECONDS", "3600") or "3600")
+# Idle timeout for a proxied tunnel, counted over both directions so a one-way
+# stream (SSE, a long download) stays open. 0 (the default) is off: an idle SSH,
+# websocket or database connection out of a room is normal and stays open, as
+# before. ROOM_EGRESS_IDLE_TIMEOUT_SECONDS in room.env turns it on.
+PROXY_IDLE_TIMEOUT = 0.0
+
+
+def _env_int(env, key: str, default: int) -> int:
+    try:
+        n = int(str(env.get(key, "")).strip() or default)
+    except (TypeError, ValueError):
+        return default
+    return n if n >= 1 else default
+
+
+def _env_seconds(env, key: str, default: float, *, zero_ok: bool = False) -> float:
+    try:
+        n = float(str(env.get(key, "")).strip() or default)
+    except (TypeError, ValueError):
+        return default
+    if n != n or n in (float("inf"), float("-inf")):
+        return default
+    if n == 0 and zero_ok:
+        return 0.0
+    return n if n > 0 else default
+
+
+def egress_limits(env) -> dict:
+    """The DNS bounds and proxy idle timeout from room.env; a bad value keeps the default."""
+    return {
+        "DNS_UDP_GLOBAL_MAX": _env_int(env, "ROOM_EGRESS_DNS_UDP_MAX", DNS_UDP_GLOBAL_MAX),
+        "DNS_UDP_PER_ROOM_MAX": _env_int(env, "ROOM_EGRESS_DNS_UDP_PER_ROOM", DNS_UDP_PER_ROOM_MAX),
+        "DNS_TCP_GLOBAL_MAX": _env_int(env, "ROOM_EGRESS_DNS_TCP_MAX", DNS_TCP_GLOBAL_MAX),
+        "DNS_TCP_PER_ROOM_MAX": _env_int(env, "ROOM_EGRESS_DNS_TCP_PER_ROOM", DNS_TCP_PER_ROOM_MAX),
+        "DNS_TCP_READ_TIMEOUT": _env_seconds(env, "ROOM_EGRESS_DNS_TCP_READ_TIMEOUT_SECONDS", DNS_TCP_READ_TIMEOUT),
+        "DNS_QUERY_TIMEOUT": _env_seconds(env, "ROOM_EGRESS_DNS_QUERY_TIMEOUT_SECONDS", DNS_QUERY_TIMEOUT),
+        "PROXY_IDLE_TIMEOUT": _env_seconds(env, "ROOM_EGRESS_IDLE_TIMEOUT_SECONDS", PROXY_IDLE_TIMEOUT, zero_ok=True),
+    }
 
 
 def _abort_writer(w) -> None:
@@ -1666,10 +1709,12 @@ async def serve(table: Table, proxy: Proxy, resolver: Resolver, gateways: list[s
     tcp_gate = DNSGate(DNS_TCP_GLOBAL_MAX, DNS_TCP_PER_ROOM_MAX)
     for gw in gateways:
         await loop.create_datagram_endpoint(
-            lambda: DNSUDP(resolver, gate=udp_gate),
+            lambda: DNSUDP(resolver, gate=udp_gate, query_timeout=DNS_QUERY_TIMEOUT),
             sock=bound_socket(socket.SOCK_DGRAM, gw, dns_port),
         )
-        for port, handler in ((dns_port, lambda r, w: dns_tcp(resolver, r, w, gate=tcp_gate)),
+        for port, handler in ((dns_port, lambda r, w: dns_tcp(resolver, r, w, gate=tcp_gate,
+                                                                     body_timeout=DNS_TCP_READ_TIMEOUT,
+                                                                     query_timeout=DNS_QUERY_TIMEOUT)),
                               (http_port, lambda r, w: proxy.handle(r, w, 80, False)),
                               (tls_port, lambda r, w: proxy.handle(r, w, 443, True))):
             s = bound_socket(socket.SOCK_STREAM, gw, port)
@@ -1718,6 +1763,8 @@ def main() -> int:
     runtime = env.get("ROOM_SECRETS_RUNTIME", "0") == "1"
     global SECRETS_PER_OWNER
     SECRETS_PER_OWNER = secrets_per_owner(env)
+    # DNS bounds and the opt-in proxy idle timeout (RK-14): room.env first, then the unit's environment.
+    globals().update(egress_limits({**os.environ, **{k: v for k, v in env.items() if v}}))
     try:
         secrets = open_secret_store(persist, runtime, state_dir)
     except RuntimeError as exc:
