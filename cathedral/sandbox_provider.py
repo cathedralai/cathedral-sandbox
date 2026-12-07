@@ -3052,6 +3052,14 @@ def _ensure_dir_beneath(root: Path, path: str, *, create: bool) -> int:
                 except OSError as exc:
                     raise SandboxOpError("path_escape", 400, f"path is not a plain directory chain: {path}") from exc
             except OSError as exc:
+                if not create and exc.errno == errno.ENOTDIR:
+                    try:
+                        is_link = stat.S_ISLNK(os.lstat(name, dir_fd=dirfd).st_mode)
+                    except OSError:
+                        is_link = True
+                    if not is_link:
+                        # A plain file, not a link: the directory is not there (404, as before F-16).
+                        raise FileNotFoundError(errno.ENOENT, f"no directory {path}") from None
                 raise SandboxOpError("path_escape", 400, f"path is not a plain directory chain: {path}") from exc
             os.close(dirfd)
             dirfd = next_fd
@@ -3095,24 +3103,42 @@ def _walk_dirfd_chain(base_fd: int, parts: list[str], *, create: bool) -> int:
             os.close(cur)
 
 
+def _tar_member_parts(name: str) -> list[str]:
+    """The path parts of a tar member name; refuses absolute names and '..'."""
+    if name.startswith("/") or ".." in Path(name).parts:
+        raise SandboxOpError("unsafe_tar", 400, f"tar member escapes target: {name}")
+    return [p for p in Path(name).parts if p not in ("", ".")]
+
+
+def _tar_file_mode(mode: int) -> int:
+    """The mode tarfile's filter="data" gives a regular file (what write_tar kept before F-16)."""
+    mode &= 0o755  # no setuid/setgid/sticky, no group/other write
+    if not mode & 0o100:
+        mode &= ~0o111
+    return mode | 0o600
+
+
 def _extract_tar_to_dirfd(tf: tarfile.TarFile, base_fd: int) -> None:
-    """Extract tar members relative to an open dirfd using O_NOFOLLOW at every hop."""
+    """Extract tar members below an open dirfd and never follow a symlink on the host.
+
+    Every directory hop is opened with O_DIRECTORY | O_NOFOLLOW, so a symlink in
+    a member's parent chain (one the room made, or one earlier in this tar) is a
+    path_escape. Symlink members are created as symlinks, whatever they point
+    at: the host never follows them, the room resolves them inside its own root
+    (docs/CONFORMANCE.md files.tar: tar in and out keeps modes and symlinks).
+    A symlink already at a member's own name is replaced, never written through.
+    """
     members = tf.getmembers()
     for member in members:
-        name = member.name
-        if name.startswith("/") or ".." in Path(name).parts:
-            raise SandboxOpError("unsafe_tar", 400, f"tar member escapes target: {name}")
-        if member.issym() or member.islnk():
-            link = member.linkname or ""
-            if link.startswith("/") or ".." in Path(link).parts:
-                raise SandboxOpError(
-                    "unsafe_tar", 400, f"tar link escapes target: {name} -> {link}"
-                )
-        elif not (member.isfile() or member.isdir()):
-            raise SandboxOpError("unsafe_tar", 400, f"tar member type unsupported: {name}")
+        _tar_member_parts(member.name)
+        if member.islnk():
+            _tar_member_parts(member.linkname or "")
+        elif not (member.isfile() or member.isdir() or member.issym()):
+            raise SandboxOpError("unsafe_tar", 400, f"tar member type unsupported: {member.name}")
 
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
     for member in members:
-        parts = [p for p in Path(member.name).parts if p not in ("", ".")]
+        parts = _tar_member_parts(member.name)
         if not parts:
             continue
         parent_fd = _walk_dirfd_chain(base_fd, parts[:-1], create=True)
@@ -3120,48 +3146,77 @@ def _extract_tar_to_dirfd(tf: tarfile.TarFile, base_fd: int) -> None:
         try:
             if member.isdir():
                 try:
-                    os.mkdir(leaf, (member.mode & 0o777) or 0o755, dir_fd=parent_fd)
+                    os.mkdir(leaf, 0o755, dir_fd=parent_fd)
                 except FileExistsError:
-                    pass
+                    if stat.S_ISLNK(os.lstat(leaf, dir_fd=parent_fd).st_mode):
+                        os.unlink(leaf, dir_fd=parent_fd)
+                        os.mkdir(leaf, 0o755, dir_fd=parent_fd)
                 try:
-                    chk = os.open(
-                        leaf,
-                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW,
-                        dir_fd=parent_fd,
-                    )
+                    os.close(os.open(leaf, dir_flags, dir_fd=parent_fd))
                 except OSError as exc:
-                    raise SandboxOpError("path_escape", 400, f"tar directory target is not a plain directory: {member.name}") from exc
-                os.close(chk)
+                    raise SandboxOpError(
+                        "path_escape", 400, f"tar directory target is not a plain directory: {member.name}"
+                    ) from exc
             elif member.isfile():
-                mode = (member.mode & 0o777) or 0o644
-                try:
-                    fd = os.open(
-                        leaf,
-                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-                        mode,
-                        dir_fd=parent_fd,
-                    )
-                except OSError as exc:
-                    raise SandboxOpError("path_escape", 400, f"tar file target is a symlink or invalid: {member.name}") from exc
-                try:
-                    src = tf.extractfile(member)
-                    with os.fdopen(fd, "wb") as dst:
-                        fd = -1
-                        if src is not None:
-                            shutil.copyfileobj(src, dst, 65536)
-                finally:
-                    if fd >= 0:
-                        os.close(fd)
+                _extract_tar_file(tf, member, parent_fd, leaf)
             elif member.issym():
-                try:
+                with contextlib.suppress(FileNotFoundError):
                     os.unlink(leaf, dir_fd=parent_fd)
-                except FileNotFoundError:
-                    pass
                 os.symlink(member.linkname, leaf, dir_fd=parent_fd)
             elif member.islnk():
-                raise SandboxOpError("unsafe_tar", 400, f"tar hard links are not allowed: {member.name}")
+                src_parts = _tar_member_parts(member.linkname)
+                if not src_parts:
+                    raise SandboxOpError("unsafe_tar", 400, f"tar hard link has no target: {member.name}")
+                try:
+                    src_fd = _walk_dirfd_chain(base_fd, src_parts[:-1], create=False)
+                except FileNotFoundError as exc:
+                    raise SandboxOpError(
+                        "unsafe_tar", 400, f"tar hard link target missing: {member.name} -> {member.linkname}"
+                    ) from exc
+                try:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(leaf, dir_fd=parent_fd)
+                    # follow_symlinks=False: a link to a symlink links the symlink itself.
+                    os.link(src_parts[-1], leaf, src_dir_fd=src_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError as exc:
+                    raise SandboxOpError(
+                        "unsafe_tar", 400, f"tar hard link target missing: {member.name} -> {member.linkname}"
+                    ) from exc
+                finally:
+                    os.close(src_fd)
         finally:
             os.close(parent_fd)
+
+
+def _extract_tar_file(tf: tarfile.TarFile, member: tarfile.TarInfo, parent_fd: int, leaf: str) -> None:
+    mode = _tar_file_mode(member.mode)
+    # O_NONBLOCK: a pipe the room left at this name refuses (ENXIO) instead of hanging the hotel.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(leaf, flags, mode, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.ELOOP, errno.EMLINK):
+            raise SandboxOpError("path_escape", 400, f"tar file target cannot be written: {member.name}") from exc
+        # A symlink sits at this name: replace it, never write through it. O_EXCL:
+        # if the room puts a new link here in between, refuse.
+        os.unlink(leaf, dir_fd=parent_fd)
+        try:
+            fd = os.open(leaf, flags | os.O_EXCL, mode, dir_fd=parent_fd)
+        except OSError as exc2:
+            raise SandboxOpError(
+                "path_escape", 400, f"tar file target changed during write_tar: {member.name}"
+            ) from exc2
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SandboxOpError("path_escape", 400, f"tar file target is not a plain file: {member.name}")
+        os.fchmod(fd, mode)
+        src = tf.extractfile(member)
+        with os.fdopen(fd, "wb", closefd=False) as dst:
+            if src is not None:
+                shutil.copyfileobj(src, dst, 65536)
+        os.utime(fd, (member.mtime, member.mtime))
+    finally:
+        os.close(fd)
 
 
 def _archive_dirfd_to_tar(
@@ -3172,7 +3227,12 @@ def _archive_dirfd_to_tar(
     excludes: set[str],
     includes: set[str],
 ) -> None:
-    """Recursively archive a directory fd into tf without ever following symlinks."""
+    """Recursively archive a directory fd into tf without ever following a symlink.
+
+    Symlinks go in as symlinks with their target text, absolute or not (a
+    Python venv's bin/python -> /usr/bin/python3); only readlink touches them.
+    Sockets, pipes and devices are left out.
+    """
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
     for name in sorted(os.listdir(dir_fd)):
         if not prefix:
@@ -3186,20 +3246,17 @@ def _archive_dirfd_to_tar(
         except FileNotFoundError:
             continue
         if stat.S_ISLNK(st.st_mode):
-            link = os.readlink(name, dir_fd=dir_fd)
-            if link.startswith("/") or ".." in Path(link).parts:
-                raise SandboxOpError("path_escape", 400, f"symlink escapes sandbox root: {arcname}")
+            try:
+                link = os.readlink(name, dir_fd=dir_fd)
+            except (FileNotFoundError, OSError):
+                continue
             info = tarfile.TarInfo(name=arcname)
             info.type = tarfile.SYMTYPE
             info.linkname = link
+            info.mode = 0o777
             info.mtime = int(st.st_mtime)
             tf.addfile(info)
         elif stat.S_ISDIR(st.st_mode):
-            info = tarfile.TarInfo(name=arcname)
-            info.type = tarfile.DIRTYPE
-            info.mode = st.st_mode & 0o7777
-            info.mtime = int(st.st_mtime)
-            tf.addfile(info)
             try:
                 child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
             except FileNotFoundError:
@@ -3207,12 +3264,18 @@ def _archive_dirfd_to_tar(
             except OSError as exc:
                 raise SandboxOpError("path_escape", 400, f"directory swapped with symlink during read_tar: {arcname}") from exc
             try:
+                fst = os.fstat(child_fd)
+                info = tarfile.TarInfo(name=arcname)
+                info.type = tarfile.DIRTYPE
+                info.mode = fst.st_mode & 0o7777
+                info.mtime = int(fst.st_mtime)
+                tf.addfile(info)
                 _archive_dirfd_to_tar(tf, child_fd, arcname, excludes=set(), includes=set())
             finally:
                 os.close(child_fd)
         elif stat.S_ISREG(st.st_mode):
             try:
-                file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
             except FileNotFoundError:
                 continue
             except OSError as exc:
@@ -3220,17 +3283,15 @@ def _archive_dirfd_to_tar(
             try:
                 fst = os.fstat(file_fd)
                 if not stat.S_ISREG(fst.st_mode):
-                    raise SandboxOpError("path_escape", 400, f"entry is not a plain file: {arcname}")
+                    continue  # swapped for a pipe or device in between: left out, like one found as such
                 info = tarfile.TarInfo(name=arcname)
                 info.size = fst.st_size
                 info.mode = fst.st_mode & 0o7777
                 info.mtime = int(fst.st_mtime)
-                with os.fdopen(file_fd, "rb") as fobj:
-                    file_fd = -1
+                with os.fdopen(file_fd, "rb", closefd=False) as fobj:
                     tf.addfile(info, fileobj=fobj)
             finally:
-                if file_fd >= 0:
-                    os.close(file_fd)
+                os.close(file_fd)
 
 
 def _render_cmd(request: ExecRequest) -> str:
