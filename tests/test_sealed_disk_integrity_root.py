@@ -120,6 +120,8 @@ def _sealed_data(tmp_path: Path, dev: str, integrity: str | None) -> tuple[subpr
 def _close(name: str) -> None:
     """Close a mapping; udev may still hold it for a moment after a write (blkid probe)."""
     for _ in range(20):
+        if not os.path.exists(f"/dev/mapper/{name}"):
+            return  # already closed
         sh("udevadm", "settle", check=False)
         if sh("cryptsetup", "close", name, check=False).returncode == 0:
             return
