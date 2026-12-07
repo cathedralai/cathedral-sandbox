@@ -47,10 +47,13 @@ def mode() -> str:
 
 
 def dm_name(dm: str) -> str:
+    """The volume a dm-N belongs to. dm-crypt names the device under it in its AEAD
+    error (the dm-integrity layer, <volume>_dif), so that suffix is dropped."""
     try:
-        return (SYS_BLOCK / dm / "dm" / "name").read_text().strip() or dm
+        name = (SYS_BLOCK / dm / "dm" / "name").read_text().strip() or dm
     except OSError:
         return dm
+    return name[:-len("_dif")] if name.endswith("_dif") else name
 
 
 def parse(line: str) -> tuple[str, int] | None:

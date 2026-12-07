@@ -28,7 +28,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SEALED = ROOT / "room-kit" / "sealed"
 KEY_HEX = "c3" * 32
-SIZE_MIB = int(os.environ.get("CATHEDRAL_INTEGRITY_TEST_MIB", "256"))
+SIZE_MIB = int(os.environ.get("CATHEDRAL_INTEGRITY_TEST_MIB", "512"))  # mkfs.xfs needs 300 MB+
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("CATHEDRAL_ROOT_TESTS") != "1" or os.geteuid() != 0 or not shutil.which("cryptsetup"),

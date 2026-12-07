@@ -195,7 +195,7 @@ sudo modprobe dm_mod dm_crypt dm_integrity loop
 sudo env CATHEDRAL_ROOT_TESTS=1 python3 -m pytest -s -v tests/test_sealed_disk_integrity_root.py
 ```
 
-`CATHEDRAL_INTEGRITY_TEST_MIB` sets the loop disk size (default 256) for a
+`CATHEDRAL_INTEGRITY_TEST_MIB` sets the loop disk size (default 512; mkfs.xfs needs more than 300 MB) for a
 timing run. On the canary SNP hotel, after the roll: `journalctl -u
 sealed-hotel` shows `integrity tags written over the whole disk in N s`
 (data) and `scratch integrity tags written in N s` (scratch), and health shows

@@ -331,7 +331,7 @@ def _watch(tmp_path: Path, kmsg_lines: list[str], mode: str = "all"):
     kmsg.write_text("".join(line + "\n" for line in kmsg_lines))
     sysb = tmp_path / "sys"
     (sysb / "dm-3" / "dm").mkdir(parents=True)
-    (sysb / "dm-3" / "dm" / "name").write_text("sealed-data\n")
+    (sysb / "dm-3" / "dm" / "name").write_text("sealed-data_dif\n")  # dm-crypt names the layer under it
     env_file = tmp_path / "room.env"
     env_file.write_text(f"ROOM_DISK_INTEGRITY={mode}\n")
     status = tmp_path / "sealed-integrity.status"
