@@ -156,3 +156,29 @@ func TestHotelResourcesShowInTheOperatorHotelView(t *testing.T) {
 		t.Fatalf("deletes = %v", doc["deletes"])
 	}
 }
+
+// The autopilot page (AB#1189) reads mem_pct from the operator list: the
+// operator and read-only operator keys get the hotel's reading, a guest never.
+func TestOperatorCapacityShowsMemPctToOperatorsOnly(t *testing.T) {
+	tc := newChain(t)
+	f := tc.hotels["b"]
+	f.mu.Lock()
+	f.healthLive = map[string]any{"host_mem_used_pct": 71.4, "host_mem_used_gib": 91.4, "load1": 1.0}
+	f.mu.Unlock()
+	tc.b.syncHotel(context.Background(), tc.b.hotelByID("b"))
+	for _, key := range []string{"operator-key", "reader-key"} {
+		e, ok := operatorEntry(t, tc, key, "b")
+		if !ok || e["mem_pct"] != 71.4 {
+			t.Fatalf("%s: mem_pct = %v (listed %v), want 71.4", key, e["mem_pct"], ok)
+		}
+	}
+	status, doc := tc.call(t, "operator-key", "GET", "/v1/broker/hotels/b", nil)
+	if status != 200 || doc["mem_pct"] != 71.4 {
+		t.Fatalf("hotel view mem_pct: %d %v", status, doc["mem_pct"])
+	}
+	if g, ok := operatorEntry(t, tc, "key1", "b"); ok {
+		if _, has := g["mem_pct"]; has {
+			t.Fatalf("guest capacity view shows mem_pct: %v", g)
+		}
+	}
+}

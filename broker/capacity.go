@@ -402,6 +402,10 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			b.diskFullDoc(e.h, d)
 			b.memQuotaDoc(e.h, now, docs, d) // memory quota rule (quota_mem.go)
 			resourcesDoc(e.h, d)             // real RAM, disk split, open deletes (hotel_resources.go)
+			// mem_pct: the guest's memory in use (MemTotal - MemAvailable) from the last good
+			// health, as GET /v1/broker/hotels/<id> shows it; 0 before the first reading. Operator
+			// views only (the autopilot page reads it, AB#1189).
+			d["mem_pct"] = e.h.memPct
 			out = append(out, d)
 			b.addTotals(totals, e, now, sum)
 			continue

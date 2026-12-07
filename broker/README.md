@@ -599,6 +599,8 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   `room_data_used_pct` (null: no reading yet), `scratch_gib` (null: not set),
   `big_room_free_gib` (the largest room above 50 GiB the hotel takes now;
   null: no `scratch_gib`, admit line or reading), `big_room_held_gib`,
+  `mem_pct` (the guest's memory in use from its last good health, as
+  `GET /v1/broker/hotels/<id>` shows it; 0 before the first reading),
   `mem_quota_admit`, `quota_mem_gib`, `quota_mem_used_gib` and
   `quota_mem_free_gib` (null: no good read), `quota_mem_held_gib`,
   `quota_mem_read_age_seconds` and `free_rooms_by_mem_gib` (`"2"`, `"4"`,
