@@ -20,6 +20,7 @@ type wsHotel struct {
 	wmu     sync.Mutex
 	ws      map[string]map[string]bool // guest -> name -> exists
 	headers []string                   // X-Cathedral-Guest of each workspace call
+	failFor string                     // guest whose GET /v1/workspaces answers 500
 }
 
 func (f *wsHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +48,8 @@ func (f *wsHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n, _ := req["name"].(string)
 		mine[n] = true
 		writeJSON(w, 201, map[string]any{"name": n, "versions": []any{}})
+	case rest == "" && r.Method == "GET" && guest != "" && guest == f.failFor:
+		writeErr(w, 500, "internal", "workspace list failed")
 	case rest == "" && r.Method == "GET":
 		out := []map[string]any{}
 		for n := range mine {
@@ -79,7 +82,7 @@ func newWSChain(t *testing.T) *wsChain {
 		t.Fatal(err)
 	}
 	wc := &wsChain{testChain: &testChain{hotels: map[string]*fakeHotel{}}, ws: map[string]*wsHotel{}}
-	cfg := config{InsecureCookie: true, Guests: []guestConfig{
+	cfg := config{InsecureCookie: true, OperatorKeySHA256: sha("operator-key"), MinerEnrollKeySHA256: sha("enroller-key"), Guests: []guestConfig{
 		{ID: "g1", KeySHA256: sha("key1"), ViewTokenSHA256: sha("view1")},
 		{ID: "g2", KeySHA256: sha("key2")},
 	}}
