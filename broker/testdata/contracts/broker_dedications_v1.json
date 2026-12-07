@@ -1,0 +1,59 @@
+{
+  "name": "broker_dedications_v1",
+  "about": "Broker dedication routes (cathedral-sandbox #1008, AB#1180) exactly as polariscomputer #2526's client (polaris/services/cathedral_dedicated_plans.py BrokerDedications) sends and reads them. Operator key in Authorization: Bearer. All values are fake.",
+  "auth_header": "Bearer test-operator-key-not-real",
+  "error_shape": {"error": {"code": "<code>", "message": "<text>"}},
+  "cases": [
+    {
+      "name": "create_201",
+      "request": {"method": "POST", "path": "/v1/broker/dedications",
+                  "body": {"hotel": "test-hotel-1", "client_id": "ded-0123456789abcdef0123", "label": "user:00000000-0000-4000-8000-000000000001"}},
+      "response": {"status": 201, "body": {
+        "client_id": "ded-0123456789abcdef0123", "guest_id": "ded-0123456789abcdef0123", "hotel": "test-hotel-1",
+        "label": "user:00000000-0000-4000-8000-000000000001", "active": true, "needs_reseal": false,
+        "source": "dedication", "adopted": false, "state": "reserved", "rooms_in_use": 0,
+        "hotel_spec": {"id": "test-hotel-1", "vcpu": 32, "ram_gib": 128, "slots": 20, "scratch_gib": 900,
+                       "measurement": "test-measurement-not-real", "endpoint": "https://broker.test"},
+        "api_key": "test-key-not-real"}},
+      "client_expects": {"hotel_id": "test-hotel-1", "guest_id": "ded-0123456789abcdef0123", "api_key": "test-key-not-real",
+                         "spec": {"vcpu": 32, "ram_gib": 128, "disk_gib": 900, "slots": 20, "build": "test-measurement-not-real"}}
+    },
+    {
+      "name": "create_replay_after_lost_reply",
+      "about": "Same client_id again: the broker answers 409 dedication_exists and never shows the key twice. The client recovers the dedication from GET /v1/broker/dedications plus GET /v1/broker/hotels, with no key.",
+      "request": {"method": "POST", "path": "/v1/broker/dedications",
+                  "body": {"hotel": "test-hotel-1", "client_id": "ded-0123456789abcdef0123", "label": "user:00000000-0000-4000-8000-000000000001"}},
+      "response": {"status": 409, "body": {"error": {"code": "dedication_exists", "message": "dedication_exists"}}},
+      "followups": [
+        {"request": {"method": "GET", "path": "/v1/broker/dedications"},
+         "response": {"status": 200, "body": {"dedications": [{
+           "client_id": "ded-0123456789abcdef0123", "guest_id": "ded-0123456789abcdef0123", "hotel": "test-hotel-1",
+           "label": "user:00000000-0000-4000-8000-000000000001", "active": true, "needs_reseal": false,
+           "source": "dedication", "adopted": false, "state": "reserved", "rooms_in_use": 0}]}}},
+        {"request": {"method": "GET", "path": "/v1/broker/hotels"},
+         "response": {"status": 200, "body": {"hotels": [{
+           "id": "test-hotel-1", "slots": 20, "threads": 32, "ram_gib": 128, "scratch_gib": 900,
+           "admission": {"measurement": "test-measurement-not-real"},
+           "dedicated_to": "ded-0123456789abcdef0123", "dedication_source": "dedication", "needs_reseal": false}]}}}
+      ],
+      "client_expects": {"hotel_id": "test-hotel-1", "guest_id": "ded-0123456789abcdef0123", "api_key": null,
+                         "spec": {"vcpu": 32, "ram_gib": 128, "disk_gib": 900, "slots": 20, "build": "test-measurement-not-real"}}
+    },
+    {
+      "name": "delete_200",
+      "request": {"method": "DELETE", "path": "/v1/broker/dedications/ded-0123456789abcdef0123"},
+      "response": {"status": 200, "body": {
+        "client_id": "ded-0123456789abcdef0123", "guest_id": "ded-0123456789abcdef0123", "hotel": "test-hotel-1",
+        "label": "", "active": false, "needs_reseal": true, "source": "dedication", "adopted": false,
+        "state": "ended", "rooms_in_use": 0}},
+      "client_expects": {"ok": true}
+    },
+    {
+      "name": "delete_409_rooms_active",
+      "about": "Live rooms on the hotel: the broker code is client_busy (client_holds_data and holdings_unknown are the other no-change refusals). Nothing changes.",
+      "request": {"method": "DELETE", "path": "/v1/broker/dedications/ded-0123456789abcdef0123"},
+      "response": {"status": 409, "body": {"error": {"code": "client_busy", "message": "client_busy"}}},
+      "client_expects": {"refused": {"status": 409, "code": "client_busy"}}
+    }
+  ]
+}

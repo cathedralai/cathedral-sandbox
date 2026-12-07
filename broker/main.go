@@ -774,6 +774,9 @@ type guestState struct {
 	// selfServe: a self-serve guest (self_serve.go), not from the config
 	// file. Set when the guest is built; never changes.
 	selfServe bool
+	// dedicated: the guest of a hotel dedication (dedications.go), not from
+	// the config file. Set when the guest is built; never changes.
+	dedicated bool
 }
 
 type broker struct {
@@ -891,6 +894,10 @@ type broker struct {
 	// selfServe: the self-serve guests (self_serve.go). nil: no self_serve
 	// config.
 	selfServe *selfServeState
+
+	// dedications: hotels dedicated to one client each (dedications.go,
+	// AB#1180). Always set by loadBroker.
+	dedications *dedicationState
 
 	// vms: the customer VMs on vm_hosts (vms.go, AB#991). nil: vms_enabled
 	// is off.
@@ -1041,6 +1048,10 @@ func loadBroker(path string) (*broker, error) {
 	// After the config file guests (the file wins an id) and before the
 	// allowances (a self-serve guest is metered).
 	if err := b.loadSelfServe(); err != nil {
+		return nil, fmt.Errorf("state: %w", err)
+	}
+	// After the config file and self-serve guests: either one wins an id.
+	if err := b.loadDedications(); err != nil {
 		return nil, fmt.Errorf("state: %w", err)
 	}
 	if err := b.loadAllowances(); err != nil {
@@ -4259,6 +4270,14 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(p, "/v1/broker/storage/") {
 		b.handleStorageAdmin(w, r, strings.TrimPrefix(p, "/v1/broker/storage/")) // operator key; the read key GETs (vm_storage_admin.go)
+		return
+	}
+	if p == "/v1/broker/dedications" || strings.HasPrefix(p, "/v1/broker/dedications/") {
+		b.handleDedications(w, r, strings.TrimPrefix(p, "/v1/broker/dedications")) // operator key only (dedications.go)
+		return
+	}
+	if p == "/v1/broker/hotels" && r.Method == "GET" && b.isOperator(r) {
+		b.handleOperatorHotels(w) // every hotel with its owner; a guest key gets its own list (handleHotels)
 		return
 	}
 	if p == "/v1/broker/guests" || strings.HasPrefix(p, "/v1/broker/guests/") {
