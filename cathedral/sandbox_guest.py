@@ -411,26 +411,35 @@ def parse_image_probe(code: int, out: str) -> tuple[bool, str] | None:
     return match.group(1) == "1", match.group(2)
 
 
+# Official Docker Hub "docker" library images with a DinD tag: dind, <ver>-dind,
+# optionally -rootless and/or -alpine<ver>, optionally pinned by digest.
 _OFFICIAL_DIND_IMAGE_RE = re.compile(
     r"^(?:(?:docker\.io|index\.docker\.io)/)?(?:library/)?docker:"
-    r"(?:dind(?:-rootless)?|[0-9][0-9a-z._-]*-dind(?:-rootless)?)"
+    r"(?:[0-9][0-9a-z._]*-)?dind(?:-rootless)?(?:-alpine[0-9.]+)?"
     r"(?:@sha256:[0-9a-f]{64})?$"
 )
 
 
 def is_dind_image(image: str) -> bool:
-    """True only for official Docker-in-Docker library images or explicit operator allowlist."""
+    """True when the image is a Docker-in-Docker base used for compose tasks.
+
+    A DinD image starts --privileged (inside the room runtime). By default any
+    reference holding "docker:" and "dind" counts, as before.
+    CATHEDRAL_DIND_STRICT_IMAGES=1 (F-17) narrows that to the official Docker
+    Hub docker library DinD tags plus the exact references listed in
+    CATHEDRAL_DIND_IMAGE_ALLOWLIST (comma separated); any other image then
+    starts as a plain room.
+    """
     lowered = image.strip().lower()
     if not lowered:
         return False
+    if os.environ.get("CATHEDRAL_DIND_STRICT_IMAGES") != "1":
+        return "docker:" in lowered and "dind" in lowered
     if _OFFICIAL_DIND_IMAGE_RE.fullmatch(lowered) is not None:
         return True
-    allow_raw = os.environ.get("CATHEDRAL_DIND_IMAGE_ALLOWLIST", "").strip()
-    if allow_raw:
-        allowed = {entry.strip().lower() for entry in allow_raw.split(",") if entry.strip()}
-        if lowered in allowed:
-            return True
-    return False
+    allow_raw = os.environ.get("CATHEDRAL_DIND_IMAGE_ALLOWLIST", "")
+    allowed = {entry.strip().lower() for entry in allow_raw.split(",") if entry.strip()}
+    return lowered in allowed
 
 
 class RoomNetworkPool:
