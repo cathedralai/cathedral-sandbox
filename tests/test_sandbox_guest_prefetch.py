@@ -14,7 +14,7 @@ import pytest
 from cathedral.sandbox_api import PrefetchRequest
 from cathedral.sandbox_guest import DockerGuestProvider
 from cathedral.sandbox_server import SandboxApplication
-from tests.fake_docker_cli import FakeDocker, install
+from tests.fake_docker_cli import FakeDocker, hub_pin, install
 
 AUTH = {"username": "robot", "password": "s3cret-token"}
 
@@ -45,7 +45,7 @@ def test_prefetch_with_registry_login_uses_a_temp_config_that_is_deleted(fake, p
 
 def test_prefetch_without_login_still_works(fake, provider) -> None:
     provider.prefetch(PrefetchRequest(images=("alpine:3.20",)))
-    assert fake.calls_of("pull") == [["pull", "alpine:3.20"]]
+    assert fake.calls_of("pull") == [["pull", hub_pin("alpine:3.20")]]
     assert "pull_auth" not in fake.state
 
 

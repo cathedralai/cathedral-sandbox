@@ -17,7 +17,7 @@ from cathedral.sandbox_api import CreateSandboxRequest, ImageSource, PrefetchReq
 from cathedral.sandbox_guest import DockerGuestProvider, mirror_ref
 from cathedral.sandbox_provider import SandboxOpError
 from cathedral.sandbox_server import SandboxApplication
-from tests.fake_docker_cli import FakeDocker, install
+from tests.fake_docker_cli import FakeDocker, hub_pin, install
 
 
 @pytest.fixture
@@ -45,7 +45,7 @@ def test_second_create_of_same_image_does_not_pull(fake: FakeDocker) -> None:
     try:
         _create(provider)
         _create(provider, digest="c")
-        assert fake.calls_of("pull") == [["pull", "alpine:3.20"]]
+        assert fake.calls_of("pull") == [["pull", hub_pin("alpine:3.20")]]
     finally:
         provider.close()
 
@@ -57,9 +57,9 @@ def test_image_already_local_is_not_pulled(fake: FakeDocker) -> None:
     provider = DockerGuestProvider()
     try:
         _create(provider)
-        assert fake.calls_of("pull") == [["pull", "alpine:3.20"]]
+        assert fake.calls_of("pull") == [["pull", hub_pin("alpine:3.20")]]
         _create(provider, digest="c")
-        assert fake.calls_of("pull") == [["pull", "alpine:3.20"]]
+        assert fake.calls_of("pull") == [["pull", hub_pin("alpine:3.20")]]
     finally:
         provider.close()
 
@@ -69,7 +69,7 @@ def test_prefetch_always_refreshes(fake: FakeDocker) -> None:
     provider = DockerGuestProvider()
     try:
         provider.prefetch(PrefetchRequest(images=("alpine:3.20",)))
-        assert fake.calls_of("pull") == [["pull", "alpine:3.20"]]
+        assert fake.calls_of("pull") == [["pull", hub_pin("alpine:3.20")]]
     finally:
         provider.close()
 
@@ -110,11 +110,11 @@ def test_cached_image_is_inspected_once_on_create(fake: FakeDocker) -> None:
     provider = DockerGuestProvider()
     try:
         _create(provider)
-        assert fake.calls_of("pull") == [["pull", "alpine:3.20"]]
+        assert fake.calls_of("pull") == [["pull", hub_pin("alpine:3.20")]]
         inspects = [c for c in fake.calls_of("image", "inspect") if c[-1] == "alpine:3.20"]
         assert len(inspects) >= 1
         _create(provider, digest="c")
-        assert fake.calls_of("pull") == [["pull", "alpine:3.20"]]
+        assert fake.calls_of("pull") == [["pull", hub_pin("alpine:3.20")]]
     finally:
         provider.close()
 
@@ -124,10 +124,10 @@ def test_absent_image_is_pulled_then_inspected(fake: FakeDocker) -> None:
     provider = DockerGuestProvider()
     try:
         _create(provider)
-        assert fake.calls_of("pull") == [["pull", "alpine:3.20"]]
+        assert fake.calls_of("pull") == [["pull", hub_pin("alpine:3.20")]]
         record = provider._inner._images["alpine:3.20"]  # noqa: SLF001
         assert record["size_bytes"] == 4321
-        assert record["digest"] == "alpine:3.20@sha256:" + "cd" * 32
+        assert record["digest"] == hub_pin("alpine:3.20")
     finally:
         provider.close()
 
@@ -161,19 +161,24 @@ def test_registry_mirror_is_used_for_docker_hub(fake: FakeDocker, monkeypatch) -
     provider = DockerGuestProvider()
     try:
         _create(provider)
-        assert fake.calls_of("pull") == [["pull", "mirror.gcr.io/library/alpine:3.20"]]
-        assert fake.calls_of("tag") == [["tag", "mirror.gcr.io/library/alpine:3.20", "alpine:3.20"]]
+        # By the digest registry-1.docker.io gave the tag, never by the tag (the mirror only serves bytes).
+        mirrored = hub_pin("alpine:3.20", "mirror.gcr.io")
+        assert fake.calls_of("pull") == [["pull", mirrored]]
+        assert fake.calls_of("tag") == [["tag", mirrored, "alpine:3.20"]]
     finally:
         provider.close()
 
 
 def test_registry_mirror_failure_falls_back_to_direct_pull(fake: FakeDocker, monkeypatch) -> None:
     monkeypatch.setenv("CATHEDRAL_SANDBOX_REGISTRY_MIRROR", "mirror.gcr.io")
-    fake.set(pull_fail=["mirror.gcr.io/library/alpine:3.20"])
+    fake.set(pull_fail=[hub_pin("alpine:3.20", "mirror.gcr.io")])
     provider = DockerGuestProvider()
     try:
         _create(provider)
-        assert [c[-1] for c in fake.calls_of("pull")] == ["mirror.gcr.io/library/alpine:3.20", "alpine:3.20"]
+        assert [c[-1] for c in fake.calls_of("pull")] == [
+            hub_pin("alpine:3.20", "mirror.gcr.io"),
+            hub_pin("alpine:3.20"),
+        ]
     finally:
         provider.close()
 
@@ -420,7 +425,7 @@ def test_cold_burst_of_one_image_pulls_once(fake: FakeDocker) -> None:
     provider = DockerGuestProvider()
     try:
         assert _burst(provider, "acme/cold:1", 4) == [None] * 4
-        assert fake.calls_of("pull") == [["pull", "acme/cold:1"]]
+        assert fake.calls_of("pull") == [["pull", hub_pin("acme/cold:1")]]
     finally:
         provider.close()
 
@@ -537,7 +542,7 @@ def test_no_login_keeps_the_mirror(fake: FakeDocker, monkeypatch) -> None:
     provider = DockerGuestProvider()
     try:
         _create(provider, image="acme/tool:1")
-        assert fake.calls_of("pull") == [["pull", "mirror.gcr.io/acme/tool:1"]]
+        assert fake.calls_of("pull") == [["pull", hub_pin("acme/tool:1", "mirror.gcr.io")]]
     finally:
         provider.close()
 
@@ -553,6 +558,6 @@ def test_another_owner_cannot_start_the_hub_alias_from_cache(fake: FakeDocker) -
         with pytest.raises(SandboxOpError) as err:
             provider.create(request, api_key="other", idempotency=None, body_digest="2")
         assert err.value.code in ("image_not_owned", "image_pull_failed")
-        assert fake.calls_of("pull")[-1] == ["pull", "registry-1.docker.io/acme/private:1"]
+        assert fake.calls_of("pull")[-1] == ["pull", hub_pin("registry-1.docker.io/acme/private:1")]
     finally:
         provider.close()
