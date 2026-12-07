@@ -617,6 +617,7 @@ def fetch(url: str, cache: str, name: str) -> bytes:
     os.makedirs(cache, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".kds-", dir=cache)
     try:
+        os.fchmod(fd, 0o644)  # mkstemp makes 0600; keep the mode the cache files had before (public AMD certificates)
         with os.fdopen(fd, "wb") as f:
             fd = -1
             f.write(data)
@@ -637,7 +638,8 @@ def pss_verify(issuer: x509.Certificate, cert: x509.Certificate) -> None:
         issuer.public_key().verify(cert.signature, cert.tbs_certificate_bytes,
                                    padding.PSS(mgf=padding.MGF1(hashes.SHA384()), salt_length=48), hashes.SHA384())
     except InvalidSignature as exc:
-        raise Fail("an AMD certificate is not signed by the one above") from exc
+        # Same words the CLI and check 1 printed when InvalidSignature escaped, so every verdict text is unchanged.
+        raise Fail("an AMD certificate is not signed by the one above it in the chain") from exc
 
 
 def ext_int(cert: x509.Certificate, oid: str) -> int:

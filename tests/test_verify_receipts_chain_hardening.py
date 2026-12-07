@@ -1,4 +1,4 @@
-"""Tests for RK-07 fixes in room-kit/verify_receipts.py: InvalidSignature -> Fail, opt-in VMPL 0, atomic KDS cache."""
+"""Hardening tests for room-kit/verify_receipts.py: InvalidSignature -> Fail, opt-in VMPL 0, atomic KDS cache."""
 
 from __future__ import annotations
 
@@ -18,10 +18,10 @@ _VR_PATH = Path(__file__).resolve().parents[1] / "room-kit" / "verify_receipts.p
 
 
 def _load_vr():
-    spec = importlib.util.spec_from_file_location("verify_receipts_rk07", _VR_PATH)
+    spec = importlib.util.spec_from_file_location("verify_receipts_chain_hardening", _VR_PATH)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["verify_receipts_rk07"] = mod
+    sys.modules["verify_receipts_chain_hardening"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -54,7 +54,7 @@ def test_pss_verify_raises_fail_not_unhandled_invalid_signature() -> None:
         .not_valid_after(now + datetime.timedelta(days=1))
         .sign(k2, hashes.SHA384())
     )
-    with pytest.raises(vr.Fail, match="not signed by the one above"):
+    with pytest.raises(vr.Fail, match="^an AMD certificate is not signed by the one above it in the chain$"):
         vr.pss_verify(cert1, cert2)
 
 
@@ -93,3 +93,49 @@ def test_fetch_writes_kds_cache_atomically(
     assert len(replace_calls) == 1
     assert (cache / "Genoa-cert_chain.pem").read_bytes() == b"cert-data"
     assert not any(p.name.startswith(".kds-") for p in cache.iterdir())
+
+
+def test_verify_amd_default_does_not_check_vmpl() -> None:
+    """Off by default: a VMPL 1 report (Turin SVSM) is not refused for its VMPL; it goes on to the next check."""
+    report = bytearray(0x4A0)
+    report[0:4] = (3).to_bytes(4, "little")
+    report[0x30:0x34] = (1).to_bytes(4, "little")
+    rep = vr.parse_report(bytes(report))
+    with pytest.raises(vr.Fail) as info:
+        vr.verify_amd(bytes(report), rep, "Bergamo", "/nonexistent", None)
+    assert "VMPL" not in str(info.value)
+
+
+def test_fetch_cache_file_keeps_readable_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(vr.urllib.request, "urlopen", lambda url, timeout=30: _FakeResp(b"cert-data"))
+    old = vr.os.umask(0o022)
+    try:
+        vr.fetch("https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain", str(tmp_path), "Genoa-cert_chain.pem")
+    finally:
+        vr.os.umask(old)
+    assert ((tmp_path / "Genoa-cert_chain.pem").stat().st_mode & 0o777) == 0o644
+
+
+def test_fetch_failed_write_leaves_no_partial_cache_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _boom(src: str, dst: str) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(vr.urllib.request, "urlopen", lambda url, timeout=30: _FakeResp(b"cert-data"))
+    monkeypatch.setattr(vr.os, "replace", _boom)
+    with pytest.raises(OSError):
+        vr.fetch("https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain", str(tmp_path), "Genoa-cert_chain.pem")
+    assert list(tmp_path.iterdir()) == []
