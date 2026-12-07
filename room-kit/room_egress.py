@@ -1001,35 +1001,123 @@ class Resolver:
         return local if local is not None else await self.forward(query)
 
 
+# Bounded concurrency and timeouts for the hotel DNS listeners. Without these,
+# one room flooding UDP or opening slow TCP DNS sockets can exhaust FDs or RAM.
+DNS_UDP_GLOBAL_MAX = 512
+DNS_UDP_PER_ROOM_MAX = 64
+DNS_TCP_GLOBAL_MAX = 256
+DNS_TCP_PER_ROOM_MAX = 32
+DNS_TCP_HEAD_TIMEOUT = 30.0
+DNS_TCP_READ_TIMEOUT = 5.0
+DNS_QUERY_TIMEOUT = 10.0
+
+
+class DNSGate:
+    """Bounded global + per-room concurrency counter for DNS queries/connections."""
+
+    def __init__(self, global_max: int, per_room_max: int):
+        self.global_max = max(1, int(global_max))
+        self.per_room_max = max(1, int(per_room_max))
+        self.total = 0
+        self.by_ip: dict[str, int] = {}
+
+    def try_acquire(self, ip: str) -> bool:
+        if self.total >= self.global_max:
+            return False
+        cur = self.by_ip.get(ip, 0)
+        if cur >= self.per_room_max:
+            return False
+        self.total += 1
+        self.by_ip[ip] = cur + 1
+        return True
+
+    def release(self, ip: str) -> None:
+        if self.total > 0:
+            self.total -= 1
+        cur = self.by_ip.get(ip, 0) - 1
+        if cur <= 0:
+            self.by_ip.pop(ip, None)
+        else:
+            self.by_ip[ip] = cur
+
+
 class DNSUDP(asyncio.DatagramProtocol):
-    def __init__(self, resolver: Resolver):
+    def __init__(
+        self,
+        resolver: Resolver,
+        *,
+        gate: DNSGate | None = None,
+        query_timeout: float = DNS_QUERY_TIMEOUT,
+    ):
         self.resolver = resolver
+        self.gate = gate if gate is not None else DNSGate(DNS_UDP_GLOBAL_MAX, DNS_UDP_PER_ROOM_MAX)
+        self.query_timeout = query_timeout
+        self._tasks: set[asyncio.Task] = set()
+        self.dropped = 0
 
     def connection_made(self, transport):
         self.transport = transport
 
     def datagram_received(self, data, addr):
+        ip = addr[0]
+        if not self.gate.try_acquire(ip):
+            self.dropped += 1
+            return
+
         async def go():
-            out = await self.resolver.answer(addr[0], data)
-            if out:
-                self.transport.sendto(out, addr)
-        asyncio.ensure_future(go())
+            try:
+                out = await asyncio.wait_for(self.resolver.answer(ip, data), self.query_timeout)
+                if out and not self.transport.is_closing():
+                    self.transport.sendto(out, addr)
+            except (asyncio.TimeoutError, OSError):
+                pass
+            finally:
+                self.gate.release(ip)
+
+        try:
+            task = asyncio.ensure_future(go())
+        except Exception:
+            self.gate.release(ip)
+            raise
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
 
-async def dns_tcp(resolver: Resolver, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-    ip = writer.get_extra_info("peername")[0]
+async def dns_tcp(
+    resolver: Resolver,
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    gate: DNSGate | None = None,
+    head_timeout: float = DNS_TCP_HEAD_TIMEOUT,
+    body_timeout: float = DNS_TCP_READ_TIMEOUT,
+    query_timeout: float = DNS_QUERY_TIMEOUT,
+):
+    peer = writer.get_extra_info("peername")
+    ip = peer[0] if peer else ""
+    acquired = False
+    if gate is not None:
+        if not gate.try_acquire(ip):
+            writer.close()
+            return
+        acquired = True
     try:
         while True:
-            head = await asyncio.wait_for(reader.readexactly(2), 30)
-            query = await reader.readexactly(struct.unpack("!H", head)[0])
-            out = await resolver.answer(ip, query)
+            head = await asyncio.wait_for(reader.readexactly(2), head_timeout)
+            length = struct.unpack("!H", head)[0]
+            if length == 0:
+                break
+            query = await asyncio.wait_for(reader.readexactly(length), body_timeout)
+            out = await asyncio.wait_for(resolver.answer(ip, query), query_timeout)
             if not out:
                 break
             writer.write(struct.pack("!H", len(out)) + out)
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), body_timeout)
     except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
         pass
     finally:
+        if acquired and gate is not None:
+            gate.release(ip)
         writer.close()
 
 
@@ -1194,11 +1282,22 @@ def http_error(status: int, reason: str, text: str) -> bytes:
 # DNS and the proxy for every room on the hotel; without a cap one room could
 # use every file descriptor it has.
 PROXY_PER_ROOM_MAX = 256
+# Generous bidirectional idle timeout so long-lived SSE/LLM streams stay open
+# while completely silent abandoned tunnels eventually free their FDs.
+PROXY_IDLE_TIMEOUT = float(os.environ.get("ROOM_EGRESS_IDLE_TIMEOUT_SECONDS", "3600") or "3600")
+
+
+def _abort_writer(w) -> None:
+    try:
+        w.transport.abort()
+    except Exception:  # noqa: BLE001 - closing is best effort
+        pass
 
 
 class Proxy:
     def __init__(self, table: Table, resolve=resolve_ipv4, addr_ok=public_ipv4, secrets: SecretStore | None = None,
-                 tls_context: ssl.SSLContext | None = None, tls_port: int = 443, per_room_max: int = PROXY_PER_ROOM_MAX):
+                 tls_context: ssl.SSLContext | None = None, tls_port: int = 443, per_room_max: int = PROXY_PER_ROOM_MAX,
+                 idle_timeout: float | None = None):
         self.table = table
         self.resolve, self.addr_ok = resolve, addr_ok
         # Credentials (#304): plain HTTP from the room, TLS to the host.
@@ -1206,9 +1305,11 @@ class Proxy:
         self.tls_context = tls_context
         self.tls_port = tls_port
         self.lock = threading.Lock()
-        self.active: dict[str, set] = {}  # room ip -> {(name, writer, upstream writer)}
+        self.active: dict[str, set] = {}  # room ip -> {(name, port, writer, upstream writer)}
         self.per_room_max = per_room_max
         self.pending: dict[str, int] = {}  # room ip -> connections being handled
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.idle_timeout: float = PROXY_IDLE_TIMEOUT if idle_timeout is None else idle_timeout
 
     def admit(self, ip: str) -> bool:
         """Take one connection slot for ip; False when the room is at its cap."""
@@ -1231,16 +1332,28 @@ class Proxy:
         """After a policy change, close this room's connections the new policy does not allow."""
         with self.lock:
             conns = list(self.active.get(room.ip, ()))
+            default_loop = self._loop
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
         for item in conns:
             name, conn_port, w1, w2 = item
             if not room.policy.allows_name(name, conn_port):
                 for w in (w1, w2):
-                    try:
-                        w.transport.abort()
-                    except Exception:  # noqa: BLE001 - closing is best effort
-                        pass
+                    w_loop = getattr(w, "_loop", None) or default_loop
+                    if w_loop is not None and not w_loop.is_closed() and w_loop is not running_loop:
+                        try:
+                            w_loop.call_soon_threadsafe(_abort_writer, w)
+                        except RuntimeError:
+                            pass
+                    else:
+                        _abort_writer(w)
 
     async def handle(self, reader, writer, port: int, tls: bool):
+        loop = asyncio.get_running_loop()
+        with self.lock:
+            self._loop = loop
         ip = writer.get_extra_info("peername")[0]
         up_w = None
         if not self.admit(ip):
@@ -1302,7 +1415,11 @@ class Proxy:
                 if not (self.table.policy_of(ip) or Policy("deny_all")).allows_name(name, port):
                     return
                 up_w.write(first)
-                await asyncio.gather(pipe(reader, up_w), pipe(up_r, writer))
+                activity = [time.monotonic()]
+                await asyncio.gather(
+                    pipe(reader, up_w, idle_timeout=self.idle_timeout, activity=activity),
+                    pipe(up_r, writer, idle_timeout=self.idle_timeout, activity=activity),
+                )
             finally:
                 with self.lock:
                     self.active.get(ip, set()).discard(item)
@@ -1318,15 +1435,52 @@ class Proxy:
                         pass
 
 
-async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter):
+async def pipe(
+    src: asyncio.StreamReader,
+    dst: asyncio.StreamWriter,
+    *,
+    idle_timeout: float = PROXY_IDLE_TIMEOUT,
+    activity: list[float] | None = None,
+):
+    """Copy bytes from *src* to *dst* until EOF or bidirectional idle timeout.
+
+    When both halves share *activity*, traffic in either direction keeps the
+    tunnel alive so asymmetric streams (e.g. SSE or large downloads) are never
+    half-closed prematurely.
+    """
+    shared = activity if activity is not None else [time.monotonic()]
+    use_timeout = idle_timeout is not None and idle_timeout > 0
     try:
         while True:
-            data = await src.read(65536)
+            if use_timeout:
+                remaining = idle_timeout - (time.monotonic() - shared[0])
+                if remaining <= 0:
+                    try:
+                        dst.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+                try:
+                    data = await asyncio.wait_for(src.read(65536), remaining)
+                except asyncio.TimeoutError:
+                    if time.monotonic() - shared[0] >= idle_timeout:
+                        try:
+                            dst.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        break
+                    continue
+            else:
+                data = await src.read(65536)
             if not data:
                 break
+            shared[0] = time.monotonic()
             dst.write(data)
-            await dst.drain()
-    except (OSError, asyncio.CancelledError):
+            if use_timeout:
+                await asyncio.wait_for(dst.drain(), idle_timeout)
+            else:
+                await dst.drain()
+    except (OSError, asyncio.CancelledError, asyncio.TimeoutError):
         pass
     finally:
         try:
@@ -1506,10 +1660,16 @@ def bound_socket(kind: int, addr: str, port: int) -> socket.socket:
 
 async def serve(table: Table, proxy: Proxy, resolver: Resolver, gateways: list[str], ports: tuple[int, int, int]):
     loop = asyncio.get_running_loop()
+    proxy._loop = loop
     dns_port, http_port, tls_port = ports
+    udp_gate = DNSGate(DNS_UDP_GLOBAL_MAX, DNS_UDP_PER_ROOM_MAX)
+    tcp_gate = DNSGate(DNS_TCP_GLOBAL_MAX, DNS_TCP_PER_ROOM_MAX)
     for gw in gateways:
-        await loop.create_datagram_endpoint(lambda: DNSUDP(resolver), sock=bound_socket(socket.SOCK_DGRAM, gw, dns_port))
-        for port, handler in ((dns_port, lambda r, w: dns_tcp(resolver, r, w)),
+        await loop.create_datagram_endpoint(
+            lambda: DNSUDP(resolver, gate=udp_gate),
+            sock=bound_socket(socket.SOCK_DGRAM, gw, dns_port),
+        )
+        for port, handler in ((dns_port, lambda r, w: dns_tcp(resolver, r, w, gate=tcp_gate)),
                               (http_port, lambda r, w: proxy.handle(r, w, 80, False)),
                               (tls_port, lambda r, w: proxy.handle(r, w, 443, True))):
             s = bound_socket(socket.SOCK_STREAM, gw, port)
