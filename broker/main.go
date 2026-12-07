@@ -557,6 +557,7 @@ type hotel struct {
 	bigPending   int // whole disk GiB of the creates above bigRoomDiskGiB in queued and creating (disk.go)
 	memPending   int // memory GiB of the creates in queued and creating (quota_mem.go)
 	backoffUntil time.Time
+	restReason   string          // the refusal reason of the create that started the rest (refusal.go)
 	secretCalls  int             // secret calls admitted here and not ended (custom_guest_hold.go)
 	secretClosed string          // the launch whose kit_down PATCH closed secret admission here; memory only
 	ok           bool            // health answered within okWindow, or room calls did (see syncHotel)
@@ -1554,8 +1555,24 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 	var lost []*hotel
 	var lostUntil time.Time
 	var lostGuarded []*hotel
+	// honest_refusals (refusal.go): read once per create. reasons: why each
+	// hotel this create tried did not start the room.
+	b.mu.Lock()
+	honest, maxAttempts := g.limits.HonestRefusals, b.createMaxAttempts(g)
+	b.mu.Unlock()
+	reasons := map[*hotel]string{}
 	finish := func(r createResult) createResult {
 		r.lost, r.lostUntil, r.lostGuarded = lost, lostUntil, lostGuarded
+		if honest && pl.fresh == nil && (r.status == 429 || r.status >= 500) {
+			also := ""
+			if e, _ := r.doc["error"].(map[string]string); e["code"] == "create_timeout" {
+				also = refusalCreateTimeout
+			}
+			b.mu.Lock()
+			refusal := b.refusalDoc(pl, reasons, also)
+			b.mu.Unlock()
+			r = withRefusal(r, refusal)
+		}
 		return r
 	}
 	asked, fellBack := pl, false
@@ -1566,7 +1583,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 	origBody := body
 	// size: read from body at the first retry of a metered create (allowance.go).
 	var size *createSize
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 && pl.fresh != nil {
 			// A fresh create goes to its one hotel once (AB#683): what that
 			// hotel answered, or that it was never sent, is the answer.
@@ -1785,6 +1802,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			// never sent, so no room can exist there: not lost, nothing to
 			// reap, and the hotel is not resting. Try another hotel.
 			h.release(rm)
+			reasons[h] = refusalHotelBusy
 			b.mu.Unlock()
 			last = createResult{status: 503, header: http.Header{"Retry-After": {strconv.Itoa(hotelBusyRetryAfter)}},
 				doc: errDoc("sold_out", "hotel "+h.cfg.ID+hotelBusyMessage)}
@@ -1820,6 +1838,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			b.mu.Unlock()
 			b.finishReap(h, rm, turned)
 			b.dropRoomStorage(hipID)
+			reasons[h] = refusalKitMismatch
 			last = createResult{status: 409, doc: errDoc("tunables_unavailable",
 				"hotel "+h.cfg.ID+" does not apply per-room tunables (room kit without them)")}
 			continue
@@ -1894,6 +1913,8 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				ra = 2
 			}
 			b.restHotelLocked(h, time.Duration(ra)*time.Second, g, "answered 429")
+			reasons[h] = hotelRefusalReason(429, out, nil)
+			h.restReason = reasons[h]
 			b.mu.Unlock()
 			last = createResult{status: 429, header: http.Header{"Retry-After": {strconv.Itoa(ra)}}, body: out}
 			continue // try another hotel
@@ -1936,7 +1957,9 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 					}
 				}
 				b.restHotelLocked(h, hotelFailBackoff, g, why)
+				h.restReason = hotelRefusalReason(status, out, err)
 			}
+			reasons[h] = hotelRefusalReason(status, out, err)
 			// The hotel may hold a room it did not report: its answer was
 			// lost, or it (or a proxy in front of it, as on a miner hotel)
 			// failed after the room started. Its rooms of this request are
@@ -3487,6 +3510,7 @@ func (b *broker) handleStats(w http.ResponseWriter, r *http.Request, g *guestSta
 		return
 	}
 	hotels := []any{}
+	now := time.Now()
 	for _, h := range b.hotelList() {
 		running := 0
 		for _, rm := range h.rooms {
@@ -3495,7 +3519,7 @@ func (b *broker) handleStats(w http.ResponseWriter, r *http.Request, g *guestSta
 			}
 		}
 		pullsUsed, refillPulls := h.createPulls.slotUse()
-		hotels = append(hotels, map[string]any{
+		row := map[string]any{
 			"id": h.cfg.ID, "ok": h.ok, "drain": h.drain(), "list_silent": h.listSilent, "sealed": h.cfg.Sealed, "slots": h.slots, "broker_running": running, "queued": h.queued, "creating": h.creating,
 			"api_running": h.apiRunning, "api_deleting": h.apiDeleting, "containers": h.containers,
 			"runtime": h.hotelRuntime(), "kernel_isolation": h.kernelIsolation, "guest_port_ws": h.guestPortWS.Load(),
@@ -3503,7 +3527,14 @@ func (b *broker) handleStats(w http.ResponseWriter, r *http.Request, g *guestSta
 			"created": h.created, "failed": h.failed, "rejected_429": h.rejected,
 			"hotel_ms": pct(h.lat.hotel), "queue_ms": pct(h.lat.queue), "overhead_ms": pct(h.lat.overhead),
 			"conns": h.conns.stats(), "pull_slots_used": pullsUsed, "refill_pulls": refillPulls,
-		})
+		}
+		// AB#1104: the disk line and the rooms a create can get now, so a
+		// reader of the stats alone (the API's status and catalogue) never
+		// counts a hotel open that refuses every create on its disk line.
+		// Added fields only: every field above is as before.
+		b.diskFullDoc(h, row)
+		row["free_rooms"] = b.reportedFree(h, now)
+		hotels = append(hotels, row)
 	}
 	writeJSON(w, 200, map[string]any{"guest": g.cfg.ID, "created": g.created, "failed": g.failed, "rejected_429": g.rejected, "hotels": hotels})
 }

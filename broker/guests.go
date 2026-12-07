@@ -85,6 +85,12 @@ type guestLimits struct {
 	// Polaris API's) gets it. A self-serve guest never has it. A PATCH turns
 	// it on or off at runtime.
 	ClaimNamesSandbox bool `json:"claim_names_sandbox,omitempty"`
+	// HonestRefusals makes the guest's creates try every hotel they may use
+	// before refusing, and puts a "refusal" object (reason, sold_out, the
+	// count of hotels in each reason) on every refused create (refusal.go,
+	// AB#1184). The status and error.code stay as before. Off unless set; a
+	// config reload or a PATCH turns it on or off at runtime.
+	HonestRefusals bool `json:"honest_refusals,omitempty"`
 }
 
 func (l guestLimits) maxRooms() int {
@@ -252,6 +258,9 @@ func (b *broker) guestView(g *guestState) map[string]any {
 	if lim.ClaimNamesSandbox { // the same
 		v["claim_names_sandbox"] = true
 	}
+	if lim.HonestRefusals { // the same
+		v["honest_refusals"] = true
+	}
 	return v
 }
 
@@ -292,12 +301,13 @@ func (b *broker) patchGuest(w http.ResponseWriter, r *http.Request, id string) {
 		ReadyRooms          *bool           `json:"ready_rooms"`
 		NativeIdempotency   *bool           `json:"native_idempotency"`
 		ClaimNamesSandbox   *bool           `json:"claim_names_sandbox"`
+		HonestRefusals      *bool           `json:"honest_refusals"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		writeErr(w, 400, "invalid_json", "body must be a JSON object with max_rooms, max_creates_per_minute, default_sealed, hotels, policy, own_hosts_only, ready_rooms, native_idempotency or claim_names_sandbox")
+		writeErr(w, 400, "invalid_json", "body must be a JSON object with max_rooms, max_creates_per_minute, default_sealed, hotels, policy, own_hosts_only, ready_rooms, native_idempotency, claim_names_sandbox or honest_refusals")
 		return
 	}
 	if req.ReadyRooms != nil && *req.ReadyRooms && b.pool == nil {
@@ -380,6 +390,9 @@ func (b *broker) patchGuest(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	if req.ClaimNamesSandbox != nil {
 		g.limits.ClaimNamesSandbox = *req.ClaimNamesSandbox
+	}
+	if req.HonestRefusals != nil {
+		g.limits.HonestRefusals = *req.HonestRefusals
 	}
 	writeJSON(w, 200, b.guestView(g))
 }
