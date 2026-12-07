@@ -168,6 +168,7 @@ import errno
 import hashlib
 import hmac
 import http.client
+import io
 import importlib.util
 import json
 import os
@@ -281,6 +282,11 @@ BODY_MAX_BYTES_DEFAULT = 256 << 20
 # front (its port is guest-internal), as before. 0 turns it off. Above the broker's 90 s idle keep-alive, so the
 # broker closes an idle connection first. A WebSocket sets its own idle bound once upgraded.
 READ_SECONDS_PUBLIC = 300
+# Bolt #7: ROOM_RECEIPTS_HEADER_SECONDS bounds the whole request line and headers, from their first byte, so a
+# caller that drips one byte at a time (each inside the read bound) still cannot hold a thread. Same defaults:
+# HEADER_SECONDS_PUBLIC on a miner hotel's public ports, none on a level 1 front; 0 turns it off. It starts at the
+# first byte, so an idle keep-alive connection waits under the read bound only.
+HEADER_SECONDS_PUBLIC = 60
 RELEASE_PROOF_LOOKUP_SECONDS = 3
 RELEASE_CHALLENGE_FIELDS = frozenset({
     "schema", "nonce_b64", "issued_at", "secret_id", "sandbox_id",
@@ -4889,18 +4895,72 @@ def max_body_bytes() -> int:
     return cap
 
 
-def read_seconds(public: bool) -> float | None:
-    """ROOM_RECEIPTS_READ_SECONDS: the bound on each wait for a caller's bytes, or None for no bound."""
-    raw = (os.environ.get("ROOM_RECEIPTS_READ_SECONDS") or "").strip()
+def _seconds_setting(name: str, public_default: int, public: bool) -> float | None:
+    raw = (os.environ.get(name) or "").strip()
     if not raw:
-        return float(READ_SECONDS_PUBLIC) if public else None
+        return float(public_default) if public else None
     try:
         seconds = float(raw)
     except ValueError:
-        raise SystemExit("ROOM_RECEIPTS_READ_SECONDS must be a number of seconds (0 turns it off)")
+        raise SystemExit(f"{name} must be a number of seconds (0 turns it off)")
     if not seconds >= 0 or seconds == float("inf"):
-        raise SystemExit("ROOM_RECEIPTS_READ_SECONDS must be 0 or more")
+        raise SystemExit(f"{name} must be 0 or more")
     return seconds or None
+
+
+def read_seconds(public: bool) -> float | None:
+    """ROOM_RECEIPTS_READ_SECONDS: the bound on each wait for a caller's bytes, or None for no bound."""
+    return _seconds_setting("ROOM_RECEIPTS_READ_SECONDS", READ_SECONDS_PUBLIC, public)
+
+
+def header_seconds(public: bool) -> float | None:
+    """ROOM_RECEIPTS_HEADER_SECONDS: the bound on a whole request line and headers, or None for no bound."""
+    return _seconds_setting("ROOM_RECEIPTS_HEADER_SECONDS", HEADER_SECONDS_PUBLIC, public)
+
+
+class HeadDeadlineReader(io.RawIOBase):
+    """The handler's raw reader: while armed, every read waits at most until one deadline for the request head.
+
+    Armed at each request; the deadline starts at the head's first byte and the reader is disarmed once the
+    headers are parsed. Disarmed, reads pass through untouched (a WebSocket's non-blocking reads included)."""
+
+    def __init__(self, inner, sock, seconds: float, per_read: float | None):
+        super().__init__()
+        self.inner, self.sock, self.seconds, self.per_read = inner, sock, seconds, per_read
+        self.armed = False
+        self.deadline: float | None = None
+
+    def arm(self) -> None:
+        self.armed, self.deadline = True, None
+
+    def disarm(self) -> None:
+        if self.armed:
+            self.armed, self.deadline = False, None
+            self.sock.settimeout(self.per_read)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b):
+        if not self.armed:
+            return self.inner.readinto(b)
+        if self.deadline is None:
+            self.sock.settimeout(self.per_read)  # waiting for a request: the read bound only
+            n = self.inner.readinto(b)
+            if n:
+                self.deadline = time.monotonic() + self.seconds
+            return n
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("the request head did not arrive in time")
+        self.sock.settimeout(min(left, self.per_read) if self.per_read else left)
+        return self.inner.readinto(b)
+
+    def close(self) -> None:
+        try:
+            self.inner.close()
+        finally:
+            super().close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -4924,6 +4984,9 @@ class Handler(BaseHTTPRequestHandler):
         self.create_open = False
         self.bulk_open = False
         self.bulk_wait_open = False
+        head = getattr(self, "head_reader", None)
+        if head is not None:
+            head.arm()
         try:
             super().handle_one_request()
         except socket.timeout:
@@ -4940,6 +5003,18 @@ class Handler(BaseHTTPRequestHandler):
         if bound:
             # After the TLS handshake (TLSServer.finish_request clears its handshake bound first).
             self.connection.settimeout(bound)
+        self.head_reader = None
+        head = getattr(self.server, "header_seconds", None)
+        if head:
+            self.head_reader = HeadDeadlineReader(self.rfile.detach(), self.connection, head, bound or None)
+            self.rfile = io.BufferedReader(self.head_reader)
+
+    def parse_request(self):
+        try:
+            return super().parse_request()
+        finally:
+            if self.head_reader is not None:
+                self.head_reader.disarm()
 
     def content_length(self) -> int | None:
         """The one Content-Length as a whole number of bytes, -1 when there is none, None when it is malformed.
@@ -6755,6 +6830,7 @@ class Server(ThreadingHTTPServer):
         self.max_body = max_body_bytes()
         # TLSServer.public: a port a miner hotel opens to the network, as is its plain attestation port.
         self.read_seconds = read_seconds(getattr(self, "public", False) or attestation_only)
+        self.header_seconds = header_seconds(getattr(self, "public", False) or attestation_only)
         self.exec_results = ExecResults()
         self._digests: dict[str, str | None] = {}
         self.health_lock = threading.Lock()
