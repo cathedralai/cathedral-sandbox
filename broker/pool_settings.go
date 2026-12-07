@@ -565,6 +565,16 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 			"bound_by_slots": bs.bySlots, "bound_by_memory": byMem, "slots": h.slots, "free_slots": poolFreeSlots(h),
 			"claims_in_flight": ph.claims, "refill_per_second_now": b.poolRateLocked(h, ph, now),
 			"pool_creates": why == "", "listed_since_start": ph.listed}
+		// Disk tiers (disk_tiers.go): shown only when the hotel sets them.
+		if l := h.cfg.PoolStopUsedPct; l != nil {
+			d["pool_stop_used_pct"] = *l
+		}
+		if l := h.cfg.PoolReleaseUsedPct; l != nil {
+			d["pool_release_used_pct"] = *l
+		}
+		if c := h.cfg.ReadyRoomsCap; len(c) > 0 {
+			d["ready_rooms_cap"] = c
+		}
 		if off := b.poolStartOffKeysLocked(h); len(off) > 0 {
 			d["no_pool_start_keys"] = off // start keys get no pool create on a hotel without pool_start
 		}
