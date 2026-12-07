@@ -199,3 +199,33 @@ def test_a_missing_or_broken_pins_file_keeps_nothing_extra_and_gc_goes_on(tmp_pa
 def test_keep_file_is_a_cli_option(tmp_path: Path) -> None:
     common = ["--sock", "/nonexistent", "--data-dir", str(tmp_path), "--state", str(tmp_path / "s.json")]
     assert gc.main([*common, "--keep-file", str(tmp_path / "pins.json"), "--off"]) == 0
+
+
+def test_at_the_urgent_mark_images_idle_15_minutes_go_oldest_first(tmp_path: Path) -> None:
+    d = FakeDocker([image("old", "swe/old:1", 10), image("half", "swe/half:1", 10), image("fresh", "swe/fresh:1", 10)])
+    seen(tmp_path, old=2, half=0.5, fresh=10 / 60)
+    # 30 GB of images + 52 GB of room disks: 82%, over the urgent 80. Below 60 needs all it may take.
+    gc.run_once(args(tmp_path, high_pct=75.0, low_pct=60.0), d, fill=d.fill(other_gb=52), now=NOW)
+    assert [r.split("@")[0].split(":")[0] for r in d.removed[::2]] == ["swe/old", "swe/half"]
+    assert set(d.images) == {"fresh"}  # idle 10 minutes: under the urgent 15
+
+
+def test_between_the_high_and_urgent_marks_the_hour_rule_holds(tmp_path: Path) -> None:
+    d = FakeDocker([image("old", "swe/old:1", 10), image("half", "swe/half:1", 10)])
+    seen(tmp_path, old=2, half=0.5)
+    gc.run_once(args(tmp_path, high_pct=75.0, low_pct=60.0), d, fill=d.fill(other_gb=57), now=NOW)  # 77%
+    assert set(d.images) == {"half"}
+
+
+def test_the_urgent_mark_takes_the_hour_images_first_and_stops_at_the_low_mark(tmp_path: Path) -> None:
+    d = FakeDocker([image("old", "swe/old:1", 10), image("half", "swe/half:1", 10)])
+    seen(tmp_path, old=2, half=0.5)
+    gc.run_once(args(tmp_path, high_pct=75.0, low_pct=72.0), d, fill=d.fill(other_gb=61), now=NOW)  # 81%, 71% after one
+    assert set(d.images) == {"half"}
+
+
+def test_urgent_settings_are_checked(capsys) -> None:
+    base = ["--sock", "/s", "--data-dir", "/d", "--state", "/tmp/x"]
+    assert gc.main(base + ["--urgent-pct", "0"]) == 2
+    assert gc.main(base + ["--urgent-min-idle-minutes", "0"]) == 2
+    assert "urgent" in capsys.readouterr().err

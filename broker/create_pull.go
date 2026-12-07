@@ -26,8 +26,9 @@
 //     and the next creates send no pull. The mark is dropped when the hotel
 //     goes down (a reboot wipes a sealed hotel's store, hotelWentDown) and
 //     expires after createPullFresh, well inside the hotel's image cleanup
-//     rule (room_image_gc.py removes only images idle for 60 minutes), so a
-//     mark never outlives the image by more than an in-slot pull, as before.
+//     rule (room_image_gc.py removes only images idle for 60 minutes, or 15
+//     at 80% room data use and over), so a mark never outlives the image by
+//     more than an in-slot pull, as before.
 //   - The pull does not belong to one create. A create whose caller leaves,
 //     or whose create_timeout_seconds passes, while the pull runs ends at
 //     once: nothing was sent to the hotel, so no room exists. A pull that has
