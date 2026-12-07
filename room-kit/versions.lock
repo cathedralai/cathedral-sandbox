@@ -149,7 +149,12 @@ RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
 # an image). These are the only changes to cathedral/ and pyproject.toml since d3021ad. Same make-dist.sh;
 # c8403a9 builds to the same sha twice (on the ops host, and locally with git 2.43.0, which also rebuilds d3021ad
 # to its pinned d8a86149...).
-CATHEDRAL_COMMIT=c8403a9
-CATHEDRAL_TARBALL=dist/cathedral-c8403a9.tar.gz
-CATHEDRAL_TARBALL_SHA256=0a5fa3a65204bc43afa55f3fb32b263176e7b54b2165ca4881bdcd79f783e3ea
+# Pinned 2026-12-07 to ac72351: main after #1019 (the hotel room list never waits on a disk walk, AB#1204;
+# cathedral/sandbox_provider.py, sandbox_guest.py, sandbox_quota.py; its v1.sh line rides with the kit commit),
+# #1018 (owner check before exec/process/spill) and #1007 (Docker Hub tags resolved at the registry, pull by digest).
+# These are the only changes to cathedral/ and pyproject.toml since c8403a9. Same make-dist.sh; ac72351 builds to the
+# same sha twice (locally with git 2.43.0, which also rebuilds c8403a9 to its pinned 0a5fa3a6...).
+CATHEDRAL_COMMIT=ac72351
+CATHEDRAL_TARBALL=dist/cathedral-ac72351.tar.gz
+CATHEDRAL_TARBALL_SHA256=4186abe371e3986831de960ab37443fd2a713e8fb6aeda0e13525b603fd4dee8
 PROBE_IMAGE=alpine:3.20
