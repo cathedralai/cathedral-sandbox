@@ -124,11 +124,18 @@ def _close(name: str) -> None:
         if sh("cryptsetup", "close", name, check=False).returncode == 0:
             return
         time.sleep(0.5)
+    for cmd in (["findmnt", "-S", f"/dev/mapper/{name}"], ["dmsetup", "info", name], ["lsblk", f"/dev/mapper/{name}"],
+                ["sh", "-c", f"ls -l /sys/block/$(basename $(readlink -f /dev/mapper/{name}))/holders"],
+                ["fuser", "-vm", f"/dev/mapper/{name}"]):
+        got = sh(*cmd, check=False)
+        print(f"[integrity] {' '.join(cmd)}: {got.stdout.strip()} {got.stderr.strip()}")
     sh("cryptsetup", "close", name)
 
 
 def _reopen(tmp_path: Path, dev: str, integrity: str | None) -> dict:
-    sh("umount", str(tmp_path / "mnt"), check=False)
+    um = sh("umount", str(tmp_path / "mnt"), check=False)
+    if um.returncode != 0:
+        print(f"[integrity] umount: {um.stderr.strip()}")
     _close("sealed-data")
     proc, status = _sealed_data(tmp_path, dev, integrity)
     assert proc.returncode == 0, proc.stdout + proc.stderr
