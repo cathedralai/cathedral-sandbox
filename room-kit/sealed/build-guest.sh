@@ -482,6 +482,9 @@ EOF
 # below the broker's 80% pool stop (broker/pool.go poolDiskFullPct) and its customer admit line
 # (disk_admit_used_pct), so idle images make room before either stops a create. Dedicated and
 # miner guests keep install.sh's 85/70: a dedicated host is a customer's machine.
+# Keep 75 at least 10 points under every shared hotel's disk_admit_used_pct (86 on 7 Dec 2026):
+# a line set under 85 starts refusing customers before cleanup has room to work.
+# At 80% and over, room_image_gc.py also frees images idle 15 minutes (--urgent-pct).
 if [ "$TENANCY" = shared ] && [ "$MINER" = 0 ]; then
   printf '%s\n' ROOM_IMAGE_GC_HIGH_PCT=75 ROOM_IMAGE_GC_LOW_PCT=60 >> "$R/opt/room-kit/room.env"
 fi

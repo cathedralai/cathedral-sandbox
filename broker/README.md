@@ -169,6 +169,10 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   10 GiB. When a
   hotel would take the room but none has the disk, the create gets 429
   `disk_sold_out` with `Retry-After: 60` (native and compat).
+- Keep `disk_admit_used_pct` at least 10 points over the hotel's image
+  cleanup start (`ROOM_IMAGE_GC_HIGH_PCT`: 75 on a shared sealed guest built
+  from #940 on, 85 on dedicated, miner and older guests). A line at or just
+  over the cleanup start refuses customers as soon as cleanup begins.
 - Big rooms (AB#1156, `disk.go`). On a hotel with `disk_admit_used_pct` and
   `"scratch_gib": N` (the size of the volume `room_data_used_pct` is read on,
   the sealed guest's `SEALED_SCRATCH_GIB`), a room above 50 GiB is taken only

@@ -18,12 +18,23 @@ An image is removed only when ALL of these hold:
 - it has no cathedral.sandbox.owner label: a room's snapshot carries its
   room's labels, pushed or not;
 - no container uses it, running or stopped;
-- no container used it, and it was not first seen, within --min-idle-minutes;
+- no container used it, and it was not first seen, within --min-idle-minutes
+  (--urgent-min-idle-minutes while the volume is at or over --urgent-pct);
 - it is not on the keep list (the health probe image);
 - no owner pinned it (--keep-file, the hotel API's pins file, AB#860): a ref
   or an image id in the file is kept like --keep. A missing or broken file
   keeps nothing extra and never stops a run.
 Removal never forces: Docker itself refuses an image a container uses.
+
+Near the broker's create lines (a pool create stops at 80% room data use,
+broker/pool.go poolDiskFullPct; customer creates at the hotel's
+disk_admit_used_pct, 86 on the sealed hotels on 7 Dec 2026) an image idle for
+less than an hour must not hold the disk: at or over --urgent-pct (default 80)
+an image idle for --urgent-min-idle-minutes (default 15) may go. Still least
+recently used first, so the hour-idle images go before any younger one. 15
+minutes stays above the broker's warm-image mark (createPullFresh, 10 minutes,
+broker/create_pull.go), so the broker never skips a pull for an image this
+removed.
 """
 from __future__ import annotations
 
@@ -36,6 +47,8 @@ import time
 from pathlib import Path
 
 OWNER_LABEL = "cathedral.sandbox.owner"
+URGENT_PCT = 80.0          # broker/pool.go poolDiskFullPct: no pool create at or over this
+URGENT_MIN_IDLE_MIN = 15.0  # over broker/create_pull.go createPullFresh (10 min)
 
 
 def log(msg: str) -> None:
@@ -148,10 +161,15 @@ def run_once(args: argparse.Namespace, docker: Docker, fill=fill_pct, now: float
         return 0
     pinned = load_pins(getattr(args, "keep_file", None))
     keep = set(args.keep) | pinned
-    candidates = [img for img in images if removable(img, used, state[img["Id"]], keep, now, args.min_idle_minutes * 60)]
+    min_idle = args.min_idle_minutes
+    urgent = before >= getattr(args, "urgent_pct", URGENT_PCT)
+    if urgent:
+        min_idle = min(min_idle, getattr(args, "urgent_min_idle_minutes", URGENT_MIN_IDLE_MIN))
+    candidates = [img for img in images if removable(img, used, state[img["Id"]], keep, now, min_idle * 60)]
     # Least recently used first; of two, the bigger one first.
     candidates.sort(key=lambda i: (max(state[i["Id"]].get("first_seen", now), state[i["Id"]].get("last_used", 0.0)), -i.get("Size", 0)))
-    log(f"{args.data_dir} {before:.1f}% full (high mark {args.high_pct}%): {len(candidates)} of {len(images)} images may go")
+    mark = f"high mark {args.high_pct}%" + (f", urgent: idle {min_idle:g} min" if urgent else "")
+    log(f"{args.data_dir} {before:.1f}% full ({mark}): {len(candidates)} of {len(images)} images may go")
     fill_now, removed = before, 0
     for img in candidates:
         if fill_now < args.low_pct:
@@ -193,6 +211,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--high-pct", type=float, default=85.0)
     ap.add_argument("--low-pct", type=float, default=70.0)
     ap.add_argument("--min-idle-minutes", type=float, default=60.0)
+    ap.add_argument("--urgent-pct", type=float, default=URGENT_PCT,
+                    help="at or over this fill, --urgent-min-idle-minutes is the idle rule")
+    ap.add_argument("--urgent-min-idle-minutes", type=float, default=URGENT_MIN_IDLE_MIN)
     ap.add_argument("--keep", action="append", default=[], help="an image reference never removed (repeatable)")
     ap.add_argument("--keep-file", help="the hotel API's pins file: its refs and image ids are kept like --keep")
     ap.add_argument("--dry-run", action="store_true")
@@ -202,6 +223,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not 0 < args.low_pct <= args.high_pct <= 100:
         print("room-image-gc: need 0 < low-pct <= high-pct <= 100", file=sys.stderr)
+        return 2
+    if not 0 < args.urgent_pct <= 100 or not args.urgent_min_idle_minutes > 0:
+        print("room-image-gc: need 0 < urgent-pct <= 100 and urgent-min-idle-minutes > 0", file=sys.stderr)
         return 2
     return run_once(args, Docker(args.sock))
 
