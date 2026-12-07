@@ -36,7 +36,9 @@
 // client's data volume must be wiped by a re-seal before anyone else uses
 // the hotel; this route does not re-seal), and the key is revoked for good.
 // The guest stays without a key, so its id is never reused by mistake; a new
-// POST with the same client_id after the end makes a new key.
+// POST with the same client_id after the end makes a new key. A repeated
+// DELETE of an ended dedication answers 200 and finishes the hotel side only
+// if it was not done; it never drains a hotel held by another client since.
 //
 // Hotels dedicated by hand (Toby, Core 22593): GET lists every hotel with
 // reserved_for set, or lent from an owner (lend.go), as source "config" with
@@ -97,6 +99,11 @@ type dedicationRecord struct {
 	EndedAt     *time.Time `json:"ended_at,omitempty"`
 	NeedsReseal bool       `json:"needs_reseal,omitempty"`
 	ForcedConst bool       `json:"forced_const,omitempty"`
+	// HotelReleased: the end's release and drain of the hotel are done (or
+	// were skipped because the hotel had a new owner). A repeated DELETE
+	// then never touches the hotel again: it may be re-sealed, undrained
+	// and someone else's by now.
+	HotelReleased bool `json:"hotel_released,omitempty"`
 }
 
 func (r *dedicationRecord) active() bool { return r.EndedAt == nil && r.KeySHA256 != "" }
@@ -631,6 +638,13 @@ func (b *broker) postDedication(w http.ResponseWriter, r *http.Request) {
 	}
 	// Cheap checks first, so a refused hotel costs no hotel call.
 	b.mu.Lock()
+	if old := b.dedications.recs[req.ClientID]; old != nil && old.active() {
+		// Before the hotel checks: the API's retry after a lost 201 must read
+		// dedication_exists, not hotel_busy, whatever is on the hotel now.
+		b.mu.Unlock()
+		writeErr(w, 409, "dedication_exists", "client "+req.ClientID+" already has hotel "+old.Hotel+"; nothing changed (the key is never shown again: end the dedication and make a new one for a new key)")
+		return
+	}
 	e := b.hotelRefusalLocked(h, req.ClientID, req.ForceConst)
 	guests := make([]*guestState, 0, len(b.guests))
 	for _, g := range b.guests {
@@ -902,20 +916,37 @@ func (b *broker) finishDedicationEnd(w http.ResponseWriter, r *http.Request, id 
 		writeErr(w, 409, "dedication_changed", "dedication "+id+" changed meanwhile; read it again")
 		return
 	}
-	if h := b.hotelByID(rec.Hotel); h != nil && rec.NeedsReseal {
-		h.cfgMu.Lock()
-		oldCfg := h.cfg
-		if h.cfg.ReservedFor == id {
-			setReservation(h, "", "")
+	if h := b.hotelByID(rec.Hotel); h != nil && rec.NeedsReseal && !rec.HotelReleased {
+		// Only while the hotel is still this client's or no one's: a hotel
+		// reserved or lent to someone else since is theirs, never drained here.
+		if owner := handOwner(h); owner == "" || owner == id {
+			h.cfgMu.Lock()
+			oldCfg := h.cfg
+			if h.cfg.ReservedFor == id {
+				setReservation(h, "", "")
+			}
+			h.cfg.Drain = true // no one else's room until the re-seal
+			h.cfgMu.Unlock()
+			if err := b.saveHotelOwnershipLocked(h, oldCfg); err != nil {
+				// Kept in memory (released and drained): the key is already gone.
+				log.Printf("dedication %s: hotel %s release and drain not saved: %v", id, h.cfg.ID, err)
+				writeErr(w, 500, "state_write_failed", "the dedication is ended and its key revoked, but the hotel's release and drain were not saved, so a restart would bring the reservation back; send the DELETE again")
+				return
+			}
+		} else {
+			log.Printf("dedication %s: hotel %s is held for %s now; left as it is", id, h.cfg.ID, owner)
 		}
-		h.cfg.Drain = true // no one else's room until the re-seal
-		h.cfgMu.Unlock()
-		if err := b.saveHotelOwnershipLocked(h, oldCfg); err != nil {
-			// Kept in memory (released and drained): the key is already gone.
-			log.Printf("dedication %s: hotel %s release and drain not saved: %v", id, h.cfg.ID, err)
-			writeErr(w, 500, "state_write_failed", "the dedication is ended and its key revoked, but the hotel's release and drain were not saved, so a restart would bring the reservation back; send the DELETE again")
-			return
+		done := *rec
+		done.HotelReleased = true
+		next := maps.Clone(ds.recs)
+		next[id] = &done
+		if err := b.saveDedications(next, ds.skipped, ds.adopted); err != nil {
+			// The hotel side is saved; only the marker is not. A repeat still
+			// leaves a hotel held by someone else alone (the owner check).
+			log.Printf("dedication %s: hotel_released not written: %v; kept in memory", id, err)
 		}
+		ds.recs = next
+		rec = &done
 	}
 	writeJSON(w, 200, b.dedicationViewLocked(rec))
 }

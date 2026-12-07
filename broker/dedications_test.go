@@ -395,3 +395,174 @@ func TestDedicationListsAndAdoptsHandMadeReservations(t *testing.T) {
 		t.Fatalf("adopted after restart: %v", d)
 	}
 }
+
+// Reviewbot HOLD on #1008: a repeated DELETE of an ended dedication must not
+// drain the hotel once it is someone else's.
+func TestDedicationRepeatedDeleteLeavesAReusedHotelAlone(t *testing.T) {
+	tc := newDedChain(t)
+	if status, doc := dedPost(t, tc, map[string]any{"hotel": "a", "client_id": "ded-alpha1"}); status != 201 {
+		t.Fatalf("dedicate alpha: %d %v", status, doc)
+	}
+	if status, doc := tc.call(t, "operator-key", "DELETE", "/v1/broker/dedications/ded-alpha1", nil); status != 200 {
+		t.Fatalf("end alpha: %d %v", status, doc)
+	}
+	if !tc.b.hotelByID("a").drain() {
+		t.Fatal("hotel a not drained by the end")
+	}
+	if status, doc := tc.call(t, "operator-key", "PATCH", "/v1/broker/hotels/a", map[string]any{"drain": false}); status != 200 {
+		t.Fatalf("undrain a: %d %v", status, doc)
+	}
+	if status, doc := dedPost(t, tc, map[string]any{"hotel": "a", "client_id": "ded-bravo1"}); status != 201 {
+		t.Fatalf("dedicate bravo: %d %v", status, doc)
+	}
+	if status, doc := tc.call(t, "operator-key", "DELETE", "/v1/broker/dedications/ded-alpha1", nil); status != 200 || doc["active"] != false {
+		t.Fatalf("repeat end alpha: %d %v", status, doc)
+	}
+	h := tc.b.hotelByID("a")
+	if h.drain() || h.reservedFor() != "ded-bravo1" {
+		t.Fatalf("hotel a after the repeat: drain %v reserved_for %q", h.drain(), h.reservedFor())
+	}
+	// The same after a restart (the marker is in the file), and with the
+	// hotel back in the pool: a repeat never drains it again.
+	tc.restart(t)
+	if status, _ := tc.call(t, "operator-key", "DELETE", "/v1/broker/dedications/ded-alpha1", nil); status != 200 {
+		t.Fatalf("repeat after restart: %d", status)
+	}
+	if h := tc.b.hotelByID("a"); h.drain() || h.reservedFor() != "ded-bravo1" {
+		t.Fatalf("after restart: drain %v reserved_for %q", h.drain(), h.reservedFor())
+	}
+	if status, doc := tc.call(t, "operator-key", "DELETE", "/v1/broker/dedications/ded-bravo1", nil); status != 200 {
+		t.Fatalf("end bravo: %d %v", status, doc)
+	}
+	if status, _ := tc.call(t, "operator-key", "PATCH", "/v1/broker/hotels/a", map[string]any{"drain": false}); status != 200 {
+		t.Fatal("undrain a again")
+	}
+	for _, id := range []string{"ded-alpha1", "ded-bravo1"} {
+		if status, _ := tc.call(t, "operator-key", "DELETE", "/v1/broker/dedications/"+id, nil); status != 200 {
+			t.Fatalf("repeat end %s: %d", id, status)
+		}
+	}
+	if h := tc.b.hotelByID("a"); h.drain() || h.reservedFor() != "" {
+		t.Fatalf("pool hotel after repeats: drain %v reserved_for %q", h.drain(), h.reservedFor())
+	}
+}
+
+// The API's client (polariscomputer #2526, cathedral_dedicated_plans.py,
+// BrokerDedications) sends exactly these bodies and reads exactly these
+// fields. Kept byte for byte with the API: change both together.
+const (
+	apiDedicateBody     = `{"hotel": "a", "client_id": "ded-0f1e2d3c4b5a69788796", "label": "org:7d3c1a52-0b8e-4f61-9a2d-5c4e3b2a1f00"}`
+	apiDedicateBusyBody = `{"hotel": "b", "client_id": "ded-0f1e2d3c4b5a69788796", "label": "org:7d3c1a52-0b8e-4f61-9a2d-5c4e3b2a1f00"}`
+	apiAdoptBody        = `{"hotel": "chi-ur-2", "label": "user:5b0c9e1d-2a3f-4c5b-8d6e-7f8091a2b3c4"}`
+	apiClientID         = "ded-0f1e2d3c4b5a69788796"
+)
+
+func TestDedicationContractWithTheAPIClient(t *testing.T) {
+	tc := newDedChain(t)
+	op := "operator-key"
+	num := func(v any) bool { f, ok := v.(float64); return ok && f >= 0 && f == float64(int64(f)) }
+
+	// dedicate(): 201 with hotel, client_id, api_key and hotel_spec (slots,
+	// vcpu, ram_gib, scratch_gib, measurement); parse_dedication.
+	status, doc := tc.call(t, op, "POST", "/v1/broker/dedications", json.RawMessage(apiDedicateBody))
+	if status != 201 || doc["hotel"] != "a" || doc["client_id"] != apiClientID {
+		t.Fatalf("dedicate: %d %v", status, doc)
+	}
+	if k, _ := doc["api_key"].(string); k == "" {
+		t.Fatal("no api_key in the 201")
+	}
+	spec, _ := doc["hotel_spec"].(map[string]any)
+	if spec == nil || !num(spec["slots"]) || !num(spec["vcpu"]) || !num(spec["ram_gib"]) {
+		t.Fatalf("hotel_spec: %v", spec)
+	}
+	for _, f := range []string{"scratch_gib", "measurement"} {
+		if _, ok := spec[f]; !ok {
+			t.Fatalf("hotel_spec has no %s: %v", f, spec)
+		}
+	}
+	// A retry after a lost 201: 409 dedication_exists in the {"error":
+	// {"code"}} shape, then recovered from the list (client_id, source
+	// "dedication", active true, hotel).
+	status, doc = tc.call(t, op, "POST", "/v1/broker/dedications", json.RawMessage(apiDedicateBody))
+	if status != 409 || errCode(doc) != "dedication_exists" || doc["api_key"] != nil {
+		t.Fatalf("retry: %d %v", status, doc)
+	}
+	var mine map[string]any
+	for _, d := range dedList(t, tc) {
+		if d["client_id"] == apiClientID && d["source"] == "dedication" && d["active"] == true {
+			mine = d
+		}
+	}
+	if mine == nil || mine["hotel"] != "a" {
+		t.Fatalf("recovery entry: %v", mine)
+	}
+	if status, doc := tc.call(t, op, "POST", "/v1/broker/dedications", json.RawMessage(apiDedicateBusyBody)); status != 409 || errCode(doc) != "dedication_exists" {
+		t.Fatalf("same client, other hotel: %d %v", status, doc)
+	}
+
+	// list_hotels(): {"hotels": [...]} rows with id, slots, threads, ram_gib,
+	// admission, dedicated_to, dedication_source, reserved_for, lent_from.
+	status, hd := tc.call(t, op, "GET", "/v1/broker/hotels", nil)
+	rows, _ := hd["hotels"].([]any)
+	if status != 200 || len(rows) == 0 {
+		t.Fatalf("hotels: %d %v", status, hd)
+	}
+	seen := map[string]map[string]any{}
+	for _, x := range rows {
+		row := x.(map[string]any)
+		for _, f := range []string{"id", "slots", "threads", "ram_gib", "admission", "dedicated_to", "dedication_source", "reserved_for", "lent_from", "rooms_in_use", "needs_reseal"} {
+			if _, ok := row[f]; !ok {
+				t.Fatalf("hotel row has no %s: %v", f, row)
+			}
+		}
+		seen[row["id"].(string)] = row
+	}
+	if r := seen["a"]; r["dedicated_to"] != apiClientID || r["dedication_source"] != "dedication" {
+		t.Fatalf("row a: %v", r)
+	}
+	if r := seen["chi-ur-2"]; r["dedicated_to"] != "urnetwork" || r["dedication_source"] != "config" {
+		t.Fatalf("row chi-ur-2: %v", r)
+	}
+
+	// adopt(): 201 with hotel and client_id (the hand owner); a repeat is 409
+	// already_adopted, recovered from the list by hotel and adopted true.
+	status, doc = tc.call(t, op, "POST", "/v1/broker/dedications/adopt", json.RawMessage(apiAdoptBody))
+	if status != 201 || doc["hotel"] != "chi-ur-2" || doc["client_id"] != "urnetwork" {
+		t.Fatalf("adopt: %d %v", status, doc)
+	}
+	if status, doc := tc.call(t, op, "POST", "/v1/broker/dedications/adopt", json.RawMessage(apiAdoptBody)); status != 409 || errCode(doc) != "already_adopted" {
+		t.Fatalf("adopt repeat: %d %v", status, doc)
+	}
+	if d := dedFind(dedList(t, tc), "chi-ur-2"); d == nil || d["adopted"] != true || d["client_id"] != "urnetwork" {
+		t.Fatalf("adopted entry: %v", d)
+	}
+
+	// A client with a room on its hotel (hotel c): a retry of its POST must
+	// still read dedication_exists, not hotel_busy, or the API cannot
+	// recover it; its end is 409 client_busy and changes nothing.
+	const busyClient = "ded-busy0001"
+	_, bdoc := dedPost(t, tc, map[string]any{"hotel": "c", "client_id": busyClient, "label": "org:busy"})
+	busyKey, _ := bdoc["api_key"].(string)
+	tc.room(t, busyKey, map[string]any{"image": "alpine:3.20"})
+	if status, doc := dedPost(t, tc, map[string]any{"hotel": "c", "client_id": busyClient, "label": "org:busy"}); status != 409 || errCode(doc) != "dedication_exists" {
+		t.Fatalf("retry with a room on the hotel: %d %v", status, doc)
+	}
+	if status, doc := tc.call(t, op, "DELETE", "/v1/broker/dedications/"+busyClient, nil); status != 409 || errCode(doc) != "client_busy" {
+		t.Fatalf("end while busy: %d %v", status, doc)
+	}
+	if tc.b.hotelByID("c").reservedFor() != busyClient {
+		t.Fatal("a refused end changed the reservation")
+	}
+	// end(): DELETE by client_id; 200; a repeat (the API's retry of an
+	// ending plan) is 200 too; an unknown client is 404 dedication_not_found.
+	status, doc = tc.call(t, op, "DELETE", "/v1/broker/dedications/"+apiClientID, nil)
+	if status != 200 || doc["active"] != false {
+		t.Fatalf("end: %d %v", status, doc)
+	}
+	if status, _ := tc.call(t, op, "DELETE", "/v1/broker/dedications/"+apiClientID, nil); status != 200 {
+		t.Fatalf("end retry: %d", status)
+	}
+	if status, doc := tc.call(t, op, "DELETE", "/v1/broker/dedications/ded-nobody1", nil); status != 404 || errCode(doc) != "dedication_not_found" {
+		t.Fatalf("unknown end: %d %v", status, doc)
+	}
+}
