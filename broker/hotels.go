@@ -1246,6 +1246,7 @@ func (b *broker) hotelDoc(h *hotel) map[string]any {
 		mb = b.minerBudgetNow()
 	}
 	b.memQuotaDoc(h, now, mb, d) // memory quota rule (quota_mem.go)
+	resourcesDoc(h, d)           // real RAM, disk split, open deletes (hotel_resources.go, AB#1186)
 	if p := b.probationDoc(h); p != nil {
 		d["probation"] = p
 	}

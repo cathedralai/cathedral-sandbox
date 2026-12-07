@@ -5,6 +5,10 @@ GET /room/health (Bearer = the room API key) returns:
 room id, API profile, runtime, kernel isolation proof, machine summary,
 slots, sandboxes running, free slots, live host memory and disk use, and on a
 sealed guest with a persistent data volume where workspaces live now.
+With ROOM_HEALTH_RESOURCES=1 in room.env (AB#1186, off by default) it adds a
+"resources" block: guest RAM (total, free, kernel-held, headroom, sum of room
+memory limits) and the data volume split into rooms, images, snapshots, other
+and free, with idle image, snapshot and age counts.
 
 The server binds 127.0.0.1 only. Caddy exposes it on 443 at /room/health.
 `room_health.py --once` prints the same JSON and exits (a CLI health command).
@@ -12,7 +16,9 @@ The server binds 127.0.0.1 only. Caddy exposes it on 443 at /room/health.
 from __future__ import annotations
 
 import hmac
+import http.client
 import json
+import socket
 import os
 import shutil
 import subprocess
@@ -232,6 +238,257 @@ def image_gc_rule(env: dict) -> dict:
     }
 
 
+# AB#1186: real guest memory and a disk split, in a "resources" block of this document.
+# Off unless room.env says ROOM_HEALTH_RESOURCES=1: with it off the document is byte for byte
+# what it was and no extra call reaches the room daemon. Docker figures are sampled in the
+# background (memory limits every 30 s, the disk split every 300 s), so a request never waits
+# on the daemon. The disk read never walks a room's files: it asks Docker for image and build
+# cache sizes only (layer metadata) and counts the rooms as what is left of the volume.
+RESOURCES_LIMITS_SECONDS = 30.0
+RESOURCES_DISK_SECONDS = 300.0
+IDLE_IMAGE_SECONDS = 15 * 60  # the 70% tier's rule: no room used the image for 15 minutes
+SNAPSHOT_TAG = "cathedral-snap-"  # the API commits a snapshot as cathedral-snap-<id>:latest (sandbox_guest.py)
+KHO_SCRATCH = Path("/sys/kernel/debug/kho/out/scratch_len")
+_res: dict = {"limits": None, "limits_at": None, "disk": None, "disk_at": None}
+
+
+def resources_on(env: dict) -> bool:
+    return str(env.get("ROOM_HEALTH_RESOURCES", "0")).strip() == "1"
+
+
+def vmstat() -> dict[str, int]:
+    out = {}
+    for line in Path("/proc/vmstat").read_text().splitlines():
+        k, _, v = line.partition(" ")
+        if v.strip().isdigit():
+            out[k] = int(v)
+    return out
+
+
+def _kho_scratch_bytes() -> int | None:
+    """KHO scratch the kernel reserved at boot. debugfs is root-only on most guests: null then."""
+    try:
+        return int(KHO_SCRATCH.read_text().strip(), 0)
+    except (OSError, ValueError):
+        return None
+
+
+def memory_resources(mi: dict[str, int], vm: dict[str, int], page: int, limits: dict | None) -> dict:
+    """Guest RAM as the kernel sees it, and the memory limits of the rooms on it.
+
+    headroom_bytes is (nr_free_pages - nr_free_cma) x page: free pages that any allocation
+    may take. Free CMA pages (KHO scratch on 7.x kernels is marked CMA) take movable pages
+    only, so they are reported apart as kernel_held_free_bytes and never as headroom
+    (lesson of 2 Dec: about 49 GiB "free" that guest memory could not use).
+    """
+    free_pages, cma_pages = vm.get("nr_free_pages"), vm.get("nr_free_cma", 0)
+    limits = limits or {}
+    return {
+        "total_bytes": mi.get("MemTotal"),
+        "available_bytes": mi.get("MemAvailable"),
+        "free_bytes": None if free_pages is None else free_pages * page,
+        "kernel_held_free_bytes": cma_pages * page,
+        "cma_total_bytes": mi.get("CmaTotal"),
+        "kho_scratch_bytes": _kho_scratch_bytes(),
+        "headroom_bytes": None if free_pages is None else max(free_pages - cma_pages, 0) * page,
+        "room_limits_bytes": limits.get("sum_bytes"),
+        "rooms_counted": limits.get("rooms"),
+        "rooms_without_limit": limits.get("unlimited"),
+        "limits_at": limits.get("at"),
+    }
+
+
+def room_limits_once() -> None:
+    """Sum the memory limits (docker --memory) of the running rooms. Unknown on a daemon error."""
+    doc = None
+    rc, out = run(DOCKER + ["ps", "-q", "--no-trunc"], timeout=30)
+    if rc == 0:
+        ids = out.split()
+        doc = {"sum_bytes": 0, "rooms": len(ids), "unlimited": 0}
+        if ids:
+            rc, lines = run(DOCKER + ["container", "inspect", "--format", "{{.HostConfig.Memory}}", *ids], timeout=60)
+            values = lines.split()
+            if rc != 0 or len(values) != len(ids) or not all(v.isdigit() for v in values):
+                doc = None
+            else:
+                doc["sum_bytes"] = sum(int(v) for v in values)
+                doc["unlimited"] = sum(1 for v in values if int(v) == 0)
+        if doc is not None:
+            doc["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with _lock:
+        _res["limits"], _res["limits_at"] = doc, time.time()
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._path)
+
+
+# API 1.42 (Docker 23) is the first to take ?type= on /system/df. Pinned, so an older daemon
+# answers 400 (the split is then null) and never computes every container's and volume's size.
+DOCKER_API = "/v1.42"
+
+
+def _docker_get(path: str, timeout: float = 120.0):
+    """GET a Docker Engine API path on the room socket: byte counts, not the CLI's rounded strings."""
+    conn = _UnixHTTPConnection(SOCK, timeout)
+    try:
+        conn.request("GET", DOCKER_API + path)
+        r = conn.getresponse()
+        body = r.read()
+        return json.loads(body) if r.status == 200 else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+
+
+def docker_system_df(timeout: float = 120.0) -> dict | None:
+    """Image and build cache sizes, and the image of every container, running or stopped.
+
+    No container or volume sizes: Docker gets those by walking each room's files. The
+    container list is asked without size=1, for the same reason.
+    """
+    df = _docker_get("/system/df?type=image&type=build-cache", timeout)
+    containers = _docker_get("/containers/json?all=1", timeout)
+    if not isinstance(df, dict) or not isinstance(containers, list):
+        return None
+    return {**df, "Containers": [{"ImageID": c.get("ImageID")} for c in containers if isinstance(c, dict)]}
+
+
+def _gc_state(env: dict) -> dict | None:
+    """The image cleanup's state (room_image_gc.py): first seen and last used per image id."""
+    path = Path(env.get("ROOM_IMAGE_GC_STATE") or f"/var/lib/pool-room-{env.get('ROOM_ID')}-image-gc/state.json")
+    try:
+        images = json.loads(path.read_text()).get("images")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return images if isinstance(images, dict) else None
+
+
+def _num(v) -> int:
+    return int(v) if isinstance(v, (int, float)) and v > 0 else 0
+
+
+def disk_split(df: dict, gc_state: dict | None, now: float) -> dict:
+    """Split the room daemon's bytes into images, snapshots and rooms, with counts and ages.
+
+    Unique bytes only (Size - SharedSize): a layer two images share is counted once, in the
+    images, so the parts add up to what the daemon holds. A snapshot is an image the API
+    committed (tag cathedral-snap-*). An image is idle when no container uses it and the
+    cleanup's state shows no use and no first sight in the last 15 minutes; with no state
+    readable the idle count is null (unknown, not zero).
+    """
+    images = [i for i in (df.get("Images") or []) if isinstance(i, dict)]
+    containers = [c for c in (df.get("Containers") or []) if isinstance(c, dict)]
+    used = {c.get("ImageID") for c in containers}
+    layers = _num(df.get("LayersSize"))
+    snaps = [i for i in images if any(str(t).startswith(SNAPSHOT_TAG) for t in (i.get("RepoTags") or []))]
+    snap_ids = {i.get("Id") for i in snaps}
+    snap_bytes = sum(max(_num(i.get("Size")) - _num(i.get("SharedSize")), 0) for i in snaps)
+    ages = [now - i["Created"] for i in snaps if isinstance(i.get("Created"), (int, float)) and i["Created"] > 0]
+    idle_count = idle_bytes = None
+    if gc_state is not None:
+        idle = []
+        for i in images:
+            if i.get("Id") in snap_ids or i.get("Id") in used:
+                continue
+            seen = gc_state.get(i.get("Id"))
+            if not isinstance(seen, dict):
+                continue  # new since the cleanup's last run: not idle yet
+            last = max(float(seen.get("first_seen") or now), float(seen.get("last_used") or 0.0))
+            if now - last >= IDLE_IMAGE_SECONDS:
+                idle.append(i)
+        idle_count = len(idle)
+        idle_bytes = sum(max(_num(i.get("Size")) - _num(i.get("SharedSize")), 0) for i in idle)
+    cache = sum(_num(b.get("Size")) for b in (df.get("BuildCache") or []) if isinstance(b, dict))
+    return {
+        "images_bytes": max(layers - snap_bytes, 0),
+        "images_count": len(images) - len(snaps),
+        "images_idle_15m_count": idle_count,
+        "images_idle_15m_bytes": idle_bytes,
+        "snapshots_bytes": snap_bytes,
+        "snapshots_count": len(snaps),
+        "snapshots_oldest_age_seconds": int(max(ages)) if ages else None,
+        "docker_other_bytes": cache,
+    }
+
+
+def disk_split_once(env: dict) -> None:
+    df = docker_system_df()
+    doc = None if df is None else disk_split(df, _gc_state(env), time.time())
+    if doc is not None:
+        doc["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with _lock:
+        _res["disk"], _res["disk_at"] = doc, time.time()
+
+
+def resources_loop(stop: threading.Event | None = None) -> None:
+    """Sample the docker figures while room.env has ROOM_HEALTH_RESOURCES=1; idle otherwise."""
+    stop = stop if stop is not None else threading.Event()
+    last_limits = last_disk = 0.0
+    while not stop.is_set():
+        try:
+            env = _cached(ETC / "room.env", _parse_env)
+            if resources_on(env):
+                now = time.monotonic()
+                if now - last_limits >= RESOURCES_LIMITS_SECONDS:
+                    last_limits = now
+                    room_limits_once()
+                if now - last_disk >= RESOURCES_DISK_SECONDS:
+                    last_disk = now
+                    disk_split_once(env)
+        except Exception as exc:  # noqa: BLE001 - a failed sample leaves the last one
+            print(f"room-health: resources sample failed: {exc!r}", file=sys.stderr, flush=True)
+        stop.wait(5)
+
+
+def df_volume(path: str) -> dict:
+    """The data volume as df shows it, the way room_image_gc.py decides: size = used + available
+    to unprivileged writers, so free + used = size and the root reserve is in neither."""
+    st = os.statvfs(path)
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    avail = st.f_bavail * st.f_frsize
+    return {"size": used + avail, "used": used, "free": avail}
+
+
+def resources(env: dict, mi: dict[str, int], data_dir: str) -> dict:
+    with _lock:
+        limits, disk = _res["limits"], _res["disk"]
+    vol = df_volume(data_dir)
+    split = {"size_bytes": vol["size"], "used_bytes": vol["used"], "free_bytes": vol["free"],
+             "used_pct": round(100 * vol["used"] / vol["size"], 1) if vol["size"] else None,
+             "measure": "df", "rooms_bytes": None, "images_bytes": None, "snapshots_bytes": None,
+             "other_bytes": None, "rooms_measure": "estimate: size - images - snapshots - other - free",
+             "split_at": None}
+    if disk is not None:
+        # Rooms, an estimate: what is left of the volume once images, snapshots, other (build
+        # cache) and free are taken out. It holds the rooms' writable layers, /work trees and
+        # volumes, and file system metadata. Nothing walks a room's files to measure them.
+        # Clamped at 0: the volume and the daemon are read up to 300 s apart.
+        known = disk["images_bytes"] + disk["snapshots_bytes"] + disk["docker_other_bytes"]
+        split.update(rooms_bytes=max(vol["used"] - known, 0), images_bytes=disk["images_bytes"],
+                     snapshots_bytes=disk["snapshots_bytes"], other_bytes=disk["docker_other_bytes"],
+                     split_at=disk["at"])
+    images = {k: None if disk is None else disk[k] for k in ("images_count", "images_idle_15m_count", "images_idle_15m_bytes")}
+    snaps = {"count": None if disk is None else disk["snapshots_count"],
+             "bytes": None if disk is None else disk["snapshots_bytes"],
+             "oldest_age_seconds": None if disk is None else disk["snapshots_oldest_age_seconds"]}
+    return {
+        "memory": memory_resources(mi, vmstat(), os.sysconf("SC_PAGE_SIZE"), limits),
+        "disk": split,
+        "images": {"count": images["images_count"], "idle_15m_count": images["images_idle_15m_count"],
+                   "idle_15m_bytes": images["images_idle_15m_bytes"]},
+        "snapshots": snaps,
+    }
+
+
 def document() -> dict:
     env = _cached(ETC / "room.env", _parse_env)
     machine = _cached(ETC / "machine.json", json.loads)
@@ -249,7 +506,7 @@ def document() -> dict:
     root = shutil.disk_usage("/")
     with _lock:
         probe = dict(_probe)
-    return {
+    doc = {
         "room_id": env.get("ROOM_ID"),
         "customer": env.get("ROOM_CUSTOMER"),
         "api_profile": env.get("API_PROFILE"),
@@ -287,6 +544,9 @@ def document() -> dict:
         "workspaces_storage": workspaces_storage(env),
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if resources_on(env):  # AB#1186: added only when on, so an off hotel sends today's document
+        doc["resources"] = resources(env, mi, data_dir)
+    return doc
 
 
 def doc_loop(stop: threading.Event | None = None) -> None:
@@ -349,6 +609,10 @@ def main() -> int:
     if "--once" in sys.argv:
         _probe.update(isolation_probe())
         _pool_start_now["value"] = pool_start_version()
+        env = _cached(ETC / "room.env", _parse_env)
+        if resources_on(env):
+            room_limits_once()
+            disk_split_once(env)
         print(json.dumps(document(), indent=2, sort_keys=True))
         return 0
     Handler.key = load_key()
@@ -357,6 +621,7 @@ def main() -> int:
     threading.Thread(target=containers_loop, daemon=True).start()
     threading.Thread(target=images_loop, daemon=True).start()
     threading.Thread(target=pool_start_loop, daemon=True).start()
+    threading.Thread(target=resources_loop, daemon=True).start()
     threading.Thread(target=doc_loop, daemon=True).start()
     port = int(os.environ.get("ROOM_HEALTH_PORT", "18091"))
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
