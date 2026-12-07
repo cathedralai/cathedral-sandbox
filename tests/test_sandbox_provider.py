@@ -587,6 +587,8 @@ def test_files_api_does_not_follow_a_link_swapped_in_after_the_check(provider: I
 
 # ------------------------------------------------------------------ AB#534 disk walk outside the lock
 def _walks_unlocked(provider: InMemorySandboxProvider, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    # These pin the walk-on-read path; AB#1204 background mode is tested in test_ab1204_disk_background.py.
+    monkeypatch.setattr(provider, "_disk_background", False)
     walked: list[str] = []
     real = provider._disk_bytes
 
@@ -619,6 +621,7 @@ def test_list_reuses_a_recent_size_and_get_is_fresh(provider: InMemorySandboxPro
 
 
 def test_list_skips_a_room_deleted_during_the_walk(provider: InMemorySandboxProvider, monkeypatch) -> None:
+    monkeypatch.setattr(provider, "_disk_background", False)  # the walk-on-read path (AB#1204)
     a, b = _sid(provider), _sid(provider)
     real = provider._disk_bytes
 
