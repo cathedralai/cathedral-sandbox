@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from cathedral.sandbox_provider import SandboxOpError
 
 from cathedral.guest_port_http import (
     _BAD_HEADER,
+    _BAD_TARGET,
     _runtime_has_own_kernel,
     _target,
 )
@@ -133,7 +135,11 @@ def _read_http_head(sock: socket.socket) -> tuple[int, dict[str, str], bytes]:
         if b":" not in line:
             continue
         name, value = line.split(b":", 1)
-        headers[name.decode("latin-1").strip().lower()] = value.decode("latin-1").strip()
+        k = name.decode("latin-1").strip().lower()
+        v = value.decode("latin-1").strip()
+        if _BAD_HEADER.search(k) or _BAD_HEADER.search(v):
+            raise ValueError("control character in a guest header")
+        headers[k] = v
     return status, headers, rest
 
 
@@ -146,20 +152,29 @@ def _handshake_request(
 ) -> bytes:
     if not sec_websocket_key:
         raise SandboxOpError("invalid_websocket", 400, "Sec-WebSocket-Key required")
+    if _BAD_TARGET.search(target):
+        raise SandboxOpError("invalid_request", 400, "request target holds whitespace or a control character")
+    if _BAD_HEADER.search(sec_websocket_key):
+        raise SandboxOpError("invalid_request", 400, "a header value holds a line break")
     forwarded = _forward_headers(headers)
+    for name, value in forwarded.items():
+        if _BAD_HEADER.search(name) or _BAD_HEADER.search(value):
+            raise SandboxOpError("invalid_request", 400, "a header value holds a line break")
+    ws_version = next(
+        (v for k, v in forwarded.items() if k.lower() == "sec-websocket-version"),
+        "13",
+    )
     lines = [
         f"GET {target} HTTP/1.1",
         f"Host: 127.0.0.1:{port}",
         "Upgrade: websocket",
         "Connection: Upgrade",
         f"Sec-WebSocket-Key: {sec_websocket_key}",
-        f"Sec-WebSocket-Version: {forwarded.get('sec-websocket-version', '13')}",
+        f"Sec-WebSocket-Version: {ws_version}",
     ]
     for name, value in forwarded.items():
         if name.lower() in ("sec-websocket-key", "sec-websocket-version"):
             continue
-        if _BAD_HEADER.search(name) or _BAD_HEADER.search(value):
-            raise SandboxOpError("invalid_request", 400, "a header value holds a line break")
         lines.append(f"{name}: {value}")
     lines.append("")
     lines.append("")
@@ -280,6 +295,8 @@ def _ws_script_args(port: int, path: str, query: str, headers: Mapping[str, str]
     forwarded = _forward_headers(headers)
     flat: list[str] = []
     for name, value in forwarded.items():
+        if _BAD_HEADER.search(name) or _BAD_HEADER.search(value):
+            raise SandboxOpError("invalid_request", 400, "a header value holds a line break")
         flat.extend([name, value])
     return [str(port), target, str(timeout), str(len(forwarded)), *flat]
 
@@ -351,6 +368,31 @@ def _dial_in_room_ws(
     return _run_ws_subprocess(argv, port, timeout_seconds, in_room=True)
 
 
+def _kill_and_reap(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _read_pipe_chunk(stream, max_bytes: int, deadline: float) -> bytes | None:
+    """Wait up to *deadline* for *stream* to become readable, then read up to *max_bytes*.
+
+    Returns b"" on EOF, None on timeout.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    ready, _, _ = select.select([stream], [], [], remaining)
+    if not ready:
+        return None
+    return stream.read(max_bytes)
+
+
 def _run_ws_subprocess(argv: list[str], port: int, timeout_seconds: float, *, in_room: bool = False) -> GuestWsDial:
     try:
         proc = subprocess.Popen(
@@ -366,23 +408,51 @@ def _run_ws_subprocess(argv: list[str], port: int, timeout_seconds: float, *, in
         tool = "docker" if in_room else "nsenter"
         raise SandboxOpError("port_unreachable", 502, f"{tool} is not installed on this hotel") from exc
     assert proc.stdout is not None and proc.stdin is not None
-    head_line = proc.stdout.readline(_WS_HEAD_MAX)
-    if not head_line:
-        proc.kill()
-        raise SandboxOpError("port_unreachable", 502, f"nothing answered on 127.0.0.1:{port}")
+    deadline = time.monotonic() + max(float(timeout_seconds), 0.1)
+    buf = b""
+    while b"\n" not in buf:
+        room_left = _WS_HEAD_MAX + 1 - len(buf)
+        if room_left <= 0:
+            _kill_and_reap(proc)
+            raise SandboxOpError("port_unreachable", 502, "hotel dial returned a broken handshake")
+        chunk = _read_pipe_chunk(proc.stdout, min(4096, room_left), deadline)
+        if chunk is None:
+            _kill_and_reap(proc)
+            raise SandboxOpError("port_unreachable", 502, f"dial timed out on 127.0.0.1:{port}")
+        if not chunk:
+            _kill_and_reap(proc)
+            raise SandboxOpError("port_unreachable", 502, f"nothing answered on 127.0.0.1:{port}")
+        buf += chunk
+    head_line, _, already_rest = buf.partition(b"\n")
+    if len(head_line) > _WS_HEAD_MAX:
+        _kill_and_reap(proc)
+        raise SandboxOpError("port_unreachable", 502, "hotel dial returned a broken handshake")
     try:
         meta = json.loads(head_line.decode("utf-8"))
         status = int(meta["status"])
         rest_len = int(meta.get("rest_len", 0))
         answer = {str(k).lower(): str(v) for k, v in dict(meta.get("headers") or {}).items()}
+        if rest_len < 0 or rest_len > _WS_HEAD_MAX:
+            raise ValueError("rest_len out of range")
+        if any(_BAD_HEADER.search(k) or _BAD_HEADER.search(v) for k, v in answer.items()):
+            raise ValueError("control character in a guest header")
     except (KeyError, TypeError, ValueError, AttributeError, json.JSONDecodeError) as exc:
-        proc.kill()
+        _kill_and_reap(proc)
         raise SandboxOpError("port_unreachable", 502, "hotel dial returned a broken handshake") from exc
     if status != 101:
-        proc.kill()
+        _kill_and_reap(proc)
         raise SandboxOpError("port_ws_refused", 502, "the guest service refused the WebSocket handshake")
-    rest = proc.stdout.read(rest_len) if rest_len else b""
-    return GuestWsDial(sock=_SubprocessWsSocket(proc, rest), rest=b"", headers=answer)
+    rest_buf = bytearray(already_rest)
+    while len(rest_buf) < rest_len:
+        chunk = _read_pipe_chunk(proc.stdout, min(4096, rest_len - len(rest_buf)), deadline)
+        if chunk is None:
+            _kill_and_reap(proc)
+            raise SandboxOpError("port_unreachable", 502, f"dial timed out on 127.0.0.1:{port}")
+        if not chunk:
+            _kill_and_reap(proc)
+            raise SandboxOpError("port_unreachable", 502, "hotel dial returned a broken handshake")
+        rest_buf.extend(chunk)
+    return GuestWsDial(sock=_SubprocessWsSocket(proc, bytes(rest_buf)), rest=b"", headers=answer)
 
 
 class _SubprocessWsSocket:

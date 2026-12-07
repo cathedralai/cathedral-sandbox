@@ -119,6 +119,12 @@ def test_sandbox_route_maps_unreachable(app: SandboxApplication):
     assert json.loads(answer.body)["error"]["code"] == "port_unreachable"
 
 
+def _patch_run(monkeypatch, gph, fake) -> None:
+    """Fake both the docker inspect (subprocess.run) and the bounded dial capture."""
+    monkeypatch.setattr(gph.subprocess, "run", fake)
+    monkeypatch.setattr(gph, "_capture", lambda argv, **kwargs: fake(argv, **kwargs))
+
+
 class _Completed:
     def __init__(self, returncode=0, stdout=b"", stderr=b""):
         self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
@@ -143,7 +149,7 @@ def test_gvisor_room_dials_from_inside_the_room(monkeypatch):
     from cathedral import guest_port_http as gph
 
     calls: list = []
-    monkeypatch.setattr(gph.subprocess, "run", _fake_run("runsc", _answer(200, b"hello"), calls))
+    _patch_run(monkeypatch, gph, _fake_run("runsc", _answer(200, b"hello"), calls))
     monkeypatch.setattr(gph.os.path, "exists", lambda p: True)
     result = gph.dial_container_loopback(
         "cid1", 8080, method="post", path="/form", query="x=1",
@@ -163,7 +169,7 @@ def test_runc_room_still_uses_nsenter(monkeypatch):
     from cathedral import guest_port_http as gph
 
     calls: list = []
-    monkeypatch.setattr(gph.subprocess, "run", _fake_run("runc", _answer(), calls))
+    _patch_run(monkeypatch, gph, _fake_run("runc", _answer(), calls))
     monkeypatch.setattr(gph.os.path, "exists", lambda p: True)
     gph.dial_container_loopback("cid1", 8080, method="GET", path="/")
     assert calls[-1][0] == "/usr/bin/nsenter"
@@ -174,7 +180,7 @@ def test_gvisor_room_without_python3_says_why(monkeypatch):
     from cathedral import guest_port_http as gph
 
     calls: list = []
-    monkeypatch.setattr(gph.subprocess, "run", _fake_run("runsc", _Completed(127, b"", b"exec failed"), calls))
+    _patch_run(monkeypatch, gph, _fake_run("runsc", _Completed(127, b"", b"exec failed"), calls))
     with pytest.raises(SandboxOpError) as refused:
         gph.dial_container_loopback("cid1", 8080, method="GET", path="/")
     assert refused.value.http_status == 502
@@ -186,7 +192,7 @@ def test_gvisor_room_closed_port_is_unreachable(monkeypatch):
 
     calls: list = []
     refused_dial = _Completed(2, b"", b"ConnectionRefusedError: [Errno 111] Connection refused\n")
-    monkeypatch.setattr(gph.subprocess, "run", _fake_run("runsc-netraw", refused_dial, calls))
+    _patch_run(monkeypatch, gph, _fake_run("runsc-netraw", refused_dial, calls))
     with pytest.raises(SandboxOpError) as refused:
         gph.dial_container_loopback("cid1", 8080, method="GET", path="/")
     assert refused.value.code == "port_unreachable"
@@ -224,7 +230,7 @@ def test_gvisor_guest_cannot_split_the_hotel_response(monkeypatch, meta):
 
     calls: list = []
     answer = _Completed(0, json.dumps(meta).encode() + b"\n")
-    monkeypatch.setattr(gph.subprocess, "run", _fake_run("runsc", answer, calls))
+    _patch_run(monkeypatch, gph, _fake_run("runsc", answer, calls))
     with pytest.raises(SandboxOpError) as refused:
         gph.dial_container_loopback("cid1", 8080, method="GET", path="/")
     assert refused.value.code == "port_unreachable"
