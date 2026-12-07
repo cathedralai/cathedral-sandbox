@@ -306,6 +306,10 @@ written and the `room.env` bytes (and the measurement) are as before.
   dm-integrity or AEAD would catch corruption, not an old copy; a generation
   counter is needed for rollback. For volumes synced off the machine, the
   signed generation chain below (AB#395) is that counter.
+  AB#1176 adds the corruption part behind a measured setting, default off:
+  `SEALED_DISK_INTEGRITY=data|all` makes new volumes (and with `all` the
+  scratch) LUKS2 with hmac-sha256 integrity, so a changed block fails its read
+  and raises an alert (docs/SEALED_DISK_INTEGRITY.md). Rollback is still open.
 - **Availability.** The host can delete `data.raw`. There is no backup and
   no replica.
 - **The hotel API.** On a config hotel the host holds the hotel key and can

@@ -155,6 +155,27 @@ jobs:
           go test -c -o "$RUNNER_TEMP/datavolume.test" ./internal/datavolume
           sudo -n env CATHEDRAL_ROOT_TESTS=1 "$RUNNER_TEMP/datavolume.test" -test.v -test.count=1 -test.run 'Loop|Passphrase|Execute|Pinned'
 
+  # AB#1176: the sealed guest's disk tamper check on the real kernel (loop devices,
+  # dm-crypt, dm-integrity, cryptsetup), as root. Hosted runners only; never a hotel
+  # host or any machine with customer rooms. 26.04 for cryptsetup 2.8.1+, which
+  # sealed-data.sh requires.
+  sealed-disk-integrity-root:
+    name: Sealed disk tamper check (root, loop devices)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Install cryptsetup and xfsprogs, load device-mapper modules
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cryptsetup xfsprogs util-linux python3-venv
+          sudo modprobe dm_mod dm_crypt dm_integrity loop
+          cryptsetup --version
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install -q "pytest>=8.0"
+      - name: Tampered blocks fail their reads (data volume, scratch, plain control)
+        run: sudo -n env CATHEDRAL_ROOT_TESTS=1 "$RUNNER_TEMP/py/bin/python" -m pytest -s -v -p no:cacheprovider tests/test_sealed_disk_integrity_root.py
+
   broker:
     name: Broker (Go)
     runs-on: ${{ fromJSON((github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNS_ON || '"ubuntu-latest"') }}

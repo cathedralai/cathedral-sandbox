@@ -33,6 +33,16 @@
 # In every state but new and open the volume is not mounted and room-data.sh
 # keeps workspaces on the scratch disk, which is gone at the next boot.
 # A disk is formatted only when every byte reads as zero (a fresh sparse data.raw).
+#
+# Tamper check (AB#1176, docs/SEALED_DISK_INTEGRITY.md): with ROOM_DISK_INTEGRITY=data
+# or all in the measured room.env, a NEW volume is LUKS2 with hmac-sha256 integrity
+# (dm-integrity under dm-crypt, as the custom guest's datavolume does): a block the
+# host changed fails its read with an I/O error and the kernel logs
+# "INTEGRITY AEAD ERROR" (sealed-integrity-watch.py raises the alert). The first
+# format then also writes the whole disk once (integrity tags), after virgin_disk()
+# read it. The setting is measured, so a build with it on has its own key and only
+# ever opens volumes it made itself: it requires the integrity layout, and a build
+# with it off requires the plain layout, as before. Unset: nothing changes.
 set -euo pipefail
 log() { echo "[sealed-data] $*"; }
 
@@ -49,15 +59,29 @@ ENC=aes-xts-plain64
 SECTOR=4096
 KEY_SIZE=64            # bytes (512-bit XTS key)
 MIN_CRYPTSETUP=2.8.1   # 2.8.1+ refuses null ciphers on key slots (not on data segments; verify_header covers those)
+ROOM_ENV=${SEALED_DATA_ROOM_ENV:-/opt/room-kit/room.env}  # measured; the tests point this at a file
+INTEGRITY=0
+grep -qxE 'ROOM_DISK_INTEGRITY=(data|all)' "$ROOM_ENV" 2>/dev/null && INTEGRITY=1
+if [ "$INTEGRITY" = 1 ]; then
+  # LUKS2 authenticated mode: the volume key is the 512-bit XTS key plus a 256-bit HMAC key.
+  KEY_SIZE=96
+  DM_CIPHER='capi:authenc(hmac(sha256),xts(aes))-plain64'
+  LAYOUT="$ENC + hmac-sha256 integrity"
+else
+  DM_CIPHER=$ENC
+  LAYOUT=$ENC
+fi
 # No udev sync for device-mapper in this minimal guest: libdevmapper makes the node itself.
 export DM_DISABLE_UDEV=1
 
 KEY_ID=""
 KEYFILE=""
 STATUS_SET=0
-status() { # status <state> <detail>
-  python3 -c 'import json,sys; s,d,k=sys.argv[1:]; print(json.dumps({"state": s, "persistent": s in ("new", "open"), "key_id": k or None, "detail": d}, sort_keys=True))' \
-    "$1" "$2" "$KEY_ID" > "$STATUS"
+status() { # status <state> <detail>; "integrity" only with the setting on, so an off build writes what it did
+  python3 -c 'import json,sys; s,d,k,i=sys.argv[1:]; doc={"state": s, "persistent": s in ("new", "open"), "key_id": k or None, "detail": d}
+if i=="1": doc["integrity"]="hmac-sha256"
+print(json.dumps(doc, sort_keys=True))' \
+    "$1" "$2" "$KEY_ID" "$INTEGRITY" > "$STATUS"
   STATUS_SET=1
   log "$1: $2"
 }
@@ -85,27 +109,41 @@ verify_header() {
   # Prove the mapping we opened is exactly our layout, so a header edited to a
   # null cipher cannot make us write workspaces in clear. Two independent reads:
   # the active device-mapper table, and the on-disk LUKS2 metadata.
+  # With integrity on, the crypt target must carry the 32-byte AEAD tag over a
+  # dm-integrity device, and the header must name hmac(sha256) with no journal
+  # crypto; with it off, the header must name no integrity at all.
   local table cipher json
   table=$(dmsetup table "$NAME" 2>/dev/null) || return 1
   cipher=$(awk '$3=="crypt"{print $4; f=1} END{exit !f}' <<<"$table") || return 1
-  [ "$cipher" = "$ENC" ] || return 1
+  [ "$cipher" = "$DM_CIPHER" ] || return 1
   grep -qE "sector_size:$SECTOR($|[^0-9])" <<<"$table" || return 1
+  if [ "$INTEGRITY" = 1 ]; then
+    grep -qE "(^| )integrity:32:aead($| )" <<<"$table" || return 1
+    dmsetup table "${NAME}_dif" 2>/dev/null | awk '$3=="integrity" && $6==32 && $7=="J"{f=1} END{exit !f}' || return 1
+  fi
   json=$(cryptsetup luksDump --dump-json-metadata "$DEV" 2>/dev/null) || return 1
   printf '%s' "$json" | python3 -c 'import json,sys
-m=json.load(sys.stdin); enc,sector,ksize=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
+m=json.load(sys.stdin); enc,sector,ksize,integ=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]),sys.argv[4]=="1"
 seg=m.get("segments",{})
 if set(seg)!={"0"}: sys.exit(1)
 s=seg["0"]
 if s.get("type")!="crypt" or s.get("encryption")!=enc or int(s.get("sector_size",0))!=sector: sys.exit(1)
+i=s.get("integrity")
+if integ:
+    if not isinstance(i,dict) or i.get("type")!="hmac(sha256)" or i.get("journal_encryption")!="none" \
+       or i.get("journal_integrity")!="none": sys.exit(1)
+    if "key_size" in i and int(i["key_size"])!=32: sys.exit(1)
+elif i is not None: sys.exit(1)
 ks=m.get("keyslots",{})
 if "0" not in ks or int(ks["0"].get("key_size",0))!=ksize: sys.exit(1)
 for slot in ks.values():
     if "null" in str(slot.get("area",{}).get("encryption","")).lower(): sys.exit(1)
-sys.exit(0)' "$ENC" "$SECTOR" "$KEY_SIZE"
+sys.exit(0)' "$ENC" "$SECTOR" "$KEY_SIZE" "$INTEGRITY"
 }
 
 close_untouched() { # close_untouched <state> <detail>
   cryptsetup close "$NAME" 2>/dev/null || true
+  [ "$INTEGRITY" = 0 ] || dmsetup remove "${NAME}_dif" 2>/dev/null || true
   status "$1" "$2"
   exit 0
 }
@@ -207,10 +245,18 @@ if [ ! -e "$MAP" ]; then
       status broken "the data disk holds data that is not a LUKS2 volume; left untouched"
       exit 0
     fi
-    log "the data disk is blank (read in $((SECONDS - started)) s): making a volume (key_id $KEY_ID)"
+    log "the data disk is blank (read in $((SECONDS - started)) s): making a volume (key_id $KEY_ID, $LAYOUT)"
+    INTEGRITY_ARGS=()
+    # The integrity tags are written over the whole disk now (no --integrity-no-wipe: a
+    # read of a block never written would fail like a tampered one). The journal stays
+    # on, so a power cut never leaves a block whose tag does not match its data.
+    [ "$INTEGRITY" = 0 ] || INTEGRITY_ARGS=(--integrity hmac-sha256)
+    started=$SECONDS
     cryptsetup luksFormat --type luks2 --batch-mode --cipher "$ENC" --key-size 512 --sector-size "$SECTOR" \
+      "${INTEGRITY_ARGS[@]}" \
       --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --hash sha256 --label cathedral-sealed-data \
       --key-file "$KEYFILE" --keyfile-size 32 "$DEV"
+    [ "$INTEGRITY" = 0 ] || log "integrity tags written over the whole disk in $((SECONDS - started)) s"
     cryptsetup open --type luks2 --key-file "$KEYFILE" --keyfile-size 32 "$DEV" "$NAME"
     STATE=new
     CREATED_HERE=1
@@ -220,7 +266,7 @@ fi
 # The key slot unlocked, but the header is on the host disk. Prove the mapping
 # is our cipher and sector size before we trust the device (null-cipher attack).
 if [ -e "$MAP" ] && ! verify_header; then
-  close_untouched tampered "the opened volume is not our $ENC / ${SECTOR}-byte / 512-bit layout; the LUKS2 header was changed on the host (null-cipher attack?); closed, left untouched"
+  close_untouched tampered "the opened volume is not our $LAYOUT / ${SECTOR}-byte / 512-bit layout; the LUKS2 header was changed on the host (null-cipher attack?); closed, left untouched"
 fi
 
 # mkfs runs only in the boot that created this volume (CREATED_HERE). A volume

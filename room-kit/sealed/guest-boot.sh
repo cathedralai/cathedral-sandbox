@@ -2,6 +2,8 @@
 # Runs INSIDE the sealed guest at every boot (sealed-hotel.service).
 # 1. Encrypt the scratch disk with a fresh random key that exists only in guest
 #    memory (dm-crypt plain, AES-XTS). The host sees only ciphertext.
+#    ROOM_DISK_INTEGRITY=all in the measured room.env: LUKS2 with hmac-sha256
+#    integrity instead, so a block the host changes fails its read (AB#1176).
 #    Persistent workspaces (ROOM_WORKSPACES_SOURCE in the measured room.env):
 #    open the data volume with sealed-data.sh (LUKS2, a key only this build on
 #    this machine can make). It outlives a restart of the same build.
@@ -50,11 +52,36 @@ log "guest IP $SEALED_LINK_GUEST_IP"
 DEV=/dev/disk/by-id/virtio-sealed-scratch
 for _ in $(seq 60); do [ -b "$DEV" ] && break; sleep 1; done
 [ -b "$DEV" ] || { log "no scratch disk"; exit 1; }
+# >>> scratch open (tests/test_sealed_disk_integrity.py runs this block)
 if [ ! -e /dev/mapper/sealed-scratch ]; then
-  # No udev sync for device-mapper in this minimal guest: libdevmapper makes the node itself.
-  DM_DISABLE_UDEV=1 cryptsetup open --type plain --cipher aes-xts-plain64 --key-size 512 --hash plain \
-    --key-file /dev/urandom --keyfile-size 64 --sector-size 4096 "$DEV" sealed-scratch
+  if grep -qx 'ROOM_DISK_INTEGRITY=all' /opt/room-kit/room.env; then
+    # Tamper check (AB#1176, docs/SEALED_DISK_INTEGRITY.md): LUKS2 with hmac-sha256
+    # integrity and a fresh random key. The header stays in guest memory (--header on
+    # /run), so the host never holds it. The integrity tags are written over the whole
+    # disk at every boot (no --integrity-no-wipe: a never-written block would fail like a
+    # tampered one). No journal: the scratch never outlives a boot, so a power cut has
+    # nothing to keep. A block the host changes then fails its read with an I/O error.
+    install -d -m 0700 /run/sealed-scratch
+    install -m 0600 /dev/null /run/sealed-scratch/key
+    head -c 32 /dev/urandom > /run/sealed-scratch/key
+    started=$SECONDS
+    DM_DISABLE_UDEV=1 cryptsetup luksFormat --type luks2 --batch-mode --header /run/sealed-scratch/header \
+      --cipher aes-xts-plain64 --key-size 512 --sector-size 4096 --integrity hmac-sha256 --integrity-no-journal \
+      --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --hash sha256 \
+      --key-file /run/sealed-scratch/key --keyfile-size 32 "$DEV"
+    DM_DISABLE_UDEV=1 cryptsetup open --type luks2 --header /run/sealed-scratch/header \
+      --key-file /run/sealed-scratch/key --keyfile-size 32 "$DEV" sealed-scratch
+    rm -f /run/sealed-scratch/key
+    dmsetup table sealed-scratch | grep -qF 'capi:authenc(hmac(sha256),xts(aes))-plain64' \
+      || { log "scratch mapping is not hmac-sha256 + aes-xts; refusing to start"; exit 1; }
+    log "scratch integrity tags written in $((SECONDS - started)) s"
+  else
+    # No udev sync for device-mapper in this minimal guest: libdevmapper makes the node itself.
+    DM_DISABLE_UDEV=1 cryptsetup open --type plain --cipher aes-xts-plain64 --key-size 512 --hash plain \
+      --key-file /dev/urandom --keyfile-size 64 --sector-size 4096 "$DEV" sealed-scratch
+  fi
 fi
+# <<< scratch open
 log "scratch encrypted: $(blockdev --getsize64 /dev/mapper/sealed-scratch) bytes"
 if grep -q '^ROOM_WORKSPACES_SOURCE=/' /opt/room-kit/room.env; then
   # A data volume that fails must not keep the hotel down: workspaces then
