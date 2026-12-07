@@ -35,6 +35,12 @@ _DROP_RESPONSE = frozenset({
 })
 
 
+_BAD_HEADER = re.compile(r"[\r\n\x00]")
+_BAD_TARGET = re.compile(r"[\r\n\x00 \t]")
+_HTTP_HEAD_MAX = 64 << 10
+_HTTP_RESPONSE_MAX = 32 << 20
+
+
 @dataclass(frozen=True)
 class GuestHttpResult:
     status: int
@@ -45,16 +51,21 @@ class GuestHttpResult:
 def _target(path: str, query: str) -> str:
     target = path if path.startswith("/") else f"/{path}"
     if query:
-        return f"{target}?{query}"
+        target = f"{target}?{query}"
+    if _BAD_TARGET.search(target):
+        raise SandboxOpError("invalid_request", 400, "request target holds whitespace or a control character")
     return target
 
 
 def _request_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    return {
-        name: value
-        for name, value in headers.items()
-        if name.lower() not in _DROP_REQUEST
-    }
+    out: dict[str, str] = {}
+    for name, value in headers.items():
+        if name.lower() in _DROP_REQUEST:
+            continue
+        if _BAD_HEADER.search(name) or _BAD_HEADER.search(value):
+            raise SandboxOpError("invalid_request", 400, "a header holds a control character")
+        out[name] = value
+    return out
 
 
 def dial_loopback(
@@ -85,7 +96,9 @@ def dial_loopback(
                 for name, value in response.getheaders()
                 if name.lower() not in _DROP_RESPONSE
             )
-            payload = response.read() if method != "HEAD" else b""
+            payload = response.read(_HTTP_RESPONSE_MAX + 1) if method != "HEAD" else b""
+            if len(payload) > _HTTP_RESPONSE_MAX:
+                raise SandboxOpError("port_response_too_large", 502, "the guest response exceeded the size limit")
             return GuestHttpResult(status=int(response.status), headers=raw_headers, body=payload)
         finally:
             conn.close()
@@ -116,7 +129,9 @@ try:
     try:
         conn.request(method, target, body=body or None, headers=headers)
         response = conn.getresponse()
-        payload = response.read() if method != "HEAD" else b""
+        payload = response.read(33554433) if method != "HEAD" else b""
+        if len(payload) > 33554432:
+            raise ValueError("guest response exceeded size limit")
         meta = {
             "status": int(response.status),
             "headers": [[n, v] for n, v in response.getheaders()],
@@ -215,9 +230,6 @@ def _dial_in_room(
     return _run_dial(argv, port, body=body, timeout_seconds=timeout_seconds, in_room=True)
 
 
-_BAD_HEADER = re.compile(r"[\r\n\x00]")
-
-
 def _run_dial(argv: list[str], port: int, *, body: bytes, timeout_seconds: float,
               in_room: bool = False) -> GuestHttpResult:
     try:
@@ -248,9 +260,13 @@ def _run_dial(argv: list[str], port: int, *, body: bytes, timeout_seconds: float
         )
     raw = completed.stdout
     try:
-        head, _, rest = raw.partition(b"\n")
+        head, sep, rest = raw.partition(b"\n")
+        if not sep or len(head) > _HTTP_HEAD_MAX:
+            raise ValueError("broken head")
         meta = json.loads(head.decode("utf-8"))
         body_len = int(meta["body_len"])
+        if body_len < 0 or body_len > _HTTP_RESPONSE_MAX or body_len > len(rest):
+            raise ValueError("body_len out of range")
         payload = rest[:body_len]
         status = int(meta["status"])
         if not 100 <= status <= 599:
