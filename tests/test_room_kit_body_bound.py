@@ -29,6 +29,34 @@ from tests.test_room_kit_miner_tls import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _close_servers(monkeypatch):
+    """Shut down every front and fake API a test starts, so this file leaves no sockets open for later tests."""
+    made: list = []
+    real_server, real_upstream = rr.Server.__init__, Upstream.__init__
+
+    def server_init(self, *args, **kwargs):
+        real_server(self, *args, **kwargs)
+        made.append(self)
+
+    def upstream_init(self):
+        real_upstream(self)
+        made.append(self.server)
+
+    monkeypatch.setattr(rr.Server, "__init__", server_init)
+    monkeypatch.setattr(Upstream, "__init__", upstream_init)
+    yield
+    for server in made:
+        server.shutdown()
+        server.server_close()
+        ledger = getattr(server, "ledger", None)
+        if ledger is not None:
+            try:
+                ledger.close()
+            except Exception:  # noqa: BLE001 two fronts may share one ledger
+                pass
+
+
 def _config_front(tmp_path, monkeypatch):
     ledger, _ = _ledger(tmp_path, monkeypatch, miner=False)
     upstream = Upstream()
@@ -227,3 +255,77 @@ def test_a_slow_client_is_dropped_on_the_tls_port(tmp_path, monkeypatch) -> None
     # A prompt caller is served as before.
     assert _https(tls_port, "GET", "/room/attestation")[0] == 200
     assert upstream.seen == []
+
+
+# ---------------------------------------------------------------- the request head deadline
+
+def _drip(sock, stop_after: float) -> tuple[bool, float]:
+    """Send one header byte a second, forever, until the front closes or *stop_after* passes. (closed, seconds)."""
+    t0 = time.monotonic()
+    head = b"GET /room/attestation HTTP/1.1\r\nX-Drip: " + b"a" * 10_000
+    for i in range(len(head)):
+        if time.monotonic() - t0 > stop_after:
+            return False, time.monotonic() - t0
+        try:
+            sock.sendall(head[i:i + 1])
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+            return True, time.monotonic() - t0
+        sock.settimeout(1.0)
+        try:
+            if sock.recv(1) == b"":
+                return True, time.monotonic() - t0
+        except (TimeoutError, socket.timeout, ssl.SSLWantReadError):
+            pass
+        except (ConnectionResetError, ssl.SSLError, OSError):
+            return True, time.monotonic() - t0
+    return False, time.monotonic() - t0
+
+
+def test_header_deadline_defaults(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("ROOM_RECEIPTS_HEADER_SECONDS", raising=False)
+    assert rr.header_seconds(True) == rr.HEADER_SECONDS_PUBLIC == 60
+    assert rr.header_seconds(False) is None
+    server, _ = _config_front(tmp_path, monkeypatch)
+    assert server.header_seconds is None  # a level 1 front: as before
+    monkeypatch.setenv("ROOM_RECEIPTS_HEADER_SECONDS", "0")
+    assert rr.header_seconds(True) is None
+    for raw in ("x", "-1", "nan", "inf"):
+        monkeypatch.setenv("ROOM_RECEIPTS_HEADER_SECONDS", raw)
+        with pytest.raises(SystemExit):
+            rr.header_seconds(True)
+
+
+@pytest.mark.parametrize("plain", [False, True])
+def test_a_drip_feed_client_is_dropped_at_the_head_deadline(tmp_path, monkeypatch, plain) -> None:
+    # Each byte comes well inside the 300 s read bound; only the whole-head deadline can end it.
+    monkeypatch.delenv("ROOM_RECEIPTS_READ_SECONDS", raising=False)
+    monkeypatch.setenv("ROOM_RECEIPTS_HEADER_SECONDS", "3")
+    ledger, _ = _ledger(tmp_path, monkeypatch)
+    tls_port, plain_port = _miner_front(ledger, Upstream(), tmp_path)
+    sock = socket.create_connection(("127.0.0.1", plain_port), timeout=5) if plain else _tls(tls_port)
+    with sock:
+        closed, took = _drip(sock, stop_after=15)
+    assert closed and 2.5 <= took < 8
+
+
+def test_without_the_head_deadline_a_drip_feed_client_holds_on(tmp_path, monkeypatch) -> None:
+    # The control: the same client is still connected when only the per-read bound is on.
+    monkeypatch.delenv("ROOM_RECEIPTS_READ_SECONDS", raising=False)
+    monkeypatch.setenv("ROOM_RECEIPTS_HEADER_SECONDS", "0")
+    ledger, _ = _ledger(tmp_path, monkeypatch)
+    tls_port, _ = _miner_front(ledger, Upstream(), tmp_path)
+    with _tls(tls_port) as sock:
+        closed, _ = _drip(sock, stop_after=6)
+    assert not closed
+
+
+def test_the_head_deadline_starts_at_the_first_byte_so_keep_alive_waits_as_before(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("ROOM_RECEIPTS_READ_SECONDS", "10")
+    monkeypatch.setenv("ROOM_RECEIPTS_HEADER_SECONDS", "1")
+    ledger, _ = _ledger(tmp_path, monkeypatch)
+    tls_port, _ = _miner_front(ledger, Upstream(), tmp_path)
+    with _tls(tls_port) as sock:
+        for _ in range(2):
+            time.sleep(1.5)  # idle past the head deadline, inside the read bound
+            sock.sendall(_head("GET", "/room/attestation", []))
+            assert _answer(sock)[0] == 200
