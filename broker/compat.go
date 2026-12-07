@@ -787,6 +787,14 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 	// was refused above, and every hotel is sealed, so "sealed": true adds
 	// nothing.
 	b.scope(g, &pl)
+	// storage_network (room_storage.go): the customer's own opt in, read here
+	// because compat builds the hotel body field by field.
+	sn, serr := takeStorageNetwork(req)
+	if serr != nil {
+		compatErr(w, serr.status, serr.code, serr.msg, 0)
+		return
+	}
+	pl.storageNet = sn
 	// create_timeout_seconds (AB#862): the native rule; compat builds the
 	// hotel body field by field, so the value never reaches a hotel.
 	deadline, derr := createDeadline(req, tRecv)
@@ -921,6 +929,13 @@ func (b *broker) compatSetNetwork(w http.ResponseWriter, r *http.Request, rm *ro
 	net, nerr := compatNetwork(req["mode"], allow)
 	if nerr != nil {
 		compatErr(w, 400, nerr.code, nerr.msg, 0)
+		return
+	}
+	// A room whose disk is on Hippius syncs through its network: a change that
+	// cuts the storage host is refused unless the caller says storage_network
+	// false (room_storage.go roomStorageNetworkGuard).
+	if msg := b.roomStorageNetworkGuard(rm.id, net, req["storage_network"]); msg != "" {
+		compatErr(w, 409, "storage_network_needed", msg, 0)
 		return
 	}
 	// Credential references (host, header, secret name) go to the hotel as

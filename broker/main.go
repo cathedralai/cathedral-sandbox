@@ -1622,10 +1622,14 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				if hip == nil {
 					// Disk short only: the rest of the disk from Hippius when
 					// its gate is open, as the same attempt (room_storage.go).
-					if hp := b.roomStorageFallback(g, pl, body); hp != nil {
+					hp, needNet := b.roomStorageFallback(g, pl, body)
+					if hp != nil {
 						hip, pl, body = hp, hp.pl, hp.body
 						attempt--
 						continue
+					}
+					if needNet {
+						return finish(diskSoldOutNeedsStorageNetwork(pl.diskGiB))
 					}
 					return finish(diskSoldOut(pl.diskGiB))
 				}
@@ -1754,7 +1758,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				ID string `json:"id"`
 			}
 			if json.Unmarshal(out, &started) == nil && started.ID != "" {
-				if ferr := b.vms.newRoomStorage(h.cfg.ID+"."+started.ID, g.cfg.ID, hip.ordered, hip.local); ferr != nil {
+				if ferr := b.vms.newRoomStorage(h.cfg.ID+"."+started.ID, g.cfg.ID, hip.ordered, hip.local, hip.netAdded); ferr != nil {
 					log.Printf("sandboxes: Hippius room %s.%s not kept: %v", h.cfg.ID, started.ID, ferr)
 				} else {
 					hipID = h.cfg.ID + "." + started.ID
@@ -2420,6 +2424,12 @@ func (b *broker) createNative(w http.ResponseWriter, r *http.Request, g *guestSt
 		return
 	}
 	payload["network"] = net
+	// storage_network is the broker's own field: the hotel never sees it.
+	storageNet, serr := takeStorageNetwork(payload)
+	if serr != nil {
+		writeErr(w, serr.status, serr.code, serr.msg)
+		return
+	}
 	// The fields as the customer sent them, template expanded, for the
 	// native rule: the clamps and pl.apply below change the payload.
 	view := make(map[string]any, len(payload))
@@ -2465,6 +2475,7 @@ func (b *broker) createNative(w http.ResponseWriter, r *http.Request, g *guestSt
 		writeAPIErr(w, perr)
 		return
 	}
+	pl.storageNet = storageNet
 	if fresh != nil {
 		if e := b.pinFresh(g, fresh, &pl); e != nil {
 			writeAPIErr(w, e)
@@ -2738,6 +2749,23 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		// Forwarding the first 256 MiB would write a short file and answer 200.
 		writeErr(w, 413, "request_too_large", "the body is over 256 MiB")
 		return
+	}
+	// A live network change on a room whose disk is on Hippius (room_storage.go):
+	// refused when it would cut the storage host unless storage_network is
+	// false. The flag is the broker's own and never reaches the hotel.
+	// The hotel reads the route without ";params", so this does too.
+	if routeTail, _, _ := strings.Cut(tail, ";"); routeTail == "network" && (r.Method == "PUT" || r.Method == "POST" || r.Method == "PATCH") {
+		var nreq map[string]any
+		if json.Unmarshal(body, &nreq) == nil && nreq != nil {
+			if msg := b.roomStorageNetworkGuard(bid, nreq, nreq["storage_network"]); msg != "" {
+				writeErr(w, 409, "storage_network_needed", msg)
+				return
+			}
+			if _, has := nreq["storage_network"]; has {
+				delete(nreq, "storage_network")
+				body, _ = json.Marshal(nreq)
+			}
+		}
 	}
 	// A claimed room's lifetime change takes the room's turn before its
 	// allowance check and holds it until its answer; its granted record is
