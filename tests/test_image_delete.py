@@ -28,6 +28,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CATHEDRAL_IMAGE_GC_STATE", str(tmp_path / "gc" / "state.json"))
     monkeypatch.setenv("CATHEDRAL_IMAGE_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("ROOM_IMAGE_PIN_MAX_PCT", raising=False)
+    # The probe image is kept (test_the_probe_image_is_not_removable); the other tests delete alpine:3.20.
+    monkeypatch.setenv("ROOM_PROBE_IMAGE", "probe/not-pulled:1")
     fake.set(image_sizes={"alpine:3.20": 8 * MIB, "busybox:1": 4 * MIB, "ghcr.io/acme/big:1": 64 * MIB})
     provider = DockerGuestProvider()
     yield fake, provider, SandboxApplication(provider), tmp_path
@@ -292,3 +294,140 @@ def test_an_authorize_under_any_name_of_the_image_blocks_the_delete(env) -> None
     assert call(app, "DELETE", "/v1/images/alpine:3.20", "ga")[0] == 409
     provider._deleting.discard(digest)  # noqa: SLF001
     assert call(app, "DELETE", "/v1/images/alpine:3.20", "ga")[0] == 200
+
+
+def test_the_probe_image_is_not_removable(env, monkeypatch) -> None:
+    """The health probe runs ROOM_PROBE_IMAGE (alpine:3.20 by default); a guest holding it cannot remove it."""
+    fake, _provider, app, _ = env
+    prefetch(app, "ga", ["alpine:3.20"])
+    monkeypatch.setenv("ROOM_PROBE_IMAGE", "alpine:3.20")
+    status, doc = call(app, "DELETE", "/v1/images/alpine:3.20", "ga")
+    assert status == 409 and code(doc) == "image_not_removable"
+    monkeypatch.delenv("ROOM_PROBE_IMAGE")  # the default is the probe image too
+    status, doc = call(app, "DELETE", "/v1/images/alpine:3.20", "ga")
+    assert status == 409 and code(doc) == "image_not_removable"
+    assert "alpine:3.20" in fake._load()["images"] and "alpine:3.20" in listed(app, "ga")
+
+
+def test_an_image_the_gc_keeps_for_no_digest_is_not_removable(env) -> None:
+    fake, _provider, app, _ = env
+    prefetch(app, "ga", ["busybox:1"])
+    fake.set(image_digests={"busybox:1": []})  # the image GC never removes an image with no registry digest
+    status, doc = call(app, "DELETE", "/v1/images/busybox:1", "ga")
+    assert status == 409 and code(doc) == "image_not_removable"
+    assert "busybox:1" in fake._load()["images"]
+
+
+def test_a_create_under_another_spelling_blocks_the_delete(env) -> None:
+    """docker.io/library/alpine:3.20 in flight is the same image as alpine:3.20."""
+    import threading
+
+    from cathedral.sandbox_owner import owner_id
+
+    fake, provider, app, _ = env
+    prefetch(app, "ga", ["alpine:3.20"])
+    inside, release = threading.Event(), threading.Event()
+
+    def slow(image, owner, **kw):
+        inside.set()
+        assert release.wait(10)
+        return "sha256:" + "00" * 32
+
+    provider._authorize_image_unmarked = slow  # noqa: SLF001
+    t = threading.Thread(target=lambda: provider._authorize_image("docker.io/library/alpine:3.20", owner_id(KEY, "gb")))  # noqa: SLF001
+    t.start()
+    try:
+        assert inside.wait(10)
+        status, doc = call(app, "DELETE", "/v1/images/alpine:3.20", "ga")
+        assert status == 409 and code(doc) == "image_in_use"
+        assert "alpine:3.20" in fake._load()["images"]
+    finally:
+        release.set()
+        t.join(10)
+
+
+def test_a_create_under_another_spelling_waits_for_the_removal(env) -> None:
+    import threading
+
+    from cathedral.sandbox_owner import owner_id
+
+    fake, provider, app, _ = env
+    prefetch(app, "ga", ["alpine:3.20"])
+    removing, release = threading.Event(), threading.Event()
+    real_run = provider._client.run  # noqa: SLF001
+
+    def run(argv, **kw):
+        if argv[:3] == ["docker", "image", "rm"]:
+            removing.set()
+            assert release.wait(10)
+        return real_run(argv, **kw)
+
+    provider._client.run = run  # noqa: SLF001
+    provider._authorize_image_unmarked = lambda image, owner, **kw: "sha256:" + "00" * 32  # noqa: SLF001
+    d = threading.Thread(target=lambda: call(app, "DELETE", "/v1/images/alpine:3.20", "ga"))
+    d.start()
+    try:
+        assert removing.wait(10)
+        a = threading.Thread(target=lambda: provider._authorize_image("docker.io/library/alpine", owner_id(KEY, "gb")))  # noqa: SLF001
+        b = threading.Thread(target=lambda: provider._authorize_image("docker.io/library/alpine:3.20", owner_id(KEY, "gb")))  # noqa: SLF001
+        a.start()
+        b.start()
+        a.join(5)
+        b.join(0.5)
+        assert not a.is_alive(), "alpine:latest is another image and must not wait"
+        assert b.is_alive(), "a create of the same image under another spelling ran inside the removal"
+    finally:
+        release.set()
+        d.join(10)
+        b.join(10)
+        provider._client.run = real_run  # noqa: SLF001
+
+
+def test_a_stopped_container_refuses_before_any_tag_goes(env) -> None:
+    fake, _provider, app, _ = env
+    prefetch(app, "ga", ["alpine:3.20"])
+    fake.add_container("c9", name="leftover", labels={})
+    fake.set_container("c9", image="alpine:3.20", status="exited")
+    status, doc = call(app, "DELETE", "/v1/images/alpine:3.20", "ga")
+    assert status == 409 and code(doc) == "image_in_use"
+    assert "alpine:3.20" in fake._load()["images"] and "alpine:3.20" in listed(app, "ga")
+
+
+def test_every_docker_call_of_a_delete_fits_its_budget(env) -> None:
+    """The broker waits longer than the hotel's budget (imageDeleteTimeout), so no rm outlives its answer."""
+    from cathedral import sandbox_guest
+
+    _fake, provider, app, _ = env
+    prefetch(app, "ga", ["alpine:3.20"])
+    timeouts: list[float] = []
+    real_run = provider._client.run  # noqa: SLF001
+
+    def run(argv, **kw):
+        if argv[:2] in (["docker", "image"], ["docker", "ps"]) and argv[2:3] != ["inspect"]:
+            timeouts.append(kw.get("timeout") or 0.0)
+        return real_run(argv, **kw)
+
+    provider._client.run = run  # noqa: SLF001
+    assert call(app, "DELETE", "/v1/images/alpine:3.20", "ga")[0] == 200
+    assert timeouts and all(0 < t <= sandbox_guest._IMAGE_DELETE_BUDGET_SECONDS for t in timeouts), timeouts  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        ("alpine:3.20", "docker.io/library/alpine:3.20"),
+        ("docker.io/library/alpine:3.20", "docker.io/library/alpine:3.20"),
+        ("index.docker.io/library/alpine:3.20", "docker.io/library/alpine:3.20"),
+        ("library/alpine:3.20", "docker.io/library/alpine:3.20"),
+        ("alpine", "docker.io/library/alpine:latest"),
+        ("acme/x:1", "docker.io/acme/x:1"),
+        ("ghcr.io/acme/x:1", "ghcr.io/acme/x:1"),
+        ("localhost:5000/x", "localhost:5000/x:latest"),
+        ("alpine@sha256:" + "ab" * 32, "docker.io/library/alpine@sha256:" + "ab" * 32),
+        ("sha256:" + "ab" * 32, "sha256:" + "ab" * 32),
+    ],
+)
+def test_image_names_normalize_as_docker_does(raw, want) -> None:
+    from cathedral.sandbox_guest import normalize_image_name
+
+    assert normalize_image_name(raw) == want

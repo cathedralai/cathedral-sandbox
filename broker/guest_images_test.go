@@ -476,3 +476,92 @@ func TestImageDeleteOnAnOldKitIsNotSupported(t *testing.T) {
 		t.Fatalf("missing image: %d %v", status, doc)
 	}
 }
+
+// A delete that went through drops the ref from the guest's replay list too,
+// under any spelling, so a hotel-up replay or a refill does not pull it
+// again. A refusal keeps it; other refs and other guests are untouched.
+func TestImageDeleteForgetsTheReplayUnderAnySpelling(t *testing.T) {
+	tc := newChain(t)
+	ka := newKitHotel(t, tc, "a")
+	h := tc.b.hotelByID("a")
+	now := time.Now()
+	tc.b.mu.Lock()
+	h.guestWant = map[string]map[string]time.Time{
+		"g1": {"docker.io/library/alpine:3.20": now, "busybox:1": now},
+		"g2": {"alpine:3.20": now},
+	}
+	h.guestPinned = map[string]map[string]bool{"g1": {"alpine:3.20": true}}
+	h.guestWarm = map[string]map[string]bool{"g1": {"index.docker.io/library/alpine:3.20": true}}
+	tc.b.mu.Unlock()
+	wants := func(guest, ref string) bool {
+		tc.b.mu.Lock()
+		defer tc.b.mu.Unlock()
+		_, ok := h.guestWant[guest][ref]
+		return ok
+	}
+
+	ka.mu.Lock()
+	ka.delCode = 409
+	ka.delBody = map[string]any{"error": map[string]any{"code": "image_in_use", "message": "a room on this hotel runs from this image"}}
+	ka.mu.Unlock()
+	if status, _ := tc.call(t, "key1", "DELETE", "/v1/images/alpine:3.20?hotel=a", nil); status != 409 {
+		t.Fatalf("refusal: %d", status)
+	}
+	if !wants("g1", "docker.io/library/alpine:3.20") {
+		t.Fatalf("a refused delete dropped the replay")
+	}
+
+	ka.mu.Lock()
+	ka.delCode, ka.delBody = 0, nil
+	ka.mu.Unlock()
+	if status, _ := tc.call(t, "key1", "DELETE", "/v1/images/alpine:3.20?hotel=a", nil); status != 200 {
+		t.Fatalf("delete: %d", status)
+	}
+	if wants("g1", "docker.io/library/alpine:3.20") {
+		t.Fatalf("a delete that went through kept the ref for the replay")
+	}
+	if !wants("g1", "busybox:1") || !wants("g2", "alpine:3.20") {
+		t.Fatalf("the delete dropped another ref or another guest's replay")
+	}
+	tc.b.mu.Lock()
+	pinned, warm := len(h.guestPinned["g1"]), len(h.guestWarm["g1"])
+	tc.b.mu.Unlock()
+	if pinned != 0 || warm != 0 {
+		t.Fatalf("pin or warm marks kept: %d %d", pinned, warm)
+	}
+
+	// The hotel no longer has it (404): the replay is dropped as well.
+	tc.b.mu.Lock()
+	h.guestWant["g1"]["alpine:3.20"] = now
+	tc.b.mu.Unlock()
+	ka.mu.Lock()
+	ka.delCode = 404
+	ka.delBody = map[string]any{"error": map[string]any{"code": "image_not_found", "message": "none"}}
+	ka.mu.Unlock()
+	if status, _ := tc.call(t, "key1", "DELETE", "/v1/images/docker.io/library/alpine:3.20?hotel=a", nil); status != 404 {
+		t.Fatalf("missing: %d", status)
+	}
+	if wants("g1", "alpine:3.20") {
+		t.Fatalf("a 404 kept the ref for the replay")
+	}
+}
+
+func TestNormalizeImageRefMatchesDocker(t *testing.T) {
+	d := "sha256:" + strings.Repeat("ab", 32)
+	for raw, want := range map[string]string{
+		"alpine:3.20":                         "docker.io/library/alpine:3.20",
+		"docker.io/library/alpine:3.20":       "docker.io/library/alpine:3.20",
+		"index.docker.io/library/alpine:3.20": "docker.io/library/alpine:3.20",
+		"library/alpine:3.20":                 "docker.io/library/alpine:3.20",
+		"alpine":                              "docker.io/library/alpine:latest",
+		"acme/x:1":                            "docker.io/acme/x:1",
+		"ghcr.io/acme/x:1":                    "ghcr.io/acme/x:1",
+		"localhost:5000/x":                    "localhost:5000/x:latest",
+		"alpine@" + d:                         "docker.io/library/alpine@" + d,
+		d:                                     d,
+	} {
+		if got := normalizeImageRef(raw); got != want {
+			t.Errorf("normalizeImageRef(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}

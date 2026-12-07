@@ -396,6 +396,15 @@ def main(argv):
 
     if cmd == "ps":
         flt = argv[argv.index("--filter") + 1]
+        if flt.startswith("ancestor="):
+            # Containers, running or stopped, made from that image (by ref or id in their run argv, or "image").
+            want = flt[len("ancestor="):]
+            with Locked() as st:
+                for cid, c in st["containers"].items():
+                    names = [c.get("image") or "", *c.get("argv", [])]
+                    if any(n and (n == want or (n in st["images"] and image_id_for(n, b) == want)) for n in names):
+                        print(cid)
+            return 0
         _, _, kv = flt.partition("=")
         k, _, v = kv.partition("=")
         with Locked() as st:

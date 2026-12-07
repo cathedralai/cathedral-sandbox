@@ -1252,13 +1252,18 @@ cleanup rule has `"cleanup": null`. Nothing is filled in by the broker.
 
 `DELETE /v1/images/<ref>?hotel=<id>` removes one of the guest's images from
 that hotel's store (the ref may hold slashes; escape them or not). The hotel
-removes it only when no room runs from it, no other guest holds or pinned it,
-and it is a registry image (not a snapshot or build image); else 409
-(`image_in_use`, `image_held_by_other_guest`, `image_pinned_by_other_guest`,
-`image_not_removable`). An image the guest does not hold is 404
-`image_not_found`. The guest's own pin of it goes with it, and a hotel-up
-replay does not pull or pin it again. A hotel with an older room kit: 501
-`image_delete_not_supported`.
+removes it only when no container (running or stopped) uses it, no other
+guest holds or pinned it, it is a registry image (not a snapshot or build
+image) and it is not the hotel's health probe image; else 409 (`image_in_use`,
+`image_held_by_other_guest`, `image_pinned_by_other_guest`,
+`image_not_removable`), with every tag left in place. An image the guest does
+not hold is 404 `image_not_found`. The guest's own pin of it goes with it, and
+on 200 or 404 the broker drops the ref, under any spelling
+(`alpine:3.20` = `docker.io/library/alpine:3.20`), from the guest's replay and
+refill list on that hotel, so a hotel-up replay or a refill does not pull or
+pin it again. A hotel with an older room kit: 501
+`image_delete_not_supported`. `store` counts the whole hotel's image store,
+every guest's images together, not only this guest's.
 
 `GET /v1/broker/stats` gives per-hotel counts and latency percentiles
 (hotel call, wait in the broker queue, broker overhead). `POST` resets them.

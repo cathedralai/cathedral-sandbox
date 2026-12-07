@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -40,8 +41,11 @@ const (
 // imageListTimeout bounds one hotel's answer to a list. A variable for tests.
 var imageListTimeout = 10 * time.Second
 
-// imageDeleteTimeout bounds a hotel's image removal (docker image rm of every tag).
-var imageDeleteTimeout = 60 * time.Second
+// imageDeleteTimeout bounds a hotel's image removal. Longer than the hotel's
+// worst case (cathedral/sandbox_guest.py: a 90 s budget, one 30 s inspect
+// past it, at least 5 s per docker image rm), so the broker does not answer
+// 502 and keep the replay marks while the hotel still removes the image.
+var imageDeleteTimeout = 180 * time.Second
 
 // pinMaxBytes is the guest's pin cap in bytes, 0 when pins are off.
 func (l guestLimits) pinMaxBytes() int64 {
@@ -246,7 +250,63 @@ func (b *broker) handleImageDelete(w http.ResponseWriter, r *http.Request, g *gu
 		return
 	}
 	if status == 200 || status == 404 {
-		b.forgetPinned(h, g.cfg.ID, ref)
+		b.forgetImage(h, g.cfg.ID, ref)
 	}
 	writeRaw(w, status, out)
+}
+
+// normalizeImageRef is Docker's reference normalization, so two spellings of
+// one image compare equal: "alpine:3.20" and "docker.io/library/alpine:3.20"
+// both give "docker.io/library/alpine:3.20"; a name with no tag or digest
+// gets ":latest" (normalize_image_name in cathedral/sandbox_guest.py).
+func normalizeImageRef(ref string) string {
+	if ref == "" || strings.HasPrefix(ref, "sha256:") {
+		return ref
+	}
+	rest, digest, hasDigest := strings.Cut(ref, "@")
+	domain, path := "docker.io", rest
+	if first, p, ok := strings.Cut(rest, "/"); ok && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		domain, path = first, p
+		if domain == "index.docker.io" {
+			domain = "docker.io"
+		}
+	}
+	if domain == "docker.io" && !strings.Contains(path, "/") {
+		path = "library/" + path
+	}
+	if !hasDigest && !strings.Contains(path[strings.LastIndex(path, "/")+1:], ":") {
+		path += ":latest"
+	}
+	out := domain + "/" + path
+	if hasDigest {
+		out += "@" + digest
+	}
+	return out
+}
+
+// forgetImage drops ref, under any spelling, from guest's replay list, pin
+// marks and warm marks on h after the hotel removed the image (or no longer
+// has it), so a hotel-up replay or a refill does not pull or pin it again.
+func (b *broker) forgetImage(h *hotel, guest, ref string) {
+	want := normalizeImageRef(ref)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for r := range h.guestWant[guest] {
+		if normalizeImageRef(r) == want {
+			delete(h.guestWant[guest], r)
+		}
+	}
+	for r := range h.guestPinned[guest] {
+		if normalizeImageRef(r) == want {
+			delete(h.guestPinned[guest], r)
+		}
+	}
+	for r := range h.guestWarm[guest] {
+		if normalizeImageRef(r) == want {
+			delete(h.guestWarm[guest], r)
+		}
+	}
+	if h.refillImages() > 0 {
+		b.refill.dirty.Store(true) // the saved lists (refill.go)
+	}
 }

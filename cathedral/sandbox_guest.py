@@ -773,6 +773,38 @@ def _gc_last_used() -> dict[str, str]:
 
 # How long a create of an image waits for that image's removal before it goes on (delete_image).
 _IMAGE_DELETE_WAIT_SECONDS = 30.0
+# delete_image's whole budget: its checks stop at this, and each docker image rm gets what is left (at least
+# _IMAGE_RM_MIN_SECONDS, so a started removal is never cut short to a partial untag). The broker waits longer
+# (imageDeleteTimeout in broker/guest_images.go).
+_IMAGE_DELETE_BUDGET_SECONDS = 90.0
+_IMAGE_RM_MIN_SECONDS = 5.0
+# The image the health probe runs (room_health.py ROOM_PROBE_IMAGE, room-kit/versions.lock PROBE_IMAGE). The
+# image GC keeps it (--keep), and so does delete_image.
+_PROBE_IMAGE_DEFAULT = "alpine:3.20"
+# A committed snapshot image carries this label; the image GC keeps it (room_image_gc.py OWNER_LABEL).
+_SNAPSHOT_OWNER_LABEL = "cathedral.sandbox.owner"
+
+
+def normalize_image_name(name: str) -> str:
+    """Docker's reference normalization of *name*, so two spellings of one image compare equal.
+
+    "alpine:3.20" and "docker.io/library/alpine:3.20" -> "docker.io/library/alpine:3.20"; "alpine" ->
+    "docker.io/library/alpine:latest"; "index.docker.io/acme/x:1" -> "docker.io/acme/x:1". An image id
+    (sha256:...) is returned as it is.
+    """
+    if not name or name.startswith("sha256:"):
+        return name
+    rest, at, digest = name.partition("@")
+    first, slash, path = rest.partition("/")
+    if slash and ("." in first or ":" in first or first == "localhost"):
+        domain = "docker.io" if first == "index.docker.io" else first
+    else:
+        domain, path = "docker.io", rest
+    if domain == "docker.io" and "/" not in path:
+        path = "library/" + path
+    if not at and ":" not in path.rsplit("/", 1)[-1]:
+        path += ":latest"
+    return f"{domain}/{path}{at}{digest}"
 
 
 class PullGate:
@@ -2394,19 +2426,21 @@ class DockerGuestProvider:
 
     def _authorize_image(self, image: str, owner: str, *, registry_auth: Mapping[str, str] | None = None) -> str:
         """_authorize_image_unmarked, with *image* marked as in flight so delete_image leaves it alone."""
+        # Keyed by the normalized name, so "alpine:3.20" and "docker.io/library/alpine:3.20" are one image.
+        key = normalize_image_name(image)
         with self._image_state_changed:
             # Only this image waits, and only while its removal runs; a stuck rm must not wedge creates.
-            self._image_state_changed.wait_for(lambda: image not in self._deleting, timeout=_IMAGE_DELETE_WAIT_SECONDS)
-            self._authorizing[image] = self._authorizing.get(image, 0) + 1
+            self._image_state_changed.wait_for(lambda: key not in self._deleting, timeout=_IMAGE_DELETE_WAIT_SECONDS)
+            self._authorizing[key] = self._authorizing.get(key, 0) + 1
         try:
             return self._authorize_image_unmarked(image, owner, registry_auth=registry_auth)
         finally:
             with self._image_state_changed:
-                left = self._authorizing.get(image, 1) - 1
+                left = self._authorizing.get(key, 1) - 1
                 if left > 0:
-                    self._authorizing[image] = left
+                    self._authorizing[key] = left
                 else:
-                    self._authorizing.pop(image, None)
+                    self._authorizing.pop(key, None)
 
     def _authorize_image_unmarked(
         self, image: str, owner: str, *, registry_auth: Mapping[str, str] | None = None
@@ -5180,10 +5214,24 @@ class DockerGuestProvider:
             raise SandboxOpError("image_held_by_other_guest", 409, "another guest on this hotel uses this image")
         if self._image_pins is not None and self._image_pins.pinned_by_others(owner, nid, [ref, *refs]):
             raise SandboxOpError("image_pinned_by_other_guest", 409, "another guest on this hotel pinned this image")
-        if any(name in self._authorizing for name in names):
+        # *names* are normalized; so are the keys _authorize_image and delete_image store.
+        if any(normalize_image_name(name) in names for name in self._authorizing):
             raise SandboxOpError("image_in_use", 409, "a pull or create of this image is in progress on this hotel")
-        if names & self._deleting:
+        if names & {normalize_image_name(name) for name in self._deleting}:
             raise SandboxOpError("image_in_use", 409, "this image is being removed on this hotel")
+
+    def _refuse_kept_image(self, nid: str, inspected: Mapping[str, Any]) -> None:
+        """409 image_not_removable for an image the image GC keeps (room_image_gc.py): the health probe's
+        image, a snapshot image (owner label), an image with no registry digest. Pins are checked apart."""
+        probe = os.environ.get("ROOM_PROBE_IMAGE", "").strip() or _PROBE_IMAGE_DEFAULT
+        if self._image_id_of(probe) == nid:
+            raise SandboxOpError("image_not_removable", 409, "this hotel's health check runs this image; it stays")
+        labels = (inspected.get("Config") or {}).get("Labels") or {}
+        if _SNAPSHOT_OWNER_LABEL in labels or not inspected.get("RepoDigests"):
+            raise SandboxOpError(
+                "image_not_removable", 409,
+                "this image was committed or built on this hotel; delete the snapshot that holds it instead",
+            )
 
     def delete_image(self, owner: str, ref: str) -> dict[str, Any]:
         """Remove *owner*'s image from this hotel's store, when nobody else needs it.
@@ -5201,11 +5249,15 @@ class DockerGuestProvider:
         nid = normalize_image_id(str(inspected.get("Id") or ""))
         if nid is None or not self._image_owners.owns(nid, owner):
             raise SandboxOpError("image_not_found", 404, f"no image {ref} held by this key on this hotel")
+        deadline = time.monotonic() + _IMAGE_DELETE_BUDGET_SECONDS
         refs = [*(inspected.get("RepoTags") or []), *(inspected.get("RepoDigests") or [])]
-        names = {ref, nid, *refs}
+        names = {normalize_image_name(n) for n in (ref, nid, *refs)}
+        self._refuse_kept_image(nid, inspected)
         with self._inner._lock:  # noqa: SLF001
             running = [g.image for g in self._guests.values()]
         for image in running:
+            if time.monotonic() > deadline:
+                raise SandboxOpError("image_remove_failed", 502, "this hotel could not check the image in time; try again")
             if self._image_id_of(image) == nid:
                 raise SandboxOpError("image_in_use", 409, "a room on this hotel runs from this image")
         # The Docker calls above ran with no hotel-wide lock. Now the same checks again where a grant cannot
@@ -5215,9 +5267,21 @@ class DockerGuestProvider:
             self._check_image_removable_locked(owner, nid, ref, refs, names)
             self._deleting |= names
         try:
+            # Any container, running or stopped, the hotel record does not know: refuse before a tag goes, so
+            # a refusal leaves every name in place.
+            used = self._client.run(
+                ["docker", "ps", "-a", "--filter", f"ancestor={nid}", "--format", "{{.ID}}"],
+                timeout=max(_IMAGE_RM_MIN_SECONDS, deadline - time.monotonic()),
+            )
+            if used.returncode != 0:
+                raise SandboxOpError("image_remove_failed", 502, "this hotel could not remove the image")
+            if used.stdout.strip():
+                raise SandboxOpError("image_in_use", 409, "a container on this hotel uses this image")
             # Every reference, so the image itself goes (as room_image_gc.py does). No lock held.
             for name in dict.fromkeys([*refs, ref]):
-                result = self._client.run(["docker", "image", "rm", name], timeout=120.0)
+                result = self._client.run(
+                    ["docker", "image", "rm", name], timeout=max(_IMAGE_RM_MIN_SECONDS, deadline - time.monotonic())
+                )
                 if result.returncode != 0 and "No such image" not in (result.stderr or ""):
                     if "conflict" in (result.stderr or "") or "being used" in (result.stderr or ""):
                         raise SandboxOpError("image_in_use", 409, "a room on this hotel runs from this image")
