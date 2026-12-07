@@ -787,6 +787,7 @@ func (b *broker) compatCreate(w http.ResponseWriter, r *http.Request, g *guestSt
 	// was refused above, and every hotel is sealed, so "sealed": true adds
 	// nothing.
 	b.scope(g, &pl)
+	b.scopeYield(g, &pl, req["labels"])
 	// storage_network (room_storage.go): the customer's own opt in, read here
 	// because compat builds the hotel body field by field.
 	sn, serr := takeStorageNetwork(req)

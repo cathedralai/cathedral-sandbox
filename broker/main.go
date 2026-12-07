@@ -1267,6 +1267,9 @@ func buildGuests(c config) (map[string]*guestState, map[string]*guestState, erro
 		if err := validateFreshGuestConfig(gc); err != nil {
 			return nil, nil, err
 		}
+		if err := validateYield(gc.Yield); err != nil {
+			return nil, nil, fmt.Errorf("config: guest %q: %w", gc.ID, err)
+		}
 		g := &guestState{cfg: gc, limits: gc.guestLimits}
 		g.limits.Hotels = append([]string(nil), gc.Hotels...)
 		guests[gc.ID] = g
@@ -1533,7 +1536,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 	total := 0.0
 	weight := make([]float64, len(hotels))
 	for i, h := range hotels {
-		if exclude[h] || !pl.allows(h) || !b.diskFitsPlaced(h, pl) {
+		if exclude[h] || !pl.allows(h) || !b.diskFitsPlaced(h, pl) || !pl.yieldAllows(h) {
 			continue
 		}
 		// require_chip_id is a hard constraint: a hotel on another chip never gets weight,
@@ -1541,7 +1544,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 		if pl.requireChipID && !strings.EqualFold(h.adm.chipFull, pl.preferChipID) {
 			continue
 		}
-		if f := h.capByMemQuota(b.admissibleFreeIn(h, now, mb), pl.memGiB, now); f > 0 {
+		if f := pl.yieldFree(h.capByMemQuota(b.admissibleFreeIn(h, now, mb), pl.memGiB, now)); f > 0 {
 			weight[i] = h.weight(f)
 			total += weight[i]
 		}

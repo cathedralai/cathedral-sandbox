@@ -92,6 +92,8 @@ type placement struct {
 	// guest never matches; an empty guest matches no reserved hotel. A hotel
 	// lent from this guest never matches either (lend.go).
 	guest string
+	// yield: the guest's yield rules the create's labels match (yield.go).
+	yield []*yieldRule
 	// image: the image the create runs, for the warm preference (prewarm.go).
 	image string
 	// noLent: a workspace create. A lent hotel is destroyed at reclaim, so it
@@ -567,6 +569,7 @@ func (b *broker) parseSelectionMarked(g *guestState, payload map[string]any, mar
 		pl.dedicated, pl.dedicatedGen = mark.hotel, mark.gen
 	}
 	b.scope(g, &pl)
+	b.scopeYield(g, &pl, payload["labels"])
 	if pl.requireChipID {
 		matched := false
 		for _, h := range b.hotelList() {

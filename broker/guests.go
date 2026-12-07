@@ -13,6 +13,8 @@
 //	"metered": true                admitted only on the ledger's allowance; closed until one comes (allowance.go)
 //	"postpaid": true               never refused, frozen or closed for balance: not metered, no freeze-all (meter.go)
 //	"ready_rooms": true            compat creates take the phase 2 path (claim_record.go, AB#894); needs the broker's ready_rooms
+//	"yield": [{"labels": {...}, "disk_used_pct": 70, "min_free_rooms": 4, "hotels": [...]}]
+//	                               labeled creates (our CI) yield disk and rooms to the guest's others (yield.go)
 //
 // Every hotel is sealed (AB#776), so every room is sealed and
 // "default_sealed" no longer changes where a create goes. The field stays
@@ -85,6 +87,10 @@ type guestLimits struct {
 	// Polaris API's) gets it. A self-serve guest never has it. A PATCH turns
 	// it on or off at runtime.
 	ClaimNamesSandbox bool `json:"claim_names_sandbox,omitempty"`
+	// Yield: creates whose labels match a rule yield disk and rooms to the
+	// guest's other creates (yield.go; our CI in the customer guest). A
+	// config reload changes it.
+	Yield []yieldRule `json:"yield,omitempty"`
 }
 
 func (l guestLimits) maxRooms() int {
@@ -248,6 +254,9 @@ func (b *broker) guestView(g *guestState) map[string]any {
 	}
 	if lim.NativeIdempotency { // the same
 		v["native_idempotency"] = true
+	}
+	if len(lim.Yield) > 0 { // the same: the operator reads back what a reload set (yield.go)
+		v["yield"] = lim.Yield
 	}
 	if lim.ClaimNamesSandbox { // the same
 		v["claim_names_sandbox"] = true
