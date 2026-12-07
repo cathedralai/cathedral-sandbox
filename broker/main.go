@@ -162,8 +162,9 @@ type hotelConfig struct {
 	// lines, so a refill never starts a cleanup. A config reload changes it.
 	RefillStopUsedPct *float64 `json:"refill_stop_used_pct,omitempty"`
 	// PoolStopUsedPct: no ready-room (pool) create on this hotel while its
-	// room_data_used_pct is at or over this value (disk_tiers.go, AB#1182).
-	// Nil: 80, as before. A config reload changes it.
+	// room_data_used_pct is at or over this value (disk_tiers.go, AB#1182),
+	// and none again until it is 5 points under. Nil: 80, on again under
+	// 80, as before. A config reload changes it.
 	PoolStopUsedPct *float64 `json:"pool_stop_used_pct,omitempty"`
 	// PoolReleaseUsedPct: at or over this room_data_used_pct the pool
 	// releases this hotel's idle ready rooms (never a claimed or claiming

@@ -189,6 +189,7 @@ type poolHotel struct {
 	lastCreate time.Time            // the last pool create's start
 	backoff    time.Time            // a create failed: none before this
 	proofFails int                  // creates in a row whose receipt 1 did not prove a ready room
+	diskStop   bool                 // refill stopped at pool_stop_used_pct; on again only 5 points under (disk_tiers.go)
 	claims     int                  // claims in flight (poolClaimBegin, claimSlot)
 	claimEnd   time.Time            // when the last claim ended
 	claimQueue []chan struct{}      // claims waiting for an in-flight slot, first in first out (ready_rooms.go)
@@ -752,8 +753,12 @@ func (b *broker) poolCreateRefusalLocked(h *hotel, ph *poolHotel, now time.Time)
 	if free := poolFreeSlots(h); float64(free) < poolMinFreeShare*float64(h.slots) {
 		return fmt.Sprintf("%d free slots of %d: under 10%%, kept for customers", free, h.slots)
 	}
-	if line := poolStopLineOf(h.cfg); h.roomDataPct != nil && *h.roomDataPct >= line {
-		return fmt.Sprintf("room disk %.1f%% used: %.0f%% or more", *h.roomDataPct, line)
+	if b.poolDiskStoppedLocked(h, ph) {
+		line := poolStopLineOf(h.cfg)
+		if *h.roomDataPct >= line {
+			return fmt.Sprintf("room disk %.1f%% used: %.0f%% or more", *h.roomDataPct, line)
+		}
+		return fmt.Sprintf("room disk %.1f%% used: stopped at %.0f%%, on again under %.0f%%", *h.roomDataPct, line, line-diskTierClearPts)
 	}
 	return ""
 }

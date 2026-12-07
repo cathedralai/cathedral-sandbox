@@ -213,3 +213,42 @@ func TestReloadDiskTierFields(t *testing.T) {
 }
 
 func tierPct(v float64) *float64 { return &v }
+
+// Set, pool_stop_used_pct stops refill at the line and starts it again only
+// 5 points under; unset (positive control), refill starts again just under 80
+// as before.
+func TestDiskTierPoolStopBand(t *testing.T) {
+	pc := newPoolChain(t, []string{"a", "b"}, func(c *config) { c.Hotels[0].PoolStopUsedPct = tierPct(80) })
+	pc.up("a")
+	pc.up("b")
+	pc.target(1)
+	stopped := func(id string) bool {
+		pc.b.mu.Lock()
+		defer pc.b.mu.Unlock()
+		return pc.b.poolCreateRefusalLocked(pc.b.hotelByID(id), pc.b.pool.hotel(id), time.Now()) != ""
+	}
+	pc.steps("a", 1)
+	pc.steps("b", 1)
+	for _, c := range []struct {
+		v    float64
+		a, b bool
+	}{{70, false, false}, {80, true, true}, {79, true, false}, {76, true, false}, {75, true, false}, {74.9, false, false}, {79, false, false}, {80, true, true}} {
+		pc.setDisk("a", c.v)
+		pc.setDisk("b", c.v)
+		if a, b := stopped("a"), stopped("b"); a != c.a || b != c.b {
+			t.Fatalf("disk %.1f: stopped a=%v b=%v, want a=%v b=%v", c.v, a, b, c.a, c.b)
+		}
+	}
+	// With the band, no create while inside it.
+	pc.setDisk("a", 77)
+	pc.b.mu.Lock()
+	for _, pr := range pc.b.pool.hotel("a").rooms {
+		pr.state, pr.why = poolStale, "test"
+	}
+	pc.b.mu.Unlock()
+	n := len(pc.hotels["a"].creates())
+	pc.steps("a", 3)
+	if got := len(pc.hotels["a"].creates()); got != n {
+		t.Fatalf("hotel a inside the band: %d new creates, want 0", got-n)
+	}
+}

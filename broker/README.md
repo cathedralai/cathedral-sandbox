@@ -128,7 +128,8 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   `hotel <id>: refill: <n> held, <n> pulled, <n> failed of <n> listed`.
 - Disk tiers per config hotel (`disk_tiers.go`, AB#1182), all off or today's
   value unless set, all applied by a config reload: `pool_stop_used_pct`
-  (no ready-room create at this room disk use or more; default 80),
+  (no ready-room create at this room disk use or more, and none again until
+  5 points under; unset: 80, on again under 80, as before),
   `pool_release_used_pct` (at or over it the pool releases the hotel's idle
   ready rooms, never a claimed or claiming room; at least the stop line;
   default off), `ready_rooms_cap` (per key, the most ready rooms this hotel

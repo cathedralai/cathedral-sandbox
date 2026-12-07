@@ -1,8 +1,9 @@
 // Disk tiers (AB#1182): what the broker does on a hotel as its disk fills,
 // read from the room_data_used_pct the hotel already reports.
 //
-//	pool_stop_used_pct     no ready-room refill here (pool.go). Nil: 80, as
-//	                       before (poolDiskFullPct).
+//	pool_stop_used_pct     no ready-room refill here (pool.go); set, refill
+//	                       starts again only 5 points under it. Nil: 80,
+//	                       on again under 80, as before (poolDiskFullPct).
 //	pool_release_used_pct  release this hotel's idle ready rooms: proven,
 //	                       never claimed, not claiming. Nil: off.
 //	disk_admit_used_pct    no new room here (disk.go, exists).
@@ -69,6 +70,26 @@ func poolStopLineOf(hc hotelConfig) float64 {
 		return *p
 	}
 	return poolDiskFullPct
+}
+
+// poolDiskStoppedLocked reports whether h's disk stops ready-room refill
+// now. Unset pool_stop_used_pct: at 80 or more, as before. Set: refill stops
+// at the line and starts again only diskTierClearPts under it, so a hotel
+// near the line does not stop and start every health tick. No reading
+// stops nothing. Caller holds b.mu.
+func (b *broker) poolDiskStoppedLocked(h *hotel, ph *poolHotel) bool {
+	if h.roomDataPct == nil {
+		ph.diskStop = false
+		return false
+	}
+	pct, line := *h.roomDataPct, poolStopLineOf(h.cfg)
+	switch {
+	case pct >= line:
+		ph.diskStop = true
+	case h.cfg.PoolStopUsedPct == nil || pct < line-diskTierClearPts:
+		ph.diskStop = false
+	}
+	return ph.diskStop
 }
 
 // poolTargetLocked is key name's ready-room target on h: the per_hotel
