@@ -2073,21 +2073,47 @@ def _fetch_context_tar(url: str) -> bytes:
 
 
 def _normalize_tar_relpath(raw_name: str, *, allow_root: bool = False) -> str:
-    """Return a clean relative POSIX path inside the build context, or raise SandboxOpError."""
-    if not raw_name or "\x00" in raw_name or raw_name.startswith("/") or raw_name.startswith("\\"):
+    """Return a clean relative POSIX path inside the build context, or raise SandboxOpError.
+
+    Matches tarfile's filter="data" rules: leading slashes are stripped, and a
+    path is refused only when it is empty, holds a NUL or resolves outside the root.
+    """
+    if not raw_name or "\x00" in raw_name:
         raise SandboxOpError("invalid_build_context", 400, f"build context has unsafe path: {raw_name!r}")
-    parts: list[str] = []
-    for part in raw_name.split("/"):
-        if part in ("", "."):
-            continue
-        if part == ".." or "\\" in part:
-            raise SandboxOpError("invalid_build_context", 400, f"build context has unsafe path: {raw_name!r}")
-        parts.append(part)
-    if not parts:
+    stripped = raw_name.lstrip("/")
+    norm = posixpath.normpath(stripped) if stripped else "."
+    if norm == ".." or norm.startswith("../"):
+        raise SandboxOpError("invalid_build_context", 400, f"build context has unsafe path: {raw_name!r}")
+    if norm == ".":
         if allow_root:
             return ""
         raise SandboxOpError("invalid_build_context", 400, f"build context has unsafe path: {raw_name!r}")
-    return "/".join(parts)
+    return norm
+
+
+def _build_context_expanded_cap() -> int:
+    """Expanded-size cap for a build context, read live.
+
+    CATHEDRAL_BUILD_CONTEXT_EXPANDED_CAP_BYTES overrides it; unset, empty or
+    invalid keeps BUILD_CONTEXT_EXPANDED_CAP (1 GiB), the limit the multipart
+    build route has always applied.
+    """
+    raw = os.environ.get("CATHEDRAL_BUILD_CONTEXT_EXPANDED_CAP_BYTES", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    return BUILD_CONTEXT_EXPANDED_CAP
+
+
+def _expanded_cap_detail(cap: int) -> str:
+    # The 1 GiB wording is what clients have always seen; keep it for the default.
+    if cap == 1 << 30:
+        return "build context expands past 1 GiB"
+    return f"build context expands past {cap} bytes"
 
 
 def _validate_build_tar_members(members: list[Any], cap: int) -> list[tuple[Any, str]]:
@@ -2100,7 +2126,7 @@ def _validate_build_tar_members(members: list[Any], cap: int) -> list[tuple[Any,
             raise SandboxOpError("invalid_build_context", 400, f"build context has negative member size: {member.name!r}")
         total_bytes += member.size
         if total_bytes > cap:
-            raise SandboxOpError("invalid_build_context", 400, "build context expands past 1 GiB")
+            raise SandboxOpError("invalid_build_context", 400, _expanded_cap_detail(cap))
         if member.isdir():
             norm = _normalize_tar_relpath(member.name, allow_root=True)
             validated.append((member, norm))
@@ -2111,7 +2137,7 @@ def _validate_build_tar_members(members: list[Any], cap: int) -> list[tuple[Any,
             continue
         if member.issym():
             linkname = member.linkname
-            if not linkname or "\x00" in linkname or linkname.startswith("/") or "\\" in linkname:
+            if not linkname or "\x00" in linkname or linkname.startswith("/"):
                 raise SandboxOpError("invalid_build_context", 400, f"build context symlink escapes root: {member.name!r}")
             parent = posixpath.dirname(norm)
             resolved = posixpath.normpath(posixpath.join(parent, linkname))
@@ -2120,6 +2146,8 @@ def _validate_build_tar_members(members: list[Any], cap: int) -> list[tuple[Any,
             validated.append((member, norm))
             continue
         if member.islnk():
+            if member.linkname.startswith("/"):
+                raise SandboxOpError("invalid_build_context", 400, f"build context hardlink escapes root: {member.name!r}")
             link_norm = _normalize_tar_relpath(member.linkname, allow_root=False)
             if link_norm == ".." or link_norm.startswith("../") or link_norm.startswith("/"):
                 raise SandboxOpError("invalid_build_context", 400, f"build context hardlink escapes root: {member.name!r}")
@@ -2173,11 +2201,13 @@ def _extract_members_safe(tf: Any, validated: list[tuple[Any, str]], work: Path,
                             break
                         written_bytes += len(chunk)
                         if written_bytes > cap:
-                            raise SandboxOpError("invalid_build_context", 400, "build context expands past 1 GiB")
+                            raise SandboxOpError("invalid_build_context", 400, _expanded_cap_detail(cap))
                         out_fh.write(chunk)
             finally:
                 src_fh.close()
-            os.chmod(target, member.mode & 0o777)
+            # Same mode rule as filter="data": owner may read and write, no
+            # setuid/setgid/sticky, no group or other write.
+            os.chmod(target, (member.mode & 0o755) | 0o600)
             continue
         if member.issym():
             os.symlink(member.linkname, target)
@@ -2193,30 +2223,31 @@ def _extract_members_safe(tf: Any, validated: list[tuple[Any, str]], work: Path,
 
 
 def _extract_build_context(raw: bytes, work: Path) -> None:
-    """Safely extract a tenant build-context tar into *work* within BUILD_CONTEXT_EXPANDED_CAP."""
+    """Safely extract a tenant build-context tar into *work* within the expanded cap.
+
+    Where tarfile has filter="data" (Python 3.12, the hotel image) extraction is
+    exactly what the multipart route has always done: size check, then
+    extractall(filter="data"). Only a Python without the data filter takes the
+    member-by-member extractor; it never falls back to an unfiltered extractall.
+    """
     import io
     import tarfile
 
-    cap = BUILD_CONTEXT_EXPANDED_CAP
+    cap = _build_context_expanded_cap()
     try:
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
             members = tf.getmembers()
-            validated = _validate_build_tar_members(members, cap)
-            try:
-                tf.extractall(work, members=[m for m, _ in validated], filter="data")
-            except TypeError:
+            if hasattr(tarfile, "data_filter"):
+                if sum(max(m.size, 0) for m in members) > cap:
+                    raise SandboxOpError("invalid_build_context", 400, _expanded_cap_detail(cap))
+                tf.extractall(work, filter="data")
+            else:
+                validated = _validate_build_tar_members(members, cap)
                 _extract_members_safe(tf, validated, work, cap)
     except SandboxOpError:
         raise
     except (tarfile.TarError, OSError) as exc:
         raise SandboxOpError("invalid_build_context", 400, f"build context is not a valid tar: {exc}") from exc
-
-
-def _write_build_dockerfile(work: Path, dockerfile: str) -> None:
-    df = work / "Dockerfile"
-    if df.is_symlink():
-        df.unlink()
-    df.write_text(dockerfile, encoding="utf-8")
 
 
 def _in_work(path: str) -> str:
@@ -2959,7 +2990,7 @@ class DockerGuestProvider:
                 try:
                     if context:
                         _extract_build_context(context, work)
-                    _write_build_dockerfile(work, dockerfile)
+                    (work / "Dockerfile").write_text(dockerfile, encoding="utf-8")
                     self._client.build(tag=tag, context_dir=work)
                 finally:
                     shutil.rmtree(work, ignore_errors=True)
@@ -2991,7 +3022,7 @@ class DockerGuestProvider:
             if request.build.context_tar_url:
                 raw = _fetch_context_tar(request.build.context_tar_url)
                 _extract_build_context(raw, work)
-            _write_build_dockerfile(work, request.build.dockerfile)
+            (work / "Dockerfile").write_text(request.build.dockerfile, encoding="utf-8")
             self._client.build(tag=tag, context_dir=work)
         finally:
             shutil.rmtree(work, ignore_errors=True)

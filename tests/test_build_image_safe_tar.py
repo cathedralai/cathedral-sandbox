@@ -84,15 +84,17 @@ def _fifo(name: str) -> tuple[tarfile.TarInfo, None]:
 
 
 def _force_legacy_extractall(monkeypatch) -> None:
-    """Simulate Python < 3.12 where TarFile.extractall rejects the filter= kwarg."""
-    orig = tarfile.TarFile.extractall
+    """Simulate a Python without tarfile's filter="data" (before 3.12 / 3.11.4).
 
-    def no_filter(self, path=".", members=None, *, numeric_owner=False, **kwargs):
-        if "filter" in kwargs:
-            raise TypeError("extractall() got an unexpected keyword argument 'filter'")
-        return orig(self, path=path, members=members, numeric_owner=numeric_owner)
+    The extractor must take its own member-by-member path and must never call
+    an unfiltered extractall.
+    """
+    monkeypatch.delattr(tarfile, "data_filter", raising=False)
 
-    monkeypatch.setattr(tarfile.TarFile, "extractall", no_filter)
+    def no_extractall(self, *args, **kwargs):
+        raise AssertionError("unfiltered extractall must never run")
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", no_extractall)
 
 
 @pytest.mark.parametrize("legacy_fallback", [False, True])
@@ -127,7 +129,6 @@ def test_extract_build_context_allows_normal_tree_and_in_tree_links(tmp_path: Pa
     [
         [_reg("../escape.txt", b"pwn")],
         [_reg("a/../../escape.txt", b"pwn")],
-        [_reg("/etc/evil.txt", b"pwn")],
         [_sym("escape", "../../etc/passwd")],
         [_sym("sub/escape", "../../etc/passwd")],
         [_sym("abs_escape", "/etc/passwd")],
@@ -153,7 +154,7 @@ def test_extract_build_context_rejects_traversal_escaping_links_and_special_node
 
 def test_build_image_from_url_enforces_expanded_cap(fake, provider, monkeypatch):
     """_build_image (context_tar_url path) must enforce BUILD_CONTEXT_EXPANDED_CAP."""
-    monkeypatch.setattr(sg, "BUILD_CONTEXT_EXPANDED_CAP", 100, raising=False)
+    monkeypatch.setenv("CATHEDRAL_BUILD_CONTEXT_EXPANDED_CAP_BYTES", "100")
     bomb = _make_tar([_reg("big.bin", b"\0" * 200)])
     monkeypatch.setattr(sg, "_fetch_context_tar", lambda url: bomb)
 
@@ -168,7 +169,7 @@ def test_build_image_from_url_enforces_expanded_cap(fake, provider, monkeypatch)
         provider._build_image(req)  # noqa: SLF001
     assert err.value.http_status == 400
     assert err.value.code == "invalid_build_context"
-    assert "1 GiB" in str(err.value)
+    assert "expands past 100 bytes" in str(err.value)
     assert not fake.calls_of("build")
 
 
@@ -209,13 +210,37 @@ def test_build_image_from_url_handles_corrupt_tar_as_400(fake, provider, monkeyp
     assert not fake.calls_of("build")
 
 
-def test_write_build_dockerfile_unlinks_symlink_before_writing(tmp_path: Path):
+@pytest.mark.parametrize("legacy_fallback", [False, True])
+def test_absolute_member_names_land_inside_the_root_as_filter_data_does(tmp_path: Path, monkeypatch, legacy_fallback: bool):
+    """filter="data" strips a leading slash; main accepted such tars, so must we."""
+    if legacy_fallback:
+        _force_legacy_extractall(monkeypatch)
+    tar_bytes = _make_tar([_reg("/etc/app.conf", b"x=1")])
     work = tmp_path / "ctx"
     work.mkdir()
-    target = work / "keep.txt"
-    target.write_text("original", encoding="utf-8")
-    (work / "Dockerfile").symlink_to("keep.txt")
-    sg._write_build_dockerfile(work, "FROM alpine:3.20\n")  # noqa: SLF001
-    assert target.read_text(encoding="utf-8") == "original"
-    assert not (work / "Dockerfile").is_symlink()
-    assert (work / "Dockerfile").read_text(encoding="utf-8") == "FROM alpine:3.20\n"
+    sg._extract_build_context(tar_bytes, work)  # noqa: SLF001
+    assert (work / "etc" / "app.conf").read_bytes() == b"x=1"
+
+
+def test_expanded_cap_default_is_one_gib_with_unchanged_wording(monkeypatch):
+    monkeypatch.delenv("CATHEDRAL_BUILD_CONTEXT_EXPANDED_CAP_BYTES", raising=False)
+    assert sg._build_context_expanded_cap() == 1 << 30  # noqa: SLF001
+    assert sg._expanded_cap_detail(1 << 30) == "build context expands past 1 GiB"  # noqa: SLF001
+    for bad in ("", "abc", "0", "-5"):
+        monkeypatch.setenv("CATHEDRAL_BUILD_CONTEXT_EXPANDED_CAP_BYTES", bad)
+        assert sg._build_context_expanded_cap() == 1 << 30  # noqa: SLF001
+    monkeypatch.setenv("CATHEDRAL_BUILD_CONTEXT_EXPANDED_CAP_BYTES", str(4 << 30))
+    assert sg._build_context_expanded_cap() == 4 << 30  # noqa: SLF001
+
+
+@pytest.mark.parametrize("legacy_fallback", [False, True])
+def test_dockerfile_symlink_in_context_behaves_as_before(tmp_path: Path, monkeypatch, legacy_fallback: bool):
+    """An in-tree Dockerfile symlink extracts as a link, exactly as filter="data" did on main."""
+    if legacy_fallback:
+        _force_legacy_extractall(monkeypatch)
+    tar_bytes = _make_tar([_reg("keep.txt", b"original"), _sym("Dockerfile", "keep.txt")])
+    work = tmp_path / "ctx"
+    work.mkdir()
+    sg._extract_build_context(tar_bytes, work)  # noqa: SLF001
+    assert (work / "Dockerfile").is_symlink()
+    assert os.readlink(work / "Dockerfile") == "keep.txt"
