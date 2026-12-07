@@ -15,7 +15,7 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-/tmp/snp-staging-canary}"
 mkdir -p "${EVIDENCE_DIR}"
 
 auth() {
-  curl -sS -H "Authorization: Bearer ${KEY}" -H "Accept: application/json" "$@"
+  curl -sS -H @<(printf 'Authorization: Bearer %s\n' "${KEY}") -H "Accept: application/json" "$@"
 }
 
 echo "base=${BASE}"
@@ -25,7 +25,7 @@ auth "${BASE}/v1/account" | tee "${EVIDENCE_DIR}/account.json" | python3 -c 'imp
 
 echo "=== create amd_sev_snp deny_all 180s max_spend 1 ==="
 CREATE_HTTP=$(curl -sS -o "${EVIDENCE_DIR}/create.json" -w '%{http_code}' \
-  -H "Authorization: Bearer ${KEY}" -H "Accept: application/json" \
+  -H @<(printf 'Authorization: Bearer %s\n' "${KEY}") -H "Accept: application/json" \
   -H "Content-Type: application/json" -H "Idempotency-Key: ${IDEM_CREATE}" \
   -d '{"required_hardware":"amd_sev_snp","network":"deny_all","lifetime_seconds":180,"max_spend_usd":"1"}' \
   "${BASE}/v1/sandboxes")
@@ -47,7 +47,7 @@ for i in $(seq 1 36); do
 done
 
 echo "=== exec known argv ==="
-curl -sS -H "Authorization: Bearer ${KEY}" -H "Accept: application/json" \
+curl -sS -H @<(printf 'Authorization: Bearer %s\n' "${KEY}") -H "Accept: application/json" \
   -H "Content-Type: application/json" -H "Idempotency-Key: ${IDEM_EXEC}" \
   -d '{"cmd":["sh","-c","printf cathedral-snp-canary-ok\\n"],"timeout_seconds":10}' \
   "${BASE}/v1/sandboxes/${SID}/execs" | tee "${EVIDENCE_DIR}/exec.json" | python3 -m json.tool | head -60
@@ -56,7 +56,7 @@ echo "=== native-evidence ==="
 auth "${BASE}/v1/sandboxes/${SID}/native-evidence" | tee "${EVIDENCE_DIR}/native-evidence.json" | python3 -m json.tool | head -80
 
 echo "=== delete ==="
-curl -sS -X DELETE -H "Authorization: Bearer ${KEY}" -H "Accept: application/json" \
+curl -sS -X DELETE -H @<(printf 'Authorization: Bearer %s\n' "${KEY}") -H "Accept: application/json" \
   -H "Idempotency-Key: ${IDEM_DELETE}" \
   "${BASE}/v1/sandboxes/${SID}" | tee "${EVIDENCE_DIR}/delete.json" | python3 -m json.tool | head -40
 

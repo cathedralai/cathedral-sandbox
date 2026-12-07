@@ -25,7 +25,7 @@ LABEL=${PROBE_LABEL:-runtime-probe}
 RESOLVE=()
 [ -n "${BROKER_RESOLVE:-}" ] && RESOLVE=(--resolve "$BROKER_RESOLVE")
 
-c() { curl -s -m "${T:-60}" "${RESOLVE[@]}" -A 'ctcli/1.0' -H "Authorization: Bearer $K" "$@"; }
+c() { curl -s -m "${T:-60}" "${RESOLVE[@]}" -A 'ctcli/1.0' -H @<(printf 'Authorization: Bearer %s\n' "$K") "$@"; }
 field() { python3 -c "import json,sys; print(json.load(sys.stdin).get('$1', ''))"; }
 
 WORK=$(mktemp -d)

@@ -25,7 +25,7 @@ body=$(printf '{"images":%s,"sealed":true}' "$IMAGES_JSON")
 
 echo "POST ${BROKER}/v1/images/prefetch (sealed hotels only)"
 resp=$(curl -sS -X POST "${BROKER}/v1/images/prefetch" \
-  -H "Authorization: Bearer ${KEY}" \
+  -H @<(printf 'Authorization: Bearer %s\n' "${KEY}") \
   -H "Content-Type: application/json" \
   -d "$body")
 printf '%s\n' "$resp"
@@ -36,4 +36,4 @@ if [ -z "$id" ]; then
 fi
 echo
 echo "Poll with:"
-echo "  curl -sS -H \"Authorization: Bearer \$CATHEDRAL_API_KEY\" ${BROKER}/v1/images/prefetch/${id}"
+echo "  curl -sS -H @<(printf 'Authorization: Bearer %s\\n' \"\$CATHEDRAL_API_KEY\") ${BROKER}/v1/images/prefetch/${id}"
