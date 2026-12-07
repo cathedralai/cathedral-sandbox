@@ -193,6 +193,13 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   included), is at least its disk. Rooms of 50 GiB or less keep the
   admit-by-use rule. Without `scratch_gib` a big room is admitted by use as
   before. `scratch_gib` needs a restart.
+- Declared disk (AB#1185, `disk.go`). On a hotel with `disk_admit_used_pct`,
+  `scratch_gib` and `"disk_declared_admit": true`, the big-room test above
+  applies to every room: a room of any `disk_gib` (10 GiB when absent) is
+  taken only while its whole disk fits in the scratch left under the admit
+  line, less the big rooms' disk and the declared disk of creates queued or
+  in flight (held from pick to create end or failure). Off (the default):
+  rooms of 50 GiB or less are admitted by use. A config reload changes it.
 - A create a hotel fails (502 `hotel_unreachable`, or the hotel's own 5xx
   passed through, such as 504 `docker_timeout`) rests that hotel for 10 s,
   and a create in that window gets 503 `hotels_unavailable`. The 5xx carries
@@ -611,10 +618,22 @@ a re-seal (`lend.go`, design in `docs/DEDICATED_SEALED.md`).
   `room_data_used_pct` (null: no reading yet), `scratch_gib` (null: not set),
   `big_room_free_gib` (the largest room above 50 GiB the hotel takes now;
   null: no `scratch_gib`, admit line or reading), `big_room_held_gib`,
+  `mem_pct` (the guest's memory in use from its last good health, as
+  `GET /v1/broker/hotels/<id>` shows it; 0 before the first reading),
   `mem_quota_admit`, `quota_mem_gib`, `quota_mem_used_gib` and
   `quota_mem_free_gib` (null: no good read), `quota_mem_held_gib`,
   `quota_mem_read_age_seconds` and `free_rooms_by_mem_gib` (`"2"`, `"4"`,
-  `"8"`, `"16"`: the free rooms of that memory size), plus `classes`: for the one class (`sealed`) the totals
+  `"8"`, `"16"`: the free rooms of that memory size), `resources` (AB#1186: the
+  hotel's own `/room/health` block as sent, null when its kit does not send it:
+  `memory` total, available, free, `kernel_held_free_bytes` (free CMA, such as
+  KHO scratch), `headroom_bytes` (free minus kernel-held), `room_limits_bytes`;
+  `disk` measured as df, split into `rooms_bytes` (an estimate: what is left
+  after images, snapshots, other and free), `images_bytes`, `snapshots_bytes`,
+  `other_bytes` (build cache) and `free_bytes`; `images` with
+  `idle_15m_count`; `snapshots` with `count` and `oldest_age_seconds`) and
+  `deletes` (`open`, `stuck`, `oldest_age_seconds` from the hotel's
+  `/v1/quota`; null before the first good read). Shown only; nothing places by
+  them yet. Plus `classes`: for the one class (`sealed`) the totals
   `hotels`, `joined`, `up`, `placeable`, `pending_admission`, `draining`,
   `slots` and `free_rooms`.
 - Guest key: only the hotels the guest can reach, each with `tier`
@@ -1648,7 +1667,7 @@ receive this policy document.
 
 | Route (operator key) | What it does |
 |---|---|
-| `GET /v1/broker/hotels/<id>` | The hotel with `class`, `up`, `slots`, `max_slots`, `free_rooms`, `rooms_in_use` (rooms the broker holds there plus queued and in-flight creates; what a guest TLS re-seal waits to reach 0), `miner_hotkey`, `reserved_for`, `lent_from`, `lent_report_id`, `admission` (with `report_id` once attested, and `hotel_key_install` on a hotel the broker installs the key into), `disk_extra_gib`, `disk_extra_used_gib`, `room_data_used_pct` and `commitment` (null, or the declaration with its delivery; see Capacity commitment). |
+| `GET /v1/broker/hotels/<id>` | The hotel with `class`, `up`, `slots`, `max_slots`, `free_rooms`, `rooms_in_use` (rooms the broker holds there plus queued and in-flight creates; what a guest TLS re-seal waits to reach 0), `miner_hotkey`, `reserved_for`, `lent_from`, `lent_report_id`, `admission` (with `report_id` once attested, and `hotel_key_install` on a hotel the broker installs the key into), `disk_extra_gib`, `disk_extra_used_gib`, `room_data_used_pct`, `resources` and `deletes` (as in the capacity catalog, AB#1186) and `commitment` (null, or the declaration with its delivery; see Capacity commitment). |
 | `POST /v1/broker/hotels` | Adds a hotel: `{"id", "api", "key", "health"?, "name"?, "concurrency"?, "labels"?, "sealed"?, "threads"?, "ram_gib"?, "max_slots"?, "reserved_for"?, "miner_hotkey"?, "require_attestation"?, "guest_tls"?, "commitment"?}`. A sealed hotel with `"guest_tls": true`, or any sealed hotel when `require_sealed_guest_tls` is on, joins like a miner hotel: HTTPS, attested guest TLS pinned before the first keyed call, 409 `guest_tls_required` otherwise. A miner hotel must set `"sealed": true` and use HTTPS with attested guest TLS; the broker pins that key before its first keyed call. `"verify": false` is refused for miners (409 `guest_tls_required`). Every hotel must set `"sealed": true` (AB#776); a join without it gets 400 `invalid_hotel`. For operator hotels, the broker calls `GET /v1/status` with the key and checks attestation; `"verify": false` is refused (400 `verify_required`). `"sealed_admission": "off"` is refused at join (400 `invalid_hotel`): a joined hotel is always gated. `miner_hotkey` (SS58) adds `miner=true` and `miner_hotkey` labels, which a PATCH cannot remove. `commitment` is for miner hotels only (see Capacity commitment). |
 | `PATCH /v1/broker/hotels/<id>` | Sets `drain`, `labels`, `max_slots` (a per-hotel room cap; a lower cap applies at once) and `reserved_for` (a guest id, or null to release the hotel to the pool). `lend: true` lends a reserved sealed hotel to the pool; `reserved_for` on a lent hotel reclaims it (see Lend and reclaim). `drain_notice` (with `drain: true`, miner hotels only) records a miner-signed planned-maintenance notice and drains the hotel at once; see `drain_notice.go`. |
 

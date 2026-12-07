@@ -121,6 +121,11 @@ esac
 case "${SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN:-60}" in
   *[!0-9]*|0*|"") echo "SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN must be a whole number of minutes, 1 or more" >&2; exit 1 ;;
 esac
+# Health resources block (AB#1186): 1 writes ROOM_HEALTH_RESOURCES=1 into the measured room.env.
+case "${SEALED_ROOM_HEALTH_RESOURCES:-0}" in
+  0|1) ;;
+  *) echo "SEALED_ROOM_HEALTH_RESOURCES must be 0 or 1" >&2; exit 1 ;;
+esac
 
 # Docker Hub mirrors for the guest's dockerd (daemon.json registry-mirrors, AB#854). Part of
 # the measured room.env. Unset keeps mirror.gcr.io, so a hotel that does not set it builds the
@@ -490,6 +495,8 @@ if [ "$TENANCY" = shared ] && [ "$MINER" = 0 ]; then
 fi
 # Any class: set, it overrides install.sh's 60; unset leaves room.env byte for byte.
 [ -z "${SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN:-}" ] || echo "ROOM_IMAGE_GC_MIN_IDLE_MIN=$SEALED_ROOM_IMAGE_GC_MIN_IDLE_MIN" >> "$R/opt/room-kit/room.env"
+# AB#1186: appended, never in the heredoc above. Unset or 0 leaves room.env byte for byte.
+[ "${SEALED_ROOM_HEALTH_RESOURCES:-0}" != 1 ] || echo "ROOM_HEALTH_RESOURCES=1" >> "$R/opt/room-kit/room.env"
 # AB 1033: appended, never in the heredoc above, so a build with the signer off measures as before.
 [ "$VM_SIGNER" != 1 ] || echo "ROOM_VM_SIGNER=1" >> "$R/opt/room-kit/room.env"
 if [ -n "$VOLUME_ENV" ]; then

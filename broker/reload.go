@@ -24,7 +24,9 @@
 //     refill_images and refill_stop_used_pct of a config file hotel
 //     (refill.go); mem_quota_admit of a config file hotel (quota_mem.go);
 //     pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap and
-//     disk_tier_alerts of a config file hotel (disk_tiers.go).
+//     disk_tier_alerts of a config file hotel (disk_tiers.go);
+//     disk_declared_admit of a config file hotel (disk.go) and the top-level
+//     placement_mem_strategy (placement_bestfit.go), AB#1185.
 //
 // A guest or hotel removed from the file, and every other field, needs a
 // restart: they have start-time state (allowances, the usage meter, the pool,
@@ -95,7 +97,7 @@ func (b *broker) keyGuest(hash string) *guestState {
 // configReloadable are the top-level fields a reload may change. Guests and
 // hotels are compared entry by entry.
 var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_measurements": true,
-	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true}
+	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true, "placement_mem_strategy": true}
 
 // guestLimitFields are the guest fields a reload applies one by one.
 var guestLimitFields = map[string]bool{"key_sha256": true, "next_key_sha256": true, "max_rooms": true,
@@ -119,11 +121,15 @@ type reloadSummary struct {
 	HotelsRefillChanged   []string `json:"hotels_refill_changed"`
 	HotelsMemQuotaChanged []string `json:"hotels_mem_quota_admit_changed"`
 	HotelsDiskTierChanged []string `json:"hotels_disk_tier_changed"`
+	// AB#1185: hotels whose disk_declared_admit changed, and whether
+	// placement_mem_strategy did.
+	HotelsDiskDeclaredChanged []string `json:"hotels_disk_declared_admit_changed"`
+	MemStrategyChanged        bool     `json:"placement_mem_strategy_changed"`
 }
 
 func (s reloadSummary) empty() bool {
-	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
-		!s.HostDataChanged && !s.MinerCapsChanged
+	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
+		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged
 }
 
 // reloadErr is a refused reload.
@@ -281,7 +287,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	// Lists are [] when empty, never null: readers index them.
 	sum := reloadSummary{GuestsAdded: []string{}, GuestKeysChanged: []string{}, GuestLimitsChanged: []string{},
 		HotelsAdded: []string{}, HotelsDrainChanged: []string{}, HotelsDiskLineChanged: []string{}, HotelsPullChanged: []string{},
-		HotelsRefillChanged: []string{}, HotelsMemQuotaChanged: []string{}, HotelsDiskTierChanged: []string{}}
+		HotelsRefillChanged: []string{}, HotelsMemQuotaChanged: []string{}, HotelsDiskTierChanged: []string{}, HotelsDiskDeclaredChanged: []string{}}
 	if raw, err := hex.DecodeString(wantSHA); err != nil || len(raw) != sha256.Size {
 		return sum, &reloadErr{400, "invalid_sha256", "sha256 must be the hex SHA-256 of the config file"}
 	}
@@ -323,7 +329,8 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		if o, ok := oldHotels[hc.ID]; ok {
 			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "hippius_admit_used_pct": true,
 				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_quota_admit": true, "mem_limit_reserve_gib": true,
-				"pool_stop_used_pct": true, "pool_release_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true}) {
+				"pool_stop_used_pct": true, "pool_release_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true,
+				"disk_declared_admit": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
 		}
@@ -601,6 +608,30 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		h.cfg.MemLimitReserveGiB = copyDiskLine(hc.MemLimitReserveGiB)
 		h.cfgMu.Unlock()
 		sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
+	}
+	// disk_declared_admit (AB#1185): read by diskFits under b.mu, which this
+	// block holds. Creates in flight hold their declared disk whether it is on
+	// or off (holdCreate), so a switch never unbalances a hold.
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || o.DiskDeclaredAdmit == hc.DiskDeclaredAdmit {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.DiskDeclaredAdmit = hc.DiskDeclaredAdmit
+		h.cfgMu.Unlock()
+		sum.HotelsDiskDeclaredChanged = append(sum.HotelsDiskDeclaredChanged, hc.ID)
+	}
+	// placement_mem_strategy (AB#1185): swapped, never written into b.cfg,
+	// which other readers copy without b.mu (like adml).
+	if old.PlacementMemStrategy != nc.PlacementMemStrategy {
+		s := nc.PlacementMemStrategy
+		b.memStrategy.Store(&s)
+		sum.MemStrategyChanged = true
 	}
 	reservationsChanged := false
 	for _, h := range added {
