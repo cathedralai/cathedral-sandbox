@@ -173,6 +173,43 @@ link_clash() {
   return 0
 }
 
+# IPv6: the rules here are IPv4 only, so IPv6 must be shut on the tap. Two layers
+# (same pattern as room-kit/vm/vm-net.sh): disable_ipv6 on the tap, and tagged
+# ip6tables DROP rules as a backstop. Either one holding is enough; "up" fails
+# only when neither can be put in place.
+V6_CONF=${SEALED_IPV6_CONF_DIR:-/proc/sys/net/ipv6/conf}
+v6_rules() { echo "INPUT -i $TAP"; echo "FORWARD -i $TAP"; echo "FORWARD -o $TAP"; }
+# A kernel booted with ipv6.disable=1 has no IPv6 stack (no $V6_CONF at all): nothing
+# to shut, so that counts as off rather than failing the hotel's start.
+v6_off() { [ ! -d "$V6_CONF" ] || [ "$(cat "$V6_CONF/$TAP/disable_ipv6" 2>/dev/null)" = 1 ]; }
+v6_rules_in() {
+  command -v ip6tables >/dev/null 2>&1 || return 1
+  local c m
+  while read -r c m; do
+    ip6tables -C "$c" $m -m comment --comment "$TAG" -j DROP 2>/dev/null || return 1
+  done < <(v6_rules)
+}
+v6_present() { v6_off || v6_rules_in; }
+v6_up() {
+  local c m
+  if command -v ip6tables >/dev/null 2>&1; then
+    while read -r c m; do
+      ip6tables -C "$c" $m -m comment --comment "$TAG" -j DROP 2>/dev/null \
+        || ip6tables -I "$c" 1 $m -m comment --comment "$TAG" -j DROP 2>/dev/null || true
+    done < <(v6_rules)
+  fi
+  v6_present && return 0
+  echo "sealed-hotel: could not shut IPv6 on $TAP (disable_ipv6 and ip6tables both failed)" >&2
+  return 1
+}
+v6_down() {
+  command -v ip6tables >/dev/null 2>&1 || return 0
+  local c m i
+  while read -r c m; do
+    for i in 1 2 3; do ip6tables -D "$c" $m -m comment --comment "$TAG" -j DROP 2>/dev/null || break; done
+  done < <(v6_rules)
+}
+
 case "${1:?up|down|check|clash}" in
 clash)
   link_clash && lock_dnat && dnat_port_clash
@@ -183,7 +220,11 @@ up)
   dnat_port_clash || exit 1
   ip link show "$TAP" >/dev/null 2>&1 || ip tuntap add dev "$TAP" mode tap
   ip addr replace "$SEALED_HOST_IP/30" dev "$TAP"
+  # No IPv6 on the link: the rules here are IPv4 only, and root in the guest could
+  # otherwise reach this host over the tap's link-local address.
+  sysctl -qw "net.ipv6.conf.$TAP.disable_ipv6=1" 2>/dev/null || true
   ip link set "$TAP" up
+  v6_up || exit 1
   sysctl -qw net.ipv4.ip_forward=1
   iptables -N "$FWD" 2>/dev/null || iptables -F "$FWD"
   if [ "$MINER" = 1 ]; then
@@ -251,7 +292,8 @@ check)
     exit 0
   fi
   # Put the rules back when a firewall reload took them (idempotent "up").
-  if iptables -C FORWARD -m comment --comment "$TAG" -j "$FWD" 2>/dev/null \
+  if v6_present \
+     && iptables -C FORWARD -m comment --comment "$TAG" -j "$FWD" 2>/dev/null \
      && iptables -C INPUT -m comment --comment "$TAG" -j "$IN" 2>/dev/null \
      && iptables -t nat -C POSTROUTING -s "$SEALED_GUEST_IP/32" ! -o "$TAP" -m comment --comment "$TAG" -j MASQUERADE 2>/dev/null \
      && { [ "$MINER" != 1 ] || { dnat -C PREROUTING 2>/dev/null && dnat -C OUTPUT 2>/dev/null; }; } \
@@ -279,6 +321,7 @@ down)
   purge_dnat || dnat_left=1  # whatever the flags say now
   iptables -F "$FWD" 2>/dev/null && iptables -X "$FWD" 2>/dev/null || true
   iptables -F "$IN" 2>/dev/null && iptables -X "$IN" 2>/dev/null || true
+  v6_down
   ip link del "$TAP" 2>/dev/null || true
   if [ "$dnat_left" = 1 ]; then
     # Everything else is down; say so loudly rather than leave a public forward silently.
