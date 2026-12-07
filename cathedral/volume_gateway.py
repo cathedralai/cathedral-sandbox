@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+from collections import deque
 import json
 import os
 import re
@@ -44,6 +45,8 @@ TYPES = ("data", "keys", "locks", "snapshots", "index")
 NAME_RE = re.compile(r"[0-9a-f]{64}")
 MAX_BODY = 512 * 1024 * 1024
 MAX_TOKEN_HEADER = 8192
+MAX_REFUSALS = 1000
+STREAM_CHUNK = 1024 * 1024
 V2 = "application/vnd.x.restic.rest.v2"
 
 
@@ -96,10 +99,10 @@ def parse_path(path: str) -> tuple[str, str | None, str | None]:
 
 
 class Gateway:
-    def __init__(self, root: Path, registry_public_b64: str):
+    def __init__(self, root: Path, registry_public_b64: str, *, max_refusals: int = MAX_REFUSALS):
         self.root = Path(root)
         self.registry_public_b64 = registry_public_b64
-        self.refusals: list[dict] = []
+        self.refusals: deque[dict] = deque(maxlen=max_refusals)
         self.lock = threading.Lock()
 
     def file(self, key: str) -> Path:
@@ -136,15 +139,33 @@ def make_handler(gateway: Gateway):
         def _refuse(self, refused: VolumeRefused) -> None:
             code = 401 if refused.code in ("no_token", "malformed", "bad_signature", "wrong_schema",
                                            "token_expired") else 403
+            if refused.code in ("bad_length", "truncated"):
+                code = 400  # a broken request body, not a token problem
             if refused.code == "outside_prefix":
                 code = 404 if self.command in ("GET", "HEAD") else 403
             self._send(code, json.dumps({"error": refused.code}).encode(), "application/json")
 
         def _drain(self) -> bytes:
-            length = int(self.headers.get("Content-Length") or 0)
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None or raw_len == "":
+                return b""
+            try:
+                length = int(raw_len.strip())
+            except ValueError:
+                raise VolumeRefused("bad_length") from None
             if length < 0 or length > MAX_BODY:
                 raise VolumeRefused("too_large")
-            return self.rfile.read(length) if length else b""
+            if length == 0:
+                return b""
+            chunks: list[bytes] = []
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, STREAM_CHUNK))
+                if not chunk:
+                    raise VolumeRefused("truncated")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
 
         def _handle(self) -> None:
             peer = self.client_address[0]
@@ -182,9 +203,18 @@ def make_handler(gateway: Gateway):
                     if target.exists():
                         return self._send(403, b'{"error":"exists"}', "application/json")
                     fd, tmp = tempfile.mkstemp(dir=target.parent)
-                    with os.fdopen(fd, "wb") as out:
-                        out.write(data)
-                    os.replace(tmp, target)
+                    try:
+                        with os.fdopen(fd, "wb") as out:
+                            out.write(data)
+                            out.flush()
+                            os.fsync(out.fileno())
+                        os.replace(tmp, target)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        raise
                     return self._send(200)
                 if op == "delete":
                     if target.is_file():
@@ -192,29 +222,48 @@ def make_handler(gateway: Gateway):
                     return self._send(200)
                 if not target.is_file():
                     return self._send(404)
-                data = target.read_bytes()
+                size = target.stat().st_size
                 span = self.headers.get("Range")
                 if span and self.command == "GET":
                     match = re.fullmatch(r"bytes=(\d+)-(\d*)", span.strip())
                     if not match:
                         return self._send(416)
                     start = int(match.group(1))
-                    end = int(match.group(2)) if match.group(2) else len(data) - 1
-                    if start >= len(data) or end < start:
+                    end = int(match.group(2)) if match.group(2) else size - 1
+                    if start >= size or end < start:
                         return self._send(416)
-                    part = data[start:end + 1]
+                    end = min(end, size - 1)
+                    want = end - start + 1
                     self.send_response(206)
-                    self.send_header("Content-Length", str(len(part)))
-                    self.send_header("Content-Range", f"bytes {start}-{start + len(part) - 1}/{len(data)}")
+                    self.send_header("Content-Length", str(want))
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                     self.end_headers()
-                    self.wfile.write(part)
+                    with target.open("rb") as src:
+                        src.seek(start)
+                        remaining = want
+                        while remaining > 0:
+                            chunk = src.read(min(remaining, STREAM_CHUNK))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
                     return None
                 if self.command == "HEAD":
                     self.send_response(200)
-                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Content-Length", str(size))
                     self.end_headers()
                     return None
-                return self._send(200, data)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                with target.open("rb") as src:
+                    while True:
+                        chunk = src.read(STREAM_CHUNK)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                return None
             except VolumeRefused as refused:
                 self.close_connection = True
                 return self._refuse(refused)
