@@ -39,6 +39,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import threading
@@ -282,7 +283,8 @@ class VolumeAgent:
         self.restic = restic
         self.cache_dir = cache_dir
         # volume_id -> {"lease": lease_doc, "generation": int, "head_sha256": str, "target": str,
-        #               "pending": commit_doc or None}. Set only once the head is restored into target.
+        #               "pending": commit_doc or None, "workspace_root": str or None,
+        #               "target_id": (st_dev, st_ino) or None}. Set only once the head is restored into target.
         self.mounts: dict[str, dict] = {}
         # The receipts front is a ThreadingHTTPServer, so attach and commit can run at the same time.
         # One lock covers a whole attach (drop, restore, publish) and a whole commit (backup, sign,
@@ -306,16 +308,18 @@ class VolumeAgent:
     def _token(self, volume_id: str, lease: dict) -> dict:
         return self.registry.subtoken(volume_id, self.signer.subtoken_request(lease))
 
-    def attach(self, grant: dict, target: str) -> dict:
+    def attach(self, grant: dict, target: str, *, workspace_root: str | None = None) -> dict:
         """Take the lease the registry granted, check the chain, restore the head snapshot into target.
 
         ``grant`` is the API's lease answer: volume, commits, head and lease. Nothing is restored
         unless the chain verifies against the pinned registry keys and the head is the one it signed.
+        With ``workspace_root`` (the front always passes it), every directory from the root down to
+        target must be a real directory, never a symlink, before restic runs as root on it.
         """
         with self._lock:
-            return self._attach(grant, target)
+            return self._attach(grant, target, workspace_root)
 
-    def _attach(self, grant: dict, target: str) -> dict:
+    def _attach(self, grant: dict, target: str, workspace_root: str | None = None) -> dict:
         lease = self.signer.own_lease(grant.get("lease"))
         volume_id = lease["volume_id"]
         head_commit = volume_chain.verify_chain(grant.get("volume"), grant.get("commits") or [], grant.get("head"),
@@ -327,7 +331,11 @@ class VolumeAgent:
         # The mount is published only after the restore succeeds: a commit from an empty or half-restored
         # workspace would become the new head. A re-attach drops the old mount for the same reason.
         self.mounts.pop(volume_id, None)
-        Path(target).mkdir(parents=True, exist_ok=True)
+        if workspace_root is None:
+            Path(target).mkdir(parents=True, exist_ok=True)
+            target_id = None
+        else:
+            target_id = workspace_dir_id(workspace_root, target, create=True)
         restored = None
         if head_commit is not None:
             env = self._env(volume_id, self._token(volume_id, grant["lease"]))
@@ -336,12 +344,14 @@ class VolumeAgent:
             if config.returncode != 0 or json.loads(config.stdout).get("id") != head_commit["restic_repo_id"]:
                 raise VolumeRefused("restic_repo_not_the_committed_one")
             # commit() backs up "." from the workspace, so the snapshot root is the workspace.
+            _check_workspace_dir(workspace_root, target, target_id)
             out = self._restic(env, "--no-lock", "restore", snapshot, "--target", target)
             if out.returncode != 0:
                 raise VolumeRefused("restore_failed")
             restored = {"generation": head["generation"], "restic_snapshot_id": snapshot}
         self.mounts[volume_id] = {"lease": grant["lease"], "generation": head["generation"],
                                   "head_sha256": head["head_sha256"], "target": target, "pending": None,
+                                  "workspace_root": workspace_root, "target_id": target_id,
                                   "fingerprint": workspace_fingerprint(target) if head_commit is not None else None}
         return {"volume_id": volume_id, "generation": head["generation"], "restored": restored}
 
@@ -371,6 +381,7 @@ class VolumeAgent:
             config = self._restic(env, "--no-lock", "cat", "config", "--json")
         repo_id = json.loads(config.stdout)["id"]
         # The lock removal is refused (no delete on a guest token); the snapshot is stored first.
+        _check_workspace_dir(mount.get("workspace_root"), mount["target"], mount.get("target_id"))
         backup = self._restic(env, "backup", "--json", "--host", "cathedral-volume", ".", cwd=mount["target"])
         # Exit 3 still stores a snapshot, but some files were unreadable: never commit an incomplete one.
         if backup.returncode != 0:
@@ -428,6 +439,74 @@ class VolumeAgent:
         mount["head_sha256"] = head["statement"]["head_sha256"]
         mount["fingerprint"] = mount.pop("pending_fingerprint", None)
         return head
+
+
+def _open_dir_nofollow(name: str, parent_fd: int) -> int:
+    """Open one directory entry under parent_fd; refuse a symlink or anything not a directory.
+
+    lstat first, then open with O_NOFOLLOW, then prove the opened inode is the entry lstat saw. On a
+    real kernel O_NOFOLLOW alone refuses a final symlink; the inode check also holds where it does
+    not (gVisor follows a final symlink under O_DIRECTORY | O_NOFOLLOW), the same rule as
+    tdx_guest_transfer.open_nofollow in cathedral-pool.
+    """
+    try:
+        seen = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(seen.st_mode):
+            raise VolumeRefused("bad_workspace")
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    except OSError:
+        raise VolumeRefused("bad_workspace") from None
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (seen.st_dev, seen.st_ino):
+            raise VolumeRefused("bad_workspace")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def workspace_dir_id(workspace_root: str, target: str, *, create: bool = False) -> tuple[int, int]:
+    """(st_dev, st_ino) of target, reached from workspace_root one directory at a time, no symlinks.
+
+    A room writes inside its own <owner>/<ws>/data, so it can leave a symlink there; restic runs as
+    guest root and would follow it. The root itself is the unit's configured path and is opened as
+    configured (it may be a mount or a link the operator set). Every part below it must be a real
+    directory. create=True makes missing parts with the mode Path.mkdir used before.
+    """
+    parts = Path(target).relative_to(workspace_root).parts if target != workspace_root else ()
+    if any(part in ("", ".", "..") for part in parts):
+        raise VolumeRefused("bad_workspace")
+    if create:
+        Path(workspace_root).mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(workspace_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        raise VolumeRefused("bad_workspace") from None
+    try:
+        for part in parts:
+            if create:
+                try:
+                    os.mkdir(part, 0o777, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                except OSError:
+                    raise VolumeRefused("bad_workspace") from None
+            following = _open_dir_nofollow(part, fd)
+            os.close(fd)
+            fd = following
+        opened = os.fstat(fd)
+        return opened.st_dev, opened.st_ino
+    finally:
+        os.close(fd)
+
+
+def _check_workspace_dir(workspace_root: str | None, target: str, expected: tuple[int, int] | None) -> None:
+    """Right before restic runs as root: target is still the directory attach checked, with no symlink."""
+    if workspace_root is None:
+        return
+    if workspace_dir_id(workspace_root, target) != expected:
+        raise VolumeRefused("bad_workspace")
 
 
 def workspace_fingerprint(target: str) -> str:
@@ -543,7 +622,9 @@ class FrontRoutes:
         self.timer = timer
 
     def _workspace(self, name) -> str:
-        if not isinstance(name, str) or not self.WORKSPACE_RE.fullmatch(name) or ".." in name.split("/"):
+        # "." is refused like "..": workspace "." would be the root of every owner's workspaces.
+        if (not isinstance(name, str) or not self.WORKSPACE_RE.fullmatch(name)
+                or any(part in (".", "..") for part in name.split("/"))):
             raise VolumeRefused("bad_workspace")
         return str(self.workspace_root / name)
 
@@ -576,7 +657,8 @@ class FrontRoutes:
                 return 200, {"request": self.agent.signer.lease_request(doc.get("volume_id")),
                              "binding": self.agent.signer.binding}
             if path == "/room/volume-attach":
-                return 200, self.agent.attach(doc.get("grant") or {}, self._workspace(doc.get("workspace")))
+                return 200, self.agent.attach(doc.get("grant") or {}, self._workspace(doc.get("workspace")),
+                                              workspace_root=str(self.workspace_root))
             if path == "/room/volume-commit":
                 return 200, {"head": self.agent.commit(doc.get("volume_id"))}
             return 404, {"error": "not_found"}
