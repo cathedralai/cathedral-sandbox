@@ -85,8 +85,8 @@ def test_proof_is_bound_and_verifiable_in_existing_chain(front):
     spec = importlib.util.spec_from_file_location("release_proof_verifier", verifier)
     vr = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vr)
-    vr.check_receipt_shapes(front.ledger.chain)
-    vr.verify_receipts(front.ledger.attestation(), front.ledger.chain, front.ledger.head)
+    vr.check_receipt_shapes(list(front.ledger.chain))
+    vr.verify_receipts(front.ledger.attestation(), list(front.ledger.chain), front.ledger.head)
     assert all(path != PATH for _, path, _ in front.api.seen)
     assert_idle(front.ledger)
 
@@ -261,7 +261,7 @@ def test_guest_commits_mac_but_does_not_authenticate_the_service(front):
     second = json.loads(out)["receipt"]["statement"]
     assert first["challenge_sha256"] != second["challenge_sha256"]
     # No secret or challenge plaintext is stored in the receipt chain.
-    assert SECRET not in json.dumps(front.ledger.chain)
+    assert SECRET not in json.dumps(list(front.ledger.chain))
 
 
 def test_room_without_signed_customer_link_cannot_get_proof(front):

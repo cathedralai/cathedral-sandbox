@@ -211,7 +211,7 @@ def test_a_chain_of_every_slice3_action_verifies_offline(front, tmp_path) -> Non
     att, chain = tmp_path / "att.json", tmp_path / "chain.json"
     att.write_text(json.dumps(ledger.attestation()))
     chain.write_text(json.dumps({"binding_sha256": ledger.binding_sha256, "head": ledger.head,
-                                 "receipts": ledger.chain}))
+                                 "receipts": list(ledger.chain)}))
     proc = subprocess.run([sys.executable, str(KIT / "verify_receipts.py"), "--attestation", str(att),
                            "--receipts", str(chain)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -227,7 +227,7 @@ def test_a_chain_of_every_slice3_action_verifies_offline(front, tmp_path) -> Non
 def test_a_tampered_slice3_receipt_fails(front, tmp_path) -> None:
     port, _seen, ledger = front
     _call(port, "POST", "/v1/sandboxes/sbx_9/terminals/t_1/input", b'{"data":"ls\\n"}')
-    bad = json.loads(json.dumps(ledger.chain))
+    bad = json.loads(json.dumps(list(ledger.chain)))
     bad[0]["statement"]["action"] = "terminal_resize"
     att, chain = tmp_path / "att.json", tmp_path / "chain.json"
     att.write_text(json.dumps(ledger.attestation()))
