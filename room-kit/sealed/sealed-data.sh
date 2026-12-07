@@ -43,6 +43,13 @@
 # read it. The setting is measured, so a build with it on has its own key and only
 # ever opens volumes it made itself: it requires the integrity layout, and a build
 # with it off requires the plain layout, as before. Unset: nothing changes.
+# Also only with the setting on (the custom guest's datavolume rules):
+# - the header is copied into guest memory (luksHeaderBackup to /run) before
+#   anything reads it, and the copy is what is checked, opened (--header) and
+#   read for the token, so a host that swaps the on-disk header after the check
+#   changes nothing the guest uses;
+# - the LUKS magic scan looks at the primary offset and all nine LUKS2
+#   secondary offsets, not two, before calling a disk "not LUKS".
 set -euo pipefail
 log() { echo "[sealed-data] $*"; }
 
@@ -76,6 +83,8 @@ export DM_DISABLE_UDEV=1
 
 KEY_ID=""
 KEYFILE=""
+HDRDIR=""  # integrity on: the private /run directory that holds the header copy
+HDR=""     # integrity on: the header copy every LUKS read and the open use; off: empty (the disk, as before)
 STATUS_SET=0
 status() { # status <state> <detail>; "integrity" only with the setting on, so an off build writes what it did
   python3 -c 'import json,sys; s,d,k,i=sys.argv[1:]; doc={"state": s, "persistent": s in ("new", "open"), "key_id": k or None, "detail": d}
@@ -88,6 +97,7 @@ print(json.dumps(doc, sort_keys=True))' \
 on_exit() {
   local rc=$?
   [ -z "$KEYFILE" ] || rm -f "$KEYFILE"
+  [ -z "$HDRDIR" ] || rm -rf "$HDRDIR"
   if [ "$rc" != 0 ] && [ "$STATUS_SET" = 0 ]; then status error "a step failed (exit $rc); see [sealed-data] in the serial log"; fi
 }
 trap on_exit EXIT
@@ -121,7 +131,7 @@ verify_header() {
     grep -qE "(^| )integrity:32:aead($| )" <<<"$table" || return 1
     dmsetup table "${NAME}_dif" 2>/dev/null | awk '$3=="integrity" && $6==32 && $7=="J"{f=1} END{exit !f}' || return 1
   fi
-  json=$(cryptsetup luksDump --dump-json-metadata "$DEV" 2>/dev/null) || return 1
+  json=$(cryptsetup luksDump --dump-json-metadata "${HDR:-$DEV}" 2>/dev/null) || return 1
   printf '%s' "$json" | python3 -c 'import json,sys
 m=json.load(sys.stdin); enc,sector,ksize,integ=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]),sys.argv[4]=="1"
 seg=m.get("segments",{})
@@ -181,11 +191,24 @@ HOST_DATA_HEX=$(field host_data)
 LAUNCH_ID=$(python3 -c 'import hashlib,sys; print(hashlib.sha256((":".join(sys.argv[1:4])).encode()).hexdigest())' "$MEASUREMENT" "$POLICY" "$HOST_DATA_HEX")
 
 fs_token() { # the file system token, or nothing before the first mkfs finished
-  cryptsetup token export --token-id 0 "$DEV" 2>/dev/null \
+  cryptsetup token export --token-id 0 "${HDR:-$DEV}" 2>/dev/null \
     | python3 -c 'import json,sys; t=json.load(sys.stdin); print(t.get("fs","") if t.get("type")==sys.argv[1] else "")' "$TOKEN_TYPE" 2>/dev/null || true
 }
 
 luks_magic() { # a LUKS header (primary at 0, LUKS2 secondary at 16 KiB), even one cryptsetup cannot read
+  if [ "$INTEGRITY" = 1 ]; then
+    # Every LUKS2 secondary offset (16 KiB to 4 MiB), as the custom guest's datavolume scans.
+    python3 -c 'import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    if os.pread(fd, 6, 0) == b"LUKS\xba\xbe": sys.exit(0)
+    for off in (0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000, 0x200000, 0x400000):
+        if os.pread(fd, 6, off) == b"SKUL\xba\xbe": sys.exit(0)
+finally:
+    os.close(fd)
+sys.exit(1)' "$DEV"
+    return
+  fi
   [ "$(dd if="$DEV" bs=6 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 4c554b53babe ] \
     || [ "$(dd if="$DEV" bs=16384 skip=1 count=1 2>/dev/null | head -c 6 | od -An -tx1 | tr -d ' \n')" = 534b554cbabe ]
 }
@@ -216,6 +239,15 @@ except OSError:
     sys.exit(2)' "$DEV"
 }
 
+snapshot_header() { # integrity on: copy the on-disk header into guest memory; HDR is then the only header used
+  [ "$INTEGRITY" = 1 ] || return 0
+  [ -n "$HDRDIR" ] || HDRDIR=$(mktemp -d "$RUNDIR/sealed-data.hdr.XXXXXX")
+  HDR=$HDRDIR/header
+  rm -f "$HDR"
+  cryptsetup luksHeaderBackup "$DEV" --header-backup-file "$HDR"
+}
+open_args() { [ -z "$HDR" ] || printf '%s\0' --header "$HDR"; }
+
 STATE=open
 CREATED_HERE=0  # 1 only in the boot that proved the disk blank, ran luksFormat and opened the new volume
 if [ ! -e "$MAP" ]; then
@@ -224,8 +256,13 @@ if [ ! -e "$MAP" ]; then
     exit 0
   fi
   if cryptsetup isLuks "$DEV"; then
+    if ! snapshot_header; then
+      status broken "the LUKS2 header could not be copied into guest memory; left untouched"
+      exit 0
+    fi
     rc=0
-    cryptsetup open --type luks2 --key-file "$KEYFILE" --keyfile-size 32 "$DEV" "$NAME" || rc=$?
+    mapfile -d '' HDR_ARGS < <(open_args)
+    cryptsetup open --type luks2 "${HDR_ARGS[@]}" --key-file "$KEYFILE" --keyfile-size 32 "$DEV" "$NAME" || rc=$?
     if [ "$rc" != 0 ]; then
       status locked "a LUKS2 volume is on the data disk but no key slot opens with this build's key (cryptsetup exit $rc); left untouched"
       exit 0
@@ -257,7 +294,9 @@ if [ ! -e "$MAP" ]; then
       --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --hash sha256 --label cathedral-sealed-data \
       --key-file "$KEYFILE" --keyfile-size 32 "$DEV"
     [ "$INTEGRITY" = 0 ] || log "integrity tags written over the whole disk in $((SECONDS - started)) s"
-    cryptsetup open --type luks2 --key-file "$KEYFILE" --keyfile-size 32 "$DEV" "$NAME"
+    snapshot_header
+    mapfile -d '' HDR_ARGS < <(open_args)
+    cryptsetup open --type luks2 "${HDR_ARGS[@]}" --key-file "$KEYFILE" --keyfile-size 32 "$DEV" "$NAME"
     STATE=new
     CREATED_HERE=1
   fi

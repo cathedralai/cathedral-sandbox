@@ -46,6 +46,33 @@ json.dump(h, open(sys.argv[1],"w"))' "$H"
 open(sys.argv[2]+"-integrity","w").write("1" if s.get("integrity") else "")' "$H" "$FAKE_STATE/map\"""")
 assert INTEGRITY_CRYPTSETUP.count("--integrity") == 1 and "map-integrity" not in INTEGRITY_CRYPTSETUP
 
+# The header copy in guest memory (integrity on): luksHeaderBackup copies the host's header
+# (and its token) to a file; open --header, luksDump and token export on that file read the
+# copy, never the host's header. FAKE_SWAP_AFTER_BACKUP: the host rewrites its on-disk header
+# to a null cipher right after the copy (the TOCTOU swap).
+INTEGRITY_CRYPTSETUP = INTEGRITY_CRYPTSETUP.replace(
+    """H=$FAKE_STATE/header.json
+""",
+    """H=$FAKE_STATE/header.json
+for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = --header ] && H=${args[$((i + 1))]}; done
+target=${args[-1]}
+""").replace(
+    """  luksDump) [ "$2" = --dump-json-metadata ] && cat "$H" ;;""",
+    """  luksDump) [ "$2" = --dump-json-metadata ] || exit 9
+            if [ "$target" != "$SEALED_DATA_DEV" ]; then cat "$target"; else cat "$H"; fi ;;
+  luksHeaderBackup)
+    for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = --header-backup-file ] && out=${args[$((i + 1))]}; done
+    [ ! -e "$out" ] || exit 1
+    cp "$H" "$out"; cp "$FAKE_STATE/token" "$out.token" 2>/dev/null || true
+    if [ -n "${FAKE_SWAP_AFTER_BACKUP:-}" ]; then
+      python3 -c 'import json,sys; h=json.load(open(sys.argv[1])); h["segments"]["0"]["encryption"]="cipher_null-ecb"
+h["segments"]["0"].pop("integrity", None); json.dump(h, open(sys.argv[1],"w"))' "$H"
+    fi ;;""").replace(
+    """           export) cat "$FAKE_STATE/token" 2>/dev/null || exit 1 ;;""",
+    """           export) if [ "$target" != "$SEALED_DATA_DEV" ]; then cat "$target.token" 2>/dev/null || exit 1
+                   else cat "$FAKE_STATE/token" 2>/dev/null || exit 1; fi ;;""")
+assert "luksHeaderBackup)" in INTEGRITY_CRYPTSETUP and "$target.token" in INTEGRITY_CRYPTSETUP
+
 INTEGRITY_DMSETUP = (
     'printf "dmsetup %s\\n" "$*" >> "$FAKE_LOG"; [ "$1" = table ] || exit 0; '
     'c=$(cat "$FAKE_STATE/map-cipher" 2>/dev/null); s=$(cat "$FAKE_STATE/map-sector" 2>/dev/null); '
@@ -91,7 +118,7 @@ def _disk(tmp_path: Path, script_text: str | None = None):
         def write_header(self, h: dict) -> None:
             (state / "header.json").write_text(json.dumps(h))
 
-        def boot(self, integrity: str | None) -> tuple[subprocess.CompletedProcess, dict]:
+        def boot(self, integrity: str | None, **extra: str) -> tuple[subprocess.CompletedProcess, dict]:
             room_env.write_text("ROOM_ID=room-sealed\n" + (f"ROOM_DISK_INTEGRITY={integrity}\n" if integrity else ""))
             for f in ("mounted", "map-cipher", "map-sector", "map-integrity"):
                 (state / f).unlink(missing_ok=True)
@@ -102,7 +129,7 @@ def _disk(tmp_path: Path, script_text: str | None = None):
                 "FAKE_KEY": KEY_A, "SEALED_DATA_DEV": str(dev), "SEALED_DATA_MNT": str(tmp_path / "mnt"),
                 "SEALED_DATA_MAP": str(mapfile), "SEALED_DATA_STATUS": str(run / "sealed-data.status"),
                 "SEALED_DATA_KEYTOOL": str(bin_ / "keytool"), "SEALED_DATA_RUNDIR": str(run),
-                "SEALED_DATA_FAKE_DISK": "1", "SEALED_DATA_ROOM_ENV": str(room_env)})
+                "SEALED_DATA_FAKE_DISK": "1", "SEALED_DATA_ROOM_ENV": str(room_env), **extra})
             st = run / "sealed-data.status"
             return proc, (json.loads(st.read_text()) if st.exists() else {})
 
@@ -211,6 +238,132 @@ def test_positive_control_without_the_integrity_check_the_downgrade_goes_unseen(
     d.write_header(h)
     proc, status = d.boot("data")
     assert status["state"] == "open", "without the check the stripped header opens: the real test would catch it"
+
+
+# ---------------------------------------------------------------- header copy and magic scan (integrity on)
+
+def test_integrity_on_checks_and_opens_a_copy_of_the_header_in_guest_memory(tmp_path: Path) -> None:
+    d = _disk(tmp_path)
+    d.boot("data")
+    proc, status = d.boot("data")
+    assert status["state"] == "open", proc.stdout + proc.stderr
+    backup = d.calls("cryptsetup luksHeaderBackup")
+    assert len(backup) == 1 and backup[0].startswith(f"cryptsetup luksHeaderBackup {d.dev} --header-backup-file ")
+    copy = backup[0].split("--header-backup-file ")[1]
+    assert copy.startswith(str(tmp_path / "run" / "sealed-data.hdr.")), "the copy lives in /run (guest memory)"
+    (opn,) = d.calls("cryptsetup open")
+    assert opn.startswith(f"cryptsetup open --type luks2 --header {copy} ")
+    assert d.calls(f"cryptsetup luksDump --dump-json-metadata {copy}") and not d.calls(f"cryptsetup luksDump --dump-json-metadata {d.dev}")
+    assert d.calls(f"cryptsetup token export --token-id 0 {copy}")
+    assert not list((tmp_path / "run").glob("sealed-data.hdr.*")), "the copy is removed at exit"
+
+
+def test_a_header_swapped_on_disk_after_the_copy_is_never_used(tmp_path: Path) -> None:
+    # The host rewrites its header to a null cipher right after the guest copied it. The guest
+    # checks and opens only its copy, so the swapped header never reaches the mapping.
+    d = _disk(tmp_path)
+    d.boot("data")
+    proc, status = d.boot("data", FAKE_SWAP_AFTER_BACKUP="1")
+    assert status["state"] == "open", proc.stdout + proc.stderr
+    assert (d.state / "map-cipher").read_text() == "aes-xts-plain64" and (d.state / "map-integrity").read_text() == "1"
+    assert d.header()["segments"]["0"]["encryption"] == "cipher_null-ecb", "the host did swap its header"
+
+
+def test_positive_control_opening_the_disk_header_lets_the_swap_through(tmp_path: Path) -> None:
+    # Break the rule (open the host's header, not the copy): the swapped header is what opens,
+    # and the mapping is built from it. Only verify_header then stands between it and a mount.
+    text = (SEALED / "sealed-data.sh").read_text()
+    broken = text.replace("""open_args() { [ -z "$HDR" ] || printf '%s\\0' --header "$HDR"; }""", "open_args() { :; }")
+    assert broken != text
+    d = _disk(tmp_path, broken)
+    d.boot("data")
+    proc, status = d.boot("data", FAKE_SWAP_AFTER_BACKUP="1")
+    (opn,) = d.calls("cryptsetup open")
+    assert "--header" not in opn
+    # The null-cipher mapping was built (verify_header caught it this time and closed it):
+    # the swap reached the mapping, which the real code never lets happen.
+    assert status["state"] == "tampered"
+
+
+def test_a_tampered_header_in_the_copy_is_refused(tmp_path: Path) -> None:
+    d = _disk(tmp_path)
+    d.boot("data")
+    h = d.header()
+    h["segments"]["0"]["encryption"] = "cipher_null-ecb"
+    d.write_header(h)
+    before = d.dev.read_bytes()
+    proc, status = d.boot("data")
+    assert status["state"] == "tampered" and not d.calls("mount") and not d.calls("mkfs.xfs")
+    assert d.dev.read_bytes() == before
+
+
+@pytest.mark.parametrize("off", [0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000, 0x200000, 0x400000])
+def test_integrity_on_finds_a_secondary_header_at_every_luks2_offset(tmp_path: Path, off: int) -> None:
+    # A disk cryptsetup cannot read but with a LUKS2 secondary magic at any offset is LUKS:
+    # broken, left untouched, never formatted.
+    d = _disk(tmp_path)
+    with open(d.dev, "r+b") as f:
+        f.truncate(8 << 20)
+        f.seek(off)
+        f.write(b"SKUL\xba\xbe")
+    (d.state / "isluks-broken").touch()
+    before = d.dev.read_bytes()
+    proc, status = d.boot("data")
+    assert status["state"] == "broken" and "cryptsetup cannot read" in status["detail"]
+    assert not d.calls("cryptsetup luksFormat") and d.dev.read_bytes() == before
+
+
+def test_integrity_off_keeps_the_old_two_offset_scan_and_the_disk_header(tmp_path: Path) -> None:
+    # Off changes nothing: a magic at 1 MiB is not looked for (the blank-disk read then refuses
+    # the format anyway, as before), and no header copy is made.
+    d = _disk(tmp_path)
+    with open(d.dev, "r+b") as f:
+        f.truncate(8 << 20)
+        f.seek(0x100000)
+        f.write(b"SKUL\xba\xbe")
+    (d.state / "isluks-broken").touch()
+    proc, status = d.boot(None)
+    assert status["state"] == "broken" and "not a LUKS2 volume" in status["detail"]
+    (d.state / "isluks-broken").unlink()
+    (tmp_path / "b").mkdir()
+    d2 = _disk(tmp_path / "b")
+    d2.boot(None)
+    d2.boot(None)
+    assert not d2.calls("cryptsetup luksHeaderBackup")
+    (opn,) = d2.calls("cryptsetup open")
+    assert opn.startswith("cryptsetup open --type luks2 --key-file ")
+
+
+# ---------------------------------------------------------------- guest-boot.sh data volume tamper stop
+
+STOP = GUEST_BOOT_TEXT = (SEALED / "guest-boot.sh").read_text()
+STOP = STOP[STOP.index("  # >>> data volume tamper stop"):STOP.index("  # <<< data volume tamper stop")]
+
+
+@pytest.mark.parametrize("integrity,state,stops", [
+    ("data", "tampered", True), ("all", "tampered", True), ("data", "open", False), ("data", "locked", False),
+    (None, "tampered", False),
+])
+def test_guest_boot_fails_closed_on_a_tampered_data_volume_only_with_integrity_on(tmp_path: Path, integrity, state, stops) -> None:
+    if BASH is None:
+        pytest.skip("needs bash 4+")
+    env_file = tmp_path / "room.env"
+    env_file.write_text("ROOM_WORKSPACES_SOURCE=/srv/sealed-data/workspaces\n" + (f"ROOM_DISK_INTEGRITY={integrity}\n" if integrity else ""))
+    st = tmp_path / "sealed-data.status"
+    st.write_text(json.dumps({"state": state, "persistent": False, "key_id": None, "detail": "x"}, sort_keys=True))
+    block = STOP.replace("/opt/room-kit/room.env", str(env_file)).replace("/run/sealed-data.status", str(st))
+    proc = subprocess.run([BASH, "-c", "set -euo pipefail\n" + block + "echo continued"], capture_output=True, text=True, timeout=10)
+    if stops:
+        assert proc.returncode == 1 and "continued" not in proc.stdout
+        assert "[sealed-integrity] ALERT tampered: the data volume header" in proc.stdout
+    else:
+        assert proc.returncode == 0 and proc.stdout.strip() == "continued"
+
+
+def test_the_tamper_stop_sits_after_the_data_volume_and_before_the_install() -> None:
+    text = GUEST_BOOT_TEXT
+    assert text.index("  /usr/local/sbin/sealed-data.sh || log ") < text.index("# >>> data volume tamper stop")
+    assert text.index("# <<< data volume tamper stop") < text.index("/opt/room-kit/install.sh /opt/room-kit/room.env")
 
 
 # ---------------------------------------------------------------- guest-boot.sh scratch block

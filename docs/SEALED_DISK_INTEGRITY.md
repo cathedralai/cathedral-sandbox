@@ -48,6 +48,15 @@ With the setting on:
    header (a downgrade to plain XTS) gets `tampered`: closed, left untouched.
    An off build keeps requiring the plain layout and refuses a header that
    names integrity.
+   With the setting on, the guest also copies the LUKS2 header into guest
+   memory first (`luksHeaderBackup` to `/run`, as the custom guest's
+   `snapshotHeader` does) and checks, opens (`--header`) and reads the token
+   from that copy only. A host that swaps the on-disk header after the check
+   changes nothing the guest uses. The LUKS magic scan looks at the primary
+   offset and all nine LUKS2 secondary offsets (16 KiB to 4 MiB), not two.
+   `guest-boot.sh` fails closed on a `tampered` data volume: it prints
+   `[sealed-integrity] ALERT tampered: the data volume header ...` and does not
+   start the hotel. With the setting off, all three stay as before.
 3. **Scratch (`all`).** The scratch header is written to `/run` (guest memory,
    `--header`), never to the host disk, so the host cannot edit it between
    format and open. The key is 32 random bytes in `/run`, removed after open.
