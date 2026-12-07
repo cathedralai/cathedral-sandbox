@@ -117,9 +117,19 @@ def _sealed_data(tmp_path: Path, dev: str, integrity: str | None) -> tuple[subpr
     return proc, json.loads((run / "sealed-data.status").read_text())
 
 
+def _close(name: str) -> None:
+    """Close a mapping; udev may still hold it for a moment after a write (blkid probe)."""
+    for _ in range(20):
+        sh("udevadm", "settle", check=False)
+        if sh("cryptsetup", "close", name, check=False).returncode == 0:
+            return
+        time.sleep(0.5)
+    sh("cryptsetup", "close", name)
+
+
 def _reopen(tmp_path: Path, dev: str, integrity: str | None) -> dict:
     sh("umount", str(tmp_path / "mnt"), check=False)
-    sh("cryptsetup", "close", "sealed-data")
+    _close("sealed-data")
     proc, status = _sealed_data(tmp_path, dev, integrity)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     sh("umount", str(tmp_path / "mnt"), check=False)
@@ -143,7 +153,7 @@ def test_data_volume_with_integrity_fails_a_tampered_read_loudly(tmp_path: Path,
     ok = _read_all("/dev/mapper/sealed-data")
     assert ok.returncode == 0, "positive control: an untouched volume reads end to end: " + ok.stderr
     print(f"[integrity] direct write with integrity: {_write_speed('/dev/mapper/sealed-data'):.0f} MiB/s (journal on)")
-    sh("cryptsetup", "close", "sealed-data")
+    _close("sealed-data")
 
     _kmsg_clear()
     _tamper(dev, SIZE_MIB)
@@ -167,7 +177,7 @@ def test_negative_control_the_plain_layout_reads_a_tampered_block_with_no_error(
     print(f"\n[integrity] plain data volume {SIZE_MIB} MiB: first boot {first:.1f} s")
     assert _reopen(tmp_path, dev, None)["state"] == "open"
     print(f"[integrity] direct write plain: {_write_speed('/dev/mapper/sealed-data'):.0f} MiB/s")
-    sh("cryptsetup", "close", "sealed-data")
+    _close("sealed-data")
     _kmsg_clear()
     _tamper(dev, SIZE_MIB)
     _reopen(tmp_path, dev, None)
