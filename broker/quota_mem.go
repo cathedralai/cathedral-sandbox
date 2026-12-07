@@ -189,6 +189,7 @@ func (b *broker) memQuotaDoc(h *hotel, now time.Time, mb *minerBudget, d map[str
 	d["quota_mem_held_gib"] = h.quotaMemHeld()
 	d["quota_mem_free_gib"] = free
 	d["quota_mem_read_age_seconds"] = age
+	bestFitDoc(h, d) // the limit rule's memory left (placement_bestfit.go)
 	by := make(map[string]int, len(roomSizesMemGiB))
 	for _, s := range roomSizesMemGiB {
 		by[strconv.Itoa(s)] = b.reportedFreeSized(h, now, mb, s)

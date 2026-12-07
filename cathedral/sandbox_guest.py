@@ -949,6 +949,8 @@ class DockerClient:
         self.guest_runtime = os.environ.get("CATHEDRAL_DOCKER_RUNTIME", "").strip() or None
         self.dind = DindConfig.from_env()
         self.pull_gate = PullGate.from_env()
+        # Anonymous Hub tag -> the manifest digest registry-1.docker.io gave it at the last pull.
+        self.hub_resolved: dict[str, str] = {}
 
     def default_runtime(self) -> str:
         """The daemon's default OCI runtime name, or "" when unknown."""
@@ -1131,6 +1133,8 @@ class DockerClient:
         """
         if not refresh and self.image_exists(image):
             return False
+        # Any other pull may move the local name; only a digest pull below sets it again.
+        self.hub_resolved.pop(image, None)
         direct = hub_direct_ref(image) if registry_auth is not None else None
         if direct is not None:
             # The guest's own Docker Hub login (AB#817): pull from Hub itself.
@@ -1154,6 +1158,8 @@ class DockerClient:
                     f"docker tag failed for {image}: {(tagged.stderr or '').strip()[:300]}",
                 )
             return True
+        if registry_auth is None and hub_tag_parts(image) is not None:
+            return self._pull_hub_tag_by_digest(image, mirror=mirror)
         mirrored = mirror_ref(mirror, image) if mirror and registry_auth is None else None
         if mirrored is not None:
             try:
@@ -1165,6 +1171,46 @@ class DockerClient:
                 pass
         self.pull(image, registry_auth=registry_auth)
         return True
+
+    def resolve_hub_tag(self, image: str) -> str:
+        """The manifest digest registry-1.docker.io gives the Hub tag *image* (tests replace this)."""
+        return resolve_hub_tag(image)
+
+    def _pull_hub_tag_by_digest(self, image: str, *, mirror: str | None) -> bool:
+        """Pull the anonymous Hub tag *image* by the digest Docker Hub itself gives it.
+
+        dockerd's registry-mirrors (and *mirror*) may serve the bytes, but only
+        for the digest, which dockerd checks; they never decide what the tag
+        means. The tag is then pointed at that content locally. No fallback to
+        a plain tag pull: an unreachable registry fails the pull (fail closed).
+        """
+        digest = self.resolve_hub_tag(image)
+        if not _SHA256_DIGEST_RE.fullmatch(digest or ""):
+            raise SandboxOpError("image_pull_failed", 502, f"could not resolve {image}: bad digest")
+        name = hub_untagged_name(image)
+        pinned = f"{name}@{digest}"
+        sources = []
+        mirrored = mirror_ref(mirror, name) if mirror else None
+        if mirrored is not None:
+            sources.append(f"{mirrored}@{digest}")
+        sources.append(pinned)
+        last: SandboxOpError | None = None
+        for source in sources:
+            try:
+                self.pull(source, local_as=image)
+            except SandboxOpError as exc:
+                last = exc
+                continue
+            tagged = self.run(["docker", "tag", source, image], timeout=30.0)
+            if tagged.returncode == 0:
+                self.hub_resolved[image] = digest
+                return True
+            last = SandboxOpError(
+                "image_pull_failed",
+                502,
+                f"docker tag failed for {image}: {(tagged.stderr or '').strip()[:300]}",
+            )
+        raise last  # type: ignore[misc]  # sources is never empty
 
     def registry_access(self, image: str, *, registry_auth: Mapping[str, str] | None = None) -> bool:
         """Ask the registry now whether *image* is served to exactly this login.
@@ -1766,6 +1812,124 @@ def hub_direct_ref(image: str) -> str | None:
     if mirrored is None:
         return None
     return mirrored + digest
+
+
+# Docker Hub tag resolution at the real registry. dockerd asks its
+# registry-mirrors (ROOM_REGISTRY_MIRRORS: mirror.gcr.io, or our own mirror for
+# const) what an anonymous Hub *tag* means and takes the answer. A mirror is an
+# outside party, so the hotel asks registry-1.docker.io itself over TLS for the
+# tag's manifest digest and pulls by that digest: dockerd checks every byte a
+# mirror serves against it, so a mirror can still serve bytes but can no longer
+# choose the image. Anonymous Hub rate limits count manifest GETs only; the
+# token request and the HEAD here are not counted.
+HUB_AUTH_URL = "https://auth.docker.io/token"
+HUB_REGISTRY_URL = "https://" + HUB_REGISTRY_HOST
+HUB_RESOLVE_TIMEOUT_S = 15.0
+_HUB_MANIFEST_ACCEPT = ", ".join(
+    (
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+    )
+)
+_HUB_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
+_HUB_REPO_RE = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*")
+_HUB_TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+_SHA256_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def hub_tag_parts(image: str) -> tuple[str, str] | None:
+    """Return (repository, tag) for a Docker Hub *tag* reference, else None.
+
+    "alpine" -> ("library/alpine", "latest"); "acme/x:1" -> ("acme/x", "1").
+    Digest references and images on another registry give None.
+    """
+    if "@" in image:
+        return None
+    direct = hub_direct_ref(image)
+    if direct is None:
+        return None
+    path = direct[len(HUB_REGISTRY_HOST) + 1:]
+    repo, tag = path, "latest"
+    if ":" in path.rsplit("/", 1)[-1]:
+        repo, tag = path.rsplit(":", 1)
+    return repo, tag
+
+
+def hub_untagged_name(image: str) -> str:
+    """*image* without its tag, as the caller wrote it: "alpine:3.20" -> "alpine"."""
+    if ":" in image.rsplit("/", 1)[-1]:
+        return image.rsplit(":", 1)[0]
+    return image
+
+
+def resolve_hub_tag(image: str, *, opener: urllib.request.OpenerDirector | None = None,
+                    timeout: float = HUB_RESOLVE_TIMEOUT_S) -> str:
+    """Return the manifest digest ("sha256:…") Docker Hub itself gives the tag *image*.
+
+    Anonymous: a pull token from auth.docker.io, then HEAD of the manifest at
+    registry-1.docker.io over verified TLS. Fails closed: any failure raises
+    image_pull_failed, and the caller never falls back to a mirror's answer.
+    """
+    parts = hub_tag_parts(image)
+    if parts is None:
+        raise SandboxOpError("image_pull_failed", 502, f"{image} is not a Docker Hub tag")
+    repo, tag = parts
+    if not _HUB_REPO_RE.fullmatch(repo) or not _HUB_TAG_RE.fullmatch(tag):
+        raise SandboxOpError("image_pull_failed", 502, f"{image} is not a valid Docker Hub reference")
+    opener = opener or urllib.request.build_opener()
+    where = f"could not resolve {image} at {HUB_REGISTRY_HOST}"
+
+    def unavailable(reason: str) -> SandboxOpError:
+        # Fail closed: a mirror's answer is never used for a tag (only for digests).
+        return SandboxOpError("image_pull_failed", 502, f"{where}: {reason}", retry_after=30)
+
+    token_url = HUB_AUTH_URL + "?" + urllib.parse.urlencode(
+        {"service": "registry.docker.io", "scope": f"repository:{repo}:pull"}
+    )
+    try:
+        with opener.open(urllib.request.Request(token_url, method="GET"), timeout=timeout) as resp:
+            doc = json.loads(resp.read(64 * 1024).decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise unavailable(f"token service answered {exc.code}") from None
+    except (OSError, ValueError) as exc:
+        raise unavailable(f"token service: {type(exc).__name__}") from None
+    token = doc.get("token") or doc.get("access_token") if isinstance(doc, dict) else None
+    if not isinstance(token, str) or not token:
+        raise unavailable("token service gave no token")
+
+    manifest_url = f"{HUB_REGISTRY_URL}/v2/{repo}/manifests/{urllib.parse.quote(tag, safe='')}"
+    headers = {"Accept": _HUB_MANIFEST_ACCEPT, "Authorization": "Bearer " + token}
+    for method in ("HEAD", "GET"):
+        try:
+            with opener.open(urllib.request.Request(manifest_url, method=method, headers=headers),
+                             timeout=timeout) as resp:
+                digest = (resp.headers.get("Docker-Content-Digest") or "").strip()
+                if method == "GET":
+                    # No digest header on HEAD: hash the manifest bytes ourselves.
+                    body = resp.read(_HUB_MANIFEST_MAX_BYTES + 1)
+                    if len(body) > _HUB_MANIFEST_MAX_BYTES:
+                        raise unavailable("manifest too large")
+                    computed = "sha256:" + hashlib.sha256(body).hexdigest()
+                    if digest and digest != computed:
+                        raise unavailable("manifest digest header does not match its bytes")
+                    digest = computed
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403, 404):
+                # Not public, or no such tag: what an anonymous docker pull says too.
+                raise SandboxOpError(
+                    "image_pull_failed", 502,
+                    f"docker pull failed for {image}: pull access denied or manifest unknown ({exc.code})",
+                ) from None
+            raise unavailable(f"registry answered {exc.code}") from None
+        except OSError as exc:
+            raise unavailable(type(exc).__name__) from None
+        if _SHA256_DIGEST_RE.fullmatch(digest):
+            return digest
+        if digest:
+            raise unavailable("registry gave a digest that is not sha256")
+    raise unavailable("registry gave no manifest digest")
 
 
 def _registry_host(image: str) -> str:
@@ -3040,6 +3204,13 @@ class DockerGuestProvider:
             inspected = self._inspect_pulled_image(image, registry_auth=registry_auth)
         return inspected
 
+    def _pulled_digest(self, image: str, inspected: Mapping[str, Any]) -> str | None:
+        """The image entry's digest: for an anonymous Hub tag, the one registry-1.docker.io gave it."""
+        resolved = getattr(self._client, "hub_resolved", {}).get(image)
+        if resolved:
+            return f"{hub_untagged_name(image)}@{resolved}"
+        return (inspected.get("RepoDigests") or [None])[0]
+
     def _inspect_pulled_image(
         self, image: str, *, registry_auth: Mapping[str, str] | None = None
     ) -> dict[str, Any]:
@@ -3199,7 +3370,7 @@ class DockerGuestProvider:
                 "ref": image,
                 "cached": True,
                 "size_bytes": int(inspected.get("Size") or 0),
-                "digest": (inspected.get("RepoDigests") or [None])[0],
+                "digest": self._pulled_digest(image, inspected),
             }
         elif request.build is not None:
             # Option A refused earlier; when builds are allowed, grant the result.
@@ -5186,7 +5357,7 @@ class DockerGuestProvider:
                 "ref": image,
                 "cached": True,
                 "size_bytes": int(inspected.get("Size") or 0),
-                "digest": (inspected.get("RepoDigests") or [None])[0],
+                "digest": self._pulled_digest(image, inspected),
             }
             self._inner._images[image] = entry  # noqa: SLF001
             pulled.append(dict(entry))
