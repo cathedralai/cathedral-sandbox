@@ -18,15 +18,19 @@
 //     "error": the one reason code that explains it, whether the pool is
 //     truly sold out, and the count of the create's hotels in each reason.
 //
-//   - The create has one time budget across all hotels (create_budget_seconds,
-//     default 120 s): its deadline is the earlier of its own
-//     create_timeout_seconds and the budget's end. Every wait ends at it,
-//     and each hotel call is cut at it, and at a quarter of the budget while
-//     another hotel could still take the create, so hotels that hang leave
-//     time for a healthy one. Hotels the broker marks resting, list-silent,
+//   - A create that sets create_timeout_seconds has one time budget across
+//     all hotels (create_budget_seconds, default 120 s): its deadline is the
+//     earlier of its own create_timeout_seconds and the budget's end. Every
+//     wait before a send (pull, slot, connection) ends at it, and no other
+//     hotel is tried after it. A call already sent to a hotel is never cut
+//     by the budget: it runs to the hotel's answer (hotelCreateTimeout, above
+//     the hotel's own pull bound), as before, so a slow or cold hotel is not
+//     read as failed and rested, and no room can start late on a hotel the
+//     create already left. Hotels the broker marks resting, list-silent,
 //     draining or down are never called (pick skips them, as before). When
-//     the budget runs out the answer is 503 create_timeout with the counts
-//     until then.
+//     the budget runs out before any hotel started the room the answer is
+//     503 create_timeout with the counts until then. A create that sets no
+//     create_timeout_seconds has no budget: it waits as before.
 //
 // Nothing else of the answer changes: the status, error.code, error.message,
 // Retry-After and the other fields are as before, so a client that reads only
@@ -92,29 +96,14 @@ func (b *broker) createMaxAttempts(g *guestState) int {
 // defaultCreateBudget is create_budget_seconds when it is absent or 0.
 const defaultCreateBudget = 120 * time.Second
 
-// createBudget is the most time one create of an honest_refusals guest may
-// take across all the hotels it tries.
+// createBudget is the most time one create of an honest_refusals guest that
+// sets create_timeout_seconds may wait, before a send, across all the hotels
+// it tries. It never cuts a call already sent (see the package note above).
 func (b *broker) createBudget() time.Duration {
 	if s := b.cfg.CreateBudgetSeconds; s > 0 {
 		return time.Duration(s * float64(time.Second))
 	}
 	return defaultCreateBudget
-}
-
-// budgetCallTimeoutLocked bounds one hotel call of a budgeted create: the
-// time left to the create's deadline, and at most a quarter of the budget
-// while another hotel could still take the create, so a hotel that hangs
-// leaves time for the next. The last candidate gets all the time left.
-// Never more than hotelCreateTimeout, never under 1 s. A call cut this way
-// is a hotel that did not answer: rested, its rooms of this request reaped,
-// as for any other lost answer. pl.deadline is set (createOne). Caller holds
-// b.mu; tried already holds the hotel being called.
-func (b *broker) budgetCallTimeoutLocked(tried map[*hotel]bool, pl placement, budget time.Duration) time.Duration {
-	d := time.Until(pl.deadline)
-	if b.pick(tried, pl) != nil {
-		d = min(d, budget/4)
-	}
-	return min(max(d, time.Second), hotelCreateTimeout)
 }
 
 // budgetTimedOut is the answer when the create budget ran out before any

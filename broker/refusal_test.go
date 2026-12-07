@@ -18,7 +18,8 @@ type refusals struct {
 	mu   sync.Mutex
 	by   map[string]refusalAnswer
 	seen map[string]int
-	hang chan struct{} // closed at the test's end: a hotel set to hangStatus waits for it
+	hang chan struct{}            // closed at the test's end: a hotel set to hangStatus waits for it
+	slow map[string]time.Duration // a hotel takes this long before it answers a create (a cold pull)
 }
 
 // hangStatus makes a hotel take a create and never answer it (until the test ends).
@@ -55,7 +56,17 @@ func (rf *refusals) wrap(id string, next http.Handler) http.Handler {
 			rf.mu.Lock()
 			rf.seen[id]++
 			a, ok := rf.by[id]
+			d := rf.slow[id]
 			rf.mu.Unlock()
+			if d > 0 {
+				select {
+				case <-time.After(d):
+				case <-rf.hang:
+					return
+				case <-r.Context().Done():
+					return
+				}
+			}
 			if ok && a.status == hangStatus {
 				select {
 				case <-rf.hang:
@@ -117,7 +128,7 @@ func honestChainBudget(t *testing.T, ids []string, rf *refusals, honest bool, bu
 }
 
 func newRefusals() *refusals {
-	return &refusals{by: map[string]refusalAnswer{}, seen: map[string]int{}, hang: make(chan struct{})}
+	return &refusals{by: map[string]refusalAnswer{}, seen: map[string]int{}, hang: make(chan struct{}), slow: map[string]time.Duration{}}
 }
 
 func full429() any {
@@ -397,51 +408,85 @@ func TestWithRefusalKeepsTheAnswer(t *testing.T) {
 
 var eightHotels = []string{"h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8"}
 
-// Eight hotels: three hang on the create, four are full, one is healthy.
-// With a 4 s budget each hanging hotel is cut at 1 s (a quarter), so the
-// create always reaches the healthy hotel and ends within the budget.
-func TestCreateBudgetGetsPastHangingHotels(t *testing.T) {
-	for round := 0; round < 3; round++ {
-		rf := newRefusals()
-		for _, id := range eightHotels[:3] {
-			rf.set(id, hangStatus, nil)
-		}
-		for _, id := range eightHotels[3:7] {
-			rf.set(id, 429, full429())
-		}
-		tc := honestChainBudget(t, eightHotels, rf, true, 4)
-		start := time.Now()
-		status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20"})
-		took := time.Since(start)
-		if status != 202 || doc["hotel"] != "h8" {
-			t.Fatalf("round %d: got %d %v, want a room on h8", round, status, doc)
-		}
-		if took > 4500*time.Millisecond {
-			t.Fatalf("round %d: the create took %s, over its 4 s budget", round, took)
-		}
+// A call already sent is never cut by the budget (Reviewbot HOLD on
+// 4bf5344): hotel h1 takes longer than the whole budget and the create's own
+// create_timeout_seconds, then starts the room. The create answers that room;
+// no other hotel is asked, h1 is not rested, and only one room exists, so no
+// late room can be adopted next to a second one.
+func TestCreateBudgetNeverCutsASentCall(t *testing.T) {
+	rf := newRefusals()
+	rf.slow["h1"] = 2500 * time.Millisecond
+	tc := honestChainBudget(t, eightHotels, rf, true, 1)
+	for _, id := range eightHotels[1:] { // h1 first: every other hotel resting
+		setHotel(tc, id, func(h *hotel) { h.backoffUntil = time.Now().Add(1500 * time.Millisecond) })
 	}
+	status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20", "create_timeout_seconds": 1})
+	if status != 202 || doc["hotel"] != "h1" {
+		t.Fatalf("got %d %v, want the late room on h1", status, doc)
+	}
+	if tried := rf.tried(); len(tried) != 1 || tried["h1"] != 1 {
+		t.Fatalf("tried %v, want h1 only", tried)
+	}
+	rooms := 0
+	for _, f := range tc.hotels {
+		f.mu.Lock()
+		rooms += len(f.rooms)
+		f.mu.Unlock()
+	}
+	if rooms != 1 {
+		t.Fatalf("%d rooms on the hotels, want 1", rooms)
+	}
+	setHotel(tc, "h1", func(h *hotel) {
+		if time.Now().Before(h.backoffUntil) {
+			t.Errorf("h1 rests after a slow answer (%s)", h.restReason)
+		}
+	})
 }
 
-// Every hotel hangs: the budget runs out, and the answer is 503
-// create_timeout with the counts until then, within the budget.
+// A cold pull inside the call (pull_outside_slot off) takes longer than the
+// budget. A create that sets no create_timeout_seconds has no budget: it gets
+// its room from the first hotel, the next hotel is never asked, and the slow
+// hotel is not rested.
+func TestCreateBudgetColdPullWithoutTimeout(t *testing.T) {
+	rf := newRefusals()
+	rf.slow["a"] = 2 * time.Second
+	tc := honestChainBudget(t, []string{"a", "b"}, rf, true, 1)
+	setHotel(tc, "b", func(h *hotel) { h.backoffUntil = time.Now().Add(time.Second) }) // a first
+	status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20"})
+	if status != 202 || doc["hotel"] != "a" {
+		t.Fatalf("got %d %v, want the room on a after its cold pull", status, doc)
+	}
+	if tried := rf.tried(); len(tried) != 1 {
+		t.Fatalf("tried %v, want a only", tried)
+	}
+	setHotel(tc, "a", func(h *hotel) {
+		if time.Now().Before(h.backoffUntil) {
+			t.Errorf("a rests after its cold pull")
+		}
+	})
+}
+
+// The budget decides only whether to try another hotel: h1 answers a 502
+// after the budget ended, so no other hotel is asked, and the answer is 503
+// create_timeout with the counts until then.
 func TestCreateBudgetRunsOut(t *testing.T) {
 	rf := newRefusals()
-	for _, id := range eightHotels {
-		rf.set(id, hangStatus, nil)
+	rf.set("h1", 502, map[string]any{"error": map[string]any{"code": "bad_gateway", "message": "m"}})
+	rf.slow["h1"] = 1500 * time.Millisecond
+	tc := honestChainBudget(t, eightHotels, rf, true, 1)
+	for _, id := range eightHotels[1:] {
+		setHotel(tc, id, func(h *hotel) { h.backoffUntil = time.Now().Add(time.Second) })
 	}
-	tc := honestChainBudget(t, eightHotels, rf, true, 3)
-	start := time.Now()
-	status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20"})
-	took := time.Since(start)
+	status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20", "create_timeout_seconds": 60})
 	if status != 503 || errCode(doc) != "create_timeout" {
 		t.Fatalf("got %d %v, want 503 create_timeout", status, doc)
 	}
-	if took > 4*time.Second {
-		t.Fatalf("the create took %s, over its 3 s budget", took)
+	if tried := rf.tried(); len(tried) != 1 || tried["h1"] != 1 {
+		t.Fatalf("tried %v, want h1 only", tried)
 	}
 	reason, sold, hotels := refusalOf(t, doc)
-	if reason != refusalCreateTimeout || sold || hotels[refusalHotelUnreachable] == nil {
-		t.Fatalf("refusal = %v %v %v, want create_timeout with the hotels that did not answer", reason, sold, hotels)
+	if reason != refusalCreateTimeout || sold || hotels[refusalHotelError] != float64(1) {
+		t.Fatalf("refusal = %v %v %v, want create_timeout with h1's hotel_error", reason, sold, hotels)
 	}
 }
 

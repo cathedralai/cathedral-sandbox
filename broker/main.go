@@ -218,8 +218,10 @@ type config struct {
 	// slot at its hotel moves to another eligible hotel (default 10; -1: never).
 	MaxQueueWaitSeconds float64 `json:"max_queue_wait_seconds"`
 	// CreateBudgetSeconds: with a guest's honest_refusals on, the most time
-	// one create may take across all the hotels it tries (refusal.go,
-	// AB#1184). 0 or absent: 120. A restart applies a change.
+	// one create that sets create_timeout_seconds may wait before a send, and
+	// keep trying hotels, across all the hotels it tries (refusal.go,
+	// AB#1184). A call already sent is never cut by it. 0 or absent: 120. A
+	// restart applies a change.
 	CreateBudgetSeconds float64 `json:"create_budget_seconds,omitempty"`
 	// UncertainCreateHoldSeconds: how long a metered guest's create attempt
 	// whose answer was lost, and whose reap found no room, still counts
@@ -1568,13 +1570,16 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 	honest, maxAttempts := g.limits.HonestRefusals, b.createMaxAttempts(g)
 	b.mu.Unlock()
 	reasons := map[*hotel]string{}
-	// The create budget (refusal.go): with honest_refusals, the create's
-	// deadline is the earlier of its own and the budget's end. Every wait
-	// (pull, slot, connection) already ends at the deadline; each hotel call
-	// is cut at it too (budgetCallTimeoutLocked).
+	// The create budget (refusal.go): with honest_refusals, a create that
+	// sets its own deadline (create_timeout_seconds) gets the earlier of it
+	// and the budget's end. Every wait before a send (pull, slot, connection)
+	// ends at the deadline, and no other hotel is tried after it. A sent call
+	// is never cut by it: it keeps hotelCreateTimeout, so a hotel that answers
+	// late never leaves a second room. No deadline of its own (or a fresh
+	// create's slot wait): no budget, the create waits as before.
 	var budget time.Duration
 	budgetBinds := false
-	if honest {
+	if honest && pl.fresh == nil && !pl.deadline.IsZero() {
 		budget = b.createBudget()
 		if end := time.Now().Add(budget); pl.deadline.IsZero() || end.Before(pl.deadline) {
 			pl.deadline, budgetBinds = end, true
@@ -1770,10 +1775,6 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		// Decided once, at send time: whether this attempt must leave a fence if
 		// its reply is lost, whatever the hotel's flag is by then (pin_only.go).
 		guarded := h.pinGuardedLocked()
-		callTimeout := hotelCreateTimeout
-		if honest {
-			callTimeout = b.budgetCallTimeoutLocked(tried, pl, budget)
-		}
 		h.place(rm)
 		b.mu.Unlock()
 
@@ -1791,7 +1792,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				extra[k] = v
 			}
 		}
-		status, hdr, out, err := h.doHeaders(withCreateDeadline(context.WithoutCancel(ctx), pl), h.cfg.API, "POST", "/v1/sandboxes", nil, body, callTimeout, extra)
+		status, hdr, out, err := h.doHeaders(withCreateDeadline(context.WithoutCancel(ctx), pl), h.cfg.API, "POST", "/v1/sandboxes", nil, body, hotelCreateTimeout, extra)
 		<-h.sem
 		tDone := time.Now()
 		// A Hippius room's folder is recorded before the room is placed, outside
