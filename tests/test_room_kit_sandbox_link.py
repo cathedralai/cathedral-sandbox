@@ -90,8 +90,8 @@ def test_the_create_receipt_signs_the_sandbox_id_and_the_verifier_lists_the_link
         assert "cathedral_sandbox_id" not in _header(headers)["statement"]
 
         att = ledger.attestation()
-        assert vr.verify_receipts(att, ledger.chain, ledger.head)["signatures_ok"] == 3
-        assert vr.room_links(ledger.chain) == {"r1": SANDBOX}
+        assert vr.verify_receipts(att, list(ledger.chain), ledger.head)["signatures_ok"] == 3
+        assert vr.room_links(list(ledger.chain)) == {"r1": SANDBOX}
         # The guest signed the id: another one in its place does not verify.
         moved = json.loads(json.dumps(created))
         moved["statement"]["cathedral_sandbox_id"] = "11111111-2222-4333-8444-555555555555"
@@ -124,7 +124,7 @@ def test_verifier_cli_checks_the_sandbox_id(tmp_path, monkeypatch) -> None:
     att = tmp_path / "attestation.json"
     chain = tmp_path / "receipts.json"
     att.write_text(json.dumps(ledger.attestation()))
-    chain.write_text(json.dumps({"binding_sha256": ledger.binding_sha256, "head": ledger.head, "receipts": ledger.chain}))
+    chain.write_text(json.dumps({"binding_sha256": ledger.binding_sha256, "head": ledger.head, "receipts": list(ledger.chain)}))
 
     def run(*flags):
         proc = subprocess.run([sys.executable, str(KIT / "verify_receipts.py"), "--attestation", str(att),

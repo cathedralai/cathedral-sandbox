@@ -164,6 +164,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import errno
 import hashlib
 import hmac
 import http.client
@@ -185,6 +186,7 @@ import threading
 import time
 import traceback
 import uuid
+from array import array
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
@@ -2057,6 +2059,192 @@ class VmSigner:
             return slot.assign_answer
 
 
+# ---------------------------------------------------------------- bounded receipt chain (Bolt plan item 7)
+#
+# The front used to keep every receipt dict it signed this boot in a list, so a busy hotel's front grew without
+# bound (about 1.7 KB of Python heap per receipt, beside the chain file). ReceiptChain keeps the newest receipts
+# in memory and reads older ones back from this boot's chain-*.jsonl file, through an index of each line's byte
+# offset and length (12 bytes per receipt). The file holds canonical(receipt) per line, so a receipt read back is
+# equal to the one signed and every reply built from it is the same bytes. A receipt whose line did not reach the
+# file (a failed or skipped write) stays in memory for good, so no read ever depends on a line that is not there.
+# ROOM_RECEIPTS_CHAIN_WINDOW: receipts kept in memory (between it and twice it); 0 keeps every one, as before.
+CHAIN_WINDOW_DEFAULT = 4096
+
+
+def chain_window() -> int:
+    raw = (os.environ.get("ROOM_RECEIPTS_CHAIN_WINDOW") or "").strip()
+    if not raw:
+        return CHAIN_WINDOW_DEFAULT
+    try:
+        window = int(raw)
+    except ValueError:
+        raise SystemExit("ROOM_RECEIPTS_CHAIN_WINDOW must be a whole number (0 keeps every receipt in memory)")
+    if window < 0:
+        raise SystemExit("ROOM_RECEIPTS_CHAIN_WINDOW must be 0 or more")
+    return window
+
+
+class ChainFileMismatch(RuntimeError):
+    """A receipt read back from the chain file is not the line the index says was written there."""
+
+
+class ReceiptChain:
+    """This boot's receipts in order: the newest in memory, the rest read back from the chain file by index.
+
+    Indexed like the list it replaces (chain[i] is the receipt with sequence i + 1). Every change happens under
+    Ledger.lock. plan() under the lock and load() outside it serve a page without holding the lock across the
+    file read; the lines on disk never change once written, so that is safe."""
+
+    def __init__(self, path: str, window: int, size: int | None):
+        self.path = path
+        self.window = window
+        self._tail: list[dict] = []
+        self._base = 0  # index of self._tail[0]
+        self._offsets = array("q")  # byte offset of each receipt's line, -1 while it is not known to be on disk
+        self._lengths = array("q")
+        self._pinned: dict[int, dict] = {}  # out of the window and not on disk: kept in memory for good
+        self._size = size  # where the next line starts in the file; None once that is unknown
+        self._fd: int | None = None
+        self._fd_lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return self._base + len(self._tail)
+
+    def append(self, receipt: dict) -> None:
+        self._offsets.append(-1)
+        self._lengths.append(0)
+        self._tail.append(receipt)
+        if self.window and len(self._tail) >= 2 * self.window:
+            drop = len(self._tail) - self.window
+            for k in range(drop):
+                i = self._base + k
+                if self._offsets[i] < 0:
+                    self._pinned[i] = self._tail[k]
+            del self._tail[:drop]
+            self._base += drop
+
+    def write(self, store, line: bytes) -> None:
+        """Write the last appended receipt's line to *store* and index it. An error propagates, as before."""
+        i = len(self) - 1
+        start = self._size
+        try:
+            done = 0
+            while done < len(line):
+                n = store.write(line if done == 0 else line[done:])
+                if n is None:  # a file object that does not count: the whole line, as before this index
+                    n = len(line) - done
+                if n <= 0:
+                    raise OSError(errno.EIO, "short write to the receipt chain")
+                done += n
+        except BaseException:
+            try:
+                self._size = os.fstat(store.fileno()).st_size
+            except Exception:  # noqa: BLE001 unknown from here on: later receipts stay in memory
+                self._size = None
+            raise
+        if start is not None:
+            self._offsets[i] = start
+            self._lengths[i] = len(line)
+            self._size = start + len(line)
+
+    def _slot(self, i: int):
+        if i >= self._base:
+            return self._tail[i - self._base]
+        held = self._pinned.get(i)
+        if held is not None:
+            return held
+        return (self._offsets[i], self._lengths[i], i)
+
+    def plan(self, indices) -> list:
+        """Under Ledger.lock: each receipt, or where its line is in the file. Pass the result to load()."""
+        n = len(self)
+        out = []
+        for i in indices:
+            if not 0 <= i < n:
+                raise IndexError("receipt index out of range")
+            out.append(self._slot(i))
+        return out
+
+    def load(self, plan: list) -> list[dict]:
+        """The receipts a plan names, reading runs of adjacent lines in one read. Needs no lock."""
+        out: list = list(plan)
+        k = 0
+        while k < len(out):
+            if isinstance(out[k], dict):
+                k += 1
+                continue
+            j = k
+            while (j + 1 < len(out) and not isinstance(out[j + 1], dict)
+                   and out[j + 1][0] == out[j][0] + out[j][1]):
+                j += 1
+            start, end = out[k][0], out[j][0] + out[j][1]
+            raw = self._pread(start, end - start)
+            for m in range(k, j + 1):
+                off, length, i = out[m]
+                line = raw[off - start:off - start + length]
+                out[m] = self._parse(line, length, i)
+            k = j + 1
+        return out
+
+    def _pread(self, offset: int, length: int) -> bytes:
+        with self._fd_lock:
+            if self._fd is None:
+                self._fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            fd = self._fd
+        parts = []
+        while length > 0:
+            chunk = os.pread(fd, length, offset)
+            if not chunk:
+                break
+            parts.append(chunk)
+            offset += len(chunk)
+            length -= len(chunk)
+        return b"".join(parts)
+
+    @staticmethod
+    def _parse(line: bytes, length: int, i: int) -> dict:
+        try:
+            receipt = json.loads(line) if len(line) == length and line.endswith(b"\n") else None
+        except (ValueError, RecursionError):
+            receipt = None
+        if (not isinstance(receipt, dict) or not isinstance(receipt.get("statement"), dict)
+                or receipt["statement"].get("sequence") != i + 1):
+            raise ChainFileMismatch(f"receipt {i + 1} in the chain file does not match its index")
+        return receipt
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return self.load(self.plan(range(*key.indices(len(self)))))
+        i = key + len(self) if key < 0 else key
+        got = self.plan([i])[0]
+        return got if isinstance(got, dict) else self.load([got])[0]
+
+    def __iter__(self):
+        for start in range(0, len(self), 1024):
+            yield from self[start:start + 1024]
+
+    def __eq__(self, other):
+        if isinstance(other, (list, ReceiptChain)):
+            return list(self) == list(other)
+        return NotImplemented
+
+    __hash__ = None
+
+    def close(self) -> None:
+        with self._fd_lock:
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
+
+
+def _create_ok(statement: dict) -> bool:
+    """create_receipt()'s rule: a create answered 2xx."""
+    try:
+        return statement.get("action") == "create" and 200 <= int(statement.get("status") or 0) < 300
+    except (TypeError, ValueError):
+        return False
+
+
 class Ledger:
     """The receipt key, the binding and the chain of this boot."""
 
@@ -2726,8 +2914,12 @@ class Ledger:
         # hotel serves many guests; a per-hotel counter let one guest starve
         # the others (Spock / Escape capacity).
         self.attest_times: dict[str, list[float]] = {}
-        self.chain: list[dict] = []
-        self.by_room: dict[str, list[int]] = {}
+        # self.chain (a ReceiptChain) is made with the chain file below. by_room: room id -> its receipts' chain
+        # indexes; room_heads: room id -> its last receipt_sha256; last_create: room id -> the index of its last
+        # create answered 2xx (create_receipt()'s rule). Never pruned, like by_room before.
+        self.by_room: dict[str, array] = {}
+        self.room_heads: dict[str, str] = {}
+        self.last_create: dict[str, int] = {}
         # Room id -> receipt_sha256 of its last successful create receipt, until a
         # successful delete of the room is signed (sealed secrets bind to it).
         self.incarnations: dict[str, str] = {}
@@ -2807,12 +2999,28 @@ class Ledger:
         # Named by boot and binding: a front restart in the same boot makes a new key and binding, and must not
         # append to the earlier chain or overwrite the earlier attestation (its SNP report proves the earlier key).
         stem = f"{self.binding['boot_id']}-{self.binding_sha256[:16]}"
-        self.store = open(os.path.join(store, f"chain-{stem}.jsonl"), "ab", buffering=0)
+        path = os.path.join(store, f"chain-{stem}.jsonl")
+        self.store = open(path, "ab", buffering=0)
+        self.chain = ReceiptChain(path, chain_window(), os.fstat(self.store.fileno()).st_size)
         with open(os.path.join(store, f"attestation-{stem}.json"), "w") as f:
             json.dump(self.attestation(), f)
 
     def close(self) -> None:
         self.store.close()
+        self.chain.close()
+
+    def receipt_by_sha(self, room: str, receipt_sha256: str) -> dict | None:
+        """The room's receipt with this hash, newest first. The caller holds self.lock."""
+        at = self.last_create.get(room)
+        if at is not None:
+            got = self.chain[at]
+            if got["receipt_sha256"] == receipt_sha256:
+                return got
+        for i in reversed(self.by_room.get(room, ())):
+            got = self.chain[i]
+            if got["receipt_sha256"] == receipt_sha256:
+                return got
+        return None
 
     def attestation(self) -> dict:
         doc = {"binding": self.binding, "binding_sha256": self.binding_sha256}
@@ -2851,11 +3059,8 @@ class Ledger:
     def create_receipt(self, room: str) -> dict | None:
         """The last successful create receipt of *room* in this boot's chain, or None."""
         with self.lock:
-            for i in reversed(self.by_room.get(room, [])):
-                st = self.chain[i]["statement"]
-                if st.get("action") == "create" and 200 <= int(st.get("status") or 0) < 300:
-                    return self.chain[i]
-        return None
+            at = self.last_create.get(room)
+            return None if at is None else self.chain[at]
 
     def room_life(self, room: str) -> str | None:
         """The create receipt that began the room's current life: unchanged by a create answered again."""
@@ -3162,10 +3367,7 @@ class Ledger:
             incarnation = self.incarnations.get(room)
             receipt = None
             if incarnation is not None:
-                for i in reversed(self.by_room.get(room, [])):
-                    if self.chain[i]["receipt_sha256"] == incarnation:
-                        receipt = self.chain[i]
-                        break
+                receipt = self.receipt_by_sha(room, incarnation)
             return incarnation, receipt, room in self.reaping or room in self.broken
 
     def launch_report_id(self) -> str | None:
@@ -3387,8 +3589,7 @@ class Ledger:
                 st = claim[2]["statement"]
                 linked = claim[0] if st.get("pooled_from") == incarnation else None
             else:
-                create = next((self.chain[i] for i in reversed(self.by_room.get(room, []))
-                               if self.chain[i]["receipt_sha256"] == incarnation), None)
+                create = self.receipt_by_sha(room, incarnation)
                 linked = create["statement"].get("cathedral_sandbox_id") if create else None
             if linked != challenge["sandbox_id"]:
                 raise ReleaseProofRefused(409, "release_proof_wrong_sandbox")
@@ -3426,7 +3627,7 @@ class Ledger:
             # list that holds every number from 1 shows that no receipt of that room is missing from it.
             earlier = self.by_room.get(named, [])
             statement["room_sequence"] = len(earlier) + 1
-            statement["room_previous_receipt_sha256"] = self.chain[earlier[-1]]["receipt_sha256"] if earlier else None
+            statement["room_previous_receipt_sha256"] = self.room_heads[named] if earlier else None
         status = statement.get("status")
         ok = isinstance(status, int) and 200 <= status < 300
         if create and ok and statement.get("action") == "create" and isinstance(named, str) and named:
@@ -3437,13 +3638,16 @@ class Ledger:
             elif create.get("pool") and fresh and statement.get("network_policy") == DENY_ALL \
                     and isinstance(create.get("expires_at"), float) and isinstance(create.get("created_at"), str):
                 statement["pool"] = True
-        receipt = {"statement": statement, "signature_b64": b64(self.key.sign(canonical(statement))),
-                   "receipt_sha256": sha(canonical(statement))}
+        signed = canonical(statement)  # encoded once: the bytes signed are the bytes hashed, as before
+        receipt = {"statement": statement, "signature_b64": b64(self.key.sign(signed)), "receipt_sha256": sha(signed)}
         self.head = receipt["receipt_sha256"]
         self.chain.append(receipt)
         room = statement.get("sandbox_id")
         if room:
-            self.by_room.setdefault(room, []).append(len(self.chain) - 1)
+            self.by_room.setdefault(room, array("q")).append(len(self.chain) - 1)
+            self.room_heads[room] = receipt["receipt_sha256"]
+            if _create_ok(statement):
+                self.last_create[room] = len(self.chain) - 1
             action = statement.get("action")
             if ok:
                 # The same rule as create_receipt(): the last successful create names the room.
@@ -3467,7 +3671,7 @@ class Ledger:
             gone = statement["snapshot_id"]
             self.snapshots.pop(gone, None)
             self.deleted_snapshots.add(gone)
-        self.store.write(canonical(receipt) + b"\n")
+        self.chain.write(self.store, canonical(receipt) + b"\n")
         return receipt
 
 
@@ -4895,8 +5099,13 @@ class Handler(BaseHTTPRequestHandler):
             if after < 0 or limit < 1:
                 return self.reply(400, b'{"error":"after must be >= 0 and limit >= 1"}')
             with ledger.lock:
-                page = ledger.chain[after:after + limit]
+                plan = ledger.chain.plan(range(after, min(after + limit, len(ledger.chain))))
                 head = ledger.head
+            try:
+                page = ledger.chain.load(plan)  # older receipts are read from the chain file without the lock
+            except (OSError, ChainFileMismatch):
+                traceback.print_exc()
+                return self.reply(500, b'{"error":"receipt_read_failed"}')
             return self.reply(200, canonical({"binding_sha256": ledger.binding_sha256, "head": head,
                                               "count": len(page), "receipts": page}))
         m = re.match("^" + ROOM + r"/receipts$", path)
@@ -4908,7 +5117,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001 a look that fails must not fail the read
                 traceback.print_exc()
             with ledger.lock:
-                page = [ledger.chain[i] for i in ledger.by_room.get(m["id"], [])]
+                plan = ledger.chain.plan(ledger.by_room.get(m["id"], ()))
+            try:
+                page = ledger.chain.load(plan)
+            except (OSError, ChainFileMismatch):
+                traceback.print_exc()
+                return self.reply(500, b'{"error":"receipt_read_failed"}')
             # count and room_head are read with the page, so a reader can hold the list against them.
             return self.reply(200, canonical({"sandbox_id": m["id"], "binding_sha256": ledger.binding_sha256,
                                               "count": len(page),
@@ -6376,14 +6590,78 @@ UP = Upstreams()
 
 
 
+def count_procs(needle: bytes, proc: str = "/proc") -> int:
+    """Processes whose command line holds *needle*: what `pgrep -cf` counted, read from /proc without a fork.
+
+    Like pgrep -f, the arguments are joined with spaces; a process with no command line (a kernel thread) never
+    matches; a process that ends during the scan is skipped. This process is not counted, as pgrep skips itself."""
+    me = os.getpid()
+    count = 0
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.isdigit() or int(name) == me:
+            continue
+        try:
+            with open(os.path.join(proc, name, "cmdline"), "rb") as f:
+                line = f.read()
+        except OSError:
+            continue
+        if needle in line.replace(b"\0", b" "):
+            count += 1
+    return count
+
+
+def max_request_threads() -> int:
+    """ROOM_RECEIPTS_MAX_THREADS: requests served at once per listener; 0 (the default) leaves it open, as before.
+
+    At the cap the accept loop waits for a request thread to end, and new connections wait in the listen queue
+    (request_queue_size). A keep-alive connection holds its thread while it is open, so set it well above the
+    connections the broker keeps (terminals, streams) or a full set of idle connections stops new ones."""
+    raw = (os.environ.get("ROOM_RECEIPTS_MAX_THREADS") or "").strip()
+    if not raw:
+        return 0
+    try:
+        cap = int(raw)
+    except ValueError:
+        raise SystemExit("ROOM_RECEIPTS_MAX_THREADS must be a whole number (0 leaves it open)")
+    if cap < 0:
+        raise SystemExit("ROOM_RECEIPTS_MAX_THREADS must be 0 or more")
+    return cap
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 1024
+    max_threads = 0  # set from ROOM_RECEIPTS_MAX_THREADS in __init__; 0: one thread per connection, no cap
+
+    def process_request(self, request, client_address):
+        gate = getattr(self, "_thread_gate", None)
+        if gate is None:
+            return super().process_request(request, client_address)
+        gate.acquire()
+        try:
+            return super().process_request(request, client_address)
+        except BaseException:
+            gate.release()  # no thread started, so none will give it back
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            gate = getattr(self, "_thread_gate", None)
+            if gate is not None:
+                gate.release()
 
     def __init__(self, addr, ledger, api_port, health_port, api_key, docker_sock, attest_per_minute=30, *,
                  attestation_only=False, look_seconds=None, pool_scan=True, reap_seconds=None,
                  reap_after=REAP_AFTER_SECONDS):
         self._stop_look = threading.Event()
+        self.max_threads = max_request_threads()
+        self._thread_gate = threading.BoundedSemaphore(self.max_threads) if self.max_threads else None
         self.look_thread = None
         self.reap_thread = None
         self.reap_after = reap_after
@@ -6660,8 +6938,7 @@ class Server(ThreadingHTTPServer):
                     if self.ledger.sealed:
                         doc["sealed"] = True
                     doc["receipts"] = {"binding_sha256": self.ledger.binding_sha256, "count": len(self.ledger.chain)}
-                    doc["runsc_sandbox_procs"] = int(subprocess.run(
-                        ["pgrep", "-cf", "[r]unsc-sandbox"], capture_output=True, text=True, timeout=20).stdout.strip() or 0)
+                    doc["runsc_sandbox_procs"] = count_procs(b"runsc-sandbox")
                     doc["guest_kernel_sev"] = self.sev_log()
                     out = canonical(doc)
                 with self.health_lock:

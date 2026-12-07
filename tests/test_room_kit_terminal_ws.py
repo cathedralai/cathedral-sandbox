@@ -179,7 +179,7 @@ def test_a_terminal_session_through_the_front_is_signed_open_and_closed(stack, t
     att, chain = tmp_path / "att.json", tmp_path / "chain.json"
     att.write_text(json.dumps(ledger.attestation()))
     chain.write_text(json.dumps({"binding_sha256": ledger.binding_sha256, "head": ledger.head,
-                                 "receipts": ledger.chain}))
+                                 "receipts": list(ledger.chain)}))
     proc = subprocess.run([sys.executable, str(KIT / "verify_receipts.py"), "--attestation", str(att),
                            "--receipts", str(chain)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stdout + proc.stderr

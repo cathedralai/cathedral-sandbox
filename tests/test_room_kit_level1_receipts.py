@@ -126,7 +126,7 @@ def test_level1_chain_verifies_offline_without_snp(tmp_path, monkeypatch) -> Non
     assert ledger.chain[1]["statement"]["previous_receipt_sha256"] == ledger.chain[0]["receipt_sha256"]
 
     proc = _verify_cli(tmp_path, ledger.attestation(), {
-        "binding_sha256": ledger.binding_sha256, "head": ledger.head, "receipts": ledger.chain,
+        "binding_sha256": ledger.binding_sha256, "head": ledger.head, "receipts": list(ledger.chain),
     })
     assert proc.returncode == 0, proc.stdout + proc.stderr
     out = json.loads(proc.stdout)
@@ -146,7 +146,7 @@ def test_tampered_level1_receipt_fails(tmp_path, monkeypatch) -> None:
     ledger = _chain(tmp_path / "good", monkeypatch)
     receipts = {
         "binding_sha256": ledger.binding_sha256, "head": ledger.head,
-        "receipts": json.loads(json.dumps(ledger.chain)),
+        "receipts": json.loads(json.dumps(list(ledger.chain))),
     }
     raw = bytearray(base64.b64decode(receipts["receipts"][1]["signature_b64"]))
     raw[0] ^= 0x01
@@ -418,7 +418,7 @@ def test_sealed_flags_refuse_a_level1_answer(tmp_path, monkeypatch) -> None:
     att = tmp_path / "attestation.json"
     chain = tmp_path / "receipts.json"
     att.write_text(json.dumps(ledger.attestation()))
-    chain.write_text(json.dumps({"binding_sha256": ledger.binding_sha256, "head": ledger.head, "receipts": ledger.chain}))
+    chain.write_text(json.dumps({"binding_sha256": ledger.binding_sha256, "head": ledger.head, "receipts": list(ledger.chain)}))
     for flags in (["--expected-measurement", "ab" * 48], ["--ark-sha256", "cd" * 32], ["--require-sealed"]):
         proc = subprocess.run([sys.executable, str(KIT / "verify_receipts.py"), "--attestation", str(att), "--receipts", str(chain), *flags],
                               capture_output=True, text=True, check=False)
@@ -447,8 +447,8 @@ def test_sealed_chain_rejects_a_level1_statement_schema(tmp_path, monkeypatch) -
     """A signed receipt that swaps in the level 1 statement schema must fail, as ctcli verify_bundle does."""
     ledger = _sealed_ledger(tmp_path, monkeypatch)
     att = ledger.attestation()
-    assert vr.verify_receipts(att, ledger.chain)["receipts"] == 2
-    chain = json.loads(json.dumps(ledger.chain))
+    assert vr.verify_receipts(att, list(ledger.chain))["receipts"] == 2
+    chain = json.loads(json.dumps(list(ledger.chain)))
     st = chain[1]["statement"]
     st["schema"] = vr.HOTEL_RECEIPT_SCHEMA
     body = rr.canonical(st)
@@ -459,7 +459,7 @@ def test_sealed_chain_rejects_a_level1_statement_schema(tmp_path, monkeypatch) -
 
 def test_a_repeated_receipt_fails_and_is_not_counted_twice(tmp_path, monkeypatch) -> None:
     ledger = _chain(tmp_path / "good", monkeypatch)
-    chain = json.loads(json.dumps(ledger.chain))
+    chain = json.loads(json.dumps(list(ledger.chain)))
     clean = _verify_cli(tmp_path / "clean", ledger.attestation(), {"receipts": chain})
     assert clean.returncode == 0
     assert json.loads(clean.stdout)["chain"]["receipts"] == 2
@@ -488,7 +488,7 @@ def test_incomplete_broker_archive_is_not_called_the_whole_chain(tmp_path, monke
 
     # The same archive once complete: the whole chain to its head, PASS.
     whole = {"binding_sha256": ledger.binding_sha256, "head": ledger.head, "complete": True,
-             "receipts": ledger.chain}
+             "receipts": list(ledger.chain)}
     proc = _verify_cli(tmp_path / "whole", ledger.attestation(), whole)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert json.loads(proc.stdout)["checked"].startswith("whole chain to the head the server named")

@@ -249,6 +249,24 @@ looks at that room, with one GET.
 Limits: only rooms the front signed a create for; after a front restart the
 table is empty and no end is signed for earlier rooms.
 
+### Receipt memory and request threads
+
+The front writes each receipt as one line of this boot's
+`ROOM_RECEIPTS_DIR/chain-<boot>-<binding>.jsonl` and keeps only the newest
+`ROOM_RECEIPTS_CHAIN_WINDOW` receipts (default 4096; between that and twice
+that) in memory. Older receipts are read back from the file by an index of
+each line's offset and length, and must match their sequence number; the
+receipt lists answer the same bytes as before. A receipt whose line did not
+reach the file stays in memory. `ROOM_RECEIPTS_CHAIN_WINDOW=0` keeps every
+receipt in memory, as before. The file itself still grows with the chain (on
+the guest's `/run` tmpfs).
+
+`ROOM_RECEIPTS_MAX_THREADS` (default 0: no cap, as before) caps the requests
+one listener serves at once; at the cap new connections wait in the listen
+queue. An open keep-alive connection holds its thread, so set it well above
+the connections the broker keeps open. The health loop counts
+`runsc-sandbox` processes from `/proc`, with no `pgrep` fork.
+
 ### TTL deletes through the front (AB#385)
 
 The room API removes a room past its limit by itself from `expires_at` plus

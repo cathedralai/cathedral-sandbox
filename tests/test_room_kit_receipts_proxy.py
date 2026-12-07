@@ -115,7 +115,7 @@ def test_an_image_given_as_an_object_is_signed_by_its_reference(front, monkeypat
     assert status == 200 and "X-Room-Receipt" in headers
     st = _receipt(headers)["statement"]
     assert st["image"] == "repo/app:latest" and st["image_digest"] == "sha256:abc" and asked == ["repo/app:latest"]
-    assert "hunter2" not in json.dumps(ledger.chain)
+    assert "hunter2" not in json.dumps(list(ledger.chain))
     assert len(seen) == 1
 
 

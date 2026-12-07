@@ -168,7 +168,7 @@ def test_encrypted_plant_writes_root_only_and_never_echoes(tmp_path, monkeypatch
     assert status == 200
     body = json.loads(out)
     assert body == {"encrypted": True, "ok": True, "path": str(plant_dir / "win-1" / "nonce"), "window_id": "win-1"}
-    dumped = json.dumps({"body": body, "headers": headers, "chain": ledger.chain})
+    dumped = json.dumps({"body": body, "headers": headers, "chain": list(ledger.chain)})
     assert NONCE not in dumped
     assert NONCE not in out.decode()
     assert NONCE.encode() not in out
