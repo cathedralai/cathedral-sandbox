@@ -378,6 +378,14 @@ func (b *broker) handleHotelAdmin(w http.ResponseWriter, r *http.Request, id str
 		b.handleHotelSnapshots(w, r, hotelID)
 		return
 	}
+	if hadAction && action == "workspaces" && hotelID != "" && r.Method == "GET" {
+		if !operator {
+			writeErr(w, 403, "enroller_scope", "miner enrollment cannot list a hotel's workspaces")
+			return
+		}
+		b.handleHotelWorkspaces(w, r, hotelID)
+		return
+	}
 	if hadAction && action == "escape-destroy" && hotelID != "" && r.Method == "POST" {
 		if !operator {
 			writeErr(w, 403, "enroller_scope", "miner enrollment cannot destroy Escape launches")
