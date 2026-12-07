@@ -118,12 +118,12 @@ guard() {
   case "$out" in *GREEN*) return 0 ;; *) return 1 ;; esac
 }
 drain() {
-  curl -s -m 20 -o /dev/null -w '%{http_code}' -X PATCH -H "Authorization: Bearer $(opkey)" \
+  curl -s -m 20 -o /dev/null -w '%{http_code}' -X PATCH -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") \
     -H 'Content-Type: application/json' -d "{\"drain\": $1}" "$BROKER/v1/broker/hotels/$HOTEL"
 }
 # One line: up admission measurement drain slots free_rooms
 hotel_state() {
-  curl -s -m 20 -H "Authorization: Bearer $(opkey)" "$BROKER/v1/broker/capacity" | python3 -I -c '
+  curl -s -m 20 -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/capacity" | python3 -I -c '
 import json, sys
 try:
     h = [x for x in json.load(sys.stdin).get("hotels", []) if x.get("id") == sys.argv[1]]
@@ -164,7 +164,7 @@ except Exception:
 # or it refuses for one reason only, "the hotel is not drained" (preflight runs before the drain).
 # Anything else prints "?": a broker without the guard (404), an unknown count, any room or create.
 guard_rooms() {
-  curl -s -m 20 -w '\n%{http_code}' -H "Authorization: Bearer $(opkey)" "$BROKER/v1/broker/hotels/$HOTEL/restart-check" |
+  curl -s -m 20 -w '\n%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL/restart-check" |
     python3 -I -c '
 import json, sys
 raw = sys.stdin.read().rsplit("\n", 1)
@@ -185,7 +185,7 @@ print("0" if ok else "?")'
 # The broker's own count before a guest restart (AB#875): "<drain> <rooms_in_use>". rooms_in_use
 # includes creates queued or in flight, which the hotel's room list does not show yet.
 broker_busy() {
-  curl -s -m 20 -H "Authorization: Bearer $(opkey)" "$BROKER/v1/broker/hotels/$HOTEL" | python3 -I -c '
+  curl -s -m 20 -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL" | python3 -I -c '
 import json, sys
 try:
     h = json.load(sys.stdin); n = h["rooms_in_use"]
@@ -198,7 +198,7 @@ except Exception:
 # from before the guard reads "<hotel>/restart-check" as a hotel id, or the hotel is unknown) or
 # "unknown <why>".
 restart_check() {
-  curl -s -m 20 -w '\n%{http_code}' -H "Authorization: Bearer $(opkey)" "$BROKER/v1/broker/hotels/$HOTEL/restart-check" |
+  curl -s -m 20 -w '\n%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL/restart-check" |
     python3 -I -c '
 import json, sys
 raw = sys.stdin.read().rsplit("\n", 1)
@@ -266,7 +266,7 @@ except Exception:
 # lists a snapshot only to its owner, so the host cannot ask it. First line: "<n>" when the broker
 # counted every guest, else "unknown <why>"; then one "<guest> <snapshot id>" line per snapshot.
 hotel_snapshots() {
-  curl -s -m 120 -w '\n%{http_code}' -H "Authorization: Bearer $(opkey)" "$BROKER/v1/broker/hotels/$HOTEL/snapshots" |
+  curl -s -m 120 -w '\n%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL/snapshots" |
     python3 -I -c '
 import json, sys
 raw = sys.stdin.read().rsplit("\n", 1)

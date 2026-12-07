@@ -23,7 +23,11 @@ OUT="$OUT_DIR/SEALED_FREEZE_THAW_PROOF_${STAMP}.md"
 LABEL="freeze-thaw-proof-${STAMP}"
 
 mkdir -p "$OUT_DIR"
-auth=(-H "Authorization: Bearer ${KEY}" -H "Content-Type: application/json")
+AUTH_HDR_FILE="$(mktemp)"
+chmod 600 "$AUTH_HDR_FILE"
+trap 'rm -f "$AUTH_HDR_FILE"' EXIT
+printf 'Authorization: Bearer %s\n' "${KEY}" > "$AUTH_HDR_FILE"
+auth=(-H "@${AUTH_HDR_FILE}" -H "Content-Type: application/json")
 
 json_get() {
   python3 -c 'import json,sys; d=json.load(sys.stdin); print(d'"$1"')'

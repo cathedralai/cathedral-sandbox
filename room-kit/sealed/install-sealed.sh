@@ -173,7 +173,7 @@ refuse_sealed_restart_with_rooms() {
     exit 1
   fi
   local live
-  live=$(curl -fsS -m 10 -H "Authorization: Bearer $(tr -d ' \r\n' < "$SEALED_API_KEY_FILE")" \
+  live=$(curl -fsS -m 10 -H @<(printf 'Authorization: Bearer %s\n' "$(tr -d ' \r\n' < "$SEALED_API_KEY_FILE")") \
     "http://$SEALED_GUEST_IP:18090/v1/sandboxes" 2>/dev/null | python3 -c 'import json,sys;print(len(json.load(sys.stdin).get("sandboxes",[])))' 2>/dev/null || echo "?")
   if [ "$live" = "?" ]; then
     echo "sealed: the hotel API on $SEALED_GUEST_IP did not answer, so live rooms cannot be counted; set SEALED_RESTART_WITH_ROOMS=1 to go on" >&2
