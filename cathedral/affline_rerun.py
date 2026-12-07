@@ -54,6 +54,7 @@ AFFLINE_RERUN_RECEIPT_SCHEMA = "cathedral_affline_rerun_receipt_v1"
 AFFLINE_RERUN_TRUSTED_KEYS_SCHEMA = "cathedral_affline_rerun_trusted_keys_v1"
 AFFLINE_RERUN_TRIGGER_HEADER = "X-Cathedral-Affline-Trigger"
 AFFLINE_RERUN_SECRET_ENV = "CATHEDRAL_AFFLINE_RERUN_SECRET"
+AFFLINE_RERUN_REQUIRE_SECRET_ENV = "CATHEDRAL_AFFLINE_RERUN_REQUIRE_SECRET"
 AFFLINE_RERUN_SIGNING_SEED_ENV = "CATHEDRAL_AFFLINE_RERUN_SIGNING_SEED"
 AFFLINE_RERUN_SIGNING_KEY_ID_ENV = "CATHEDRAL_AFFLINE_RERUN_SIGNING_KEY_ID"
 DEFAULT_SIGNING_KEY_ID = "cathedral-affline-rerun-1"
@@ -198,6 +199,15 @@ def _b64_field(payload: Mapping[str, Any], key: str, *, required: bool) -> bytes
     return decoded
 
 
+def _parse_utc_time(value: object, *, category: str, field: str) -> datetime:
+    if not isinstance(value, str) or _TIME_RE.fullmatch(value) is None:
+        raise AfflineRerunError(category, f"{field} must be an ISO-8601 UTC timestamp")
+    try:
+        return datetime.strptime(value, _TIME_FMT).replace(tzinfo=UTC)
+    except ValueError as exc:
+        raise AfflineRerunError(category, f"{field} is not a valid UTC timestamp") from exc
+
+
 def _claim_bytes(payload: Mapping[str, Any]) -> bytes:
     if "claim_base64" in payload:
         data = _b64_field(payload, "claim_base64", required=True)
@@ -205,7 +215,10 @@ def _claim_bytes(payload: Mapping[str, Any]) -> bytes:
         return data
     claim = payload.get("claim")
     if isinstance(claim, dict):
-        return canonical_json(claim)
+        encoded = canonical_json(claim)
+        if len(encoded) > MAX_BLOB_BYTES:
+            raise AfflineRerunError("schema", "claim exceeds maximum size")
+        return encoded
     if isinstance(claim, str) and claim:
         encoded = claim.encode("utf-8")
         if len(encoded) > MAX_BLOB_BYTES:
@@ -221,23 +234,45 @@ def _trusted_keys_bytes(payload: Mapping[str, Any]) -> bytes:
         return data
     keys = payload.get("trusted_keys")
     if isinstance(keys, dict):
-        return canonical_json(keys)
+        encoded = canonical_json(keys)
+        if len(encoded) > MAX_BLOB_BYTES:
+            raise AfflineRerunError("schema", "trusted_keys exceeds maximum size")
+        return encoded
     if isinstance(keys, str) and keys:
-        return keys.encode("utf-8")
+        encoded = keys.encode("utf-8")
+        if len(encoded) > MAX_BLOB_BYTES:
+            raise AfflineRerunError("schema", "trusted_keys exceeds maximum size")
+        return encoded
     raise AfflineRerunError("schema", "trusted_keys or trusted_keys_base64 is required")
 
 
+def _header_value(headers: Mapping[str, str], name: str) -> str:
+    target = name.lower()
+    for key, value in headers.items():
+        if key.lower() == target and isinstance(value, str):
+            return value.strip()
+    return ""
+
+
 def require_trigger_secret(headers: Mapping[str, str]) -> None:
-    """Fail closed when ``CATHEDRAL_AFFLINE_RERUN_SECRET`` is configured."""
+    """Enforce ``CATHEDRAL_AFFLINE_RERUN_SECRET`` when set or when required."""
 
     expected = os.environ.get(AFFLINE_RERUN_SECRET_ENV, "").strip()
+    require_secret = os.environ.get(AFFLINE_RERUN_REQUIRE_SECRET_ENV, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     if not expected:
+        if require_secret:
+            raise AfflineRerunError(
+                "unauthorized",
+                f"{AFFLINE_RERUN_SECRET_ENV} must be configured when "
+                f"{AFFLINE_RERUN_REQUIRE_SECRET_ENV} is enabled",
+                http_status=503,
+            )
         return
-    provided = (
-        headers.get(AFFLINE_RERUN_TRIGGER_HEADER)
-        or headers.get(AFFLINE_RERUN_TRIGGER_HEADER.lower())
-        or ""
-    ).strip()
+    provided = _header_value(headers, AFFLINE_RERUN_TRIGGER_HEADER)
     if not provided or not secrets.compare_digest(provided, expected):
         raise AfflineRerunError(
             "unauthorized",
@@ -475,7 +510,13 @@ def verify_affline_rerun_receipt(
     if document.get("receipt_id") != expected_id:
         raise AfflineRerunError("binding", "receipt_id does not match body digest")
 
-    keys_doc = json.loads(trusted_keys.decode("utf-8"))
+    if len(trusted_keys) > MAX_BLOB_BYTES:
+        raise AfflineRerunError("key", "trusted keys exceed maximum size")
+    issued_at = _parse_utc_time(document.get("issued_at"), category="schema", field="issued_at")
+    try:
+        keys_doc = json.loads(trusted_keys.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AfflineRerunError("key", f"trusted keys is not UTF-8 JSON: {exc}") from exc
     if not isinstance(keys_doc, dict) or keys_doc.get("schema") != AFFLINE_RERUN_TRUSTED_KEYS_SCHEMA:
         raise AfflineRerunError("key", "trusted keys schema is unsupported")
     keys = keys_doc.get("keys")
@@ -485,8 +526,17 @@ def verify_affline_rerun_receipt(
     entry = keys.get(key_id) if isinstance(key_id, str) else None
     if not isinstance(entry, dict):
         raise AfflineRerunError("key", "signing key is not trusted")
-    if entry.get("status") == "revoked":
+    status = entry.get("status")
+    if status == "revoked":
         raise AfflineRerunError("key", "signing key is revoked")
+    if status not in {"active", "retired"}:
+        raise AfflineRerunError("key", "signing key status is unsupported")
+    valid_from = _parse_utc_time(entry.get("valid_from"), category="key", field="valid_from")
+    valid_until = _parse_utc_time(entry.get("valid_until"), category="key", field="valid_until")
+    if valid_from >= valid_until:
+        raise AfflineRerunError("key", "signing key validity window is inverted")
+    if not (valid_from <= issued_at < valid_until):
+        raise AfflineRerunError("key", "signing key is not valid at receipt issued_at")
     try:
         raw_pk = base64.b64decode(str(entry["public_key_base64"]), validate=True)
     except Exception as exc:
@@ -631,6 +681,7 @@ def handle_affline_validate_rerun(
 
 __all__ = [
     "AFFLINE_RERUN_RECEIPT_SCHEMA",
+    "AFFLINE_RERUN_REQUIRE_SECRET_ENV",
     "AFFLINE_RERUN_SECRET_ENV",
     "AFFLINE_RERUN_SIGNING_KEY_ID_ENV",
     "AFFLINE_RERUN_SIGNING_SEED_ENV",
