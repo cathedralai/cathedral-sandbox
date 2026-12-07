@@ -169,6 +169,25 @@ type hotelConfig struct {
 	// full, nor past the prefetch line. Nil: 70, under the image cleanup's
 	// lines, so a refill never starts a cleanup. A config reload changes it.
 	RefillStopUsedPct *float64 `json:"refill_stop_used_pct,omitempty"`
+	// PoolStopUsedPct: no ready-room (pool) create on this hotel while its
+	// room_data_used_pct is at or over this value (disk_tiers.go, AB#1182),
+	// and none again until it is 5 points under. Nil: 80, on again under
+	// 80, as before. A config reload changes it.
+	PoolStopUsedPct *float64 `json:"pool_stop_used_pct,omitempty"`
+	// PoolReleaseUsedPct: at or over this room_data_used_pct the pool
+	// releases this hotel's idle ready rooms (never a claimed or claiming
+	// room). Nil: off, the default. At least the pool stop line, so a
+	// released room is never made again at once. A config reload changes it.
+	PoolReleaseUsedPct *float64 `json:"pool_release_used_pct,omitempty"`
+	// ReadyRoomsCap: per ready_rooms key, the most ready rooms this hotel
+	// holds; its target here is the lower of this and the key's per_hotel
+	// setting. Absent key: the per_hotel setting, as before. A config
+	// reload changes it.
+	ReadyRoomsCap map[string]int `json:"ready_rooms_cap,omitempty"`
+	// DiskTierAlerts: an OPS-ALERT line each time this hotel's disk crosses
+	// its pool stop line or its disk_admit_used_pct, and again when it is 5
+	// points under (disk_tiers.go). Off by default. A config reload changes it.
+	DiskTierAlerts bool `json:"disk_tier_alerts,omitempty"`
 	// HippiusAdmitUsedPct: the line for a Hippius fallback room only
 	// (room_storage.go), whose local disk is the base 10 GiB: such a room is
 	// still admitted while room_data_used_pct is under this value, when a
@@ -638,6 +657,7 @@ type hotel struct {
 	memGiB          float64
 	imageStore      *imageStoreView // image store of the last good health (guest_images.go); nil: none yet
 	roomDataPct     *float64        // live.room_data_used_pct of the last good health; nil: no reading (disk.go)
+	diskTiers       diskTierState   // disk tier alert state (disk_tiers.go); guarded by b.mu
 	load1           float64
 	containers      int
 	apiRunning      int
@@ -1177,6 +1197,9 @@ func prepareConfigHotel(c config, hc hotelConfig) (*hotel, error) {
 		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
 	}
 	if err := checkRefillConfig(hc); err != nil {
+		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
+	}
+	if err := checkPoolTierConfig(hc, c.ReadyRooms); err != nil {
 		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
 	}
 	if err := checkMemFullPct(hc.MemFullPct); err != nil {
@@ -3727,6 +3750,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		}
 		h.memPct, h.memGiB, h.load1 = hd.Live.MemPct, hd.Live.MemGiB, hd.Live.Load1
 		h.roomDataPct = hd.Live.RoomDataPct
+		b.noteDiskTiersLocked(h)
 		h.imageStore = imageStoreOf(hd)
 		h.resources = resourcesOf(hd.Resources)
 		if hd.SandboxesRunning != nil {

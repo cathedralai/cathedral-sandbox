@@ -23,6 +23,8 @@
 //     pull_outside_slot of a config file hotel (create_pull.go);
 //     refill_images and refill_stop_used_pct of a config file hotel
 //     (refill.go); mem_quota_admit of a config file hotel (quota_mem.go);
+//     pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap and
+//     disk_tier_alerts of a config file hotel (disk_tiers.go);
 //     disk_declared_admit of a config file hotel (disk.go) and the top-level
 //     placement_mem_strategy (placement_bestfit.go), AB#1185.
 //
@@ -42,6 +44,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"reflect"
@@ -119,6 +122,7 @@ type reloadSummary struct {
 	HotelsPullChanged     []string `json:"hotels_pull_outside_slot_changed"`
 	HotelsRefillChanged   []string `json:"hotels_refill_changed"`
 	HotelsMemQuotaChanged []string `json:"hotels_mem_quota_admit_changed"`
+	HotelsDiskTierChanged []string `json:"hotels_disk_tier_changed"`
 	// AB#1185: hotels whose disk_declared_admit changed, and whether
 	// placement_mem_strategy did.
 	HotelsDiskDeclaredChanged []string `json:"hotels_disk_declared_admit_changed"`
@@ -130,7 +134,7 @@ type reloadSummary struct {
 }
 
 func (s reloadSummary) empty() bool {
-	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskDeclaredChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
+	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
 		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.AutopilotAlarmsChanged && !s.StrictChanged
 }
 
@@ -289,7 +293,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	// Lists are [] when empty, never null: readers index them.
 	sum := reloadSummary{GuestsAdded: []string{}, GuestKeysChanged: []string{}, GuestLimitsChanged: []string{},
 		HotelsAdded: []string{}, HotelsDrainChanged: []string{}, HotelsDiskLineChanged: []string{}, HotelsPullChanged: []string{},
-		HotelsRefillChanged: []string{}, HotelsMemQuotaChanged: []string{}, HotelsDiskDeclaredChanged: []string{}}
+		HotelsRefillChanged: []string{}, HotelsMemQuotaChanged: []string{}, HotelsDiskTierChanged: []string{}, HotelsDiskDeclaredChanged: []string{}}
 	if raw, err := hex.DecodeString(wantSHA); err != nil || len(raw) != sha256.Size {
 		return sum, &reloadErr{400, "invalid_sha256", "sha256 must be the hex SHA-256 of the config file"}
 	}
@@ -331,6 +335,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		if o, ok := oldHotels[hc.ID]; ok {
 			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "hippius_admit_used_pct": true,
 				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_quota_admit": true, "mem_limit_reserve_gib": true,
+				"pool_stop_used_pct": true, "pool_release_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true,
 				"disk_declared_admit": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
@@ -555,6 +560,30 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		b.refill.dirty.Store(true)
 		sum.HotelsRefillChanged = append(sum.HotelsRefillChanged, hc.ID)
 	}
+	// pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap,
+	// disk_tier_alerts (disk_tiers.go): read by the pool and the health
+	// pass under b.mu, which this block holds. The pool's next step follows.
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || (diskLineEqual(o.PoolStopUsedPct, hc.PoolStopUsedPct) && diskLineEqual(o.PoolReleaseUsedPct, hc.PoolReleaseUsedPct) &&
+			maps.Equal(o.ReadyRoomsCap, hc.ReadyRoomsCap) && o.DiskTierAlerts == hc.DiskTierAlerts) {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.PoolStopUsedPct = copyDiskLine(hc.PoolStopUsedPct)
+		h.cfg.PoolReleaseUsedPct = copyDiskLine(hc.PoolReleaseUsedPct)
+		h.cfg.ReadyRoomsCap = maps.Clone(hc.ReadyRoomsCap)
+		h.cfg.DiskTierAlerts = hc.DiskTierAlerts
+		h.cfgMu.Unlock()
+		if !hc.DiskTierAlerts {
+			h.diskTiers = diskTierState{}
+		}
+		sum.HotelsDiskTierChanged = append(sum.HotelsDiskTierChanged, hc.ID)
+	}
 	// mem_quota_admit: read by the placer and the capacity reads under b.mu,
 	// which this block holds; h.cfgMu for the h.cfg copies in hotels.go.
 	for _, hc := range nc.Hotels {
@@ -655,15 +684,15 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		A *autopilotAlarmsConfig `json:"a"`
 	}{nc.AutopilotAlarms}, nil)) > 0
 	b.fileCfg.Store(&nc)
-	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged} {
+	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged, sum.HotelsDiskTierChanged} {
 		sort.Strings(l)
 	}
 	if sum.empty() {
 		log.Printf("config reload %s: no change", wantSHA[:12])
 	} else {
-		log.Printf("config reload %s: guests added %v, keys changed %v, limits changed %v, measurements +%d -%d, host data changed %v, miner caps changed %v, hotels added %v, drains changed %v, disk lines changed %v, pull outside slot changed %v, refill changed %v, mem quota admit changed %v",
+		log.Printf("config reload %s: guests added %v, keys changed %v, limits changed %v, measurements +%d -%d, host data changed %v, miner caps changed %v, hotels added %v, drains changed %v, disk lines changed %v, pull outside slot changed %v, refill changed %v, mem quota admit changed %v, disk tiers changed %v",
 			wantSHA[:12], sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.MeasurementsAdded, sum.MeasurementsGone,
-			sum.HostDataChanged, sum.MinerCapsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged)
+			sum.HostDataChanged, sum.MinerCapsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged, sum.HotelsDiskTierChanged)
 	}
 	return sum, nil
 }

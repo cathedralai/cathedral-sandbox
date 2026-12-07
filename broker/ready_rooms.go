@@ -292,7 +292,7 @@ func (b *broker) claimShareAllowsLocked(g *guestState, k *poolKey, now time.Time
 	target, ready := 0, 0
 	for _, h := range b.hotelList() {
 		if ph := b.pool.hotels[h.cfg.ID]; ph != nil {
-			target += b.pool.settings.target(k.name)
+			target += b.poolTargetLocked(h, k.name)
 			ready += b.pool.readyOfLocked(h, ph, k.name)
 		}
 	}
