@@ -11,6 +11,8 @@
 # DNAT sits in nat OUTPUT too (AB#822): Linux runs PREROUTING only for packets
 # that arrive, so a broker on this host would never reach its own miner hotel's
 # public address:port without it.
+# Image cache (SEALED_ROOM_IMAGE_CACHE=1): one INPUT accept, guest -> the host image cache
+# address on its ports only (image-cache.sh, docs/REBOOT_PROOF_IMAGE_STORE.md).
 # Preview URL ingress (SEALED_GUEST_INGRESS=1, AB#423): one more PREROUTING
 # forward, SEALED_INGRESS_PUBLIC_PORT (default 443) to the guest's ingress port
 # SEALED_INGRESS_TLS_PORT (default 8443). The guest holds the TLS key.
@@ -39,6 +41,10 @@ INGRESS_TLS_PORT=${SEALED_INGRESS_TLS_PORT:-8443}
 INGRESS_PUBLIC_PORT=${SEALED_INGRESS_PUBLIC_PORT:-443}
 BROKER_PORT=$(sed -nE 's#^https://[^/:]+:([0-9]{1,5})/?$#\1#p' <<< "${SEALED_INGRESS_BROKER_URL:-}")
 BROKER_PORT=${BROKER_PORT:-443}
+# Host image cache (SEALED_ROOM_IMAGE_CACHE=1, image-cache.sh): the guest may open TCP to the cache
+# address (guest-constants.sh) on the cache ports, and to nothing else on this host.
+IMAGE_CACHE=${SEALED_ROOM_IMAGE_CACHE:-0}
+CACHE_PORTS=$(for e in ${SEALED_IMAGE_CACHE_PORTS:-}; do printf '%s,' "${e#*=}"; done); CACHE_PORTS=${CACHE_PORTS%,}
 BROKER_HOST=$(sed -nE 's#^https://([^/:]+)(:[0-9]{1,5})?/?$#\1#p' <<< "${SEALED_INGRESS_BROKER_URL:-}")
 # The broker's IPv4 addresses that belong to this host (empty when the broker is elsewhere).
 broker_local_addrs() {
@@ -253,6 +259,10 @@ up)
     for a in $(broker_local_addrs); do
       iptables -A "$IN" -i "$TAP" -s "$SEALED_GUEST_IP" -d "$a" -p tcp --dport "$BROKER_PORT" -m conntrack --ctstate NEW -j ACCEPT
     done
+  fi
+  if [ "$IMAGE_CACHE" = 1 ] && [ -n "$CACHE_PORTS" ]; then
+    iptables -A "$IN" -i "$TAP" -s "$SEALED_GUEST_IP" -d "$SEALED_IMAGE_CACHE_IP" -p tcp -m multiport --dports "$CACHE_PORTS" \
+      -m conntrack --ctstate NEW -j ACCEPT
   fi
   iptables -A "$IN" -i "$TAP" -j DROP
   iptables -C INPUT -m comment --comment "$TAG" -j "$IN" 2>/dev/null || iptables -I INPUT 1 -m comment --comment "$TAG" -j "$IN"

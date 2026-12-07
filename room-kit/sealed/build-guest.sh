@@ -147,6 +147,24 @@ if [ "$mirror_count" -lt 1 ] || [ "$mirror_count" -gt 4 ]; then
 fi
 # <<< registry mirrors
 
+# Host image cache (docs/REBOOT_PROOF_IMAGE_STORE.md, phase 1): SEALED_ROOM_IMAGE_CACHE=1 names the
+# host's pull-through caches (guest-constants.sh: one host-only address, one port per upstream) in
+# the measured room.env. The hotel API then pulls anonymous images from them by digest only and
+# falls back to the normal pull on any error. 0 or unset writes nothing: room.env stays byte for
+# byte as before. Checked before the long build.
+# >>> image cache (tests/test_image_cache_kit.py runs this block)
+IMAGE_CACHE=${SEALED_ROOM_IMAGE_CACHE:-0}
+case "$IMAGE_CACHE" in 0|1) ;; *) echo "SEALED_ROOM_IMAGE_CACHE must be 0 or 1" >&2; exit 1 ;; esac
+IMAGE_CACHE_ENV=""
+if [ "$IMAGE_CACHE" = 1 ]; then
+  cache_entries=""
+  for entry in $SEALED_IMAGE_CACHE_PORTS; do
+    cache_entries="${cache_entries:+$cache_entries }${entry%%=*}=$SEALED_IMAGE_CACHE_IP:${entry#*=}"
+  done
+  IMAGE_CACHE_ENV="ROOM_IMAGE_CACHE=\"$cache_entries\""
+fi
+# <<< image cache
+
 # Persistent data volume (docs/SEALED_DATA_VOLUME.md): checked before the long
 # build. It holds workspaces only, so it needs them on.
 DATA_GIB=${SEALED_DATA_GIB:-0}
@@ -536,6 +554,9 @@ fi
 [ "$VM_SIGNER" != 1 ] || echo "ROOM_VM_SIGNER=1" >> "$R/opt/room-kit/room.env"
 # AB#1176: appended only when on, so an off build writes room.env byte for byte as before.
 [ "$DISK_INTEGRITY" = off ] || echo "ROOM_DISK_INTEGRITY=$DISK_INTEGRITY" >> "$R/opt/room-kit/room.env"
+# Image cache: appended, never in the heredoc above, so a build with it off measures as before.
+[ -z "$IMAGE_CACHE_ENV" ] || echo "$IMAGE_CACHE_ENV" >> "$R/opt/room-kit/room.env"
+
 if [ -n "$VOLUME_ENV" ]; then
   { echo "# Synced volumes (AB#789): install.sh fetches the pinned restic and the receipts front runs the"
     echo "# guest volume agent against this registry and gateway, trusting only these registry keys."

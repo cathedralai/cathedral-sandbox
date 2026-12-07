@@ -21,6 +21,12 @@ SEALED_HOST_IP=${SEALED_HOST_IP:-10.215.0.1}
 SEALED_GUEST_IP=${SEALED_GUEST_IP:-10.215.0.2}
 SEALED_GUEST_MAC=${SEALED_GUEST_MAC:-52:54:00:5e:a1:ed}
 SEALED_DNS="1.1.1.1 8.8.8.8"
+# Host pull-through image cache (docs/REBOOT_PROOF_IMAGE_STORE.md, phase 1). Image constants,
+# the same on every host: image-cache.sh puts this one address on a host-only dummy interface
+# and runs one cache per upstream registry on these ports; host-net.sh opens them to the guest.
+# Only a build with SEALED_ROOM_IMAGE_CACHE=1 names them in its measured room.env.
+SEALED_IMAGE_CACHE_IP=10.215.255.254
+SEALED_IMAGE_CACHE_PORTS="ghcr.io=5101 docker.io=5102"
 if [ "$SEALED_LINK_HALF" = 1 ]; then
   echo "sealed: set both SEALED_HOST_IP and SEALED_GUEST_IP in sealed.env, or neither (default 10.215.0.1 and 10.215.0.2)" >&2
   return 1
@@ -51,6 +57,10 @@ sealed_link_check() {
     || { echo "sealed: the guest link must be in 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16" >&2; return 1; }
   [[ "$SEALED_GUEST_MAC" =~ ^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$ ]] \
     || { echo "sealed: SEALED_GUEST_MAC must be a unicast MAC in lower case (for example 52:54:00:5e:a1:ee)" >&2; return 1; }
+  # The image cache address is the host's on every link: no /30 may hold it.
+  if sealed_cidr_overlap $((h - 1)) 30 "$(sealed_ip_int "$SEALED_IMAGE_CACHE_IP")" 32; then
+    echo "sealed: the guest link $SEALED_HOST_IP/30 holds the image cache address $SEALED_IMAGE_CACHE_IP; pick another /30" >&2; return 1
+  fi
   nets=${SEALED_ROOM_NETS:-}
   [ "$nets" = auto ] && nets=10.214.0.0/16
   for cidr in 10.200.0.0/14 10.213.0.0/21 $nets; do

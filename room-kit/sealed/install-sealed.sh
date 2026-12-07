@@ -67,6 +67,14 @@ HAVE_DATA_GIB=0; [ -f "$SEALED_DIR/data.raw" ] && HAVE_DATA_GIB=$(( $(du -B1 "$S
 LEFT=$(( FREE_GIB - (SEALED_SCRATCH_GIB - HAVE_GIB) - (DATA_GIB - HAVE_DATA_GIB) ))
 log "free ${FREE_GIB} GiB; after a full ${SEALED_SCRATCH_GIB} GiB scratch and ${DATA_GIB} GiB data disk: ${LEFT} GiB (minimum ${SEALED_MIN_HOST_FREE_GIB})"
 [ "$LEFT" -ge "$SEALED_MIN_HOST_FREE_GIB" ] || { echo "not enough disk: lower SEALED_SCRATCH_GIB or SEALED_DATA_GIB" >&2; exit 1; }
+# Host image cache (SEALED_ROOM_IMAGE_CACHE=1, image-cache.sh): it never takes the host under the
+# floor above (its guard shrinks or stops it), so it is not a reason to refuse an install. Say
+# when the full cap does not fit beside the floor: the cache then stays smaller than its cap.
+CACHE_CAP_GIB=${SEALED_IMAGE_CACHE_CAP_GIB:-200}
+[[ "$CACHE_CAP_GIB" =~ ^[1-9][0-9]{0,4}$ ]] || CACHE_CAP_GIB=200  # image-cache.sh refuses a bad value itself
+if [ "${SEALED_ROOM_IMAGE_CACHE:-0}" = 1 ] && [ "$LEFT" -lt $(( SEALED_MIN_HOST_FREE_GIB + CACHE_CAP_GIB )) ]; then
+  log "image cache: ${LEFT} GiB left after the disks is under the floor plus the $CACHE_CAP_GIB GiB cap; the cache guard keeps it smaller"
+fi
 MEM_FREE_GIB=$(( $(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 1048576 ))
 systemctl is-active -q "$UNIT" || [ "$MEM_FREE_GIB" -gt $(( SEALED_MEM_GIB + 32 )) ] || { echo "only ${MEM_FREE_GIB} GiB RAM available" >&2; exit 1; }
 # The guest guard (sweeper spec PR 6): every running SNP guest at its declared size against what the
@@ -154,6 +162,12 @@ log "expected measurement $EXPECTED"
 
 # ---------------------------------------------------------------- 4. unit
 install -m 0755 "$KIT/sealed/host-net.sh" "$KIT/sealed/launch-guest.sh" -t "$SEALED_DIR/"
+# Host image cache before the guest starts: host-net.sh opens its ports and the guest's measured
+# room.env names it. A failure here never stops the install: the guest then pulls as before.
+if [ "${SEALED_ROOM_IMAGE_CACHE:-0}" = 1 ]; then
+  "$KIT/sealed/image-cache.sh" install "$ENV_FILE" \
+    || log "image cache: install FAILED; the hotel still installs and pulls every image as before (see the lines above)"
+fi
 install -m 0644 "$KIT/sealed/guest-constants.sh" -t "$SEALED_DIR/"
 # A rerun may pass the installed copy itself.
 [ "$ENV_FILE" -ef "$SEALED_DIR/sealed.env" ] || install -m 0600 "$ENV_FILE" "$SEALED_DIR/sealed.env"

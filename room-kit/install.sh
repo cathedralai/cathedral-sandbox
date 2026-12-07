@@ -266,6 +266,25 @@ ROOM_DAEMON_HASH_BEFORE=$({ cat "$ROOM_ETC/daemon.json" "$ROOM_OPT/bin/room-net.
 install -m 0755 "$KIT/lib/room-net.sh" "$ROOM_OPT/bin/room-net.sh"
 DNS_JSON=$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1].split()))' "$ROOM_DNS")
 MIRRORS_JSON=$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1].split()))' "${ROOM_REGISTRY_MIRRORS:-}")
+# Host image cache (sealed, docs/REBOOT_PROOF_IMAGE_STORE.md): plain HTTP to the cache endpoints
+# only (integrity comes from the digests). Unset adds no line, so daemon.json stays as before.
+# >>> image cache daemon (tests/test_image_cache_kit.py runs this block)
+INSECURE_LINE=""
+if [ -n "${ROOM_IMAGE_CACHE:-}" ]; then
+  INSECURE_LINE=$(python3 -c '
+import json, re, sys
+eps = []
+for item in sys.argv[1].split():
+    reg, _, ep = item.partition("=")
+    if not re.fullmatch(r"[a-z0-9.-]+", reg) or not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5}", ep):
+        sys.exit("ROOM_IMAGE_CACHE: bad entry " + item)
+    eps.append(ep)
+print("  \"insecure-registries\": %s," % json.dumps(sorted(set(eps))))' "$ROOM_IMAGE_CACHE") \
+    || { echo "room-kit: ROOM_IMAGE_CACHE must be registry=ipv4:port entries" >&2; exit 1; }
+  INSECURE_LINE="$INSECURE_LINE
+"
+fi
+# <<< image cache daemon
 # runsc plus the 16 per-room tunable variants (lib/tunable_runtimes.py). The
 # default runtime stays runsc: a room without tunables starts as before.
 RUNTIMES_JSON=$(python3 "$KIT/lib/tunable_runtimes.py" "$RUNSC" "$ROOM_RUNSC_FLAGS")
@@ -288,7 +307,7 @@ cat > "$ROOM_ETC/daemon.json" <<EOF
   "userland-proxy": false,
   "dns": $DNS_JSON,
   "registry-mirrors": $MIRRORS_JSON,
-  "default-runtime": "runsc",
+${INSECURE_LINE}  "default-runtime": "runsc",
   "runtimes": $RUNTIMES_JSON,
   "log-driver": "json-file",
   "log-opts": {"max-size": "20m", "max-file": "2"}

@@ -34,6 +34,10 @@ ROOM_CREATES_PER_MINUTE=${ROOM_CREATES_PER_MINUTE:-100}
 CATHEDRAL_DIND_DOCKERD_ARGS="${ROOM_DIND_DOCKERD_ARGS:-}"
 CATHEDRAL_DIND_ENV="${ROOM_DIND_ENV:-}"
 EOV
+  # Host image cache (docs/REBOOT_PROOF_IMAGE_STORE.md): anonymous pulls by digest, fallback on any error.
+  if [ -n "${ROOM_IMAGE_CACHE:-}" ]; then
+    echo "CATHEDRAL_SANDBOX_IMAGE_CACHE=\"$ROOM_IMAGE_CACHE\""
+  fi
   # AB#938: explicit, measured opt-in; the front refuses a missing owner binding.
   if [ "${CATHEDRAL_HOTEL_TENANCY:-shared}" = dedicated ]; then
     echo "CATHEDRAL_HOTEL_TENANCY=dedicated"
