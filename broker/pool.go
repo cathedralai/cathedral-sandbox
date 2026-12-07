@@ -136,7 +136,7 @@ const (
 	poolIdleRoomMiB     = 35   // an idle pool room [M 11 Nov: 3,100 idle rooms in about 108 GiB; design 6.1]
 	poolMinFreeShare    = 0.10 // no pool create while free slots are under this share
 	poolYieldFreeShare  = 0.05 // under this share of free slots, ready rooms go, oldest first
-	poolDiskFullPct     = 80.0 // no pool create at this room disk use or more (diskFullPct)
+	poolDiskFullPct     = 80.0 // no pool create at this room disk use or more (diskFullPct); pool_stop_used_pct overrides it per hotel (disk_tiers.go)
 	poolClaimTail       = time.Second
 )
 
@@ -560,7 +560,7 @@ func (b *broker) poolRateLocked(h *hotel, ph *poolHotel, now time.Time) float64 
 		// A key below a quarter of its target refills at the full rate, claims
 		// or not; a key whose image is cold here gets no create here, so it
 		// does not count.
-		if t := p.settings.target(k.name); t > 0 && h.warm[k.image] && float64(p.readyOfLocked(h, ph, k.name)) < poolBelowQuarter*float64(t) {
+		if t := b.poolTargetLocked(h, k.name); t > 0 && h.warm[k.image] && float64(p.readyOfLocked(h, ph, k.name)) < poolBelowQuarter*float64(t) {
 			return fast
 		}
 	}
@@ -752,8 +752,8 @@ func (b *broker) poolCreateRefusalLocked(h *hotel, ph *poolHotel, now time.Time)
 	if free := poolFreeSlots(h); float64(free) < poolMinFreeShare*float64(h.slots) {
 		return fmt.Sprintf("%d free slots of %d: under 10%%, kept for customers", free, h.slots)
 	}
-	if h.roomDataPct != nil && *h.roomDataPct >= poolDiskFullPct {
-		return fmt.Sprintf("room disk %.1f%% used: 80%% or more", *h.roomDataPct)
+	if line := poolStopLineOf(h.cfg); h.roomDataPct != nil && *h.roomDataPct >= line {
+		return fmt.Sprintf("room disk %.1f%% used: %.0f%% or more", *h.roomDataPct, line)
 	}
 	return ""
 }
@@ -937,10 +937,13 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 	}
 	for name, list := range ready {
 		// Oldest first: they retire first anyway.
-		for i := 0; i < len(list)-p.settings.target(name); i++ {
+		for i := 0; i < len(list)-b.poolTargetLocked(h, name); i++ {
 			list[i].state, list[i].why = poolStale, "over target"
 		}
 	}
+	// At or over the hotel's pool_release_used_pct (AB#1182, off unless
+	// set): its idle ready rooms go, to give their disk back.
+	b.poolDiskReleaseLocked(h, ph)
 	// Above the hotel's bound (fewer slots or less memory reported, or a pool
 	// made under an older bound): the oldest ready rooms go until it holds no
 	// more than the bound, its stale rooms (being deleted) counted as gone.
@@ -1023,7 +1026,7 @@ func (b *broker) poolNeedsLocked(h *hotel, ph *poolHotel, k *poolKey) bool {
 	if !b.poolFitsLocked(h, ph, k.idleMiB) {
 		return false
 	}
-	return ph.creating[k.name]+p.readyOfLocked(h, ph, k.name) < p.settings.target(k.name)
+	return ph.creating[k.name]+p.readyOfLocked(h, ph, k.name) < b.poolTargetLocked(h, k.name)
 }
 
 // anyTargetLocked reports whether some key has a target above 0. Caller
@@ -1047,7 +1050,7 @@ func (b *broker) poolKeysByNeedLocked(h *hotel, ph *poolHotel) []*poolKey {
 	for i := range p.keys {
 		k := &p.keys[i]
 		out = append(out, k)
-		if t := p.settings.target(k.name); t > 0 {
+		if t := b.poolTargetLocked(h, k.name); t > 0 {
 			share[k.name] = float64(p.readyOfLocked(h, ph, k.name)+ph.creating[k.name]) / float64(t)
 		} else {
 			share[k.name] = math.Inf(1)

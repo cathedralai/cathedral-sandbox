@@ -506,6 +506,10 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 		// Its saved lists are read at start, before joined hotels (refill.go).
 		writeErr(w, 400, "invalid_hotel", "refill_images and refill_stop_used_pct are set in the config file, not at join")
 		return
+	case hc.PoolStopUsedPct != nil || hc.PoolReleaseUsedPct != nil || hc.ReadyRoomsCap != nil || hc.DiskTierAlerts:
+		// Disk tiers (disk_tiers.go, AB#1182): config file hotels only.
+		writeErr(w, 400, "invalid_hotel", "pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap and disk_tier_alerts are set in the config file, not at join")
+		return
 	}
 	if err := b.checkJoinCommitment(hc); err != nil {
 		var ce errCommitment

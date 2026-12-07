@@ -126,6 +126,17 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   starts a cleanup) or the prefetch line if lower, on `image_store_full`, or
   when the hotel goes down again. Each run logs one line:
   `hotel <id>: refill: <n> held, <n> pulled, <n> failed of <n> listed`.
+- Disk tiers per config hotel (`disk_tiers.go`, AB#1182), all off or today's
+  value unless set, all applied by a config reload: `pool_stop_used_pct`
+  (no ready-room create at this room disk use or more; default 80),
+  `pool_release_used_pct` (at or over it the pool releases the hotel's idle
+  ready rooms, never a claimed or claiming room; at least the stop line;
+  default off), `ready_rooms_cap` (per key, the most ready rooms this hotel
+  holds; the lower of it and `per_hotel` applies) and `disk_tier_alerts`
+  (one `[OPS-ALERT] DISK TIER` line when the room disk reaches the pool stop
+  line or `disk_admit_used_pct`, one when it is 5 points under again). A
+  release always writes one `[OPS-ALERT] DISK TIER` line. The create line
+  itself stays `disk_admit_used_pct`.
 - A compat exec (`/exec`, `/execs`) without `timeout_seconds` runs under 600 s
   (`default_exec_seconds` in the catalog), not `max_exec_seconds`.
 - A hotel whose host memory use is at or above `mem_full_pct` (config,
@@ -1586,7 +1597,7 @@ POST /v1/broker/config/reload   operator key   {"sha256": "<sha256 of the config
 
 - The broker reads its config file again and runs the start's config checks on it. `thin-broker -check-config -config <file>` runs the same checks with no side effect (exit 0 or 1). Not covered (checked only at start; a reload cannot change them anyway): `listen`, `uncertain_create_hold_seconds`, `usage_meter_every_seconds`, `ready_rooms`.
 - The file is compared with the last file applied, not with live state, so a runtime PATCH stays unless the file changed that field.
-- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain`, `disk_admit_used_pct` (set, changed, or removed back to the `disk_extra_gib` rule; the same 1 to 99 check as a start) and `hippius_admit_used_pct` (the line for a Hippius sandbox room, needs `disk_admit_used_pct` and at least it; the answer lists the hotel ids in `hotels_disk_admit_changed`); a config hotel's `pull_outside_slot` (`hotels_pull_outside_slot_changed`), `refill_images` and `refill_stop_used_pct` (`hotels_refill_changed`), and `mem_quota_admit` (`hotels_mem_quota_admit_changed`).
+- Applied live: a new guest; a guest's `key_sha256` / `next_key_sha256` (the old hash stops at once); each guest limit the file changed; `sealed_measurements`, `sealed_host_data`, `miner_hotkey_caps`, `miner_max_hotels`; a new hotel; a config hotel's `drain`, `disk_admit_used_pct` (set, changed, or removed back to the `disk_extra_gib` rule; the same 1 to 99 check as a start) and `hippius_admit_used_pct` (the line for a Hippius sandbox room, needs `disk_admit_used_pct` and at least it; the answer lists the hotel ids in `hotels_disk_admit_changed`); a config hotel's `pull_outside_slot` (`hotels_pull_outside_slot_changed`), `refill_images` and `refill_stop_used_pct` (`hotels_refill_changed`), `mem_quota_admit` (`hotels_mem_quota_admit_changed`), and `pool_stop_used_pct`, `pool_release_used_pct`, `ready_rooms_cap` and `disk_tier_alerts` (`hotels_disk_tier_changed`).
 - Anything else (a removed guest or hotel, any other field) answers 409 `needs_restart` naming each field, and nothing changes. A wrong sha256 answers 409 `config_changed`; a file that would not start answers 400 `invalid_config`.
 - A measurement that leaves the list refuses its hotels at once; every gated hotel is checked again under the new lists. A removed `sealed_host_data` entry applies at the hotel's next successful check.
 - The answer lists ids and counts only, never a key or hash.
