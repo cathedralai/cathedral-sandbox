@@ -15,6 +15,12 @@ from cathedral import guest_port_ws as gpw
 from cathedral.sandbox_provider import SandboxOpError
 
 
+def _patch_run(monkeypatch, gph, fake) -> None:
+    """Fake both the docker inspect (subprocess.run) and the bounded dial capture."""
+    monkeypatch.setattr(gph.subprocess, "run", fake)
+    monkeypatch.setattr(gph, "_capture", lambda argv, **kwargs: fake(argv, **kwargs))
+
+
 # ---- Positive controls -------------------------------------------------------
 
 
@@ -175,7 +181,7 @@ def test_http_run_dial_rejects_invalid_body_len(monkeypatch: pytest.MonkeyPatch,
         stderr = b""
         stdout = json.dumps({"status": 200, "headers": [], "body_len": bad_len}).encode() + b"\nhi"
 
-    monkeypatch.setattr(gph.subprocess, "run", lambda *a, **k: _Done())
+    _patch_run(monkeypatch, gph, lambda *a, **k: _Done())
     with pytest.raises(SandboxOpError) as err:
         gph._run_dial(["fake"], 8080, body=b"", timeout_seconds=5.0)  # noqa: SLF001
     assert err.value.code == "port_unreachable"
@@ -209,3 +215,45 @@ def test_http_dial_loopback_enforces_response_size_cap(monkeypatch: pytest.Monke
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ---- hotel-side capture of the dial's stdout (gVisor guest controls it) -------
+
+
+def test_capture_positive_control_round_trips_stdin_and_exit_code() -> None:
+    script = "import sys; d = sys.stdin.buffer.read(); sys.stdout.buffer.write(d[::-1]); sys.stderr.write('e' * 9000); sys.exit(3)"
+    done = gph._capture([sys.executable, "-c", script], input=b"abc", timeout=10.0, limit=16)  # noqa: SLF001
+    assert done.returncode == 3
+    assert done.stdout == b"cba"
+    assert len(done.stderr) == gph._STDERR_KEEP  # noqa: SLF001 - stderr kept bounded too
+
+
+def test_capture_kills_a_dial_that_writes_past_the_limit() -> None:
+    # A hostile guest python3 writing without end: the hotel stops at the limit.
+    script = "import sys\nwhile True: sys.stdout.buffer.write(b'x' * 65536)"
+    started = time.monotonic()
+    with pytest.raises(gph._OutputTooLarge):  # noqa: SLF001
+        gph._capture([sys.executable, "-c", script], input=b"", timeout=10.0, limit=1 << 20)  # noqa: SLF001
+    assert time.monotonic() - started < 9.0
+
+
+def test_capture_times_out_a_silent_dial() -> None:
+    import subprocess
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        gph._capture([sys.executable, "-c", "import time; time.sleep(30)"], input=b"", timeout=0.5, limit=64)  # noqa: SLF001
+
+
+def test_run_dial_maps_oversized_guest_output_to_too_large(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gph, "_HTTP_RESPONSE_MAX", 1024)
+    monkeypatch.setattr(gph, "_HTTP_HEAD_MAX", 1024)
+    script = "import sys\nwhile True: sys.stdout.buffer.write(b'x' * 65536)"
+    with pytest.raises(SandboxOpError) as err:
+        gph._run_dial([sys.executable, "-c", script], 8080, body=b"", timeout_seconds=5.0, in_room=True)  # noqa: SLF001
+    assert err.value.code == "port_response_too_large"
+    assert err.value.http_status == 502
+
+
+def test_dial_script_carries_the_hotel_cap() -> None:
+    assert "@RESPONSE_MAX@" not in gph._NSENTER_SCRIPT  # noqa: SLF001
+    assert f"response.read({gph._HTTP_RESPONSE_MAX} + 1)" in gph._NSENTER_SCRIPT  # noqa: SLF001

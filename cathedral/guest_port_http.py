@@ -14,8 +14,11 @@ import http.client
 import json
 import os
 import re
+import select
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from typing import Mapping
 from urllib.parse import quote, urlencode
@@ -38,7 +41,11 @@ _DROP_RESPONSE = frozenset({
 _BAD_HEADER = re.compile(r"[\r\n\x00]")
 _BAD_TARGET = re.compile(r"[\r\n\x00 \t]")
 _HTTP_HEAD_MAX = 64 << 10
-_HTTP_RESPONSE_MAX = 32 << 20
+# The largest guest answer body the hotel holds. Same size as the largest request
+# body the hotel takes (sandbox_server.MAX_BODY_BYTES): the whole answer was already
+# held in memory before this cap, so nothing that fits in memory today is refused.
+_HTTP_RESPONSE_MAX = 256 << 20
+_STDERR_KEEP = 4096
 
 
 @dataclass(frozen=True)
@@ -129,8 +136,8 @@ try:
     try:
         conn.request(method, target, body=body or None, headers=headers)
         response = conn.getresponse()
-        payload = response.read(33554433) if method != "HEAD" else b""
-        if len(payload) > 33554432:
+        payload = response.read(@RESPONSE_MAX@ + 1) if method != "HEAD" else b""
+        if len(payload) > @RESPONSE_MAX@:
             raise ValueError("guest response exceeded size limit")
         meta = {
             "status": int(response.status),
@@ -145,6 +152,7 @@ except Exception as exc:  # noqa: BLE001 — hotel maps this to port_unreachable
     sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
     sys.exit(2)
 """
+_NSENTER_SCRIPT = _NSENTER_SCRIPT.replace("@RESPONSE_MAX@", str(_HTTP_RESPONSE_MAX))
 
 
 def dial_container_loopback(
@@ -230,16 +238,93 @@ def _dial_in_room(
     return _run_dial(argv, port, body=body, timeout_seconds=timeout_seconds, in_room=True)
 
 
+class _OutputTooLarge(Exception):
+    """The dial wrote more than the hotel will hold."""
+
+
+def _kill(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _capture(argv: list[str], *, input: bytes, timeout: float, limit: int) -> subprocess.CompletedProcess[bytes]:
+    """subprocess.run(capture_output=True) with a cap on what the hotel holds.
+
+    In a gVisor room the dial's python3 is the guest's own, so its stdout is
+    guest-controlled: without a cap a guest could make the hotel buffer any
+    amount. Stops reading and kills the dial past *limit* stdout bytes; keeps
+    the first _STDERR_KEEP bytes of stderr and drops the rest.
+    """
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    stdin = proc.stdin
+
+    def feed() -> None:
+        try:
+            if input:
+                stdin.write(input)
+        except OSError:  # the dial exited early (BrokenPipe): its answer says why
+            pass
+        finally:
+            try:
+                stdin.close()
+            except OSError:
+                pass
+
+    feeder = threading.Thread(target=feed, daemon=True)
+    feeder.start()
+    deadline = time.monotonic() + timeout
+    out = bytearray()
+    err = bytearray()
+    out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
+    open_fds = {out_fd, err_fd}
+    try:
+        while open_fds:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                _kill(proc)
+                raise subprocess.TimeoutExpired(argv, timeout)
+            ready, _, _ = select.select(sorted(open_fds), [], [], left)
+            for fd in ready:
+                chunk = os.read(fd, 1 << 16)
+                if not chunk:
+                    open_fds.discard(fd)
+                elif fd == out_fd:
+                    out += chunk
+                    if len(out) > limit:
+                        _kill(proc)
+                        raise _OutputTooLarge
+                elif len(err) < _STDERR_KEEP:
+                    err += chunk[: _STDERR_KEEP - len(err)]
+        try:
+            returncode = proc.wait(timeout=max(deadline - time.monotonic(), 0.1))
+        except subprocess.TimeoutExpired:
+            _kill(proc)
+            raise
+    finally:
+        proc.stdout.close()
+        proc.stderr.close()
+        feeder.join(timeout=1)
+    return subprocess.CompletedProcess(argv, returncode, bytes(out), bytes(err))
+
+
 def _run_dial(argv: list[str], port: int, *, body: bytes, timeout_seconds: float,
               in_room: bool = False) -> GuestHttpResult:
     try:
-        completed = subprocess.run(
+        completed = _capture(
             argv,
             input=body or b"",
-            capture_output=True,
             timeout=max(timeout_seconds + 5.0, 10.0),
-            check=False,
+            limit=_HTTP_HEAD_MAX + 1 + _HTTP_RESPONSE_MAX,
         )
+    except _OutputTooLarge as exc:
+        raise SandboxOpError("port_response_too_large", 502, "the guest response exceeded the size limit") from exc
     except subprocess.TimeoutExpired as exc:
         raise SandboxOpError("port_unreachable", 502, f"dial timed out on 127.0.0.1:{port}") from exc
     except FileNotFoundError as exc:
