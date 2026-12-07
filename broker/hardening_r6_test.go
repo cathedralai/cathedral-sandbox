@@ -499,6 +499,10 @@ func TestLabelsPatchRacesWithHotelSelection(t *testing.T) {
 	tc.b.mu.Lock()
 	tc.b.guests["g2"].limits = guestLimits{DefaultSealed: true}
 	tc.b.mu.Unlock()
+	// The forks below fill b and no room ever ends: no snapshot hold
+	// (snapshot_hold.go), so a fork on a full b answers at once as before.
+	off := (&snapshotHoldConfig{WaitSeconds: new(int)}).resolve()
+	tc.b.snapHold.Store(&off)
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	patch := func(body func(i int) string) {
