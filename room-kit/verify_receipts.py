@@ -3043,6 +3043,7 @@ def main() -> int:
                  and value is not None and value is not False and value != []]
         if clash:
             ap.error("--fresh-report takes only --report-data-hex, --ark-sha256, --kds-cache, --product, --min-tcb, "
+                     "--strict-report, "
                      "--expected-chip-id and --approved-list with --hotel and its options; not "
                      + ", ".join("--" + f.replace("_", "-") for f in clash))
         if a.hotel is not None and a.approved_list is None:
@@ -3080,7 +3081,8 @@ def main() -> int:
             ("--key-file", a.key_file), ("--ingress-spki-sha256", a.ingress_spki_sha256),
             ("--approved-list", a.approved_list), ("--approved-list-schema", a.approved_list_schema),
             ("--approved-list-pins", a.approved_list_pins), ("--at", a.at), ("--previous-release", a.previous_release),
-            ("--previous-digest", a.previous_digest), ("--require-release", a.require_release))
+            ("--previous-digest", a.previous_digest), ("--require-release", a.require_release),
+            ("--strict-report", a.strict_report))
             if value is not None and value is not False and value != []]
         if clash:
             ap.error(f"--oneshot checks one file; it takes no {', '.join(clash)}")
@@ -3152,7 +3154,7 @@ def main() -> int:
         owner = owner_key_bytes(a.owner_pubkey) if a.owner_pubkey else None
         sealed_asked = (a.require_sealed or a.expected_measurement or a.ark_sha256 or a.product
                         or a.min_genoa_snp_spl or owner or a.min_tcb or a.expected_chip_id is not None
-                        or a.approved_list is not None)
+                        or a.approved_list is not None or a.strict_report)
         if is_hotel_level(att) and sealed_asked:
             # A sealed guest whose TSM is missing runs level 1 under the same
             # hotel name. Asking for a measurement means asking for SNP.

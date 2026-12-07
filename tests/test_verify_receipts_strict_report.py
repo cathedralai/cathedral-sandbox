@@ -7,6 +7,8 @@ import base64
 import hashlib
 import importlib.util
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -71,3 +73,39 @@ def test_strict_report_on_a_fresh_report(tmp_path):
     with pytest.raises(vr.Fail) as exc:
         vr.verify_fresh_report(answer, "00" * 64, None, str(tmp_path), None)
     assert "--ark-sha256" in str(exc.value)
+
+
+# -- the command line, on reports the synthetic Genoa chain signs (tests/snp_floor_support.py) -------------------
+
+import snp_floor_support as s  # noqa: E402
+
+LEVEL1 = ROOT / "tests" / "fixtures" / "old_lists" / "cases" / "hotel_level1_list" / "attestation_doc.json"
+
+
+def test_cli_strict_report_passes_vmpl_0_and_refuses_vmpl_1(tmp_path):
+    code, out, err = s.run(tmp_path, s.attestation(tmp_path / "cache"), "--strict-report")
+    assert (code, out["verdict"]) == (0, "PASS"), (out, err)
+    code, out, err = s.run(tmp_path, s.attestation(tmp_path / "cache", vmpl=1), "--strict-report")
+    assert (code, out["verdict"]) == (1, "FAIL") and "VMPL 1" in out["reason"], (out, err)
+    code, out, err = s.run(tmp_path, s.attestation(tmp_path / "cache", vmpl=1))
+    assert (code, out["verdict"]) == (0, "PASS"), (out, err)  # off by default
+
+
+def test_cli_strict_report_refuses_a_level_1_answer(tmp_path):
+    """Review (Bolt): --strict-report alone asks for an SEV-SNP report, so a level 1 answer fails."""
+    att = json.loads(LEVEL1.read_text())
+    code, out, err = s.run(tmp_path, att, "--strict-report", pin=False)
+    assert (code, out["verdict"]) == (1, "FAIL"), (out, err)
+    assert out["reason"] == "the hotel answered a level 1 (unsealed) binding; an SEV-SNP attestation was asked for"
+
+
+def test_cli_strict_report_on_a_fresh_report(tmp_path):
+    code, out, err = s.run_fresh(tmp_path, "--strict-report", vmpl=2)
+    assert (code, out["verdict"]) == (1, "FAIL") and "VMPL 2" in out["reason"], (out, err)
+
+
+def test_cli_oneshot_refuses_strict_report(tmp_path):
+    """Review (Bolt): --oneshot does not run it, so it is refused rather than ignored."""
+    proc = subprocess.run([sys.executable, str(ROOT / "room-kit" / "verify_receipts.py"), "--oneshot",
+                           str(tmp_path / "x.json"), "--strict-report"], capture_output=True, text=True, check=False)
+    assert proc.returncode == 2 and "--strict-report" in proc.stderr

@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -541,5 +543,151 @@ func TestStrictSettingsChangeWithAReload(t *testing.T) {
 	_ = os.WriteFile(rg.path, raw, 0o600)
 	if code, _ = rg.post(sha(string(raw)), "operator-key"); code != 400 || rg.b.strict().mode != strictEnforce {
 		t.Fatalf("a bad mode reloaded: %d, mode %s", code, rg.b.strict().mode)
+	}
+}
+
+// ------------------------------------------------------------ Bolt review fixes
+
+// Review 1: a miner hotel is never in the operator list; it takes the report
+// rules but not the list rules. An operator hotel with the same report and
+// the same list is refused (the control).
+func TestStrictListRulesSkipMinerHotels(t *testing.T) {
+	tc, rg, listPath, chip := strictChain(t)
+	writeList(t, listPath, rg.list(3, time.Now().Add(-time.Minute), map[string][]string{"other": {chip, strings.Repeat("ab", 48)}}))
+	st := &strictSettings{mode: strictEnforce, maxAge: 24 * time.Hour}
+	att := snpAttestation(t, attestOpts{chip: chipOf("s1")})
+	var a struct {
+		Report string `json:"report_b64"`
+	}
+	_ = json.Unmarshal(att, &a)
+	res := admission{measurement: strings.Repeat("ab", 48), chipFull: chip}
+	miner := &hotel{cfg: hotelConfig{ID: "m1", Sealed: true, MinerHotkey: minerHotkey}}
+	operator := &hotel{cfg: hotelConfig{ID: "s1", Sealed: true}}
+	if err := tc.b.strictCheck(miner, st, a.Report, nil, res, time.Now()); err != nil {
+		t.Fatalf("miner hotel refused by the operator list: %v", err)
+	}
+	if err := tc.b.strictCheck(operator, st, a.Report, nil, res, time.Now()); err == nil {
+		t.Fatal("operator hotel not in the list passed")
+	}
+	if got := tc.b.strictListState(miner); got != "skipped (miner hotel)" {
+		t.Fatalf("miner list state %v", got)
+	}
+	// The report rules still apply to the miner.
+	st.minTCB = map[string]map[string]int{"genoa": {"bl": 0, "tee": 0, "snp": 0, "ucode": 0}}
+	if err := tc.b.strictCheck(miner, st, a.Report, nil, res, time.Now()); err == nil {
+		t.Fatal("miner hotel skipped the report rules")
+	}
+	// Warn shows every finding: report and list together for the operator.
+	err := tc.b.strictCheck(operator, st, a.Report, nil, res, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "min_tcb") || !strings.Contains(err.Error(), "not in signed list") {
+		t.Fatalf("findings not joined: %v", err)
+	}
+}
+
+// Review 2: the keyless bootstrap (miner join, guest TLS re-pin) runs the
+// report rules before any key is pinned or installed.
+func TestStrictReportRulesRunAtBootstrap(t *testing.T) {
+	strictSigned = &strictSignedCache{}
+	tc := newChainState(t, t.TempDir())
+	s := strictSettingsOf(tc.b.cfg)
+	s.mode, s.minTCB = strictEnforce, map[string]map[string]int{"genoa": {"bl": 0, "tee": 0, "snp": 0, "ucode": 0}}
+	tc.b.strictCfg.Store(s)
+	m, url := newMinerHotel(t, 2, snpAttestation(t, attestOpts{chip: chipOf("m1")}))
+	tc.hotels["m1"] = m.fakeHotel
+	status, doc := tc.call(t, "operator-key", "POST", "/v1/broker/hotels",
+		map[string]any{"id": "m1", "api": url, "key": joinKey, "sealed": true, "miner_hotkey": minerHotkey})
+	if status != 422 || !strings.Contains(fmt.Sprint(doc), "min_tcb") {
+		t.Fatalf("enforce: a report below the floor joined: %d %v", status, doc)
+	}
+	if tc.b.hotelByID("m1") != nil {
+		t.Fatal("refused miner is in the hotel set")
+	}
+	// verifyMinerBootstrap itself refuses (the join's later admission check
+	// would refuse too, so this isolates the bootstrap).
+	spki := sha256.Sum256(m.cert.RawSubjectPublicKeyInfo)
+	if err := tc.b.verifyMinerBootstrap(context.Background(), m.attestation, hex.EncodeToString(spki[:])); err == nil || !strings.Contains(err.Error(), "min_tcb") {
+		t.Fatalf("bootstrap passed a report below the floor: %v", err)
+	}
+	tc.b.strictCfg.Store(&strictSettings{mode: strictOff, maxAge: time.Hour})
+	if err := tc.b.verifyMinerBootstrap(context.Background(), m.attestation, hex.EncodeToString(spki[:])); err != nil {
+		t.Fatalf("bootstrap with strict off: %v", err)
+	}
+	// warn: the join goes through (and logs).
+	s2 := *s
+	s2.mode = strictWarn
+	tc.b.strictCfg.Store(&s2)
+	joinMiner(t, tc, "m2", 2, nil)
+	// Unit: off never refuses, enforce does, warn does not.
+	bad := strictReport(0x19, 0x11, 0)
+	binary.LittleEndian.PutUint32(bad[0x30:0x34], 1)
+	b64 := base64.StdEncoding.EncodeToString(bad)
+	for mode, wantErr := range map[string]bool{strictOff: false, strictWarn: false, strictEnforce: true} {
+		tc.b.strictCfg.Store(&strictSettings{mode: mode, maxAge: time.Hour})
+		if err := tc.b.strictBootstrap("m3", b64, nil); (err != nil) != wantErr {
+			t.Fatalf("%s: %v", mode, err)
+		}
+	}
+}
+
+// Review 3: a first fetch that fails still holds the 30 s throttle.
+func TestStrictRefreshThrottleHoldsAfterAFailedFirstFetch(t *testing.T) {
+	strictSigned = &strictSignedCache{}
+	t.Cleanup(func() { strictSigned = &strictSignedCache{} })
+	tc := newChainState(t, t.TempDir())
+	missing := filepath.Join(t.TempDir(), "none.json")
+	st := &strictSettings{mode: strictWarn, maxAge: time.Hour}
+	now := time.Now()
+	tc.b.refreshStrictSigned(missing, st, now)
+	first := strictSigned.lastTry
+	if strictSigned.loaded || strictSigned.lastErr == "" || first.IsZero() {
+		t.Fatalf("first fetch: %+v", strictSigned)
+	}
+	tc.b.refreshStrictSigned(missing, st, now.Add(5*time.Second))
+	if !strictSigned.lastTry.Equal(first) {
+		t.Fatal("a failed first fetch did not throttle the next one")
+	}
+	tc.b.refreshStrictSigned(missing, st, now.Add(31*time.Second))
+	if strictSigned.lastTry.Equal(first) {
+		t.Fatal("no retry after the throttle window")
+	}
+}
+
+// Review 7: the list must carry the schema, its key a closed pin window, and
+// fit in 64 KiB.
+func TestStrictListSchemaPinWindowAndSize(t *testing.T) {
+	rg := newStrictListRig(t)
+	gen := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
+	now := gen.Add(time.Hour)
+	ok := rg.list(1, gen, map[string][]string{"h1": {chipA, measA}})
+	if err := (&strictSignedCache{}).loadStrict(ok, "u", rg.pins, 24*time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	open := map[string]signedMeasurementPin{"k1": {PublicKeyHex: rg.pins["k1"].PublicKeyHex}}
+	if err := (&strictSignedCache{}).loadStrict(ok, "u", open, 24*time.Hour, now); err == nil {
+		t.Fatal("a pin with no window loaded")
+	}
+	noSchema := signSealedHotelsDoc(t, rg.priv, map[string]any{"release": json.Number("2"), "key_id": "k1",
+		"generated_at": gen.Format(time.RFC3339), "valid_from": gen.Format(time.RFC3339),
+		"valid_until": gen.Add(24 * time.Hour).Format(time.RFC3339),
+		"hotels":      map[string]any{"h1": map[string]any{"chip_id": chipA, "measurements": []any{measA}}}})
+	if err := (&strictSignedCache{}).loadStrict(noSchema, "u", rg.pins, 24*time.Hour, now); err == nil {
+		t.Fatal("a list without schema loaded")
+	}
+	big := append(append([]byte{}, ok...), make([]byte, 64<<10)...)
+	if err := (&strictSignedCache{}).loadStrict(big, "u", rg.pins, 24*time.Hour, now); err == nil || !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("an oversized list: %v", err)
+	}
+}
+
+// Review 8: the admission document says when no list is configured.
+func TestStrictDocSaysWhenNoListIsConfigured(t *testing.T) {
+	strictSigned = &strictSignedCache{}
+	tc := newChainState(t, t.TempDir())
+	joinOperatorSealed(t, tc, "s1", 2)
+	setStrict(tc, strictWarn)
+	_, doc := checkNow(t, tc, "s1")
+	sd, _ := doc["strict"].(map[string]any)
+	if s, _ := sd["signed_list"].(string); !strings.HasPrefix(s, "not configured") {
+		t.Fatalf("strict doc %v", sd)
 	}
 }

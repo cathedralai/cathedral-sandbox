@@ -617,6 +617,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		sum.StrictChanged = true
 		b.admissionListsChangedLocked(false)
 		log.Printf("config reload: strict_signed_measurements is now %s", b.strict().mode)
+		noteStrictWithoutList(b.strict().mode, b.cfg.SignedMeasurementsURL)
 	}
 	reservationsChanged := false
 	for _, h := range added {

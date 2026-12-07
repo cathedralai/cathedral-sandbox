@@ -424,7 +424,14 @@ func (b *broker) verifyMinerBootstrap(ctx context.Context, raw []byte, peerSPKI 
 	if err != nil {
 		return err
 	}
-	return checkGenoaTCBFloor(att.Report, amd, b.cfg.MinGenoaSNPSPL, b.cfg.MinGenoaMicrocodeSPL)
+	if err := checkGenoaTCBFloor(att.Report, amd, b.cfg.MinGenoaSNPSPL, b.cfg.MinGenoaMicrocodeSPL); err != nil {
+		return err
+	}
+	// strict_signed_measurements: the report rules before any key is pinned
+	// or installed (strict_admission.go). The list rules run at admission.
+	var bd snpBinding
+	_ = json.Unmarshal(att.Binding, &bd)
+	return b.strictBootstrap(bd.Hotel, att.Report, amd)
 }
 
 // checkGenoaTCBFloor compares the SNP component (AMD-SB-3059) and the

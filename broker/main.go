@@ -1035,6 +1035,7 @@ func loadBroker(path string) (*broker, error) {
 	if err := b.loadVMs(); err != nil {
 		return nil, fmt.Errorf("state: %w", err)
 	}
+	noteStrictWithoutList(c.StrictSignedMeasurements.mode(), c.SignedMeasurementsURL) // strict_admission.go
 	return b, nil
 }
 

@@ -74,6 +74,7 @@ const (
 	signedFutureSkew     = 5 * time.Minute // as verify_sealed_hotels.py MAX_FUTURE_SKEW
 	strictRefreshEvery   = 30 * time.Second
 	strictWarnLogRepeat  = 10 * time.Minute
+	strictListMaxBytes   = 64 << 10 // as verify_sealed_hotels.py MAX_BYTES
 	snpPolicyMigrateBit  = 1 << 18
 	snpReportMinVersion  = 3
 	snpReportCPUIDFamily = 0x188
@@ -270,6 +271,7 @@ type strictSignedCache struct {
 	pinNA       time.Time
 	loaded      bool
 	lastTry     time.Time
+	tryURL      string // the URL lastTry fetched: the throttle holds after a failed first fetch too
 	lastErr     string
 	url         string
 }
@@ -288,10 +290,19 @@ type listMeta struct {
 // loadStrict verifies raw with every list rule at now and loads it. It
 // returns why a list was not loaded; the cache then keeps what it had.
 func (c *strictSignedCache) loadStrict(raw []byte, url string, pins map[string]signedMeasurementPin, maxAge time.Duration, now time.Time) error {
+	if len(raw) > strictListMaxBytes {
+		return fmt.Errorf("signed list is over %d bytes", strictListMaxBytes)
+	}
 	if err := verifySignedMeasurements(raw, pins, now); err != nil {
 		return err
 	}
 	var meta listMeta
+	var schema struct {
+		Schema string `json:"schema"`
+	}
+	if json.Unmarshal(raw, &schema) != nil || schema.Schema != signedMeasurementsSchema {
+		return fmt.Errorf("signed list: schema must be %s", signedMeasurementsSchema)
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&meta); err != nil {
@@ -316,9 +327,17 @@ func (c *strictSignedCache) loadStrict(raw []byte, url string, pins map[string]s
 	if err := listTimeProblem(rel, gen, vf, vu, maxAge, now); err != nil {
 		return err
 	}
+	// verifySignedMeasurements skips the pin window when a pin leaves it
+	// open; strict needs a closed one that holds generated_at and now.
 	pin := pins[meta.KeyID]
-	nb, _ := time.Parse(time.RFC3339, pin.NotBefore)
-	na, _ := time.Parse(time.RFC3339, pin.NotAfter)
+	nb, errNB := time.Parse(time.RFC3339, pin.NotBefore)
+	na, errNA := time.Parse(time.RFC3339, pin.NotAfter)
+	if errNB != nil || errNA != nil || !nb.Before(na) {
+		return fmt.Errorf("signed list: key %q has no closed pin window (not_before, not_after)", meta.KeyID)
+	}
+	if gen.Before(nb) || gen.After(na) || now.Before(nb) || now.After(na) {
+		return fmt.Errorf("signed list: key %q pin window does not hold generated_at and now", meta.KeyID)
+	}
 	sum := sha256.Sum256(raw)
 	digest := "sha256:" + hex.EncodeToString(sum[:])
 
@@ -387,7 +406,7 @@ func (c *strictSignedCache) check(hotelID, measurement, chipFull string, maxAge 
 	if err := listTimeProblem(c.release, c.generatedAt, c.validFrom, c.validUntil, maxAge, now); err != nil {
 		return stale(err)
 	}
-	if !c.pinNA.IsZero() && (now.Before(c.pinNB) || now.After(c.pinNA)) {
+	if now.Before(c.pinNB) || now.After(c.pinNA) {
 		return stale(errors.New("the signing key's pin window does not contain now"))
 	}
 	ms, ok := c.byHotel[hotelID]
@@ -419,11 +438,11 @@ func shortHex(s string) string {
 func (b *broker) refreshStrictSigned(url string, st *strictSettings, now time.Time) {
 	c := strictSigned
 	c.mu.Lock()
-	if c.url == url && !c.lastTry.IsZero() && now.Sub(c.lastTry) < strictRefreshEvery {
+	if c.tryURL == url && !c.lastTry.IsZero() && now.Sub(c.lastTry) < strictRefreshEvery {
 		c.mu.Unlock()
 		return
 	}
-	c.lastTry = now
+	c.lastTry, c.tryURL = now, url
 	c.mu.Unlock()
 	raw, err := fetchSignedMeasurements(url)
 	if err == nil {
@@ -444,38 +463,89 @@ func (b *broker) refreshStrictSigned(url string, st *strictSettings, now time.Ti
 
 // strictCheck runs strict admission for h on an attestation whose report is
 // reportB64 and whose plain check passed as res. nil: nothing to refuse.
+//
+// The report rules apply to every gated hotel. The list rules apply to
+// operator hotels only: the signed list names our own enrolled hotels, and a
+// miner hotel joins at runtime with its own chip (it is gated by
+// sealed_measurements, the AMD chain, one hotel per chip, guest TLS and the
+// fresh check instead). Every finding is returned, joined, so warn mode
+// shows all of them, not the first.
 func (b *broker) strictCheck(h *hotel, st *strictSettings, reportB64 string, amd map[string]any, res admission, now time.Time) error {
+	var errs []error
 	report, err := base64.StdEncoding.DecodeString(reportB64)
 	if err != nil {
-		return errors.New("strict: report_b64 is not base64")
+		errs = append(errs, errors.New("strict: report_b64 is not base64"))
+	} else if err := strictReportProblem(report, amd, st.minTCB); err != nil {
+		errs = append(errs, err)
 	}
-	if err := strictReportProblem(report, amd, st.minTCB); err != nil {
+	if url := strings.TrimSpace(b.cfg.SignedMeasurementsURL); url != "" && h.cfg.MinerHotkey == "" {
+		b.refreshStrictSigned(url, st, now)
+		if err := strictSigned.check(h.cfg.ID, res.measurement, res.chipFull, st.maxAge, now); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return joinStrict(errs)
+}
+
+// joinStrict joins findings into one error with a "; " between them.
+func joinStrict(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	msgs := make([]string, len(errs))
+	for i, e := range errs {
+		msgs[i] = e.Error()
+	}
+	return errors.New(strings.Join(msgs, "; "))
+}
+
+// strictBootstrap is the report part of strict admission on a keyless
+// bootstrap attestation (verifyMinerBootstrap): before a guest TLS key is
+// pinned and the hotel key installed. id names the hotel in the warn log.
+func (b *broker) strictBootstrap(id, reportB64 string, amd map[string]any) error {
+	st := b.strict()
+	if st.mode == strictOff {
+		return nil
+	}
+	report, err := base64.StdEncoding.DecodeString(reportB64)
+	if err != nil {
+		err = errors.New("strict: report_b64 is not base64")
+	} else {
+		err = strictReportProblem(report, amd, st.minTCB)
+	}
+	if err == nil {
+		return nil
+	}
+	if st.mode == strictEnforce {
 		return err
 	}
-	url := strings.TrimSpace(b.cfg.SignedMeasurementsURL)
-	if url == "" {
-		return nil // no list configured: the list rules have nothing to read
-	}
-	b.refreshStrictSigned(url, st, now)
-	return strictSigned.check(h.cfg.ID, res.measurement, res.chipFull, st.maxAge, now)
+	noteStrictWouldRefuse("bootstrap", id, err, time.Now())
+	return nil
 }
 
 // strictWarnLog logs a warn-mode finding once per hotel and reason, and again
 // every strictWarnLogRepeat while it stands.
+// The map is keyed by (where, hotel), so it stays one entry per hotel and
+// place; a changed reason logs at once.
 var strictWarnLog = struct {
 	sync.Mutex
-	last map[string]time.Time
-}{last: map[string]time.Time{}}
+	last map[string]strictWarnSeen
+}{last: map[string]strictWarnSeen{}}
+
+type strictWarnSeen struct {
+	reason string
+	at     time.Time
+}
 
 func noteStrictWouldRefuse(where, hotelID string, err error, now time.Time) {
-	key := where + "\x00" + hotelID + "\x00" + err.Error()
+	key := where + "\x00" + hotelID
 	strictWarnLog.Lock()
-	t, seen := strictWarnLog.last[key]
-	if seen && now.Sub(t) < strictWarnLogRepeat {
+	prev, seen := strictWarnLog.last[key]
+	if seen && prev.reason == err.Error() && now.Sub(prev.at) < strictWarnLogRepeat {
 		strictWarnLog.Unlock()
 		return
 	}
-	strictWarnLog.last[key] = now
+	strictWarnLog.last[key] = strictWarnSeen{reason: err.Error(), at: now}
 	strictWarnLog.Unlock()
 	log.Printf("strict_signed_measurements warn: hotel %s WOULD be refused (%s): %v", hotelID, where, err)
 }
@@ -487,9 +557,39 @@ func (b *broker) strictDoc(h *hotel) map[string]any {
 	if st.mode == strictOff || !strictAttestation(h) {
 		return nil
 	}
-	d := map[string]any{"mode": st.mode}
+	d := map[string]any{"mode": st.mode, "signed_list": b.strictListState(h)}
 	if h.adm.strictWarn != "" {
 		d["would_refuse"] = h.adm.strictWarn
 	}
 	return d
+}
+
+// strictListState says whether the list rules run for h, for the admission
+// document: so "enforce" with no list is never mistaken for a list check.
+func (b *broker) strictListState(h *hotel) any {
+	switch {
+	case strings.TrimSpace(b.cfg.SignedMeasurementsURL) == "":
+		return "not configured (signed_measurements_url unset): only the report rules run"
+	case h.cfg.MinerHotkey != "":
+		return "skipped (miner hotel)"
+	}
+	c := strictSigned
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d := map[string]any{"loaded": c.loaded}
+	if c.loaded {
+		d["release"], d["valid_until"] = c.release, c.validUntil.UTC().Format(time.RFC3339)
+	}
+	if c.lastErr != "" {
+		d["last_error"] = c.lastErr
+	}
+	return d
+}
+
+// noteStrictWithoutList logs, at start and at a reload, that strict mode is on
+// with no signed list to read. Only the report rules then run.
+func noteStrictWithoutList(mode, url string) {
+	if mode != strictOff && strings.TrimSpace(url) == "" {
+		log.Printf("strict_signed_measurements %s: signed_measurements_url is not set, so the signed list rules do not run; only the report rules do", mode)
+	}
 }
