@@ -3742,6 +3742,9 @@ class DockerGuestProvider:
         guest = self._guests.get(sandbox_id)
         if guest is None:
             raise self._refuse_without_guest(sandbox_id)
+        # Owner first, before anything reaches the engine: the check at the end of this call came after the
+        # command had run (Bolt #3). The broker also checks ownership; this is the second wall.
+        self._require_process_owner(sandbox_id)
         # A frozen room is refused before anything reaches the engine (#704). Without this the engine's
         # "is paused" error came back as a 200 with exit_code 1, which clients read as a command that ran.
         # Only frozen goes through the running fence (owner check, then 409 sandbox_frozen); every other
@@ -4131,6 +4134,7 @@ class DockerGuestProvider:
         guest = self._guests.get(sandbox_id)
         if guest is None:
             raise self._refuse_without_guest(sandbox_id)
+        self._require_process_owner(sandbox_id)  # before the process starts (Bolt #3)
         pid = "proc_" + uuid.uuid4().hex[:10]
         log_guest = f"/work/.process-{pid}.log"
         log_host = guest.work_mount / f".process-{pid}.log"
@@ -4170,6 +4174,14 @@ class DockerGuestProvider:
         """The caller owns the room: the in-memory record's owner check (AB#419)."""
         with self._inner._lock:  # noqa: SLF001
             self._inner._require_active(sandbox_id)  # noqa: SLF001
+
+    def _require_room_owner(self, sandbox_id: str) -> None:
+        """The caller owns the room's record, in any state; no record is 404, as another owner's room is."""
+        with self._inner._lock:  # noqa: SLF001
+            record = self._inner._sandboxes.get(sandbox_id)  # noqa: SLF001
+            if record is None:
+                raise SandboxOpError("sandbox_not_found", 404, f"no sandbox {sandbox_id}")
+            self._inner._assert_owner(record)  # noqa: SLF001
 
     def process_logs_page(
         self, sandbox_id: str, process_id: str, *, offset: int | None = None, limit: int | None = None
@@ -4238,6 +4250,7 @@ class DockerGuestProvider:
         guest = self._guests.get(sandbox_id)
         if guest is None or process_id not in guest.guest_processes:
             return self._inner.stop_process(sandbox_id, process_id)
+        self._require_process_owner(sandbox_id)  # another owner's process is never signalled (Bolt #3)
         # Best-effort: kill matching process tree by log redirect is hard; use pkill on argv marker.
         self._client.exec(
             guest.container_id,
@@ -4254,6 +4267,9 @@ class DockerGuestProvider:
     def read_file(self, sandbox_id: str, spec: FileGet) -> tuple[bytes, int]:
         parts = spill_path_parts(spec.path)
         if parts is not None:
+            # A running exec's output is its owner's only (Bolt #3). Owner only, not state: a follow read
+            # still answers while its exec runs, whatever the room's state.
+            self._require_room_owner(sandbox_id)
             data = read_spill(sandbox_id, parts[0], parts[1])
             if data is None:
                 raise SandboxOpError("file_not_found", 404, f"no file {spec.path}")
