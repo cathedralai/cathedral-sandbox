@@ -126,6 +126,26 @@ class ImagePinStore:
             self._commit_locked(after)
         return [i["ref"] for i in images]
 
+    def pinned_by_others(self, owner: str, image_id: str, refs: list[str]) -> bool:
+        """True when a scope other than *owner* pinned the image, by id or by one of *refs*."""
+        scope = owner_hash(owner)
+        with self._lock:
+            return any(
+                p["owner"] != scope and (p.get("image_id") == image_id or (not p.get("image_id") and p["ref"] in refs))
+                for p in self._pins
+            )
+
+    def drop_image(self, owner: str, image_id: str, refs: list[str]) -> None:
+        """Remove *owner*'s pins of the image, by id or by one of *refs* (a pin with no id)."""
+        scope = owner_hash(owner)
+        with self._lock:
+            kept = [
+                p for p in self._pins
+                if not (p["owner"] == scope and (p.get("image_id") == image_id or (not p.get("image_id") and p["ref"] in refs)))
+            ]
+            if len(kept) != len(self._pins):
+                self._commit_locked(kept)
+
     def unpin(self, owner: str, ref: str) -> bool:
         scope = owner_hash(owner)
         with self._lock:

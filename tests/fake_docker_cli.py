@@ -122,7 +122,12 @@ def main(argv):
                 "Entrypoint": cfg.get("Entrypoint"),
                 "Cmd": cfg.get("Cmd"),
             }
-            print(json.dumps({"Id": image_id, "Size": size, "RepoDigests": digests, "Config": config}))
+            doc = {"Id": image_id, "Size": size, "RepoDigests": digests, "Config": config}
+            # image_repo_tags: {ref: [tags]} gives the image more tags (docker inspect's RepoTags).
+            tags = (b.get("image_repo_tags") or {}).get(ref)
+            if tags is not None:
+                doc["RepoTags"] = tags
+            print(json.dumps(doc))
         return 0
 
     if cmd == "image" and argv[1] == "rm":
@@ -396,6 +401,15 @@ def main(argv):
 
     if cmd == "ps":
         flt = argv[argv.index("--filter") + 1]
+        if flt.startswith("ancestor="):
+            # Containers, running or stopped, made from that image (by ref or id in their run argv, or "image").
+            want = flt[len("ancestor="):]
+            with Locked() as st:
+                for cid, c in st["containers"].items():
+                    names = [c.get("image") or "", *c.get("argv", [])]
+                    if any(n and (n == want or (n in st["images"] and image_id_for(n, b) == want)) for n in names):
+                        print(cid)
+            return 0
         _, _, kv = flt.partition("=")
         k, _, v = kv.partition("=")
         with Locked() as st:

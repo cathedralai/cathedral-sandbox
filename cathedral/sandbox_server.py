@@ -370,6 +370,7 @@ class SandboxApplication:
         # Routes are anchored: the list never takes GET /v1/images/<ref>.
         self._add("GET", r"/v1/images", self.list_images)
         self._add("DELETE", r"/v1/images/pins/(?P<ref>.+)", self.unpin_image)
+        self._add("DELETE", r"/v1/images/(?P<ref>.+)", self.delete_image)
         self._add("GET", r"/v1/images/(?P<ref>.+)", self.image_lookup)
         self._add("GET", r"/v1/quota", self.quota)
         self._add("GET", r"/v1/usage", self.usage)
@@ -951,6 +952,12 @@ class SandboxApplication:
         unpin(self._owner(headers, api_key), ref)
         return Response.json(200, {"ref": ref, "pinned": False})
 
+    def delete_image(self, *, headers, api_key, ref, **_):
+        remover = getattr(self.provider, "delete_image", None)
+        if remover is None:
+            return Response.error(501, "image_delete_unavailable", "this runtime cannot delete images")
+        return Response.json(200, remover(self._owner(headers, api_key), ref))
+
     # Largest build context, after base64 decoding.
     BUILD_CONTEXT_MAX_BYTES = 256 * 1024 * 1024
 
@@ -1097,6 +1104,7 @@ _PATH_ITEMS: list[tuple[str, str, str, str]] = [
     ("/v1/images", "get", "Images this caller holds on the hotel", "§3.9"),
     ("/v1/images/pins/{ref}", "delete", "Unpin an image", "§3.9"),
     ("/v1/images/{ref}", "get", "Image cache status", "§3.9"),
+    ("/v1/images/{ref}", "delete", "Remove an image this caller holds, when no room or other guest needs it", "§3.9"),
     ("/v1/quota", "get", "Project quota + usage", "§3.8"),
     ("/v1/usage", "get", "Metered usage + cost", "§3.13/§3.16; grouped by label"),
     ("/v1/status", "get", "Service status", "§3.15"),

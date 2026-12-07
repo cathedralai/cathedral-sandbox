@@ -1245,6 +1245,30 @@ hotel, with `error` for a hotel that did not answer. A hotel outside the
 guest's reach is 404 `hotel_not_found`; a hotel whose room kit has no list
 says `"images_list": "not_supported"`.
 
+Each hotel entry also has `store`, from the hotel's last good health (no
+extra call): `images_bytes` and `images_count` (what the image store holds),
+`volume_total_bytes` and `volume_used_pct` (the whole room data volume, which
+the rooms' disks share with the images), and `cleanup`: `enabled`,
+`starts_at_used_pct`, `frees_down_to_used_pct`, `min_idle_minutes` and a
+`rule` sentence, all as the hotel runs them (room.env `ROOM_IMAGE_GC*`).
+A field with no reading is `null`; a room kit that does not report its
+cleanup rule has `"cleanup": null`. Nothing is filled in by the broker.
+
+`DELETE /v1/images/<ref>?hotel=<id>` removes one of the guest's images from
+that hotel's store (the ref may hold slashes; escape them or not). The hotel
+removes it only when no container (running or stopped) uses it, no other
+guest holds or pinned it, it is a registry image (not a snapshot or build
+image) and it is not the hotel's health probe image; else 409 (`image_in_use`,
+`image_held_by_other_guest`, `image_pinned_by_other_guest`,
+`image_not_removable`), with every tag left in place. An image the guest does
+not hold is 404 `image_not_found`. The guest's own pin of it goes with it, and
+on 200 or 404 the broker drops the ref, under any spelling
+(`alpine:3.20` = `docker.io/library/alpine:3.20`), from the guest's replay and
+refill list on that hotel, so a hotel-up replay or a refill does not pull or
+pin it again. A hotel with an older room kit: 501
+`image_delete_not_supported`. `store` counts the whole hotel's image store,
+every guest's images together, not only this guest's.
+
 `GET /v1/broker/stats` gives per-hotel counts and latency percentiles
 (hotel call, wait in the broker queue, broker overhead). `POST` resets them.
 Each hotel also has `pull_slots_used`, the pull slots held now by creates'
