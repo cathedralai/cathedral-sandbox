@@ -89,3 +89,19 @@ the broker kept sending creates, and the hotel refused each one.
 The quota rule reads what the hotel sized. It does not stop a hotel taking rooms whose memory limits add up to more than the guest has. On 4 Dec 2026 nc-sealed-2 (128 GiB guest) took 35 rooms with 228 GiB of limits and the guest ran out of memory.
 
 A hotel with `mem_limit_reserve_gib: N` (and `ram_gib`) takes a room only while `sum(limits of its rooms and in-flight creates) + new limit <= ram_gib - N`. Off when the field is absent. Fails closed after a start until the first room list answers. Stacks with `mem_quota_admit` (the smaller room count wins). Set by config file and reload; a miner enroller cannot set it. Source: broker/mem_limits.go.
+
+## Which hotel among those that fit (placement_mem_strategy, AB#1185)
+
+The two rules above refuse a room a hotel cannot hold. They do not choose between hotels that can all hold it: the weighted pick spreads rooms by free slots.
+
+The broker-wide `placement_mem_strategy` chooses. The hotels that run the limit rule (`mem_limit_reserve_gib`) share one pick between them, as before, and that pick goes to:
+
+- `"most_free"` (the default, also when absent; Toby, Core 22646, 7 Dec): the hotel whose memory left is the largest (emptiest first), so no one guest runs hot.
+- `"best_fit"`: the hotel whose memory left after the room is the smallest. Small rooms fill the fuller guests, so big rooms (16 GiB and up) still find a guest.
+- `"spread"`: the weighted spread, as before.
+
+Only hotels with `mem_limit_reserve_gib` are ordered, so the default changes no placement until an operator sets that on a hotel.
+
+Hotels without the limit rule keep the share they had; a hotel at or above 85% CPU is not a target and keeps its own weight. Ties share by their old weights. It runs after every other pick rule, so it only orders hotels that can already take the room. The operator capacity row shows `mem_limit_free_gib` (null with no limit rule), the number the strategy ranks by. A config reload changes it (`placement_mem_strategy_changed` in the answer). Source: broker/placement_bestfit.go.
+
+Turn on: set `ram_gib` (the real guest RAM, not slots x 4 GiB; restart) and `mem_limit_reserve_gib` (the headroom, proposed 10% of guest RAM: 13 GiB on a 128 GiB guest; reload) per hotel, one hotel at a time; read `mem_limit_free_gib` and free rooms across the pool; most_free then applies by default; set `placement_mem_strategy` by reload only to choose another.
