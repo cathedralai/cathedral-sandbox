@@ -96,10 +96,12 @@ The two rules above refuse a room a hotel cannot hold. They do not choose betwee
 
 The broker-wide `placement_mem_strategy` chooses. The hotels that run the limit rule (`mem_limit_reserve_gib`) share one pick between them, as before, and that pick goes to:
 
+- `"most_free"` (the default, also when absent; Toby, Core 22646, 7 Dec): the hotel whose memory left is the largest (emptiest first), so no one guest runs hot.
 - `"best_fit"`: the hotel whose memory left after the room is the smallest. Small rooms fill the fuller guests, so big rooms (16 GiB and up) still find a guest.
-- `"most_free"`: the hotel whose memory left is the largest, so no one guest runs hot.
-- absent (the default): the weighted spread, as before.
+- `"spread"`: the weighted spread, as before.
+
+Only hotels with `mem_limit_reserve_gib` are ordered, so the default changes no placement until an operator sets that on a hotel.
 
 Hotels without the limit rule keep the share they had; a hotel at or above 85% CPU is not a target and keeps its own weight. Ties share by their old weights. It runs after every other pick rule, so it only orders hotels that can already take the room. The operator capacity row shows `mem_limit_free_gib` (null with no limit rule), the number the strategy ranks by. A config reload changes it (`placement_mem_strategy_changed` in the answer). Source: broker/placement_bestfit.go.
 
-Turn on: set `ram_gib` (the real guest RAM, not slots x 4 GiB; restart) and `mem_limit_reserve_gib` (the headroom, proposed 10% of guest RAM: 13 GiB on a 128 GiB guest; reload) per hotel, one hotel at a time; read `mem_limit_free_gib` and free rooms across the pool; then set `placement_mem_strategy` by reload.
+Turn on: set `ram_gib` (the real guest RAM, not slots x 4 GiB; restart) and `mem_limit_reserve_gib` (the headroom, proposed 10% of guest RAM: 13 GiB on a 128 GiB guest; reload) per hotel, one hotel at a time; read `mem_limit_free_gib` and free rooms across the pool; most_free then applies by default; set `placement_mem_strategy` by reload only to choose another.

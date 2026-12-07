@@ -11,9 +11,14 @@
 //     room is the smallest. Small rooms fill the guests that are already
 //     full, and the guests with the most memory left stay free for big
 //     rooms (a 16 GiB room still finds a guest).
-//   - "most_free": the pick goes to the hotel whose memory left is the
-//     largest, so no one guest runs hot.
-//   - "" (the default): the weighted spread, exactly as before.
+//   - "most_free" (the default, absent too; Toby, Core 22646, 7 Dec): the
+//     pick goes to the hotel whose memory left is the largest (the emptiest
+//     guest first), so no one guest runs hot.
+//   - "spread": the weighted spread, exactly as before.
+//
+// It only orders hotels that run the limit rule, which no hotel does until
+// an operator sets mem_limit_reserve_gib, so the default changes no
+// placement until then.
 //
 // Either way:
 //
@@ -37,24 +42,32 @@ import "fmt"
 const (
 	memStrategyBestFit  = "best_fit"
 	memStrategyMostFree = "most_free"
+	memStrategySpread   = "spread"
+	defaultMemStrategy  = memStrategyMostFree // absent from the config
 )
 
-// checkMemStrategy refuses a placement_mem_strategy that is not one of the
-// two, or empty.
+// checkMemStrategy refuses a placement_mem_strategy that is not absent or
+// one of the three.
 func checkMemStrategy(s string) error {
 	switch s {
-	case "", memStrategyBestFit, memStrategyMostFree:
+	case "", memStrategyBestFit, memStrategyMostFree, memStrategySpread:
 		return nil
 	}
-	return fmt.Errorf("config: placement_mem_strategy must be absent, %q or %q", memStrategyBestFit, memStrategyMostFree)
+	return fmt.Errorf("config: placement_mem_strategy must be absent (%q), %q, %q or %q",
+		defaultMemStrategy, memStrategyMostFree, memStrategyBestFit, memStrategySpread)
 }
 
-// memStrategyNow is the strategy in force: a reload's, else the start's.
+// memStrategyNow is the strategy in force: a reload's, else the start's,
+// with absent read as the default.
 func (b *broker) memStrategyNow() string {
+	s := b.cfg.PlacementMemStrategy
 	if p := b.memStrategy.Load(); p != nil {
-		return *p
+		s = *p
 	}
-	return b.cfg.PlacementMemStrategy
+	if s == "" {
+		return defaultMemStrategy
+	}
+	return s
 }
 
 // memStrategyWeights rewrites weight so the share of the limit-rule hotels

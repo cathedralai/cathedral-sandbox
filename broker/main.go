@@ -409,11 +409,11 @@ type config struct {
 	PlacementPack bool `json:"placement_pack,omitempty"`
 	// PlacementMemStrategy: how the hotels with mem_limit_reserve_gib that
 	// can take a room share their picks (placement_bestfit.go, AB#1185).
-	// "best_fit": the one with the least memory left after the room, so big
-	// rooms still find space. "most_free": the one with the most, so no
-	// guest runs hot. "" (the default): the weighted spread, as before.
-	// Hotels without the limit rule keep their share. A config reload
-	// changes it.
+	// "most_free" (the default, also when absent): the one with the most
+	// memory left, so no guest runs hot. "best_fit": the one with the least
+	// left after the room, so big rooms still find space. "spread": the
+	// weighted spread, as before. Hotels without the limit rule keep their
+	// share. A config reload changes it.
 	PlacementMemStrategy string `json:"placement_mem_strategy,omitempty"`
 	// VMPool is the premade VM pool (vm_pool_state.go, vm_pool_keeper.go, AB
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool

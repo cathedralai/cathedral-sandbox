@@ -20,10 +20,11 @@ func holdLimits(tc *testChain, id string, gib int) {
 	setHotel(tc, id, func(h *hotel) { h.memPending = gib })
 }
 
-// Positive control: off (the default) the pick spreads over every hotel
-// that fits, whatever memory each has left.
-func TestBestFitOffKeepsTheSpread(t *testing.T) {
+// Positive control: "spread" keeps the old pick, over every hotel that
+// fits, whatever memory each has left.
+func TestSpreadKeepsTheOldPick(t *testing.T) {
 	tc := newChain(t)
+	tc.b.cfg.PlacementMemStrategy = memStrategySpread
 	for _, id := range []string{"a", "b", "c"} {
 		limitRuleOn(tc, id, 128, 13)
 	}
@@ -61,6 +62,7 @@ func TestBestFitLeavesHotelsWithoutTheRuleAsToday(t *testing.T) {
 	limitRuleOn(tc, "a", 128, 13)
 	limitRuleOn(tc, "b", 128, 13)
 	holdLimits(tc, "b", 90)
+	tc.b.cfg.PlacementMemStrategy = memStrategySpread
 	off := shareMem(tc, 4000, 8)
 	tc.b.cfg.PlacementMemStrategy = memStrategyBestFit
 	on := shareMem(tc, 4000, 8)
@@ -193,27 +195,62 @@ func TestMostFreeSendsTheRoomToTheLoosestHotel(t *testing.T) {
 }
 
 func TestMemStrategyConfigChecked(t *testing.T) {
-	for s, want := range map[string]bool{"": true, "best_fit": true, "most_free": true, "bestfit": false, "BEST_FIT": false, "spread": false} {
+	for s, want := range map[string]bool{"": true, "best_fit": true, "most_free": true, "spread": true, "bestfit": false, "BEST_FIT": false, "random": false} {
 		if got := checkMemStrategy(s) == nil; got != want {
 			t.Errorf("%q: accepted %v, want %v", s, got, want)
 		}
 	}
 }
 
-// placement_mem_strategy changes on a config reload: best_fit, most_free,
-// then off again, each in force for the next pick.
+// placement_mem_strategy changes on a config reload: best_fit, spread, then
+// absent again (most_free), each in force for the next pick.
 func TestReloadChangesTheMemStrategy(t *testing.T) {
 	c := reloadBase(t, t.TempDir())
 	rg := newReloadRig(t, c)
-	for _, want := range []string{memStrategyBestFit, memStrategyMostFree, ""} {
-		c.PlacementMemStrategy = want
+	if got := rg.b.memStrategyNow(); got != memStrategyMostFree {
+		t.Fatalf("absent at start: %q, want most_free", got)
+	}
+	for _, c2 := range []struct{ set, want string }{
+		{memStrategyBestFit, memStrategyBestFit}, {memStrategySpread, memStrategySpread}, {"", memStrategyMostFree},
+	} {
+		c.PlacementMemStrategy = c2.set
 		code, doc := rg.reload(c, "operator-key")
-		if code != 200 || doc["placement_mem_strategy_changed"] != true || rg.b.memStrategyNow() != want {
-			t.Fatalf("reload to %q: %d %v, live %q", want, code, doc, rg.b.memStrategyNow())
+		if code != 200 || doc["placement_mem_strategy_changed"] != true || rg.b.memStrategyNow() != c2.want {
+			t.Fatalf("reload to %q: %d %v, live %q", c2.set, code, doc, rg.b.memStrategyNow())
 		}
 	}
-	c.PlacementMemStrategy = "spread"
-	if code, _ := rg.reload(c, "operator-key"); code != 400 || rg.b.memStrategyNow() != "" {
+	c.PlacementMemStrategy = "random"
+	if code, _ := rg.reload(c, "operator-key"); code != 400 || rg.b.memStrategyNow() != memStrategyMostFree {
 		t.Fatalf("bad strategy: %d, live %q; want 400 and no change", code, rg.b.memStrategyNow())
+	}
+}
+
+// Toby's default (Core 22646, 7 Dec): with placement_mem_strategy absent the
+// emptiest hotel comes first.
+func TestMemStrategyDefaultIsMostFree(t *testing.T) {
+	tc := newChain(t)
+	if tc.b.cfg.PlacementMemStrategy != "" || tc.b.memStrategyNow() != memStrategyMostFree {
+		t.Fatalf("absent: cfg %q, in force %q, want most_free", tc.b.cfg.PlacementMemStrategy, tc.b.memStrategyNow())
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		limitRuleOn(tc, id, 128, 13)
+	}
+	holdLimits(tc, "a", 40)
+	holdLimits(tc, "b", 90)
+	if got := shareMem(tc, 2000, 8); got["c"] != 2000 {
+		t.Fatalf("absent strategy: %v, want all 2000 on c (the emptiest)", got)
+	}
+}
+
+// Hotels without the limit rule (every hotel today) place exactly as before
+// under the default: the spread over all three.
+func TestMemStrategyDefaultLeavesHotelsWithoutTheRuleAsBefore(t *testing.T) {
+	tc := newChain(t)
+	setHotel(tc, "b", func(h *hotel) { h.creating = 5 })
+	got := shareMem(tc, 3000, 8)
+	for _, id := range []string{"a", "b", "c"} {
+		if got[id] <= 300 {
+			t.Fatalf("hotel %s got %d of 3000, want more than 300 (%v)", id, got[id], got)
+		}
 	}
 }
