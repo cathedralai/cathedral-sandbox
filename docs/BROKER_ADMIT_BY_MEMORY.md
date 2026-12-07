@@ -89,3 +89,11 @@ the broker kept sending creates, and the hotel refused each one.
 The quota rule reads what the hotel sized. It does not stop a hotel taking rooms whose memory limits add up to more than the guest has. On 4 Dec 2026 nc-sealed-2 (128 GiB guest) took 35 rooms with 228 GiB of limits and the guest ran out of memory.
 
 A hotel with `mem_limit_reserve_gib: N` (and `ram_gib`) takes a room only while `sum(limits of its rooms and in-flight creates) + new limit <= ram_gib - N`. Off when the field is absent. Fails closed after a start until the first room list answers. Stacks with `mem_quota_admit` (the smaller room count wins). Set by config file and reload; a miner enroller cannot set it. Source: broker/mem_limits.go.
+
+## Best fit among hotels (placement_best_fit, AB#1185)
+
+The two rules above refuse a room a hotel cannot hold. They do not choose between hotels that can all hold it: the weighted pick spreads rooms, so every guest fills a little and a 16 GiB room can find no guest with 16 GiB left.
+
+With the broker-wide `"placement_best_fit": true`, the hotels that run the limit rule (`mem_limit_reserve_gib`) share one pick between them, as before, and that pick goes to the hotel whose memory left after the room is the smallest. Hotels without the limit rule keep the share they had; a hotel at or above 85% CPU is not a best-fit target and keeps its own weight. Ties share by their old weights. It runs after every other pick rule, so it only orders hotels that can already take the room. The operator capacity row shows `mem_limit_free_gib` (null with no limit rule), the number best fit ranks by. Off by default; a change needs a restart. Source: broker/placement_bestfit.go.
+
+Turn on: set `ram_gib` (the real guest RAM, not slots x 4 GiB) and `mem_limit_reserve_gib` (the headroom, proposed 10% of guest RAM: 13 GiB on a 128 GiB guest) per hotel, one hotel at a time (config reload); read `mem_limit_free_gib` and free rooms across the pool; then set `placement_best_fit` at the next broker restart.

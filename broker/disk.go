@@ -29,6 +29,15 @@
 // the rule refuses early, never fills over the line. Rooms of
 // bigRoomDiskGiB or less keep the admit-by-use rule.
 //
+// A disk-admit hotel with scratch_gib and "disk_declared_admit": true
+// (AB#1185) applies that whole-disk test to every room: a room of any size
+// is taken only while its declared disk (the base 10 GiB when the create
+// sends none) fits in the scratch left under the admit line, less the big
+// rooms' disk. A room up to bigRoomDiskGiB holds no disk once placed (its
+// writes show in room_data_used_pct), so the test is per room: no hotel
+// takes a room it could not hold if that room filled its disk now. Off (the
+// default), rooms up to bigRoomDiskGiB keep the admit-by-use rule.
+//
 // The check runs in pickIn, under b.mu, with the queue and slot counts, so
 // two big creates can never both take the last of one hotel's budget.
 // When no hotel fits only because of disk, the create answers 429
@@ -83,6 +92,9 @@ func checkDiskConfig(hc hotelConfig) error {
 	}
 	if g := hc.ScratchGiB; g != nil && (*g < 1 || *g > 1<<20) {
 		return fmt.Errorf("scratch_gib must be absent (big rooms admitted by use) or 1 to %d", 1<<20)
+	}
+	if hc.DiskDeclaredAdmit && (hc.DiskAdmitUsedPct == nil || hc.ScratchGiB == nil) {
+		return fmt.Errorf("disk_declared_admit needs disk_admit_used_pct and scratch_gib")
 	}
 	if p := hc.HippiusAdmitUsedPct; p != nil {
 		switch {
@@ -165,14 +177,14 @@ func (b *broker) diskFits(h *hotel, diskGiB int) bool {
 		if *h.roomDataPct >= *limit {
 			return false
 		}
-		if diskGiB > bigRoomDiskGiB && h.cfg.ScratchGiB != nil {
+		if (diskGiB > bigRoomDiskGiB || h.cfg.DiskDeclaredAdmit) && h.cfg.ScratchGiB != nil {
 			if h.roomsUnchecked {
 				// Loaded at start and no room list has answered yet: h.rooms
 				// is empty, so the big rooms already there would not count.
 				return false
 			}
 			free, _ := h.bigRoomFree()
-			return free >= diskGiB
+			return free >= max(diskGiB, baseRoomDiskGiB) // 0: the base disk (disk_declared_admit)
 		}
 		return true
 	}

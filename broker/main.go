@@ -148,6 +148,13 @@ type hotelConfig struct {
 	// whole disk fits under the admit line beside the hotel's other big rooms
 	// (disk.go). Nil: big rooms are admitted like any room. Restart only.
 	ScratchGiB *int `json:"scratch_gib,omitempty"`
+	// DiskDeclaredAdmit: with disk_admit_used_pct and scratch_gib, every room,
+	// not only one above bigRoomDiskGiB, is taken only while its whole
+	// declared disk (resources.disk_gib, the base 10 GiB when absent) fits in
+	// the scratch left under the admit line beside the hotel's big rooms
+	// (disk.go, AB#1185). Off by default: rooms up to bigRoomDiskGiB are
+	// admitted by use alone, as before. Restart only.
+	DiskDeclaredAdmit bool `json:"disk_declared_admit,omitempty"`
 	// PullOutsideSlot: a create's image is pulled on this hotel before the
 	// create takes a create slot (create_pull.go). Off by default: the hotel
 	// create pulls it inside the slot, as before. A config reload changes it.
@@ -399,6 +406,12 @@ type config struct {
 	// hotel (placement_pack.go, sweeper spec PR 8). Off by default. Tier A
 	// needs host_probe_seconds and the host watch. A change needs a restart.
 	PlacementPack bool `json:"placement_pack,omitempty"`
+	// PlacementBestFit: among the hotels with mem_limit_reserve_gib that can
+	// take a room, the room goes to the one with the least memory left after
+	// it (placement_bestfit.go, AB#1185), so big rooms still find space.
+	// Hotels without the limit rule keep their share. Off by default. A
+	// change needs a restart.
+	PlacementBestFit bool `json:"placement_best_fit,omitempty"`
 	// VMPool is the premade VM pool (vm_pool_state.go, vm_pool_keeper.go, AB
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
 	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
@@ -1462,6 +1475,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 	total = b.preferWarm(hotels, weight, total, pl.image, pl.guest)
 	total = preferChip(hotels, weight, total, pl.preferChipID)
 	total = b.packWeights(hotels, weight, total)
+	total = b.bestFitWeights(hotels, weight, total, pl.memGiB)
 	if total <= 0 {
 		return nil
 	}
