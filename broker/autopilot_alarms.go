@@ -1,13 +1,12 @@
 // Autopilot alarms, phase 0 (AB#1183): alarms only, no action.
 //
-//	"autopilot_alarms": {
-//	  "floor_guests": ["cathedral-customer-sealed"],
-//	  "floor_free_rooms": 8,
-//	  "floor_free_pct": 20,
-//	  "floor_hold_seconds": 60,
-//	  "silent_page_seconds": 900,
-//	  "every_seconds": 30
-//	}
+//	"autopilot_alarms": {}
+//
+// turns both alarms on with Toby's defaults (7 Dec): floor guest
+// cathedral-customer-sealed, floor 8 rooms or 20% of slots, held 60 s,
+// silence page at 900 s, a check every 30 s. Each field overrides one
+// default: floor_guests, floor_free_rooms (-1: off), floor_free_pct (-1:
+// off), floor_hold_seconds, silent_page_seconds (-1: off), every_seconds.
 //
 // Absent (the default): no check runs and nothing changes. The block is
 // read from the last applied config file each pass, so a config reload
@@ -22,7 +21,8 @@
 // draining, list silent or full. Slots are h.slots, room places, not RAM
 // (quota_mem_gib is slots x 4 GiB, a booking allowance). The floor is
 // crossed when free rooms < floor_free_rooms, or free rooms are under
-// floor_free_pct of the slots; either rule is off at 0. It must hold for
+// floor_free_pct of the slots; either rule is off at -1, both off is no
+// floor check. It must hold for
 // floor_hold_seconds (default 60 s) before the alarm, and be gone for as
 // long before the clear line, so one slow sync pass neither raises nor
 // clears it. A new alarm comes at most once per alarmRepeatMin.
@@ -50,12 +50,13 @@ import (
 
 type autopilotAlarmsConfig struct {
 	// FloorGuests: the customer guests whose hotels make up customer space.
-	// Empty: no floor check.
+	// Empty: alarmFloorGuestDefault.
 	FloorGuests []string `json:"floor_guests,omitempty"`
-	// FloorFreeRooms: alarm when free customer rooms are under this. 0: off.
+	// FloorFreeRooms: alarm when free customer rooms are under this. 0:
+	// alarmFloorRoomsDefault; -1: off.
 	FloorFreeRooms int `json:"floor_free_rooms,omitempty"`
 	// FloorFreePct: alarm when free customer rooms are under this percent
-	// of customer slots. 0: off.
+	// of customer slots. 0: alarmFloorPctDefault; -1: off.
 	FloorFreePct float64 `json:"floor_free_pct,omitempty"`
 	// FloorHoldSeconds: how long the floor must be crossed (or clear)
 	// before the line. 0: 60.
@@ -68,6 +69,9 @@ type autopilotAlarmsConfig struct {
 }
 
 const (
+	alarmFloorGuestDefault = "cathedral-customer-sealed"
+	alarmFloorRoomsDefault = 8
+	alarmFloorPctDefault   = 20.0
 	alarmEveryDefault      = 30 * time.Second
 	alarmFloorHoldDefault  = 60 * time.Second
 	alarmSilentPageDefault = 15 * time.Minute
@@ -83,11 +87,11 @@ func (c *autopilotAlarmsConfig) validate(guests map[string]bool) error {
 	if c == nil {
 		return nil
 	}
-	if c.FloorFreeRooms < 0 {
-		return errors.New("config: autopilot_alarms.floor_free_rooms must be 0 (off) or more")
+	if c.FloorFreeRooms < -1 {
+		return errors.New("config: autopilot_alarms.floor_free_rooms must be -1 (off), 0 (8) or more")
 	}
-	if c.FloorFreePct < 0 || c.FloorFreePct > 100 {
-		return errors.New("config: autopilot_alarms.floor_free_pct must be 0 (off) to 100")
+	if (c.FloorFreePct < 0 && c.FloorFreePct != -1) || c.FloorFreePct > 100 {
+		return errors.New("config: autopilot_alarms.floor_free_pct must be -1 (off), 0 (20) or up to 100")
 	}
 	if c.FloorHoldSeconds < 0 || c.FloorHoldSeconds > 3600 {
 		return errors.New("config: autopilot_alarms.floor_hold_seconds must be 0 (60) to 3600")
@@ -98,19 +102,47 @@ func (c *autopilotAlarmsConfig) validate(guests map[string]bool) error {
 	if c.EverySeconds < 0 || (c.EverySeconds > 0 && c.EverySeconds < 5) || c.EverySeconds > 600 {
 		return errors.New("config: autopilot_alarms.every_seconds must be 0 (30) or 5 to 600")
 	}
-	if (c.FloorFreeRooms > 0 || c.FloorFreePct > 0) && len(c.FloorGuests) == 0 {
-		return errors.New("config: autopilot_alarms: a floor needs floor_guests, the customer guests whose hotels count")
+	if !c.floorOn() {
+		return nil
 	}
-	for _, id := range c.FloorGuests {
+	for _, id := range c.floorGuests() {
 		if !guests[id] {
-			return fmt.Errorf("config: autopilot_alarms.floor_guests: %q is not a guest", id)
+			return fmt.Errorf("config: autopilot_alarms.floor_guests: %q is not a guest (set floor_guests, or floor_free_rooms and floor_free_pct to -1 for no floor)", id)
 		}
 	}
 	return nil
 }
 
+func (c *autopilotAlarmsConfig) floorGuests() []string {
+	if len(c.FloorGuests) > 0 {
+		return c.FloorGuests
+	}
+	return []string{alarmFloorGuestDefault}
+}
+
+// floorRooms and floorPct are the two rules with their defaults; 0 is off.
+func (c *autopilotAlarmsConfig) floorRooms() int {
+	switch {
+	case c.FloorFreeRooms < 0:
+		return 0
+	case c.FloorFreeRooms == 0:
+		return alarmFloorRoomsDefault
+	}
+	return c.FloorFreeRooms
+}
+
+func (c *autopilotAlarmsConfig) floorPct() float64 {
+	switch {
+	case c.FloorFreePct < 0:
+		return 0
+	case c.FloorFreePct == 0:
+		return alarmFloorPctDefault
+	}
+	return c.FloorFreePct
+}
+
 func (c *autopilotAlarmsConfig) floorOn() bool {
-	return c != nil && len(c.FloorGuests) > 0 && (c.FloorFreeRooms > 0 || c.FloorFreePct > 0)
+	return c != nil && (c.floorRooms() > 0 || c.floorPct() > 0)
 }
 
 func (c *autopilotAlarmsConfig) floorHold() time.Duration {
@@ -216,10 +248,10 @@ func (b *broker) customerFloorReading(guestIDs []string, now time.Time) floorRea
 
 // floorLow: the reading is under the floor.
 func (c *autopilotAlarmsConfig) floorLow(r floorReading) bool {
-	if c.FloorFreeRooms > 0 && r.free < c.FloorFreeRooms {
+	if n := c.floorRooms(); n > 0 && r.free < n {
 		return true
 	}
-	if c.FloorFreePct > 0 && (r.slots == 0 || r.pct() < c.FloorFreePct) {
+	if p := c.floorPct(); p > 0 && (r.slots == 0 || r.pct() < p) {
 		return true
 	}
 	return false
@@ -227,11 +259,11 @@ func (c *autopilotAlarmsConfig) floorLow(r floorReading) bool {
 
 func (c *autopilotAlarmsConfig) floorText() string {
 	var parts []string
-	if c.FloorFreeRooms > 0 {
-		parts = append(parts, fmt.Sprintf("%d rooms", c.FloorFreeRooms))
+	if n := c.floorRooms(); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d rooms", n))
 	}
-	if c.FloorFreePct > 0 {
-		parts = append(parts, fmt.Sprintf("%.0f%% of slots", c.FloorFreePct))
+	if p := c.floorPct(); p > 0 {
+		parts = append(parts, fmt.Sprintf("%.0f%% of slots", p))
 	}
 	return strings.Join(parts, " or ")
 }
@@ -323,7 +355,7 @@ func (b *broker) alarmLines(st *alarmState, now time.Time) []string {
 	case !c.floorOn():
 		st.low, st.raised, st.edgeSince = false, false, time.Time{}
 	case now.Sub(st.started) >= alarmStartGrace:
-		r := b.customerFloorReading(c.FloorGuests, now)
+		r := b.customerFloorReading(c.floorGuests(), now)
 		if line := st.floorAlarm(c, r, now); line != "" {
 			lines = append(lines, line)
 		}

@@ -78,12 +78,16 @@ func TestAlarmFloorRuleRoomsAndPercent(t *testing.T) {
 		c   autopilotAlarmsConfig
 		low bool
 	}{
-		{autopilotAlarmsConfig{FloorFreeRooms: 8}, true},
-		{autopilotAlarmsConfig{FloorFreeRooms: 7}, false},
-		{autopilotAlarmsConfig{FloorFreePct: 20}, true}, // 17.5%
-		{autopilotAlarmsConfig{FloorFreePct: 17.5}, false},
+		{autopilotAlarmsConfig{FloorFreeRooms: 8, FloorFreePct: -1}, true},
+		{autopilotAlarmsConfig{FloorFreeRooms: 7, FloorFreePct: -1}, false},
+		{autopilotAlarmsConfig{FloorFreeRooms: -1, FloorFreePct: 20}, true}, // 17.5%
+		{autopilotAlarmsConfig{FloorFreeRooms: -1, FloorFreePct: 17.5}, false},
 		{autopilotAlarmsConfig{FloorFreeRooms: 2, FloorFreePct: 20}, true},
 		{autopilotAlarmsConfig{FloorFreeRooms: 2, FloorFreePct: 10}, false},
+		// Defaults: 8 rooms or 20%.
+		{autopilotAlarmsConfig{}, true},
+		{autopilotAlarmsConfig{FloorFreeRooms: 7}, true}, // the 20% default still holds
+		{autopilotAlarmsConfig{FloorFreeRooms: -1, FloorFreePct: -1}, false},
 	}
 	for _, k := range cases {
 		if got := k.c.floorLow(r); got != k.low {
@@ -91,13 +95,13 @@ func TestAlarmFloorRuleRoomsAndPercent(t *testing.T) {
 		}
 	}
 	// No customer slots at all is under any percent floor.
-	if !(&autopilotAlarmsConfig{FloorFreePct: 20}).floorLow(floorReading{}) {
+	if !(&autopilotAlarmsConfig{FloorFreeRooms: -1, FloorFreePct: 20}).floorLow(floorReading{}) {
 		t.Error("no customer hotel is not under a 20% floor")
 	}
 }
 
 func TestAlarmFloorHoldsThenRaisesOnceAndClears(t *testing.T) {
-	c := &autopilotAlarmsConfig{FloorGuests: []string{"g1"}, FloorFreeRooms: 10, FloorHoldSeconds: 60}
+	c := &autopilotAlarmsConfig{FloorGuests: []string{"g1"}, FloorFreeRooms: 10, FloorFreePct: -1, FloorHoldSeconds: 60}
 	low := floorReading{free: 3, slots: 30, hotels: []string{"a 3/30"}}
 	high := floorReading{free: 20, slots: 30, hotels: []string{"a 20/30"}}
 	st := &alarmState{}
@@ -149,7 +153,7 @@ func TestAlarmFloorHoldsThenRaisesOnceAndClears(t *testing.T) {
 
 func TestAlarmFloorThroughThePassWithStartGrace(t *testing.T) {
 	tc := alarmChain(t)
-	setAlarms(tc, &autopilotAlarmsConfig{FloorGuests: []string{"g1"}, FloorFreePct: 20, FloorHoldSeconds: 1})
+	setAlarms(tc, &autopilotAlarmsConfig{FloorGuests: []string{"g1"}, FloorFreeRooms: -1, FloorFreePct: 20, FloorHoldSeconds: 1})
 	now := time.Now()
 	st := &alarmState{started: now}
 	for _, id := range []string{"a", "b", "c"} {
@@ -167,7 +171,8 @@ func TestAlarmFloorThroughThePassWithStartGrace(t *testing.T) {
 
 func TestAlarmSilentHotelPagesAt15MinutesOnceAndClears(t *testing.T) {
 	tc := alarmChain(t)
-	setAlarms(tc, &autopilotAlarmsConfig{}) // the silence page with its default, 900 s
+	// The silence page with its default, 900 s; no floor in this test.
+	setAlarms(tc, &autopilotAlarmsConfig{FloorFreeRooms: -1, FloorFreePct: -1})
 	st := &alarmState{started: time.Now()}
 	silence(t, tc, "b") // out of placement: the existing rule (list_silence.go)
 	if n := admissibleOn(tc, "b"); n != 0 {
@@ -213,7 +218,7 @@ func TestAlarmsOffByDefaultAndSilentPageOff(t *testing.T) {
 	if l := tc.b.alarmLines(st, time.Now()); len(l) != 0 {
 		t.Fatalf("alarm lines with no config block: %v", l)
 	}
-	setAlarms(tc, &autopilotAlarmsConfig{SilentPageSeconds: -1})
+	setAlarms(tc, &autopilotAlarmsConfig{SilentPageSeconds: -1, FloorFreeRooms: -1, FloorFreePct: -1})
 	if l := tc.b.alarmLines(st, time.Now()); len(l) != 0 {
 		t.Fatalf("silent_page_seconds -1 paged: %v", l)
 	}
@@ -222,9 +227,11 @@ func TestAlarmsOffByDefaultAndSilentPageOff(t *testing.T) {
 func TestAlarmsConfigValidation(t *testing.T) {
 	guests := map[string]bool{"g1": true}
 	bad := []autopilotAlarmsConfig{
-		{FloorFreeRooms: -1, FloorGuests: []string{"g1"}},
+		{FloorFreeRooms: -2, FloorGuests: []string{"g1"}},
 		{FloorFreePct: 101, FloorGuests: []string{"g1"}},
-		{FloorFreeRooms: 5}, // no guests
+		{FloorFreePct: -0.5, FloorGuests: []string{"g1"}},
+		{},                  // the default floor guest is not in this config
+		{FloorFreeRooms: 5}, // the same
 		{FloorFreeRooms: 5, FloorGuests: []string{"nope"}}, // unknown guest
 		{SilentPageSeconds: 60},                            // under the 120 s silence rule
 		{SilentPageSeconds: -2},
@@ -236,7 +243,9 @@ func TestAlarmsConfigValidation(t *testing.T) {
 			t.Errorf("%+v accepted", c)
 		}
 	}
-	good := []autopilotAlarmsConfig{{}, {SilentPageSeconds: -1}, {SilentPageSeconds: 900, EverySeconds: 30},
+	good := []autopilotAlarmsConfig{{FloorFreeRooms: -1, FloorFreePct: -1}, {FloorGuests: []string{"g1"}, SilentPageSeconds: -1},
+		{FloorFreeRooms: -1, FloorFreePct: -1, FloorGuests: []string{"nope"}}, // no floor: the guest list is not read
+		{FloorGuests: []string{"g1"}, SilentPageSeconds: 900, EverySeconds: 30},
 		{FloorGuests: []string{"g1"}, FloorFreeRooms: 8, FloorFreePct: 20, FloorHoldSeconds: 60}}
 	for _, c := range good {
 		if err := c.validate(guests); err != nil {
@@ -271,5 +280,30 @@ func TestReloadTurnsAlarmsOnAndOff(t *testing.T) {
 	}
 	if rg.b.alarmsCfg() != nil {
 		t.Fatal("alarms still on after the block left the file")
+	}
+}
+
+// Toby's defaults (7 Dec): an empty block is the customer guest, 8 rooms or
+// 20% of slots, and the 15 minute silence page.
+func TestAlarmDefaults(t *testing.T) {
+	c := &autopilotAlarmsConfig{}
+	if g := c.floorGuests(); len(g) != 1 || g[0] != "cathedral-customer-sealed" {
+		t.Fatalf("default floor guests %v", g)
+	}
+	if c.floorRooms() != 8 || c.floorPct() != 20 || !c.floorOn() {
+		t.Fatalf("default floor: %d rooms, %v%%, on %v", c.floorRooms(), c.floorPct(), c.floorOn())
+	}
+	if c.silentPage() != 15*time.Minute || c.floorHold() != time.Minute || c.every() != 30*time.Second {
+		t.Fatalf("default page %s, hold %s, every %s", c.silentPage(), c.floorHold(), c.every())
+	}
+	if err := c.validate(map[string]bool{"cathedral-customer-sealed": true}); err != nil {
+		t.Fatalf("empty block with the customer guest refused: %v", err)
+	}
+	if !strings.Contains(c.floorText(), "8 rooms or 20% of slots") {
+		t.Fatalf("floor text %q", c.floorText())
+	}
+	off := &autopilotAlarmsConfig{FloorFreeRooms: -1, FloorFreePct: -1}
+	if off.floorOn() {
+		t.Fatal("both floor rules at -1 is still a floor")
 	}
 }
