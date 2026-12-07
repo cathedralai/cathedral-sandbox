@@ -65,7 +65,7 @@ def decode_token(header: str | None) -> dict:
         padded = password + "=" * (-len(password) % 4)
         token = json.loads(base64.urlsafe_b64decode(padded))
     except (ValueError, binascii.Error, UnicodeDecodeError):
-        raise VolumeRefused("bad_length") from None
+        raise VolumeRefused("malformed") from None
     if not isinstance(token, dict):
         raise VolumeRefused("malformed")
     return token

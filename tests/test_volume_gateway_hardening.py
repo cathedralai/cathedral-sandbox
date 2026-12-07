@@ -196,9 +196,25 @@ def test_invalid_content_length_and_truncated_body_rejected(tmp_path: Path) -> N
             ).encode()
             s.sendall(req)
             s.shutdown(socket.SHUT_WR)
-            resp = s.recv(4096)
+            # The headers and the JSON body can arrive in separate reads: read until the gateway closes.
+            resp = b""
+            while chunk := s.recv(4096):
+                resp += chunk
             assert resp.startswith(b"HTTP/1.1 400") and b'"truncated"' in resp
         assert not (tmp_path / "volumes" / "vol-1" / "data" / OBJ_ID).exists()
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_undecodable_token_is_an_auth_failure_not_a_body_error():
+    """Review: a token that does not decode is 401 malformed, as before, not 400 bad_length."""
+    import base64
+
+    import pytest
+
+    from cathedral import volume_gateway as vg
+    header = "Basic " + base64.b64encode(b"user:%%%not-base64%%%").decode()
+    with pytest.raises(vg.VolumeRefused) as refused:
+        vg.decode_token(header)
+    assert refused.value.code == "malformed"
