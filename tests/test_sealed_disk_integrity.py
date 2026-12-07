@@ -265,7 +265,8 @@ def test_scratch_with_all_is_luks2_hmac_sha256_with_the_header_in_guest_memory(t
         assert opt in fmt
     assert "--integrity-no-wipe" not in fmt
     assert fmt.endswith(" /dev/vdb")
-    assert opn.startswith("cryptsetup open --type luks2 " + hdr) and opn.endswith("/dev/vdb sealed-scratch")
+    assert opn.startswith("cryptsetup open --type luks2 " + hdr + " --integrity-no-journal")  # an activation flag
+    assert opn.endswith("/dev/vdb sealed-scratch")
     assert not (run / "sealed-scratch" / "key").exists(), "the key file is gone after open"
     assert "scratch integrity tags written in" in proc.stdout
 

@@ -75,7 +75,14 @@ def _tamper(dev: str, size_mib: int) -> None:
 
 
 def _read_all(mapper: str) -> subprocess.CompletedProcess:
-    return sh("dd", f"if={mapper}", "of=/dev/null", "bs=1M", "iflag=direct", check=False)
+    """Read the whole mapping through the page cache, emptied first, so every block comes from the disk."""
+    sh("blockdev", "--flushbufs", mapper, check=False)
+    sh("sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches")
+    got = sh("dd", f"if={mapper}", "of=/dev/null", "bs=1M", check=False)
+    if got.returncode != 0:
+        print(f"[integrity] read of {mapper}: {got.stderr.strip()}")
+        print("[integrity] dmesg tail:\n" + "\n".join(sh("dmesg").stdout.splitlines()[-12:]))
+    return got
 
 
 def _write_speed(mapper: str, mib: int = 64) -> float:
@@ -103,7 +110,7 @@ def _sealed_data(tmp_path: Path, dev: str, integrity: str | None) -> tuple[subpr
     room_env.write_text("ROOM_ID=room-sealed\n" + (f"ROOM_DISK_INTEGRITY={integrity}\n" if integrity else ""))
     run = tmp_path / "run"
     run.mkdir(exist_ok=True)
-    proc = sh(str(SEALED / "sealed-data.sh"), check=False, env={
+    proc = sh("bash", str(SEALED / "sealed-data.sh"), check=False, env={
         **os.environ, "SEALED_DATA_DEV": dev, "SEALED_DATA_MNT": str(tmp_path / "mnt"),
         "SEALED_DATA_STATUS": str(run / "sealed-data.status"), "SEALED_DATA_KEYTOOL": str(keytool),
         "SEALED_DATA_RUNDIR": str(run), "SEALED_DATA_ROOM_ENV": str(room_env)})
@@ -182,7 +189,9 @@ def test_scratch_with_all_fails_a_tampered_read_and_keeps_the_header_off_the_dis
     took = time.monotonic() - t
     assert proc.returncode == 0, proc.stdout + proc.stderr
     print(f"\n[integrity] scratch {SIZE_MIB} MiB: format + tags + open {took:.1f} s")
-    print("[integrity] " + sh("dmsetup", "table", "sealed-scratch_dif").stdout.strip())
+    dif = sh("dmsetup", "table", "sealed-scratch_dif").stdout.strip()
+    print("[integrity] " + dif)
+    assert dif.split()[6] == "D", "the scratch runs without the dm-integrity journal"
     with open(dev, "rb") as f:
         assert f.read(6) != b"LUKS\xba\xbe", "the scratch header stays in guest memory, never on the host disk"
     assert not (run / "key").exists()

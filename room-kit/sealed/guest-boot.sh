@@ -69,7 +69,7 @@ if [ ! -e /dev/mapper/sealed-scratch ]; then
       --cipher aes-xts-plain64 --key-size 512 --sector-size 4096 --integrity hmac-sha256 --integrity-no-journal \
       --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --hash sha256 \
       --key-file /run/sealed-scratch/key --keyfile-size 32 "$DEV"
-    DM_DISABLE_UDEV=1 cryptsetup open --type luks2 --header /run/sealed-scratch/header \
+    DM_DISABLE_UDEV=1 cryptsetup open --type luks2 --header /run/sealed-scratch/header --integrity-no-journal \
       --key-file /run/sealed-scratch/key --keyfile-size 32 "$DEV" sealed-scratch
     rm -f /run/sealed-scratch/key
     dmsetup table sealed-scratch | grep -qF 'capi:authenc(hmac(sha256),xts(aes))-plain64' \
