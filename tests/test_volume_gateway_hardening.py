@@ -182,7 +182,10 @@ def test_invalid_content_length_and_truncated_body_rejected(tmp_path: Path) -> N
                 "Content-Length: notanumber\r\n\r\n"
             ).encode()
             s.sendall(req)
-            resp = s.recv(4096)
+            # The headers and the JSON body can arrive in separate reads: read until the gateway closes.
+            resp = b""
+            while chunk := s.recv(4096):
+                resp += chunk
             assert resp.startswith(b"HTTP/1.1 400") and b'"bad_length"' in resp
 
         # Truncated body must not create target file.
