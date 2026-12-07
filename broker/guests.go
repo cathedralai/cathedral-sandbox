@@ -354,6 +354,12 @@ func (b *broker) patchGuest(w http.ResponseWriter, r *http.Request, id string) {
 		writeErr(w, 409, "self_serve_guest", "guest "+id+" is a self-serve guest: change max_rooms with PUT /v1/broker/self-serve/"+id+"; nothing changed")
 		return
 	}
+	if g.dedicated {
+		// Its one hotel is its dedication (dedications.go); widening the
+		// list would let the client's key reach the shared pool.
+		writeErr(w, 409, "dedicated_guest", "guest "+id+" is the guest of a hotel dedication: end it with DELETE /v1/broker/dedications/"+id+"; nothing changed")
+		return
+	}
 	if req.MaxRooms != nil {
 		g.limits.MaxRooms = *req.MaxRooms
 	}

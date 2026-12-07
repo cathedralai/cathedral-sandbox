@@ -287,6 +287,10 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		b.selfServe.mu.Lock()
 		defer b.selfServe.mu.Unlock()
 	}
+	if b.dedications != nil { // no dedication POST or DELETE while the key index is rebuilt (dedications.go)
+		b.dedications.mu.Lock()
+		defer b.dedications.mu.Unlock()
+	}
 	raw, err := os.ReadFile(b.cfgPath)
 	if err != nil {
 		return sum, &reloadErr{500, "config_unreadable", "cannot read the config file"}
@@ -368,15 +372,21 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 			if b.guests[id].selfServe {
 				what = "is a self-serve guest (self_serve.go)"
 			}
+			if b.guests[id].dedicated {
+				what = "is the guest of a hotel dedication (dedications.go)"
+			}
 			return sum, &reloadErr{409, "guest_exists", "guest " + id + " " + what + "; nothing was applied"}
 		}
 	}
 	selfKeys := b.selfServeKeysLocked()
+	for k, g := range b.dedicationKeysLocked() {
+		selfKeys[k] = g // kept like self-serve keys: not in the file (dedications.go)
+	}
 	for _, gc := range nc.Guests {
 		for _, k := range []string{gc.KeySHA256, gc.NextKeySHA256, gc.ViewTokenSHA256} {
 			if g := selfKeys[strings.ToLower(k)]; k != "" && g != nil {
 				b.mu.Unlock()
-				return sum, &reloadErr{409, "key_in_use", "guest " + gc.ID + ": a key hash is the key of self-serve guest " + g.cfg.ID + "; nothing was applied"}
+				return sum, &reloadErr{409, "key_in_use", "guest " + gc.ID + ": a key hash is the key of runtime guest " + g.cfg.ID + " (self-serve or dedication)" + "; nothing was applied"}
 			}
 		}
 	}
