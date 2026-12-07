@@ -77,6 +77,7 @@ from cathedral.sandbox_quota import GIB, ROOM_IDS, QuotaUnavailable, XfsProjectQ
 from cathedral.sandbox_owner import owner_hash, owner_id
 from cathedral.sandbox_provider import (
     _LEAVING,
+    DELETING_STUCK_AFTER,
     InMemorySandboxProvider,
     SandboxOpError,
     _parse_label_filters,
@@ -278,6 +279,14 @@ def _proc_start_time(proc: Path, pid: int) -> str | None:
     return fields[19]
 
 
+def _proc_readable(proc: Path) -> bool:
+    """True when *proc* lists at least one process: an absent or unreadable /proc proves nothing gone."""
+    try:
+        return any(e.name.isdigit() for e in proc.iterdir())
+    except OSError:
+        return False
+
+
 def runsc_room_processes(container_id: str, *, proc: Path = Path("/proc")) -> dict[int, str]:
     """pid -> start time of each runsc host process (sentry, gofer) of the room *container_id*.
 
@@ -340,16 +349,28 @@ def kill_runsc_room(
     timeout: float,
     proc: Path = Path("/proc"),
     kill: Callable[[Path, int, str], None] = _sigkill_pinned,
+    seen: dict[int, str] | None = None,
 ) -> str:
     """SIGKILL a room's runsc sentry and gofer from the guest, then wait up to *timeout* for them to go.
 
     One word for the log: "killed" (found, signalled, all gone), "not_found" (no runsc
     process names this container: not a gVisor room, or already gone), "refused" (the kernel
     refused a signal: the API unit lacks CAP_KILL) or "outlived" (one still ran at *timeout*).
-    Only "killed" proves the room's CPU and memory are free.
+
+    *seen* is this room's memory across drains: pid -> start time of every runsc process an
+    earlier call found; this call adds what it finds. When this call finds none and every
+    process in a non-empty *seen* is gone from a readable /proc, the answer is "gone": the
+    processes that were the room have ended since (a sentry that outlived the wait of an
+    earlier call). Only "killed" and "gone" prove the room's CPU and memory are free.
     """
     targets = runsc_room_processes(container_id, proc=proc)
+    if seen is not None:
+        seen.update(targets)
     if not targets:
+        if seen and _proc_readable(proc) and not any(
+            _proc_start_time(proc, pid) == start for pid, start in seen.items()
+        ):
+            return "gone"
         return "not_found"
     refused = False
     for pid, start in targets.items():
@@ -2210,6 +2231,11 @@ class DockerGuestProvider:
         self._doomed_nets: dict[str, str | None] = {}  # sandbox_id -> network of a queued removal
         self._net_pending: dict[str, str] = {}  # sandbox_id -> network while docker run runs
         self._doomed_attempts: dict[str, int] = {}
+        # sandbox_id -> pid -> start time of each runsc process a forced kill found for a leaving
+        # room, so a later drain can prove them gone after the kill's own wait ran out.
+        self._doomed_runsc: dict[str, dict[int, str]] = {}
+        # Leaving rooms whose stuck-delete ALERT line is already logged (one line per room).
+        self._doomed_alerted: set[str] = set()
         self._doomed_lock = threading.Lock()
         # Spec 2a: rooms in their ready wait, sandbox_id -> (the starting thread, set once its create
         # is settled). A retry of that create waits on it, so it never answers with a room the
@@ -4620,6 +4646,8 @@ class DockerGuestProvider:
         with self._doomed_lock:
             self._doomed.pop(sandbox_id, None)
             self._doomed_attempts.pop(sandbox_id, None)
+            self._doomed_runsc.pop(sandbox_id, None)
+            self._doomed_alerted.discard(sandbox_id)
             network = self._doomed_nets.pop(sandbox_id, None)
             workspace = self._doomed_ws.pop(sandbox_id, None)
         if self._net_pool is not None:
@@ -4692,20 +4720,55 @@ class DockerGuestProvider:
         when the room's runsc processes were found and are gone, so its CPU and memory are
         free as after a confirmed docker kill. One try per drain, bounded by
         CATHEDRAL_SANDBOX_FORCE_KILL_TIMEOUT; a miss stays "deleting" and counted.
+
+        The runsc processes found are kept per room, so a sentry that ended only after the
+        wait ran out is proven gone on a later drain ("gone"), and a mark_stopped refused by
+        its cap is tried again then. A room whose processes were never seen stays counted.
         """
         age = self._inner.deleting_seconds(sandbox_id)
         if age is None or age < self._force_kill_after:
             return False
+        with self._doomed_lock:
+            seen = dict(self._doomed_runsc.get(sandbox_id, {}))
         outcome = kill_runsc_room(
-            container_ref, timeout=self._force_kill_timeout, proc=self._proc_root, kill=self._kill_process
+            container_ref,
+            timeout=self._force_kill_timeout,
+            proc=self._proc_root,
+            kill=self._kill_process,
+            seen=seen,
         )
+        with self._doomed_lock:
+            if seen and sandbox_id in self._doomed:
+                self._doomed_runsc.setdefault(sandbox_id, {}).update(seen)
         print(
             f"cathedral-sandbox gc: docker kill of {sandbox_id} not confirmed {age:.0f} s after its delete; "
             f"forced kill of its runsc sandbox: {outcome}",
             file=sys.stderr,
             flush=True,
         )
-        return outcome == "killed"
+        return outcome in ("killed", "gone")
+
+    def _alert_if_stuck(self, sandbox_id: str) -> None:
+        """One ALERT line per room still "deleting" (counted, holding a slot) past DELETING_STUCK_AFTER.
+
+        /v1/quota counts the same rooms (deleting_stuck_sandboxes); this line names the room in the
+        hotel log. A stopped_deleting room holds no slot and is not reported.
+        """
+        age = self._inner.deleting_seconds(sandbox_id)
+        if age is None or age <= DELETING_STUCK_AFTER.total_seconds():
+            return
+        with self._doomed_lock:
+            if sandbox_id in self._doomed_alerted or sandbox_id not in self._doomed:
+                return
+            self._doomed_alerted.add(sandbox_id)
+            seen = bool(self._doomed_runsc.get(sandbox_id))
+        print(
+            f"cathedral-sandbox gc: ALERT room {sandbox_id} still deleting {age:.0f} s after its delete; "
+            f"its slot stays held until its kill is proven (runsc processes {'seen' if seen else 'never seen'}); "
+            f"a guest restart is the last resort",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def _remove_many(self, refs: list[str], *, on_done=None, sandbox_ids: list[str] | None = None) -> list[bool]:
         """Remove containers with bounded parallelism. Return one result per ref.
@@ -4767,6 +4830,7 @@ class DockerGuestProvider:
                         file=sys.stderr,
                         flush=True,
                     )
+                    self._alert_if_stuck(sid)
 
             self._remove_many([cid for _, cid in batch], on_done=done, sandbox_ids=[sid for sid, _ in batch])
 
