@@ -111,6 +111,9 @@ type admission struct {
 	// REPORT_DATA commits to that binding, so this is the guest receipt
 	// public key. Empty when the binding omitted a 32-byte key.
 	receiptKey []byte
+	// strictWarn is what strict admission would have refused this pass for
+	// in "warn" mode (strict_admission.go); "" when nothing.
+	strictWarn string
 }
 
 // errChipInUse is a check that passed for a chip another admitted hotel has.
@@ -257,6 +260,9 @@ func (b *broker) admissionDoc(h *hotel, now time.Time) map[string]any {
 	if inst := h.installDoc(); inst != nil {
 		d["hotel_key_install"] = inst
 	}
+	if sd := b.strictDoc(h); sd != nil {
+		d["strict"] = sd // strict_signed_measurements (strict_admission.go)
+	}
 	if fr := b.freshDoc(h, now); fr != nil {
 		d["fresh"] = fr // miner hotels: the fresh attestation gate of new rooms (fresh_attest.go)
 	}
@@ -329,14 +335,18 @@ func (b *broker) checkAttestation(ctx context.Context, h *hotel) (admission, err
 	if b.cfg.AMDVerifier == nil {
 		return admission{}, errors.New(strictKind(h) + " needs the AMD chain check; set amd_verifier in the broker config")
 	}
+	st := b.strict()
 	b.mu.Lock()
 	known := h.adm.amd != nil && h.adm.amdBinding == res.bindingSHA
 	prev := h.adm.amd
 	b.mu.Unlock()
 	// With a firmware floor, the check reads TCB bytes from this exact report.
 	// A binding can stay unchanged across reports, so the binding-keyed AMD
-	// cache cannot authenticate those bytes or the report signature.
-	if !known || b.cfg.MinGenoaSNPSPL > 0 || b.cfg.MinGenoaMicrocodeSPL > 0 {
+	// cache cannot authenticate those bytes or the report signature. The
+	// strict floor in enforce mode is the same; in warn mode it only logs, so
+	// it adds no verifier run (a verifier outage must not change warn mode).
+	strictFloor := st.mode == strictEnforce && len(st.minTCB) > 0
+	if !known || b.cfg.MinGenoaSNPSPL > 0 || b.cfg.MinGenoaMicrocodeSPL > 0 || strictFloor {
 		if prev, err = b.verifyAMDChain(ctx, raw); err != nil {
 			return admission{}, err
 		}
@@ -344,6 +354,16 @@ func (b *broker) checkAttestation(ctx context.Context, h *hotel) (admission, err
 	res.amd, res.amdBinding = prev, res.bindingSHA
 	if err := checkGenoaTCBFloor(att.Report, prev, b.cfg.MinGenoaSNPSPL, b.cfg.MinGenoaMicrocodeSPL); err != nil {
 		return admission{}, err
+	}
+	// strict_signed_measurements (strict_admission.go): off by default.
+	if st.mode != strictOff {
+		if err := b.strictCheck(h, st, att.Report, prev, res, time.Now().UTC()); err != nil {
+			if st.mode == strictEnforce {
+				return admission{}, err
+			}
+			res.strictWarn = err.Error()
+			noteStrictWouldRefuse("admission", h.cfg.ID, err, time.Now())
+		}
 	}
 	// Archive only after the AMD chain passed: a binding the chip did not vouch
 	// for must not be able to fill state_dir.

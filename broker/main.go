@@ -312,6 +312,14 @@ type config struct {
 	SignedMeasurementsURL       string                          `json:"signed_measurements_url,omitempty"`
 	SignedMeasurementsAdmission bool                            `json:"signed_measurements_admission,omitempty"`
 	SignedMeasurementsPins      map[string]signedMeasurementPin `json:"signed_measurements_pins,omitempty"` // key_id -> pin; empty uses sealed-hotels-local-1 default
+	// Strict admission (strict_admission.go, found by Bolt): "off" (the
+	// default, also false), "warn" (log what it would refuse) or "enforce"
+	// (also true). MinTCB: per-generation TCB floor ("genoa", "turin"), every
+	// component named. SignedMeasurementsMaxAgeSeconds: the signed list's
+	// maximum age (default 86400). All three change with a reload.
+	StrictSignedMeasurements        strictMode                `json:"strict_signed_measurements,omitempty"`
+	MinTCB                          map[string]map[string]int `json:"min_tcb,omitempty"`
+	SignedMeasurementsMaxAgeSeconds float64                   `json:"signed_measurements_max_age_seconds,omitempty"`
 	// EscapeFreshMeasurements lists the launch measurements of guest kits
 	// that enforce the AB#683 fresh guest guarantees (room-kit with #671,
 	// #672 and #676). Each must also be in sealed_measurements. Only a hotel
@@ -855,6 +863,11 @@ type broker struct {
 	// start's b.cfg), placement_bestfit.go.
 	memStrategy atomic.Pointer[string]
 
+	// strictCfg: strict_signed_measurements, min_tcb and
+	// signed_measurements_max_age_seconds as a reload set them (nil: the
+	// start's b.cfg), strict_admission.go.
+	strictCfg atomic.Pointer[strictSettings]
+
 	// selfServe: the self-serve guests (self_serve.go). nil: no self_serve
 	// config.
 	selfServe *selfServeState
@@ -1052,6 +1065,9 @@ func validateTopConfig(c config) error {
 	}
 	if c.MinGenoaSNPSPL < 0 || c.MinGenoaSNPSPL > 255 {
 		return errors.New("config: min_genoa_snp_spl must be an 8-bit SNP component value")
+	}
+	if err := validateStrictConfig(c); err != nil {
+		return err
 	}
 	if c.MinGenoaMicrocodeSPL < 0 || c.MinGenoaMicrocodeSPL > 255 {
 		return errors.New("config: min_genoa_microcode_spl must be an 8-bit microcode component value")
