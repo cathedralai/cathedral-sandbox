@@ -42,15 +42,19 @@ import contextlib
 import fcntl
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HOME = os.path.expanduser(os.environ.get("CG_HOME", "~/.cathedral-custom-guest"))
@@ -76,6 +80,160 @@ HOST_DEADLINE = {"intake": 7200, "hold-baseline": 5400, "verify-disks": 5400, "r
 
 
 DETAIL_MAX = 300
+MAX_INITRD_BYTES = 2 * 1024 * 1024 * 1024
+# Matches the API cap on root_disk.bytes (polariscomputer cathedral_custom_guest.ROOT_MAX_BYTES).
+MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024 * 1024
+MAX_FETCH_REDIRECTS = 5
+FETCH_CHUNK_BYTES = 1 << 20
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_INITRD_REF_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _is_public_ip(raw: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
+    )
+
+
+def _validate_fetch_url(url: object, name: str) -> tuple[str, int, tuple[str, ...], str]:
+    if not isinstance(url, str) or not url or any(ord(c) < 0x21 or ord(c) == 0x7F for c in url):
+        raise Blocked("custom_guest_url_refused", f"{name}: invalid fetch URL")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        raise Blocked("custom_guest_url_refused", f"{name}: only https URLs are fetched")
+    if parts.username is not None or parts.password is not None:
+        raise Blocked("custom_guest_url_refused", f"{name}: embedded URL credentials are refused")
+    try:
+        port = parts.port or 443
+    except ValueError:
+        raise Blocked("custom_guest_url_refused", f"{name}: invalid port in fetch URL") from None
+    if not (1 <= port <= 65535):
+        raise Blocked("custom_guest_url_refused", f"{name}: invalid port in fetch URL")
+    host = parts.hostname
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise Blocked("custom_guest_url_refused", f"{name}: DNS lookup failed: {exc}") from exc
+    if not infos:
+        raise Blocked("custom_guest_url_refused", f"{name}: host resolved to no addresses")
+    addrs = [info[4][0] for info in infos]
+    for addr in addrs:
+        if not _is_public_ip(addr):
+            raise Blocked(
+                "custom_guest_url_refused",
+                f"{name}: host resolves to non-public address {addr}",
+            )
+    target = parts.path or "/"
+    if parts.query:
+        target = f"{target}?{parts.query}"
+    # Every resolved address passed the check; connect tries them in DNS order, like urllib did.
+    return host, port, tuple(dict.fromkeys(addrs)), target
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS to validated addresses only. TLS still checks the certificate against ``host`` (SNI and
+    check_hostname from the default context), so pinning the address never weakens server identity."""
+
+    def __init__(self, host: str, port: int, pinned_ip: str | tuple[str, ...], *, timeout: float,
+                 context: ssl.SSLContext):
+        super().__init__(host, port=port, timeout=timeout, context=context)
+        self._pinned_ips = (pinned_ip,) if isinstance(pinned_ip, str) else tuple(pinned_ip)
+
+    def connect(self) -> None:
+        raw = None
+        last: OSError | None = None
+        for ip in self._pinned_ips:
+            try:
+                raw = socket.create_connection((ip, self.port), self.timeout)
+                break
+            except OSError as exc:
+                last = exc
+        if raw is None:
+            raise last or OSError("no validated address to connect to")
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            raw.close()
+            raise
+
+
+def _download_https_bounded(
+    url: object,
+    dest: str,
+    *,
+    name: str,
+    max_bytes: int,
+    timeout: float = 60.0,
+) -> None:
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not (1 <= max_bytes <= MAX_DOWNLOAD_BYTES):
+        raise Blocked("custom_guest_size_exceeded", f"{name}: invalid byte limit {max_bytes!r}")
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    current = url
+    for _hop in range(MAX_FETCH_REDIRECTS + 1):
+        host, port, pinned_ip, target = _validate_fetch_url(current, name)
+        conn = _PinnedHTTPSConnection(host, port, pinned_ip, timeout=timeout, context=ctx)
+        tmp = dest + ".part"
+        try:
+            conn.request("GET", target, headers={"User-Agent": UA, "Host": host if port == 443 else f"{host}:{port}"})
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location")
+                resp.read(4096)
+                if not loc:
+                    raise Blocked("custom_guest_url_refused", f"{name}: redirect missing Location header")
+                current = urllib.parse.urljoin(str(current), loc)
+                continue
+            if resp.status != 200:
+                raise Blocked("custom_guest_fetch_failed", f"{name}: HTTP {resp.status}")
+            cl_raw = resp.getheader("Content-Length")
+            if cl_raw is not None:
+                try:
+                    cl = int(cl_raw.strip())
+                except ValueError:
+                    raise Blocked("custom_guest_fetch_failed", f"{name}: invalid Content-Length") from None
+                if cl < 0 or cl > max_bytes:
+                    raise Blocked(
+                        "custom_guest_size_exceeded",
+                        f"{name}: response Content-Length {cl} exceeds limit {max_bytes}",
+                    )
+            written = 0
+            try:
+                with open(tmp, "wb") as f:
+                    while True:
+                        chunk = resp.read(FETCH_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise Blocked(
+                                "custom_guest_size_exceeded",
+                                f"{name}: response exceeded limit {max_bytes} bytes",
+                            )
+                        f.write(chunk)
+                os.replace(tmp, dest)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+            return
+        finally:
+            conn.close()
+    raise Blocked("custom_guest_url_refused", f"{name}: too many redirects (max {MAX_FETCH_REDIRECTS})")
 
 
 def one_line(text: object, limit: int = DETAIL_MAX) -> str:
@@ -618,20 +776,21 @@ class Op:
     def step_fetch(self) -> None:
         req = self.record()["request"]
         d = self.files_dir()
+        initrd_sha = req["initrd"]["sha256"]
+        initrd_ref = req["initrd"]["reference"]
+        if not isinstance(initrd_sha, str) or not _SHA256_RE.fullmatch(initrd_sha):
+            raise Blocked("custom_guest_url_refused", "initrd: invalid sha256")
+        if not isinstance(initrd_ref, str) or not _INITRD_REF_RE.fullmatch(initrd_ref):
+            raise Blocked("custom_guest_url_refused", "initrd: invalid reference")
         want = {"vmlinuz": (req["kernel"].get("url"), req["kernel"]["sha256"], req["kernel"]["bytes"]),
                 "root.raw": (req["root_disk"].get("url"), req["root_disk"]["sha256"], req["root_disk"]["bytes"]),
-                "initrd": (f"{SITE}/dedicated/inputs/{req['initrd']['sha256']}/"
-                           f"cathedral-custom-initrd-{req['initrd']['reference']}.cpio.zst", req["initrd"]["sha256"], None)}
+                "initrd": (f"{SITE}/dedicated/inputs/{initrd_sha}/"
+                           f"cathedral-custom-initrd-{initrd_ref}.cpio.zst", initrd_sha, None)}
         for name, (url, sha, size) in want.items():
             path = os.path.join(d, name)
             if not os.path.exists(path):
-                if not url or not url.startswith("https://"):
-                    raise Blocked("custom_guest_url_refused", f"{name}: only https URLs are fetched")
-                tmp = path + ".part"
-                with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=60) as r, \
-                        open(tmp, "wb") as f:
-                    shutil.copyfileobj(r, f, 8 << 20)
-                os.replace(tmp, path)
+                limit = MAX_INITRD_BYTES if size is None else size
+                _download_https_bounded(url, path, name=name, max_bytes=limit, timeout=60.0)
             h = hashlib.sha256()
             with open(path, "rb") as f:
                 for chunk in iter(lambda: f.read(8 << 20), b""):
