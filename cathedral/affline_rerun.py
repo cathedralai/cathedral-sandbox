@@ -54,10 +54,12 @@ AFFLINE_RERUN_RECEIPT_SCHEMA = "cathedral_affline_rerun_receipt_v1"
 AFFLINE_RERUN_TRUSTED_KEYS_SCHEMA = "cathedral_affline_rerun_trusted_keys_v1"
 AFFLINE_RERUN_TRIGGER_HEADER = "X-Cathedral-Affline-Trigger"
 AFFLINE_RERUN_SECRET_ENV = "CATHEDRAL_AFFLINE_RERUN_SECRET"
-AFFLINE_RERUN_REQUIRE_SECRET_ENV = "CATHEDRAL_AFFLINE_RERUN_REQUIRE_SECRET"
 AFFLINE_RERUN_SIGNING_SEED_ENV = "CATHEDRAL_AFFLINE_RERUN_SIGNING_SEED"
 AFFLINE_RERUN_SIGNING_KEY_ID_ENV = "CATHEDRAL_AFFLINE_RERUN_SIGNING_KEY_ID"
 DEFAULT_SIGNING_KEY_ID = "cathedral-affline-rerun-1"
+# First release of POST /v1/affline/validate-rerun (8f456dd, 2026-10-20). No
+# rerun receipt can be older, so the trusted-keys window starts here.
+SIGNING_KEY_VALID_FROM = "2026-10-20T00:00:00.000000Z"
 CATHEDRAL_SIGNER = "cathedral"
 
 MAX_BODY_BYTES = 512 * 1024
@@ -255,25 +257,20 @@ def _header_value(headers: Mapping[str, str], name: str) -> str:
 
 
 def require_trigger_secret(headers: Mapping[str, str]) -> None:
-    """Enforce ``CATHEDRAL_AFFLINE_RERUN_SECRET`` when set or when required."""
+    """Fail closed when ``CATHEDRAL_AFFLINE_RERUN_SECRET`` is configured.
+
+    The trigger secret is an optional second factor on top of the Bearer key
+    (docs/AFFLINE_VALIDATE_RERUN.md). The header name is matched case-blind and
+    the comparison is on UTF-8 bytes, so a non-ASCII header is a 401, not a 500.
+    """
 
     expected = os.environ.get(AFFLINE_RERUN_SECRET_ENV, "").strip()
-    require_secret = os.environ.get(AFFLINE_RERUN_REQUIRE_SECRET_ENV, "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }
     if not expected:
-        if require_secret:
-            raise AfflineRerunError(
-                "unauthorized",
-                f"{AFFLINE_RERUN_SECRET_ENV} must be configured when "
-                f"{AFFLINE_RERUN_REQUIRE_SECRET_ENV} is enabled",
-                http_status=503,
-            )
         return
     provided = _header_value(headers, AFFLINE_RERUN_TRIGGER_HEADER)
-    if not provided or not secrets.compare_digest(provided, expected):
+    if not provided or not secrets.compare_digest(
+        provided.encode("utf-8", "surrogateescape"), expected.encode("utf-8", "surrogateescape")
+    ):
         raise AfflineRerunError(
             "unauthorized",
             "missing or invalid Affline rerun trigger secret",
@@ -333,7 +330,11 @@ def cathedral_signing_public_key_base64() -> str:
 
 
 def build_cathedral_trusted_keys_document() -> bytes:
-    """Trusted-keys document for verifying Cathedral-signed rerun receipts."""
+    """Trusted-keys document for verifying Cathedral-signed rerun receipts.
+
+    ``valid_from`` is fixed at the endpoint's first release, not "now", so a
+    document built today still verifies receipts issued before today.
+    """
 
     private, key_id = require_cathedral_signing_key()
     public = private.public_key().public_bytes(
@@ -348,7 +349,7 @@ def build_cathedral_trusted_keys_document() -> bytes:
                 "algorithm": "ed25519",
                 "public_key_base64": base64.b64encode(public).decode("ascii"),
                 "status": "active",
-                "valid_from": (now - timedelta(days=1)).strftime(_TIME_FMT),
+                "valid_from": SIGNING_KEY_VALID_FROM,
                 "valid_until": (now + timedelta(days=730)).strftime(_TIME_FMT),
                 "signer": CATHEDRAL_SIGNER,
             }
@@ -681,7 +682,6 @@ def handle_affline_validate_rerun(
 
 __all__ = [
     "AFFLINE_RERUN_RECEIPT_SCHEMA",
-    "AFFLINE_RERUN_REQUIRE_SECRET_ENV",
     "AFFLINE_RERUN_SECRET_ENV",
     "AFFLINE_RERUN_SIGNING_KEY_ID_ENV",
     "AFFLINE_RERUN_SIGNING_SEED_ENV",

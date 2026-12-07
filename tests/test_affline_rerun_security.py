@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from cathedral.affline_rerun import (
-    AFFLINE_RERUN_REQUIRE_SECRET_ENV,
     AFFLINE_RERUN_SECRET_ENV,
     AFFLINE_RERUN_SIGNING_SEED_ENV,
     MAX_BLOB_BYTES,
@@ -28,7 +27,6 @@ from tests.test_affline_rerun_endpoint import CATHEDRAL_SEED, _request_body
 def _env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(AFFLINE_RERUN_SIGNING_SEED_ENV, CATHEDRAL_SEED)
     monkeypatch.delenv(AFFLINE_RERUN_SECRET_ENV, raising=False)
-    monkeypatch.delenv(AFFLINE_RERUN_REQUIRE_SECRET_ENV, raising=False)
 
 
 def _issue_receipt() -> tuple[dict, dict]:
@@ -37,25 +35,38 @@ def _issue_receipt() -> tuple[dict, dict]:
     return result.receipt, keys_doc
 
 
-def test_require_trigger_secret_strict_fails_closed_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Default OFF preserves existing behavior when secret is unset.
+def test_require_trigger_secret_optional_and_case_blind(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Spec: the trigger secret is optional; unset means Bearer only.
     require_trigger_secret({})
 
-    # Strict ON fails closed with 503 when secret is unset.
-    monkeypatch.setenv(AFFLINE_RERUN_REQUIRE_SECRET_ENV, "1")
-    with pytest.raises(AfflineRerunError) as exc:
-        require_trigger_secret({})
-    assert exc.value.category == "unauthorized"
-    assert exc.value.http_status == 503
-
-    # Mixed-case trigger header succeeds once secret is set.
     monkeypatch.setenv(AFFLINE_RERUN_SECRET_ENV, "top-secret-42")
+    # Mixed-case header name (wire casing from dict(self.headers)) is accepted.
     require_trigger_secret({"X-CATHEDRAL-AFFLINE-TRIGGER": "top-secret-42"})
 
-    # Wrong secret fails with 401.
-    with pytest.raises(AfflineRerunError) as exc2:
-        require_trigger_secret({"X-CATHEDRAL-AFFLINE-TRIGGER": "wrong"})
-    assert exc2.value.http_status == 401
+    for bad in ({}, {"X-CATHEDRAL-AFFLINE-TRIGGER": "wrong"}, {"x-cathedral-affline-trigger": "s\u00e9cret"}):
+        with pytest.raises(AfflineRerunError) as exc:
+            require_trigger_secret(bad)
+        assert exc.value.http_status == 401
+
+
+def test_fresh_trusted_keys_document_verifies_older_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
+    import cathedral.affline_rerun as mod
+
+    real_datetime = mod.datetime
+
+    class _ThreeDaysAgo(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real_datetime.now(tz) - timedelta(days=3)
+
+    monkeypatch.setattr(mod, "datetime", _ThreeDaysAgo)
+    receipt = handle_affline_validate_rerun(body=_request_body(b"AFFINE:42"), headers={}).receipt
+    monkeypatch.setattr(mod, "datetime", real_datetime)
+    # Document built today must still verify a receipt issued three days ago.
+    verified = verify_affline_rerun_receipt(
+        canonical_json(receipt), trusted_keys=build_cathedral_trusted_keys_document()
+    )
+    assert verified.receipt_id == receipt["receipt_id"]
 
 
 def test_blob_size_caps_enforced_for_dict_and_str() -> None:
