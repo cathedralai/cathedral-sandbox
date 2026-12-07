@@ -267,6 +267,18 @@ RELEASE_PROOF_MAX_AGE = 60
 # Cross-host allowance only. The RS still authenticates and expires its MAC
 # against its own clock before decrypting; the guest has no MAC key.
 RELEASE_PROOF_CLOCK_SKEW = 5
+# Bolt #7: a request body is bounded before it is read. On a miner hotel a caller without the key may send at
+# most UNAUTHORIZED_BODY_MAX_BYTES (the only body taken there without a bearer is POST /room/hotel-key, at most
+# INSTALL_MAX_BYTES). A caller with the key may send ROOM_RECEIPTS_MAX_BODY_BYTES, by default the room API's own
+# cap (sandbox_server.MAX_BODY_BYTES), so no request the API would take is refused here; 0 takes any length.
+UNAUTHORIZED_BODY_MAX_BYTES = 64 << 10
+BODY_MAX_BYTES_DEFAULT = 256 << 20
+# Bolt #7: ROOM_RECEIPTS_READ_SECONDS bounds each wait for a caller's bytes (request line, headers, body, and an
+# idle keep-alive connection) so a slow client cannot hold a request thread. Default: READ_SECONDS_PUBLIC on the
+# ports a miner hotel opens to the network (the HTTPS front and the plain attestation port), none on a level 1
+# front (its port is guest-internal), as before. 0 turns it off. Above the broker's 90 s idle keep-alive, so the
+# broker closes an idle connection first. A WebSocket sets its own idle bound once upgraded.
+READ_SECONDS_PUBLIC = 300
 RELEASE_PROOF_LOOKUP_SECONDS = 3
 RELEASE_CHALLENGE_FIELDS = frozenset({
     "schema", "nonce_b64", "issued_at", "secret_id", "sandbox_id",
@@ -4659,6 +4671,34 @@ class Upstreams(threading.local):
             c.close()
 
 
+def max_body_bytes() -> int:
+    """ROOM_RECEIPTS_MAX_BODY_BYTES: the largest body a caller with the key may send; 0 takes any length."""
+    raw = (os.environ.get("ROOM_RECEIPTS_MAX_BODY_BYTES") or "").strip()
+    if not raw:
+        return BODY_MAX_BYTES_DEFAULT
+    try:
+        cap = int(raw)
+    except ValueError:
+        raise SystemExit("ROOM_RECEIPTS_MAX_BODY_BYTES must be a whole number (0 takes any length)")
+    if cap < 0:
+        raise SystemExit("ROOM_RECEIPTS_MAX_BODY_BYTES must be 0 or more")
+    return cap
+
+
+def read_seconds(public: bool) -> float | None:
+    """ROOM_RECEIPTS_READ_SECONDS: the bound on each wait for a caller's bytes, or None for no bound."""
+    raw = (os.environ.get("ROOM_RECEIPTS_READ_SECONDS") or "").strip()
+    if not raw:
+        return float(READ_SECONDS_PUBLIC) if public else None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        raise SystemExit("ROOM_RECEIPTS_READ_SECONDS must be a number of seconds (0 turns it off)")
+    if not seconds >= 0 or seconds == float("inf"):
+        raise SystemExit("ROOM_RECEIPTS_READ_SECONDS must be 0 or more")
+    return seconds or None
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "room-receipts"
@@ -4682,8 +4722,32 @@ class Handler(BaseHTTPRequestHandler):
         self.bulk_wait_open = False
         try:
             super().handle_one_request()
+        except socket.timeout:
+            # Most often a caller that stalled mid-headers past ROOM_RECEIPTS_READ_SECONDS: drop the
+            # connection with one line, not a traceback per stalled caller.
+            print("room-receipts: a request timed out; connection closed", file=sys.stderr, flush=True)
+            self.close_connection = True
         finally:
             self.release_turn()
+
+    def setup(self):
+        super().setup()
+        bound = getattr(self.server, "read_seconds", None)
+        if bound:
+            # After the TLS handshake (TLSServer.finish_request clears its handshake bound first).
+            self.connection.settimeout(bound)
+
+    def content_length(self) -> int | None:
+        """The one Content-Length as a whole number of bytes, -1 when there is none, None when it is malformed.
+
+        Several Content-Length headers, a sign, or anything but digits is malformed: never guessed at."""
+        lengths = self.headers.get_all("Content-Length", [])
+        if not lengths:
+            return -1
+        raw = lengths[0].strip()
+        if len(lengths) != 1 or not raw.isascii() or not raw.isdigit():
+            return None
+        return int(raw)
 
     def client_gone(self) -> bool:
         """True when the caller closed its connection (a pipelined next request is data, not a close)."""
@@ -4854,12 +4918,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(401, b'{"error":"unauthorized"}')
             # Bound before reading, including a malformed/negative length. This
             # route never forwards an unrecognized body to the room API.
-            try:
-                lengths = self.headers.get_all("Content-Length", [])
-                if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
-                    raise ValueError
-                length = int(lengths[0])
-            except ValueError:
+            length = self.content_length()
+            if length is None or length < 0:
                 self.close_connection = True
                 return self.reply(411, b'{"error":"length_required"}')
             if length > RELEASE_PROOF_MAX_BYTES:
@@ -4868,8 +4928,30 @@ class Handler(BaseHTTPRequestHandler):
         if path in VM_SIGNER_ROUTES:
             # Reads its own bounded body; never forwarded to the room API.
             return self.handle_vm_signer(path)
-        n = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(n) if n else (b"" if self.command in ("POST", "PUT", "PATCH") else None)
+        # Bounded before a byte of the body is read (Bolt #7); a refused body is never read, so the
+        # connection closes with the answer.
+        n = self.content_length()
+        if n is None:
+            self.close_connection = True
+            return self.reply(400, b'{"error":{"code":"bad_content_length","message":"send one Content-Length of digits"}}')
+        n = max(n, 0)
+        if n > UNAUTHORIZED_BODY_MAX_BYTES and getattr(self.server.ledger, "miner", None) is not None \
+                and not self.authorized():
+            # A miner hotel's front is the only gate (the API behind takes the internal key it adds); on a
+            # config hotel the API checks the caller's key itself, as before.
+            self.close_connection = True
+            if path == "/room/hotel-key":
+                return self.reply(413, b'{"error":{"code":"install_too_large","message":"the request is too large"}}')
+            return self.reply(401, b'{"error":"unauthorized"}')
+        if self.server.max_body and n > self.server.max_body:
+            self.close_connection = True
+            return self.reply(413, canonical({"error": {"code": "request_too_large",
+                                                      "message": f"the request body is over {self.server.max_body} bytes"}}))
+        try:
+            body = self.rfile.read(n) if n else (b"" if self.command in ("POST", "PUT", "PATCH") else None)
+        except socket.timeout:
+            self.close_connection = True
+            return self.reply(408, b'{"error":{"code":"request_timeout","message":"the request body did not arrive in time"}}')
         # Same path form as cathedral/sandbox_server.dispatch (urlparse): a
         # ";alias" suffix must not bypass the serial gate or mis-name a receipt.
         room = room_of(path)
@@ -6392,6 +6474,9 @@ class Server(ThreadingHTTPServer):
         self.ledger, self.api_port, self.health_port, self.api_key = ledger, api_port, health_port, api_key
         self.docker_sock = docker_sock
         self.attestation_only = attestation_only
+        self.max_body = max_body_bytes()
+        # TLSServer.public: a port a miner hotel opens to the network, as is its plain attestation port.
+        self.read_seconds = read_seconds(getattr(self, "public", False) or attestation_only)
         self.exec_results = ExecResults()
         self._digests: dict[str, str | None] = {}
         self.health_lock = threading.Lock()
@@ -6700,6 +6785,7 @@ class TLSServer(Server):
     """
 
     handshake_timeout = 30
+    public = True
 
     def __init__(self, addr, *args, tls_context: ssl.SSLContext, **kwargs):
         self.tls_context = tls_context
