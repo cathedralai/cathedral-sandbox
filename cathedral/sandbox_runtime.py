@@ -96,10 +96,15 @@ class FleetGuardedProvider:
         api_key: str | None,
         idempotency: str | None,
         body_digest: str,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         require_fleet_admission(request, self._fleet)
         return self._inner.create(
-            request, api_key=api_key, idempotency=idempotency, body_digest=body_digest
+            request,
+            api_key=api_key,
+            idempotency=idempotency,
+            body_digest=body_digest,
+            **kwargs,
         )
 
     def __getattr__(self, name: str) -> Any:
