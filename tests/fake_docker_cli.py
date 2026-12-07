@@ -55,14 +55,23 @@ def image_id_for(ref, b):
     import hashlib
     ids = b.get("image_ids") or {}
     aliases = b.get("image_aliases") or {}
-    image_id = ids.get(ref)
-    if not image_id:
-        image_id = "sha256:" + hashlib.sha256(ref.encode()).hexdigest()
-    if ref in aliases and aliases[ref] in ids:
-        image_id = ids[aliases[ref]]
-    elif ref in aliases:
-        image_id = "sha256:" + hashlib.sha256(aliases[ref].encode()).hexdigest()
-    return image_id
+    pins = b.get("hub_pins") or {}
+
+    def own(r):
+        if r in ids:
+            return ids[r]
+        # A pull by the digest the fake Docker Hub gave tag T is the content Hub names T.
+        tag = pins.get(r.rsplit("@", 1)[-1]) if "@" in r else None
+        if tag is not None:
+            return ids.get(tag) or "sha256:" + hashlib.sha256(tag.encode()).hexdigest()
+        return "sha256:" + hashlib.sha256(r.encode()).hexdigest()
+
+    return own(aliases[ref]) if ref in aliases else own(ref)
+
+
+def hub_pinned(ref, b):
+    """True for a pull by a digest the fake Docker Hub resolver gave: docker keeps no tag for it."""
+    return "@" in ref and ref.rsplit("@", 1)[-1] in (b.get("hub_pins") or {})
 
 
 def main(argv):
@@ -102,7 +111,7 @@ def main(argv):
             if ref not in st["images"] and ref.startswith("sha256:"):
                 # An image id names the image whose id it is (docker resolves ids as well as names).
                 ref = next((r for r in st["images"] if image_id_for(r, b) == ref), ref)
-            present = ref in st["images"]
+            present = ref in st["images"] or ref in st.get("hub_pulled", [])
             # Distinct immutable ids per ref so ownership tests can prove an
             # ID-based boundary (AB#650). Operators may override via behaviour.
             image_id = image_id_for(ref, b)
@@ -189,18 +198,21 @@ def main(argv):
                 st.setdefault("pull_auth", []).append({"ref": ref, "auth": auth, "config_dir": config})
         if b.get("pull_delay"):
             time.sleep(b["pull_delay"])
-        if ref in b.get("pull_fail", []):
+        fails = b.get("pull_fail", [])
+        # A tag that fails also fails when pulled by the digest the fake Docker Hub gave it.
+        if ref in fails or (hub_pinned(ref, b) and b["hub_pins"][ref.rsplit("@", 1)[-1]] in fails):
             print(f"Error response from daemon: pull access denied for {ref}", file=sys.stderr)
             return 1
         with Locked() as st:
-            if ref not in st["images"]:
-                st["images"].append(ref)
+            held = st.setdefault("hub_pulled", []) if hub_pinned(ref, b) else st["images"]
+            if ref not in held:
+                held.append(ref)
         print(f"Status: Downloaded newer image for {ref}")
         return 0
 
     if cmd == "tag":
         with Locked() as st:
-            if argv[1] not in st["images"]:
+            if argv[1] not in st["images"] and argv[1] not in st.get("hub_pulled", []):
                 print(f"Error: No such image: {argv[1]}", file=sys.stderr)
                 return 1
             if argv[2] not in st["images"]:
@@ -776,6 +788,9 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
     # AB#650 ownership store: isolated per test under tmp_path.
     monkeypatch.setenv("CATHEDRAL_IMAGE_OWNERS_PATH", str(tmp_path / "image-owners.json"))
     monkeypatch.setenv("CATHEDRAL_SHARED_HOTEL_BUILDS", "allow")
+    # The login-pulled image list defaults to $HOME: keep it per test, or a
+    # login pull in one test makes every later anonymous create refresh.
+    monkeypatch.setenv("CATHEDRAL_SANDBOX_AUTH_PULLED_FILE", str(tmp_path / "auth-pulled.json"))
     # dockerd's registry check (GET /distribution) goes to the socket, not the
     # CLI: answer it from behaviour "registry" {image: {"anonymous": bool,
     # "logins": [[user, password], ...]}}. An image not listed is public.
@@ -795,4 +810,46 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
         return [registry_auth["username"], registry_auth["password"]] in rule.get("logins", [])
 
     monkeypatch.setattr(DockerClient, "registry_access", registry_access)
+
+    # An anonymous Hub tag is resolved at registry-1.docker.io before the pull:
+    # answer from behaviour "hub_digests" {image: "sha256:…"}, else a digest
+    # derived from the ref. behaviour "hub_down": True fails it as unreachable.
+    from cathedral.sandbox_guest import SandboxOpError
+
+    def resolve_hub_tag(self, image):
+        with open(str(state_path) + ".lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = json.loads(state_path.read_text())
+            state.setdefault("hub_resolves", []).append(image)
+            behaviour = state["behaviour"]
+            digest = None
+            if not behaviour.get("hub_down"):
+                digest = (behaviour.get("hub_digests") or {}).get(image) or fake_hub_digest(image)
+                behaviour.setdefault("hub_pins", {}).setdefault(digest, image)
+            state_path.write_text(json.dumps(state))
+        if digest is None:
+            raise SandboxOpError(
+                "image_pull_failed", 502, f"could not resolve {image} at registry-1.docker.io: URLError",
+                retry_after=30,
+            )
+        return digest
+
+    monkeypatch.setattr(DockerClient, "resolve_hub_tag", resolve_hub_tag)
     return FakeDocker(state_path)
+
+
+def fake_hub_digest(image: str) -> str:
+    """The digest the fake Docker Hub gives tag *image* unless a test sets one."""
+    import hashlib
+
+    return "sha256:" + hashlib.sha256(("hub:" + image).encode()).hexdigest()
+
+
+def hub_pin(image: str, mirror: str | None = None) -> str:
+    """The ref the hotel pulls for anonymous Hub tag *image*: by the digest the fake Docker Hub gives it."""
+    from cathedral.sandbox_guest import hub_untagged_name, mirror_ref
+
+    name = hub_untagged_name(image)
+    if mirror is not None:
+        name = mirror_ref(mirror, name)
+    return f"{name}@{fake_hub_digest(image)}"

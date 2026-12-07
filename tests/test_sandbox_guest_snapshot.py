@@ -142,7 +142,9 @@ def test_push_snapshot_tags_and_pushes_with_a_one_call_login(fake, provider) -> 
     out = provider.push_snapshot(snap_id, image="ghcr.io/acme/forks:md230", registry_auth=AUTH)
     assert out["image"] == "ghcr.io/acme/forks:md230"
     assert out["includes_work"] is False
-    assert fake.calls_of("tag") == [["tag", f"cathedral-snap-{snap_id}:latest", "ghcr.io/acme/forks:md230"]]
+    # The source room's own Hub tag pull adds a tag call of its own; only the snapshot's is checked here.
+    snap_tags = [c for c in fake.calls_of("tag") if c[1].startswith("cathedral-snap-")]
+    assert snap_tags == [["tag", f"cathedral-snap-{snap_id}:latest", "ghcr.io/acme/forks:md230"]]
     (pushed,) = fake.state["pushed"]
     assert pushed["auth"]["auths"]["ghcr.io"]["password"] == AUTH["password"]
     # The password is never on the docker command line.
