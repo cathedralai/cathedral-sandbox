@@ -154,7 +154,11 @@ RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
 # #1018 (owner check before exec/process/spill) and #1007 (Docker Hub tags resolved at the registry, pull by digest).
 # These are the only changes to cathedral/ and pyproject.toml since c8403a9. Same make-dist.sh; ac72351 builds to the
 # same sha twice (locally with git 2.43.0, which also rebuilds c8403a9 to its pinned 0a5fa3a6...).
-CATHEDRAL_COMMIT=ac72351
-CATHEDRAL_TARBALL=dist/cathedral-ac72351.tar.gz
-CATHEDRAL_TARBALL_SHA256=4186abe371e3986831de960ab37443fd2a713e8fb6aeda0e13525b603fd4dee8
+# Pinned 2026-12-08 to 0defb64 (main after #1044: the room list never waits on a room delete, AB#1204;
+# nc-sealed-3's list went silent while a timed-out delete held the provider lock). Carries every cathedral/
+# change on main since ac72351 (#1020 #1021 #1024 #1026 #1027 #1028 #1030 #1033 #1035 #1036 #1040 #1006 #1009 step 1).
+# Same make-dist.sh; 0defb64 builds to the same sha twice, and ac72351 still rebuilds to its pinned 4186abe3...
+CATHEDRAL_COMMIT=0defb64
+CATHEDRAL_TARBALL=dist/cathedral-0defb64.tar.gz
+CATHEDRAL_TARBALL_SHA256=1839579c17d1e67c74f4936ba72c947a6c94c1d11dd8cb6edd5ed8d27df2604f
 PROBE_IMAGE=alpine:3.20
