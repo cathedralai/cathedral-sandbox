@@ -58,6 +58,9 @@ func TestCompatCreateCountPartialFailureIsCounted(t *testing.T) {
 	tc := newChain(t)
 	setHotel(tc, "a", func(h *hotel) { h.ok = false })
 	setHotel(tc, "c", func(h *hotel) { h.ok = false })
+	// Partial batch with no rooms ending: turn off create_hold (create_hold.go)
+	// so the two excess creates answer at once.
+	noCreateHold(tc)
 	setHotel(tc, "b", func(h *hotel) { h.slots = 2 }) // room for 2 of the 4
 	status, doc := tc.clientCall(t, "POST", "/v1/sandboxes", mustMarshal(map[string]any{"template": "room-1x4", "count": 4}), nil)
 	if status != 201 {

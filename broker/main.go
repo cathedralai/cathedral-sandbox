@@ -455,6 +455,10 @@ type config struct {
 	// hotel, and the rooms other creates leave for it (snapshot_hold.go).
 	// Absent: the defaults there.
 	SnapshotHold *snapshotHoldConfig `json:"snapshot_hold,omitempty"`
+	// CreateHold: how a non-fork create waits when no matching hotel has a
+	// free room (create_hold.go). Absent: default ON (120 s, 64 global, 16 per
+	// guest); wait_seconds 0 turns it off. Reloadable.
+	CreateHold *createHoldConfig `json:"create_hold,omitempty"`
 	// DiskProtect: broker-side disk/image-store self-protection at 80%/75%
 	// and 5-min self-clearing 507 image_store_full latch (disk_protect.go).
 	// Absent: default ON. Reloadable.
@@ -914,6 +918,14 @@ type broker struct {
 	// snapshot_hold.go.
 	snapHold atomic.Pointer[snapshotHold]
 
+	// createHold: create_hold as a reload set it (nil: the start's b.cfg);
+	// createLine / createLineByGuest / roomFreed are guarded by b.mu
+	// (create_hold.go).
+	createHold        atomic.Pointer[createHold]
+	createLine        []*createTicket
+	createLineByGuest map[string]int
+	roomFreed         chan struct{}
+
 	// diskProtect: disk_protect as a reload set it (nil: the start's b.cfg),
 	// disk_protect.go.
 	diskProtect atomic.Pointer[diskProtect]
@@ -1109,6 +1121,9 @@ func validateTopConfig(c config) error {
 		return err
 	}
 	if err := checkSnapshotHold(c.SnapshotHold); err != nil {
+		return err
+	}
+	if err := checkCreateHold(c.CreateHold); err != nil {
 		return err
 	}
 	if err := checkDiskProtect(c.DiskProtect); err != nil {
@@ -1307,6 +1322,9 @@ func buildGuests(c config) (map[string]*guestState, map[string]*guestState, erro
 		}
 		if err := validateFreshGuestConfig(gc); err != nil {
 			return nil, nil, err
+		}
+		if err := validateYield(gc.Yield); err != nil {
+			return nil, nil, fmt.Errorf("config: guest %q: %w", gc.ID, err)
 		}
 		g := &guestState{cfg: gc, limits: gc.guestLimits}
 		g.limits.Hotels = append([]string(nil), gc.Hotels...)
@@ -1562,6 +1580,7 @@ func (b *broker) release(h *hotel, r *room) {
 		b.markDirty()
 	}
 	h.release(r)
+	b.signalRoomFreedLocked()
 }
 
 func (h *hotel) release(r *room) {
@@ -1616,7 +1635,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 	total := 0.0
 	weight := make([]float64, len(hotels))
 	for i, h := range hotels {
-		if exclude[h] || !pl.allows(h) || !b.diskFitsPlaced(h, pl) {
+		if exclude[h] || !pl.allows(h) || !b.diskFitsPlaced(h, pl) || !pl.yieldAllows(h) {
 			continue
 		}
 		// require_chip_id is a hard constraint: a hotel on another chip never gets weight,
@@ -1628,7 +1647,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 		if pl.forkReserve {
 			f -= b.reservedForForks(h, now) // keep rooms for forks (snapshot_hold.go)
 		}
-		if f > 0 {
+		if f = pl.yieldFree(f); f > 0 { // a yielding create (our CI) keeps min_free_rooms free (yield.go)
 			weight[i] = h.weight(f)
 			total += weight[i]
 		}
@@ -1776,7 +1795,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 	origBody := body
 	// size: read from body at the first retry of a metered create (allowance.go).
 	var size *createSize
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for attempt := 0; attempt < maxAttempts; {
 		if attempt > 0 && pl.fresh != nil {
 			// A fresh create goes to its one hotel once (AB#683): what that
 			// hotel answered, or that it was never sent, is the answer.
@@ -1784,6 +1803,11 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				return finish(last)
 			}
 			return finish(freshUnavailable(pl.fresh))
+		}
+		if attempt > 0 && ctx.Err() != nil {
+			// The guest went away after an earlier hotel failed: do not start
+			// a room on another hotel.
+			return finish(clientGone())
 		}
 		if attempt > 0 && createDeadlinePassed(pl) {
 			// A retry (the first hotel refused or had no free connection)
@@ -1822,6 +1846,17 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				h = b.pick(tried, pl)
 			}
 		}
+		if h != nil && !pl.isFork() && b.createLineAheadLocked(nil, h, pl) {
+			// Earlier creates are waiting for h: join behind them (create_hold.go).
+			h = nil
+		}
+		if h == nil && b.canEnterCreateHoldLocked(ctx, pl, tried, fellBack, time.Now()) {
+			var res *createResult
+			h, pl, fellBack, res = b.waitCreateTurnLocked(ctx, g, size, pl, tried, fellBack, last)
+			if res != nil {
+				return finish(*res)
+			}
+		}
 		if h == nil {
 			if last.status >= 500 {
 				g.failed++
@@ -1842,7 +1877,6 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 					hp, needNet := b.roomStorageFallback(g, pl, body)
 					if hp != nil {
 						hip, pl, body = hp, hp.pl, hp.body
-						attempt--
 						continue
 					}
 					if needNet {
@@ -1855,6 +1889,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			return finish(b.noRoom(asked))
 		}
 		tried[h] = true
+		attempt++
 		h.queued++
 		g.queued++
 		h.holdCreate(pl, 1)
@@ -1886,6 +1921,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			h.queued--
 			g.queued--
 			h.holdCreate(pl, -1)
+			b.signalRoomFreedLocked()
 			b.mu.Unlock()
 			<-h.sem
 			return finish(dedicatedStaleResult(pl))
@@ -1900,6 +1936,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			h.queued--
 			g.queued--
 			h.holdCreate(pl, -1)
+			b.signalRoomFreedLocked()
 			b.mu.Unlock()
 			<-h.sem
 			if pl.fresh != nil {
@@ -1915,6 +1952,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			h.queued--
 			g.queued--
 			h.holdCreate(pl, -1)
+			b.signalRoomFreedLocked()
 			b.mu.Unlock()
 			<-h.sem
 			if gone {
@@ -1933,6 +1971,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			h.queued--
 			g.queued--
 			h.holdCreate(pl, -1)
+			b.signalRoomFreedLocked()
 			b.mu.Unlock()
 			<-h.sem
 			if pl.fresh != nil {
@@ -1993,6 +2032,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			// The create's deadline passed while it waited for a data
 			// connection: never sent, so as errHotelBusy nothing to reap.
 			h.release(rm)
+			b.signalRoomFreedLocked()
 			b.mu.Unlock()
 			return finish(createTimedOut())
 		}
@@ -2001,6 +2041,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			// never sent, so no room can exist there: not lost, nothing to
 			// reap, and the hotel is not resting. Try another hotel.
 			h.release(rm)
+			b.signalRoomFreedLocked()
 			reasons[h] = refusalHotelBusy
 			b.mu.Unlock()
 			last = createResult{status: 503, header: http.Header{"Retry-After": {strconv.Itoa(hotelBusyRetryAfter)}},
@@ -2106,6 +2147,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			return finish(createResult{status: 202, header: hdrs, doc: doc, sent: body})
 		case err == nil && status == 429:
 			h.release(rm)
+			b.signalRoomFreedLocked()
 			h.rejected++
 			ra, _ := strconv.Atoi(hdr.Get("Retry-After"))
 			if ra <= 0 {
@@ -3738,7 +3780,8 @@ func (b *broker) handleStats(w http.ResponseWriter, r *http.Request, g *guestSta
 		row["free_rooms"] = b.reportedFree(h, now)
 		hotels = append(hotels, row)
 	}
-	writeJSON(w, 200, map[string]any{"guest": g.cfg.ID, "created": g.created, "failed": g.failed, "rejected_429": g.rejected, "hotels": hotels})
+	writeJSON(w, 200, map[string]any{"guest": g.cfg.ID, "created": g.created, "failed": g.failed, "rejected_429": g.rejected,
+		"create_hold_waiting": len(b.createLine), "guest_create_hold_waiting": b.createLineByGuest[g.cfg.ID], "hotels": hotels})
 }
 
 // ---------------------------------------------------------------- sync loop
@@ -3829,6 +3872,11 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	defer func() {
+		if len(b.createLine) > 0 {
+			b.signalRoomFreedLocked()
+		}
+	}()
 	// The usage meter sees the rooms this list showed, then ends the runs
 	// the room map no longer holds. Deferred after the lock, so it runs
 	// under b.mu once every change below is made (usage_meter.go).
