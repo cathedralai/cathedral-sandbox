@@ -14,7 +14,7 @@ import http.client
 import json
 import os
 import re
-import select
+import selectors
 import subprocess
 import sys
 import threading
@@ -283,25 +283,27 @@ def _capture(argv: list[str], *, input: bytes, timeout: float, limit: int) -> su
     out = bytearray()
     err = bytearray()
     out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
-    open_fds = {out_fd, err_fd}
     try:
-        while open_fds:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                _kill(proc)
-                raise subprocess.TimeoutExpired(argv, timeout)
-            ready, _, _ = select.select(sorted(open_fds), [], [], left)
-            for fd in ready:
-                chunk = os.read(fd, 1 << 16)
-                if not chunk:
-                    open_fds.discard(fd)
-                elif fd == out_fd:
-                    out += chunk
-                    if len(out) > limit:
-                        _kill(proc)
-                        raise _OutputTooLarge
-                elif len(err) < _STDERR_KEEP:
-                    err += chunk[: _STDERR_KEEP - len(err)]
+        with selectors.DefaultSelector() as sel:
+            sel.register(out_fd, selectors.EVENT_READ)
+            sel.register(err_fd, selectors.EVENT_READ)
+            while sel.get_map():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    _kill(proc)
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for key, _ in sel.select(left):
+                    fd = key.fd
+                    chunk = os.read(fd, 1 << 16)
+                    if not chunk:
+                        sel.unregister(fd)
+                    elif fd == out_fd:
+                        out += chunk
+                        if len(out) > limit:
+                            _kill(proc)
+                            raise _OutputTooLarge
+                    elif len(err) < _STDERR_KEEP:
+                        err += chunk[: _STDERR_KEEP - len(err)]
         try:
             returncode = proc.wait(timeout=max(deadline - time.monotonic(), 0.1))
         except subprocess.TimeoutExpired:

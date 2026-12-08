@@ -22,6 +22,7 @@ import json
 import os
 import queue
 import re
+import selectors
 import socket
 import sys
 import threading
@@ -1548,7 +1549,6 @@ class _Handler(BaseHTTPRequestHandler):
         binary frames are raw input; text frames are JSON control,
         {"type":"resize","cols":N,"rows":N} or {"type":"input","data":"..."}.
         """
-        import select
         import struct
         import threading
 
@@ -1594,77 +1594,79 @@ class _Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
-        # recv only runs after select says ready; this bounds a send to a
+        # recv only runs after selector says ready; this bounds a send to a
         # client that stopped reading.
         self.connection.settimeout(120.0)
         sender = threading.Thread(target=pump_output, name="cathedral-pty-ws", daemon=True)
         sender.start()
         buf = bytearray()
         last_heard = time.monotonic()
+        pending = getattr(self.connection, "pending", None)
         try:
-            while not stop.is_set():
-                # Blocking socket, select for idle: a socket timeout would also
-                # cut the sender's writes off mid-frame.
-                ready, _, _ = select.select([self.connection], [], [], 1.0)
-                if not ready:
-                    if time.monotonic() - last_heard > PTY_WS_IDLE_SECONDS:
-                        close(1000, "idle")
-                    continue
-                chunk = self.connection.recv(65536)
-                if not chunk:
-                    break
-                last_heard = time.monotonic()
-                buf.extend(chunk)
-                frames, buf = ws.decode_frames(buf)
-                if len(buf) > PTY_WS_MAX_FRAME:
-                    # What is left is one unfinished frame larger than any
-                    # single input write may be.
-                    close(1009, "terminal_input_too_large")
-                    break
-                for opcode, payload in frames:
-                    if opcode == ws.OP_CLOSE:
-                        close(1000, "client_close")
+            with selectors.DefaultSelector() as sel:
+                sel.register(self.connection, selectors.EVENT_READ)
+                while not stop.is_set():
+                    # Blocking socket, selector for idle: a socket timeout would also
+                    # cut the sender's writes off mid-frame.
+                    if not (pending and pending() > 0) and not sel.select(1.0):
+                        if time.monotonic() - last_heard > PTY_WS_IDLE_SECONDS:
+                            close(1000, "idle")
+                        continue
+                    chunk = self.connection.recv(65536)
+                    if not chunk:
                         break
-                    if opcode == ws.OP_PING:
-                        send(payload, ws.OP_PONG)
-                        continue
-                    if opcode == ws.OP_PONG:
-                        continue
-                    data: bytes | None = None
-                    if opcode == ws.OP_BINARY:
-                        data = payload
-                    elif opcode == ws.OP_TEXT:
-                        try:
-                            msg = json.loads(payload.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            msg = None
-                        if not isinstance(msg, dict):
-                            close(1003, "invalid_control_frame")
+                    last_heard = time.monotonic()
+                    buf.extend(chunk)
+                    frames, buf = ws.decode_frames(buf)
+                    if len(buf) > PTY_WS_MAX_FRAME:
+                        # What is left is one unfinished frame larger than any
+                        # single input write may be.
+                        close(1009, "terminal_input_too_large")
+                        break
+                    for opcode, payload in frames:
+                        if opcode == ws.OP_CLOSE:
+                            close(1000, "client_close")
                             break
-                        kind = msg.get("type")
-                        try:
-                            if kind == "resize":
-                                self.app.provider.terminal_resize(sandbox_id, terminal_id, msg.get("cols"), msg.get("rows"))
-                            elif kind == "input" and isinstance(msg.get("data"), str):
-                                data = msg["data"].encode("utf-8")
-                            else:
+                        if opcode == ws.OP_PING:
+                            send(payload, ws.OP_PONG)
+                            continue
+                        if opcode == ws.OP_PONG:
+                            continue
+                        data: bytes | None = None
+                        if opcode == ws.OP_BINARY:
+                            data = payload
+                        elif opcode == ws.OP_TEXT:
+                            try:
+                                msg = json.loads(payload.decode("utf-8"))
+                            except (UnicodeDecodeError, json.JSONDecodeError):
+                                msg = None
+                            if not isinstance(msg, dict):
                                 close(1003, "invalid_control_frame")
                                 break
-                        except SandboxOpError as exc:
-                            if exc.http_status == 400:
-                                continue  # a bad size is the client's mistake, not the session's end
-                            close(1000, exc.code)
+                            kind = msg.get("type")
+                            try:
+                                if kind == "resize":
+                                    self.app.provider.terminal_resize(sandbox_id, terminal_id, msg.get("cols"), msg.get("rows"))
+                                elif kind == "input" and isinstance(msg.get("data"), str):
+                                    data = msg["data"].encode("utf-8")
+                                else:
+                                    close(1003, "invalid_control_frame")
+                                    break
+                            except SandboxOpError as exc:
+                                if exc.http_status == 400:
+                                    continue  # a bad size is the client's mistake, not the session's end
+                                close(1000, exc.code)
+                                break
+                        else:
+                            # Fragmented messages are not part of this protocol.
+                            close(1003, "unsupported_frame")
                             break
-                    else:
-                        # Fragmented messages are not part of this protocol.
-                        close(1003, "unsupported_frame")
-                        break
-                    if data:
-                        try:
-                            self.app.provider.terminal_write(sandbox_id, terminal_id, data)
-                        except SandboxOpError as exc:
-                            close(1000, exc.code)
-                            break
+                        if data:
+                            try:
+                                self.app.provider.terminal_write(sandbox_id, terminal_id, data)
+                            except SandboxOpError as exc:
+                                close(1000, exc.code)
+                                break
         except OSError:
             pass
         finally:
