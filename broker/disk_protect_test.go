@@ -195,7 +195,7 @@ func TestDiskProtect507LatchSelfClearsAfterDurationAndPrefetch(t *testing.T) {
 	if creates.Load() != 1 {
 		t.Fatalf("creates during latch = %d, want 1", creates.Load())
 	}
-	if n := countLines(buf.String(), "507 image_store_full"); n != 1 {
+	if n := countLines(buf.String(), "[OPS-ALERT] DISK PROTECT"); n != 1 {
 		t.Fatalf("507 alert lines = %d, want 1:\n%s", n, buf.String())
 	}
 
