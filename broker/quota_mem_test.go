@@ -39,6 +39,8 @@ func memBody(gib int, hotels ...string) map[string]any {
 // in the reason, and no create sent to any hotel.
 func wantMemRefused(t *testing.T, tc *testChain, body map[string]any) {
 	t.Helper()
+	// Immediate refusal test with no rooms ending: disable create_hold.
+	noCreateHold(tc)
 	before := createsOn(tc)
 	status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", body)
 	reason, _ := doc["reason"].(map[string]any)
@@ -224,6 +226,7 @@ func TestMemQuotaCountsMemoryTheBrokerDoesNotHold(t *testing.T) {
 // are refused, and the hotel gets exactly two.
 func TestMemQuotaHoldsConcurrentCreates(t *testing.T) {
 	tc := newChain(t)
+	noCreateHold(tc)
 	setMemQuota(tc, "b", 16)
 	tc.hotels["b"].createDelay = 300 * time.Millisecond
 	memQuotaOn(tc, "b")

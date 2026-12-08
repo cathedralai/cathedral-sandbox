@@ -965,7 +965,9 @@ func TestCreateByHotelLabelsAndIDs(t *testing.T) {
 
 		t.Fatalf("unknown hotel: %d %v", status, doc)
 	}
-	// Selected hotel full: 429, never another hotel.
+	// Selected hotel full: 429, never another hotel. No room ends in this
+	// test, so turn off create_hold (create_hold.go) to test the immediate 429.
+	noCreateHold(tc)
 	tc.b.mu.Lock()
 	tc.b.hotelByID("a").slots = len(tc.b.hotelByID("a").rooms)
 	tc.b.mu.Unlock()
