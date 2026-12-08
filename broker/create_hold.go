@@ -24,8 +24,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -314,16 +312,7 @@ func (b *broker) waitCreateTurnLocked(ctx context.Context, g *guestState, size *
 		return nil, pl, fellBack, nil
 	}
 	if len(b.createLine) >= cfg.maxWaiting || b.createLineByGuest[g.cfg.ID] >= cfg.maxPerGuest {
-		if last.status >= 500 {
-			g.failed++
-		}
-		b.mu.Unlock()
-		if last.status != 0 {
-			r := last
-			return nil, pl, fellBack, &r
-		}
-		r := createHoldRefused("all matching hotels are full and the create queue is full; retry after Retry-After seconds")
-		return nil, pl, fellBack, &r
+		return nil, pl, fellBack, nil
 	}
 	t := &createTicket{since: now, guest: g.cfg.ID, pl: pl, tried: tried, fellBack: fellBack}
 	b.addCreateTicketLocked(t)
@@ -359,15 +348,8 @@ func (b *broker) waitCreateTurnLocked(ctx context.Context, g *guestState, size *
 				return nil, pl, fellBack, nil
 			}
 			if !now.Before(end) {
-				if last.status != 0 {
-					if last.status >= 500 {
-						g.failed++
-					}
-					out = last
-				} else {
-					out = createHoldRefused(fmt.Sprintf("all matching hotels had no free room for %d s; retry after Retry-After seconds", int(cfg.wait/time.Second)))
-				}
-				break
+				b.removeCreateTicketLocked(t)
+				return nil, pl, fellBack, nil
 			}
 			waitFor := createHoldPoll
 			if rem := end.Sub(now); rem < waitFor {
@@ -396,13 +378,5 @@ func (b *broker) waitCreateTurnLocked(ctx context.Context, g *guestState, size *
 		b.removeCreateTicketLocked(t)
 		b.mu.Unlock()
 		return nil, pl, fellBack, &out
-	}
-}
-
-func createHoldRefused(msg string) createResult {
-	return createResult{
-		status: 429,
-		header: http.Header{"Retry-After": {strconv.Itoa(holdRetryAfter)}},
-		doc:    errDoc("no_free_rooms", msg),
 	}
 }
