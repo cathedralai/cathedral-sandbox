@@ -57,6 +57,12 @@ UNSIGNED = {
     ("POST", r"/v1/snapshots/(?P<id>[^/]+)/push"): (
         "refused: the front answers 403 snapshot_push_refused, unsent; a sealed machine does not push a "
         "snapshot to a registry (AB#604)"),
+    ("POST", r"/v1/snapshots/(?P<id>[^/]+)/offload"): (
+        "storage: background ciphertext copy of an already-signed snapshot to Hippius using a short-lived "
+        "storage sub-token; mutates no room or snapshot content (AB#1187)"),
+    ("POST", r"/v1/snapshots/(?P<id>[^/]+)/reseal"): (
+        "storage: re-wraps an offloaded snapshot data key to an attested target hotel without exposing "
+        "plaintext; mutates no room or snapshot content (AB#897)"),
     ("GET", r"/v1/workspaces"): "read: lists workspaces",
     ("GET", r"/v1/workspaces/(?P<name>[^/]+)"): "read: one workspace",
     ("GET", r"/v1/workspaces/(?P<name>[^/]+)/versions"): "read: a workspace's versions",

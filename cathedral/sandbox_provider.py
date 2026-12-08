@@ -1894,6 +1894,99 @@ class InMemorySandboxProvider:
         stored = self._snapshot_capture.get(snapshot_id)
         return stored["result"].get("work_archive_sha256") if stored else None
 
+    def snapshot_archive_info(self, snapshot_id: str) -> tuple[Path, SnapshotRecord, str | None, dict[str, Any]] | None:
+        """Thread-safe read of a stored snapshot's tar path, record, API key and capture metadata."""
+        with self._lock:
+            self._sweep_snapshots_locked()
+            entry = self._snapshots.get(snapshot_id)
+            if entry is None or not self._snapshot_visible(snapshot_id):
+                return None
+            tar_path, rec = entry
+            cap = dict(self._snapshot_capture.get(snapshot_id) or {})
+            return tar_path, rec, self._snapshot_owner.get(snapshot_id), cap
+
+    def import_snapshot(
+        self,
+        *,
+        snapshot_id: str,
+        temp_tar_path: Path,
+        size_bytes: int,
+        ttl_seconds: int,
+        created_at: datetime,
+        name: str | None,
+        labels: Mapping[str, str],
+        api_key: str | None,
+        work_archive_bytes: int,
+        work_archive_sha256: str,
+        source_sandbox_id: str,
+        extra: Mapping[str, Any] | None = None,
+        publish: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically register an imported snapshot (AB#1187 Step 4 / AB#897).
+
+        *temp_tar_path* is moved into the provider's snapshot directory under the same
+        lock hold that inserts the record and runs *publish*. Any failure rolls back
+        the record without removing an existing snapshot.
+        """
+        if not (1 <= ttl_seconds <= api.SNAPSHOT_TTL_MAX_SECONDS):
+            raise SandboxContractError(
+                "invalid_ttl", f"snapshot ttl_seconds must be between 1 and {api.SNAPSHOT_TTL_MAX_SECONDS}"
+            )
+        dest_path = self._base / f"{snapshot_id}.tar.gz"
+        with self._lock:
+            self._sweep_snapshots_locked()
+            if snapshot_id in self._snapshots:
+                existing_cap = self._snapshot_capture.get(snapshot_id) or {}
+                existing_res = existing_cap.get("result") or {}
+                if (
+                    existing_res.get("work_archive_sha256") == work_archive_sha256
+                    and existing_res.get("committed_image_id") == (extra or {}).get("committed_image_id")
+                    and self._snapshot_owner.get(snapshot_id) == api_key
+                ):
+                    temp_tar_path.unlink(missing_ok=True)
+                    return dict(existing_res)
+                raise SandboxOpError("snapshot_conflict", 409, f"snapshot {snapshot_id} already exists with different content")
+            if len(self._snapshots) >= self._max_snapshots or self._stored_bytes_locked() + size_bytes > self._max_snapshot_bytes:
+                raise SandboxOpError(
+                    "snapshot_store_sold_out", 429, "the snapshot store is sold out; try again later", retry_after=30
+                )
+            record = SnapshotRecord(
+                snapshot_id=snapshot_id,
+                size_bytes=size_bytes,
+                ttl_seconds=ttl_seconds,
+                created_at=created_at,
+                name=name or None,
+                labels=dict(labels or {}),
+            )
+            result = {
+                "snapshot_id": snapshot_id,
+                "size_bytes": size_bytes,
+                "work_archive_bytes": work_archive_bytes,
+                "work_archive_sha256": work_archive_sha256,
+                "source_sandbox_id": source_sandbox_id,
+                **({"name": name} if name else {}),
+                **dict(extra or {}),
+            }
+            disk_cap = max(size_bytes, api.DISK_GIB_MAX << 30)
+            os.replace(temp_tar_path, dest_path)
+            self._snapshots[snapshot_id] = (dest_path, record)
+            self._snapshot_owner[snapshot_id] = api_key
+            self._snapshot_capture[snapshot_id] = {
+                "source_sandbox_id": source_sandbox_id,
+                "result": result,
+                "disk_cap_bytes": disk_cap,
+            }
+            try:
+                if publish is not None:
+                    publish()
+            except BaseException:
+                self._snapshots.pop(snapshot_id, None)
+                self._snapshot_owner.pop(snapshot_id, None)
+                self._snapshot_capture.pop(snapshot_id, None)
+                dest_path.unlink(missing_ok=True)
+                raise
+            return dict(result)
+
     def _unpack_snapshot(
         self, tar_path: Path, root: Path, expected_sha256: str | None, expected_bytes: int | None = None,
         disk_cap: int | None = None,

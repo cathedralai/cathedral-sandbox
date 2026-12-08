@@ -122,6 +122,25 @@ else
 fi
 
 log "installing the room kit"
+if grep -qx 'ROOM_SNAPSHOT_OFFLOAD=1' /opt/room-kit/room.env; then
+  # Derive K1 (spec 3.2: HKDF-SHA256(SNP derived root, salt=0*32, info="cathedral.snapshot-kek.v1"))
+  # into /run (tmpfs, guest memory only; never logged, never on disk). install.sh sets group poolroom 0440.
+  install -m 0400 /dev/null /run/sealed-snapshot-kek
+  if /usr/local/sbin/sealed_data_key.py key | python3 -c '
+import hashlib, hmac, sys
+root = sys.stdin.buffer.read()
+if len(root) != 32:
+    sys.exit(1)
+prk = hmac.new(bytes(32), root, hashlib.sha256).digest()
+kek = hmac.new(prk, b"cathedral.snapshot-kek.v1\x01", hashlib.sha256).digest()
+sys.stdout.buffer.write(kek)
+' > /run/sealed-snapshot-kek; then
+    chmod 0400 /run/sealed-snapshot-kek
+  else
+    rm -f /run/sealed-snapshot-kek
+    log "snapshot K1 derivation failed: snapshot offload will answer snapshot_offload_nokey this boot"
+  fi
+fi
 /opt/room-kit/install.sh /opt/room-kit/room.env
 rm -f /run/room-api-key
 log "ready"

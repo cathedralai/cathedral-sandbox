@@ -12,6 +12,9 @@ import (
 
 var snapshotMembers = []string{"snapshot_id", "snapshot_image_id", "snapshot_work_archive_sha256",
 	"snapshot_size_bytes", "snapshot_content_sha256"}
+var snapshotImportMembers = []string{"snapshot_id", "snapshot_image_id", "snapshot_work_archive_sha256",
+	"snapshot_size_bytes", "snapshot_content_sha256", "snapshot_source_sandbox_id",
+	"source_receipt_sha256", "source_binding_sha256"}
 var forkMembers = []string{"snapshot_id", "snapshot_content_sha256", "snapshot_receipt_sha256",
 	"snapshot_source_sandbox_id"}
 
@@ -124,6 +127,27 @@ func checkSnapshotShapes(st map[string]any, where string) error {
 				return fail(CodeSnapshotMalformed, "%s: a fork's create has no sandbox_id string", where)
 			}
 		}
+	case "snapshot_import":
+		if !hasSandbox {
+			return fail(CodeSnapshotMalformed, "%s: a snapshot_import has no sandbox_id member: it must be null, not left out", where)
+		}
+		present := presentMembers(st, snapshotImportMembers)
+		if ok && present > 0 && present != len(snapshotImportMembers) {
+			return fail(CodeSnapshotMalformed, "%s: a snapshot_import receipt has some of its eight snapshot import members and not all", where)
+		}
+		if st["sandbox_id"] != nil {
+			return fail(CodeSnapshotMalformed, "%s: a snapshot_import has a sandbox_id: it must be null", where)
+		}
+		if !ok && present > 0 {
+			return fail(CodeSnapshotMalformed, "%s: a snapshot_import receipt that did not succeed carries snapshot members", where)
+		}
+		if ok && present > 0 {
+			for _, m := range snapshotImportMembers {
+				if err := checkSnapshotMember(st, m, where); err != nil {
+					return err
+				}
+			}
+		}
 	case "snapshot_delete":
 		if !hasSandbox {
 			return fail(CodeSnapshotMalformed, "%s: a snapshot_delete has no sandbox_id member: it must be null, not left out", where)
@@ -177,13 +201,13 @@ func checkSnapshotEdges(receipts []Receipt) error {
 	for _, i := range order {
 		st := receipts[i].Statement
 		action := actionOf(st)
-		if action == "snapshot" || action == "snapshot_delete" {
+		if action == "snapshot" || action == "snapshot_import" || action == "snapshot_delete" {
 			seen = true
 		}
 		_, hasID := st["snapshot_id"]
 		_, hasReceipt := st["snapshot_receipt_sha256"]
 		switch {
-		case action == "snapshot" && succeeded(st) && hasID:
+		case (action == "snapshot" || action == "snapshot_import") && succeeded(st) && hasID:
 			snapshots = append(snapshots, i)
 		case action == "snapshot_delete" && succeeded(st):
 			id, _ := st["snapshot_id"].(string)
@@ -199,6 +223,12 @@ func checkSnapshotEdges(receipts []Receipt) error {
 		return nil
 	}
 	str := func(i int, k string) string { s, _ := receipts[i].Statement[k].(string); return s }
+	sourceRoomOf := func(st map[string]any) any {
+		if actionOf(st) == "snapshot" {
+			return st["sandbox_id"]
+		}
+		return st["snapshot_source_sandbox_id"]
+	}
 	for _, i := range snapshots {
 		want, err := snapshotContentSHA256(str(i, "snapshot_image_id"), str(i, "snapshot_work_archive_sha256"))
 		if err != nil || str(i, "snapshot_content_sha256") != want {
@@ -220,8 +250,31 @@ func checkSnapshotEdges(receipts []Receipt) error {
 		if str(first, "snapshot_content_sha256") != str(i, "snapshot_content_sha256") {
 			return fail(CodeSnapshotEdge, "snapshot %s: receipt %d and receipt %d disagree on snapshot_content_sha256", str(i, "snapshot_id"), seqOf(first), seqOf(i))
 		}
-		if receipts[first].Statement["sandbox_id"] != receipts[i].Statement["sandbox_id"] {
+		if sourceRoomOf(receipts[first].Statement) != sourceRoomOf(receipts[i].Statement) {
 			return fail(CodeSnapshotEdge, "snapshot %s: receipt %d and receipt %d disagree on the source room", str(i, "snapshot_id"), seqOf(first), seqOf(i))
+		}
+	}
+	for _, i := range snapshots {
+		if actionOf(receipts[i].Statement) != "snapshot_import" {
+			continue
+		}
+		if s, found := byHash[str(i, "source_receipt_sha256")]; found {
+			sst := receipts[s].Statement
+			where := func(format string) error { return fail(CodeSnapshotEdge, "receipt %d: "+format, seqOf(i)) }
+			switch {
+			case bindingOf(s) != str(i, "source_binding_sha256"):
+				return where("source_receipt_sha256 names a receipt under another binding than source_binding_sha256")
+			case (actionOf(sst) != "snapshot" && actionOf(sst) != "snapshot_import") || !succeeded(sst):
+				return where("snapshot_import names a source receipt that is not a successful snapshot receipt")
+			case !hasKey(sst, "snapshot_id"):
+				return where("snapshot_import names a source receipt that states no snapshot")
+			case str(s, "snapshot_id") != str(i, "snapshot_id"):
+				return where("snapshot_import names a source receipt with another snapshot_id")
+			case str(s, "snapshot_content_sha256") != str(i, "snapshot_content_sha256"):
+				return where("snapshot_import names a source receipt with another snapshot_content_sha256")
+			case sourceRoomOf(sst) != receipts[i].Statement["snapshot_source_sandbox_id"]:
+				return where("snapshot_import names a source receipt of another room than snapshot_source_sandbox_id")
+			}
 		}
 	}
 	for _, i := range forks {
@@ -231,7 +284,7 @@ func checkSnapshotEdges(receipts []Receipt) error {
 			switch {
 			case bindingOf(t) != bindingOf(i):
 				return where("snapshot_receipt_sha256 names a receipt under another binding")
-			case actionOf(tst) != "snapshot" || !succeeded(tst):
+			case (actionOf(tst) != "snapshot" && actionOf(tst) != "snapshot_import") || !succeeded(tst):
 				return where("the fork names a receipt that is not a successful snapshot receipt")
 			case !hasKey(tst, "snapshot_id"):
 				return where("the fork names a snapshot receipt that states no snapshot")
@@ -239,7 +292,7 @@ func checkSnapshotEdges(receipts []Receipt) error {
 				return where("the fork names a snapshot receipt with another snapshot_id")
 			case str(t, "snapshot_content_sha256") != str(i, "snapshot_content_sha256"):
 				return where("the fork names a snapshot receipt with another snapshot_content_sha256")
-			case tst["sandbox_id"] != receipts[i].Statement["snapshot_source_sandbox_id"]:
+			case sourceRoomOf(tst) != receipts[i].Statement["snapshot_source_sandbox_id"]:
 				return where("the fork names a snapshot receipt of another room than snapshot_source_sandbox_id")
 			case seqOf(t) >= seqOf(i):
 				return where("the fork names a snapshot receipt that does not come before it")

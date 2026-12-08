@@ -1448,6 +1448,10 @@ def _is_int(value) -> bool:
 # fork's create receipt names the snapshot receipt it was made from. Check 11 reads the edge between them.
 SNAPSHOT_MEMBERS = ("snapshot_id", "snapshot_image_id", "snapshot_work_archive_sha256", "snapshot_size_bytes",
                     "snapshot_content_sha256")
+SNAPSHOT_IMPORT_MEMBERS = (
+    "snapshot_id", "snapshot_image_id", "snapshot_work_archive_sha256", "snapshot_size_bytes",
+    "snapshot_content_sha256", "snapshot_source_sandbox_id", "source_receipt_sha256", "source_binding_sha256",
+)
 FORK_MEMBERS = ("snapshot_id", "snapshot_content_sha256", "snapshot_receipt_sha256", "snapshot_source_sandbox_id")
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
 SNAPSHOT_CHECKED = ("snapshots: each content hash recomputes from its two parts, and each fork's link to a snapshot "
@@ -1491,6 +1495,12 @@ def _check_snapshot_presence(st: dict, where: str) -> None:
             need(len(present) == len(FORK_MEMBERS),
                  f"{where}: a create has some of its four snapshot fork members and not all")
             need("sandbox_id" in st, f"{where}: a fork's create has no sandbox_id string")
+    elif action == "snapshot_import":
+        need("sandbox_id" in st, f"{where}: a snapshot_import has no sandbox_id member: it must be null, not left out")
+        present = [m for m in SNAPSHOT_IMPORT_MEMBERS if m in st]
+        if _succeeded(st) and present:
+            need(len(present) == len(SNAPSHOT_IMPORT_MEMBERS),
+                 f"{where}: a snapshot_import receipt has some of its eight snapshot import members and not all")
     elif action == "snapshot_delete":
         need("sandbox_id" in st, f"{where}: a snapshot_delete has no sandbox_id member: it must be null, not left out")
         need("snapshot_id" in st, f"{where}: snapshot_id is not a string")
@@ -1514,6 +1524,14 @@ def _check_snapshot_forms(st: dict, where: str) -> None:
             for name in FORK_MEMBERS:
                 _check_snapshot_member(st, name, where)
             need(isinstance(st.get("sandbox_id"), str), f"{where}: a fork's create has no sandbox_id string")
+    elif action == "snapshot_import":
+        need(st["sandbox_id"] is None, f"{where}: a snapshot_import has a sandbox_id: it must be null")
+        present = [m for m in SNAPSHOT_IMPORT_MEMBERS if m in st]
+        if not _succeeded(st):
+            need(not present, f"{where}: a snapshot_import receipt that did not succeed carries snapshot members")
+        elif present:
+            for name in SNAPSHOT_IMPORT_MEMBERS:
+                _check_snapshot_member(st, name, where)
     elif action == "snapshot_delete":
         need(st["sandbox_id"] is None, f"{where}: a snapshot_delete has a sandbox_id: it must be null")
         _check_snapshot_member(st, "snapshot_id", where)
@@ -1547,6 +1565,10 @@ def _first_snapshots(snapshots: list[dict]) -> dict[tuple[str, str], dict]:
     return first_of
 
 
+def _snapshot_source_room(st: dict) -> object:
+    return st["sandbox_id"] if st["action"] == "snapshot" else st["snapshot_source_sandbox_id"]
+
+
 def _check_repeats(snapshots: list[dict], first_of: dict[tuple[str, str], dict]) -> None:
     for rc in snapshots:
         st = rc["statement"]
@@ -1556,23 +1578,39 @@ def _check_repeats(snapshots: list[dict], first_of: dict[tuple[str, str], dict])
         said = first["statement"]
         here = f"snapshot {st['snapshot_id']}: receipt {said['sequence']} and receipt {st['sequence']} disagree on"
         need(said["snapshot_content_sha256"] == st["snapshot_content_sha256"], f"{here} snapshot_content_sha256")
-        need(said["sandbox_id"] == st["sandbox_id"], f"{here} the source room")
+        need(_snapshot_source_room(said) == _snapshot_source_room(st), f"{here} the source room")
+
+
+def _check_import_matches_source(st: dict, source: dict) -> None:
+    """A snapshot_import whose source snapshot receipt is also in the list must agree with it."""
+    where, sst = f"receipt {st['sequence']}", source["statement"]
+    need(sst["binding_sha256"] == st["source_binding_sha256"],
+         f"{where}: source_receipt_sha256 names a receipt under another binding than source_binding_sha256")
+    need(sst["action"] in ("snapshot", "snapshot_import") and _succeeded(sst),
+         f"{where}: snapshot_import names a source receipt that is not a successful snapshot receipt")
+    need("snapshot_id" in sst, f"{where}: snapshot_import names a source receipt that states no snapshot")
+    need(sst["snapshot_id"] == st["snapshot_id"],
+         f"{where}: snapshot_import names a source receipt with another snapshot_id")
+    need(sst["snapshot_content_sha256"] == st["snapshot_content_sha256"],
+         f"{where}: snapshot_import names a source receipt with another snapshot_content_sha256")
+    need(_snapshot_source_room(sst) == st["snapshot_source_sandbox_id"],
+         f"{where}: snapshot_import names a source receipt of another room than snapshot_source_sandbox_id")
 
 
 def _check_fork_matches_snapshot(st: dict, target: dict, first_of: dict[tuple[str, str], dict]) -> None:
-    """A fork whose snapshot receipt is in the list: same binding, a successful snapshot receipt that states the
-    same snapshot, from the source room, earlier by signed sequence, and the first to sign that snapshot."""
+    """A fork whose snapshot (or snapshot_import) receipt is in the list: same binding, a successful receipt that
+    states the same snapshot, from the source room, earlier by signed sequence, and the first to sign it."""
     where, tst = f"receipt {st['sequence']}", target["statement"]
     need(tst["binding_sha256"] == st["binding_sha256"],
          f"{where}: snapshot_receipt_sha256 names a receipt under another binding")
-    need(tst["action"] == "snapshot" and _succeeded(tst),
+    need(tst["action"] in ("snapshot", "snapshot_import") and _succeeded(tst),
          f"{where}: the fork names a receipt that is not a successful snapshot receipt")
     need("snapshot_id" in tst, f"{where}: the fork names a snapshot receipt that states no snapshot")
     need(tst["snapshot_id"] == st["snapshot_id"],
          f"{where}: the fork names a snapshot receipt with another snapshot_id")
     need(tst["snapshot_content_sha256"] == st["snapshot_content_sha256"],
          f"{where}: the fork names a snapshot receipt with another snapshot_content_sha256")
-    need(tst["sandbox_id"] == st["snapshot_source_sandbox_id"],
+    need(_snapshot_source_room(tst) == st["snapshot_source_sandbox_id"],
          f"{where}: the fork names a snapshot receipt of another room than snapshot_source_sandbox_id")
     need(tst["sequence"] < st["sequence"], f"{where}: the fork names a snapshot receipt that does not come before it")
     first = first_of[(tst["binding_sha256"], tst["snapshot_id"])]
@@ -1598,9 +1636,9 @@ def check_snapshot_edges(receipts: list[dict]) -> dict | None:
     snapshots, forks, first_delete, seen = [], [], {}, False
     for rc in sorted(receipts, key=lambda r: (r["statement"]["binding_sha256"], r["statement"]["sequence"])):
         st = rc["statement"]
-        if st["action"] in ("snapshot", "snapshot_delete"):
+        if st["action"] in ("snapshot", "snapshot_import", "snapshot_delete"):
             seen = True
-        if st["action"] == "snapshot" and _succeeded(st) and "snapshot_id" in st:
+        if st["action"] in ("snapshot", "snapshot_import") and _succeeded(st) and "snapshot_id" in st:
             snapshots.append(rc)
         elif st["action"] == "snapshot_delete" and _succeeded(st):
             first_delete.setdefault((st["binding_sha256"], st["snapshot_id"]), rc)
@@ -1611,6 +1649,12 @@ def check_snapshot_edges(receipts: list[dict]) -> dict | None:
     _check_content_hashes(snapshots)
     first_of = _first_snapshots(snapshots)
     _check_repeats(snapshots, first_of)
+    for rc in snapshots:
+        st = rc["statement"]
+        if st["action"] == "snapshot_import":
+            src = by_hash.get(st["source_receipt_sha256"])
+            if src is not None:
+                _check_import_matches_source(st, src)
     entries = []
     for rc in forks:
         st = rc["statement"]

@@ -3578,7 +3578,41 @@ class Ledger:
                     self.deleted_snapshots.add(evicted)
                 self.snapshots[record["snapshot_id"]] = {
                     "content": record["snapshot_content_sha256"], "source": record["source"],
-                    "receipt_sha256": receipt["receipt_sha256"]}
+                    "receipt_sha256": receipt["receipt_sha256"], "receipt": receipt}
+            return receipt, True
+
+    def sign_snapshot_import(self, fields: dict, refused: dict, record: dict) -> tuple[dict, bool]:
+        """Sign a snapshot_import receipt and admit the imported snapshot for forks, in one locked step (AB#1187/AB#897).
+
+        Same invariants as sign_snapshot: a deleted id or an id already held with other content/source is
+        refused (502, unsigned) and never overwrites the held entry; an agreeing repeat keeps the first
+        receipt as the one forks name.
+        """
+        with self.lock:
+            snap_id = record["snapshot_id"]
+            if snap_id in self.deleted_snapshots:
+                return self._sign_locked(refused), False
+            held = self.snapshots.get(snap_id)
+            if held is not None and (held["content"] != record["snapshot_content_sha256"]
+                                     or held["source"] != record["snapshot_source_sandbox_id"]):
+                return self._sign_locked(refused), False
+            try:
+                receipt = self._sign_locked(fields)
+            except BaseException:
+                if held is None:
+                    self.deleted_snapshots.add(snap_id)
+                raise
+            if held is None:
+                while len(self.snapshots) >= SNAPSHOT_MAP_CAP:
+                    evicted = next(iter(self.snapshots))
+                    del self.snapshots[evicted]
+                    self.deleted_snapshots.add(evicted)
+                self.snapshots[snap_id] = {
+                    "content": record["snapshot_content_sha256"],
+                    "source": record["snapshot_source_sandbox_id"],
+                    "receipt_sha256": receipt["receipt_sha256"],
+                    "receipt": receipt,
+                }
             return receipt, True
 
     def release_proof(self, room: str, challenge: dict, lookup) -> dict:
@@ -4095,6 +4129,7 @@ SIGNED = [  # (method, path pattern, action)
     ("POST", re.compile("^" + ROOM + r"/exec/cancel$"), "exec_cancel"),
     ("POST", re.compile("^" + ROOM + r"/processes$"), "process_start"),
     ("POST", re.compile("^" + ROOM + r"/snapshot$"), "snapshot"),
+    ("POST", re.compile(r"^/v1/snapshots/import$"), "snapshot_import"),
     ("DELETE", re.compile("^" + ROOM + r"$"), "delete"),
     ("PUT", re.compile("^" + ROOM + r"/network$"), "network_set"),
     ("POST", re.compile("^" + ROOM + r"/network$"), "network_set"),
@@ -4147,9 +4182,9 @@ OPAQUE_BODY = {"tar_put", "tar_get"}
 # lone surrogate escape or a "cmd" key is still just a file) and the slice 3 routes, whose receipts carry
 # only what every receipt carries. customer_request_sha256 still covers the bytes.
 RAW_REQUEST = OPAQUE_BODY | {"file_put"} | {a for _m, _p, a in SIGNED_SLICE3}
-# A plain secret's value is not hashed into a receipt anyone with the hotel key can read: a short value
-# would fall to a guess. The receipt names the secret (target) and says the request hash is withheld.
-REQUEST_WITHHELD = {"secret_put"}
+# A plain secret's value or Hippius storage sub-token is not hashed into a receipt anyone with the
+# hotel key can read: a short value would fall to a guess. The receipt says the request hash is withheld.
+REQUEST_WITHHELD = {"secret_put", "snapshot_import"}
 # Answers the front never parses on success: an archive, or a file's bytes.
 RAW_ANSWER = OPAQUE_BODY | {"file_get"}
 # Answers the front never parses at all: a guest port's answer is whatever the room's own server sent.
@@ -4182,7 +4217,9 @@ SNAPSHOT_MAP_CAP = 4096
 # At most this many deleted ids are held before new snapshots are refused (503, unsent) until the front restarts.
 SNAPSHOT_DELETED_CAP = 65536
 SNAPSHOT_PUSH = re.compile(r"^/v1/snapshots/[^/]+/push$")
+SNAPSHOT_OFFLOAD_PATH = re.compile(r"^/v1/snapshots/(?P<id>[^/]+)/offload$")
 SNAPSHOT_DELETE_PATH = re.compile(r"^/v1/snapshots/(?P<id>[^/]+)$")
+SNAPSHOT_INTERNAL_HEADERS = frozenset({"x-room-snapshot-receipt", "x-room-snapshot-binding"})
 SNAPSHOT_NOT_FOUND_BODY = b'{"error":{"code":"snapshot_not_found","message":"no such snapshot"}}'
 SNAPSHOT_DELETE_IN_FLIGHT_BODY = (b'{"error":{"code":"snapshot_delete_in_flight","message":"a delete of this snapshot is '
                                   b'running; nothing was sent"}}')
@@ -4194,6 +4231,10 @@ SNAPSHOT_SOLD_OUT_BODY = (b'{"error":{"code":"snapshots_sold_out","message":"sna
                           b'its receipts front restarts"}}')
 SNAPSHOT_UNSIGNED_BODY = (b'{"error":{"code":"snapshot_unsigned","message":"the machine answer did not name a complete '
                           b'snapshot, so no snapshot receipt was signed"}}')
+SNAPSHOT_IMPORT_UNSIGNED_BODY = (
+    b'{"error":{"code":"snapshot_import_unsigned","message":"the imported snapshot did not carry a verifiable '
+    b'source snapshot receipt and binding, so no snapshot_import receipt was signed"}}'
+)
 
 
 def snapshot_delete_id(path: str) -> str | None:
@@ -4231,6 +4272,113 @@ def snapshot_record(out: bytes, room: str) -> dict | None:
     content = sha(canonical({"schema": SNAPSHOT_CONTENT_SCHEMA, "image_id": image_id, "work_archive_sha256": archive}))
     return {"snapshot_id": snap_id, "snapshot_image_id": image_id, "snapshot_work_archive_sha256": archive,
             "snapshot_size_bytes": size, "snapshot_content_sha256": content, "source": room}
+
+
+def verify_imported_snapshot_source(
+    source_receipt: object,
+    source_binding: object,
+    *,
+    snapshot_id: str,
+    image_id: str,
+    archive_sha256: str,
+    content_sha256: str,
+) -> dict | None:
+    """Verify the source snapshot receipt embedded in an imported snapshot's manifest against its binding.
+
+    Checks binding sha256, receipt sha256, Ed25519 signature under the binding's receipt_key_ed25519_b64,
+    2xx snapshot/snapshot_import action, and exact match of snapshot_id, image_id, work archive sha256
+    and content sha256. Returns source metadata on pass, else None (fail closed).
+    """
+    if not isinstance(source_receipt, dict) or not isinstance(source_binding, dict):
+        return None
+    pub_b64 = source_binding.get("receipt_key_ed25519_b64")
+    if not isinstance(pub_b64, str) or not pub_b64:
+        return None
+    try:
+        pub_raw = base64.b64decode(pub_b64, validate=True)
+        if len(pub_raw) != 32:
+            return None
+        pub = Ed25519PublicKey.from_public_bytes(pub_raw)
+        source_binding_sha = sha(canonical(source_binding))
+    except (ValueError, TypeError):
+        return None
+    st = source_receipt.get("statement")
+    rc_sha = source_receipt.get("receipt_sha256")
+    sig_b64 = source_receipt.get("signature_b64")
+    if not isinstance(st, dict) or not isinstance(rc_sha, str) or not isinstance(sig_b64, str):
+        return None
+    if not SNAPSHOT_SHA256_RE.fullmatch(rc_sha):
+        return None
+    try:
+        st_bytes = canonical(st)
+        if sha(st_bytes) != rc_sha:
+            return None
+        sig = base64.b64decode(sig_b64, validate=True)
+        if len(sig) != 64:
+            return None
+        pub.verify(sig, st_bytes)
+    except Exception:  # noqa: BLE001 invalid signature, bad base64 or non-canonical types
+        return None
+    if st.get("binding_sha256") != source_binding_sha:
+        return None
+    src_action = st.get("action")
+    src_status = st.get("status")
+    if src_action not in ("snapshot", "snapshot_import") or type(src_status) is not int or not 200 <= src_status < 300:
+        return None
+    if (
+        st.get("snapshot_id") != snapshot_id
+        or st.get("snapshot_image_id") != image_id
+        or st.get("snapshot_work_archive_sha256") != archive_sha256
+        or st.get("snapshot_content_sha256") != content_sha256
+    ):
+        return None
+    src_room = st.get("sandbox_id") if src_action == "snapshot" else st.get("snapshot_source_sandbox_id")
+    if not isinstance(src_room, str) or not src_room:
+        return None
+    return {
+        "snapshot_source_sandbox_id": src_room,
+        "source_receipt_sha256": rc_sha,
+        "source_binding_sha256": source_binding_sha,
+    }
+
+
+def snapshot_import_record(out: bytes) -> dict | None:
+    """Verified snapshot_import record from the machine's 2xx POST /v1/snapshots/import answer, or None."""
+    try:
+        doc = json.loads(out)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    snap_id, size = doc.get("snapshot_id"), doc.get("size_bytes")
+    image_id, archive = doc.get("committed_image_id"), doc.get("work_archive_sha256")
+    if not (isinstance(snap_id, str) and SNAPSHOT_ID_RE.fullmatch(snap_id)):
+        return None
+    if not (isinstance(image_id, str) and SNAPSHOT_IMAGE_ID_RE.fullmatch(image_id)):
+        return None
+    if not (isinstance(archive, str) and SNAPSHOT_SHA256_RE.fullmatch(archive)):
+        return None
+    if type(size) is not int or size < 0:
+        return None
+    content = sha(canonical({"schema": SNAPSHOT_CONTENT_SCHEMA, "image_id": image_id, "work_archive_sha256": archive}))
+    verified = verify_imported_snapshot_source(
+        doc.get("source_snapshot_receipt"),
+        doc.get("source_binding"),
+        snapshot_id=snap_id,
+        image_id=image_id,
+        archive_sha256=archive,
+        content_sha256=content,
+    )
+    if verified is None:
+        return None
+    return {
+        "snapshot_id": snap_id,
+        "snapshot_image_id": image_id,
+        "snapshot_work_archive_sha256": archive,
+        "snapshot_size_bytes": size,
+        "snapshot_content_sha256": content,
+        **verified,
+    }
 CLAIM_ROUTE = re.compile("^" + ROOM + r"/claim$")
 DENY_ALL = {"mode": "deny_all", "allow": []}  # the network a pool room is made with, in the form the broker sends
 POOL_CREATE_KEYS = frozenset({"image", "resources", "network", "labels", "ttl_seconds"})
@@ -5130,7 +5278,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def upstream(self, port: int, body: bytes | None, *, method: str | None = None, path: str | None = None,
                  extra: dict | None = None, timeout: float = 1800, deadline: float | None = None):
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        headers = {k: v for k, v in self.headers.items()
+                   if k.lower() not in HOP and k.lower() not in SNAPSHOT_INTERNAL_HEADERS}
         if extra:
             headers = {k: v for k, v in headers.items() if k.lower() not in {e.lower() for e in extra}}
             headers.update(extra)
@@ -5417,6 +5566,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, SNAPSHOT_NAME_REFUSED_BODY)
             if ledger.snapshots_sold_out():
                 return self.reply(503, SNAPSHOT_SOLD_OUT_BODY)
+        if refusal is None and action == "snapshot_import" and self.authorized():
+            if ledger.snapshots_sold_out():
+                return self.reply(503, SNAPSHOT_SOLD_OUT_BODY)
         if refusal is None and action == "create" and self.authorized():
             fork_id = self.fork_snapshot_id(body)
             if fork_id is not None:
@@ -5457,8 +5609,23 @@ class Handler(BaseHTTPRequestHandler):
                     if not self.hold_bulk_for_claims(ledger):
                         return
                 # Forward the canonical path (no ";params") so gate, receipt and API agree.
+                forward_extra: dict | None = None
+                if self.command == "POST" and self.authorized():
+                    offload_m = SNAPSHOT_OFFLOAD_PATH.match(path)
+                    if offload_m:
+                        held_snap = ledger.snapshot_entry(unquote(offload_m["id"]))
+                        if held_snap and isinstance(held_snap.get("receipt"), dict):
+                            forward_extra = {
+                                "X-Room-Snapshot-Receipt": base64.urlsafe_b64encode(
+                                    canonical(held_snap["receipt"])
+                                ).decode(),
+                                "X-Room-Snapshot-Binding": base64.urlsafe_b64encode(
+                                    canonical(ledger.binding)
+                                ).decode(),
+                            }
                 status, headers, out = self.upstream(
                     self.server.api_port, body, path=forward_path,
+                    **({"extra": forward_extra} if forward_extra else {}),
                     **({"timeout": plain_exec_wait(body)} if action == "exec" else {}),
                     **({"deadline": BULK_FORWARD_SECONDS} if action == "bulk_delete" else {}))
                 if self.bulk_open and not bulk_outcome_is_certain(status):
@@ -5480,6 +5647,9 @@ class Handler(BaseHTTPRequestHandler):
                     if action == "snapshot":
                         receipt, status, headers, out = self.sign_snapshot(ledger, path, forward_path, body, status,
                                                                            headers, out, owner_fields)
+                    elif action == "snapshot_import":
+                        receipt, status, headers, out = self.sign_snapshot_import(ledger, path, forward_path, body, status,
+                                                                                  headers, out, owner_fields)
                     else:
                         receipt = ledger.sign(
                             {**self.fields(action, path, body, status, out, target_path=forward_path, fork=fork),
@@ -5844,6 +6014,24 @@ class Handler(BaseHTTPRequestHandler):
         receipt, signed = ledger.sign_snapshot(ok_fields, refused, record)
         if not signed:
             status, headers, out = 502, [], SNAPSHOT_UNSIGNED_BODY
+        return receipt, status, headers, out
+
+    def sign_snapshot_import(self, ledger: "Ledger", path: str, forward_path: str, body: bytes | None, status: int,
+                             headers, out: bytes, owner_fields: dict):
+        """Sign a snapshot_import action after verifying the source snapshot receipt and binding."""
+        record = snapshot_import_record(out) if 200 <= status < 300 else None
+        if 200 <= status < 300 and record is None:
+            status, headers, out = 502, [], SNAPSHOT_IMPORT_UNSIGNED_BODY
+        if record is None:
+            return (ledger.sign({**self.fields("snapshot_import", path, body, status, out, target_path=forward_path),
+                                 **owner_fields}), status, headers, out)
+        ok_fields = {**self.fields("snapshot_import", path, body, status, out, target_path=forward_path, snap_import=record),
+                     **owner_fields}
+        refused = {**self.fields("snapshot_import", path, body, 502, SNAPSHOT_IMPORT_UNSIGNED_BODY, target_path=forward_path),
+                   **owner_fields}
+        receipt, signed = ledger.sign_snapshot_import(ok_fields, refused, record)
+        if not signed:
+            status, headers, out = 502, [], SNAPSHOT_IMPORT_UNSIGNED_BODY
         return receipt, status, headers, out
 
     def fresh_create_check(self, ledger: "Ledger", body: bytes | None, refusal, create_ask) -> tuple[dict | None, tuple | None]:
@@ -6622,7 +6810,8 @@ class Handler(BaseHTTPRequestHandler):
         }), extra)
 
     def fields(self, action: str, path: str, body: bytes | None, status: int, out: bytes,
-               *, target_path: str | None = None, snap: dict | None = None, fork: dict | None = None) -> dict:
+               *, target_path: str | None = None, snap: dict | None = None, snap_import: dict | None = None,
+               fork: dict | None = None) -> dict:
         req = {}
         try:
             req = json.loads(body) if body and action not in RAW_REQUEST else {}
@@ -6636,7 +6825,9 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             pass
         m = re.match("^" + ROOM, path)
-        sandbox = m["id"] if m else (res.get("id") if isinstance(res, dict) and action != "snapshot_delete" else None)
+        sandbox = m["id"] if m else (
+            res.get("id") if isinstance(res, dict) and action not in ("snapshot_delete", "snapshot_import") else None
+        )
         command = (req.get("cmd", req.get("command")) if isinstance(req, dict) else None)
         image = req.get("image") if action == "create" and isinstance(req, dict) else None
         if isinstance(image, dict):
@@ -6663,6 +6854,14 @@ class Handler(BaseHTTPRequestHandler):
         if action == "snapshot" and ok and snap is not None:
             snapshot_members = {k: snap[k] for k in ("snapshot_id", "snapshot_image_id", "snapshot_work_archive_sha256",
                                                      "snapshot_size_bytes", "snapshot_content_sha256")}
+        elif action == "snapshot_import" and ok and snap_import is not None:
+            snapshot_members = {
+                k: snap_import[k] for k in (
+                    "snapshot_id", "snapshot_image_id", "snapshot_work_archive_sha256",
+                    "snapshot_size_bytes", "snapshot_content_sha256", "snapshot_source_sandbox_id",
+                    "source_receipt_sha256", "source_binding_sha256",
+                )
+            }
         elif action == "create" and ok and fork is not None:
             # From the front's own map, never from the request or the answer.
             snapshot_members = {"snapshot_id": fork["snapshot_id"], "snapshot_content_sha256": fork["content"],

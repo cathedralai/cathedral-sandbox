@@ -126,6 +126,18 @@ case "${SEALED_ROOM_HEALTH_RESOURCES:-0}" in
   0|1) ;;
   *) echo "SEALED_ROOM_HEALTH_RESOURCES must be 0 or 1" >&2; exit 1 ;;
 esac
+# Hippius snapshot offload (AB#1187 / AB#897): default 0 (off) writes nothing, keeping room.env byte for byte.
+SNAPSHOT_OFFLOAD=${SEALED_ROOM_SNAPSHOT_OFFLOAD:-0}
+case "$SNAPSHOT_OFFLOAD" in
+  0|1) ;;
+  *) echo "SEALED_ROOM_SNAPSHOT_OFFLOAD must be 0 or 1" >&2; exit 1 ;;
+esac
+SNAPSHOT_S3_HOST=${SEALED_ROOM_SNAPSHOT_S3_HOST:-}
+if [ "$SNAPSHOT_OFFLOAD" = 1 ] && [ -n "$SNAPSHOT_S3_HOST" ]; then
+  if ! [[ "$SNAPSHOT_S3_HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[1-9][0-9]{0,4})?$ ]]; then
+    echo "SEALED_ROOM_SNAPSHOT_S3_HOST must be a lower-case host[:port]" >&2; exit 1
+  fi
+fi
 
 # Docker Hub mirrors for the guest's dockerd (daemon.json registry-mirrors, AB#854). Part of
 # the measured room.env. Unset keeps mirror.gcr.io, so a hotel that does not set it builds the
@@ -556,6 +568,11 @@ fi
 [ "$DISK_INTEGRITY" = off ] || echo "ROOM_DISK_INTEGRITY=$DISK_INTEGRITY" >> "$R/opt/room-kit/room.env"
 # Image cache: appended, never in the heredoc above, so a build with it off measures as before.
 [ -z "$IMAGE_CACHE_ENV" ] || echo "$IMAGE_CACHE_ENV" >> "$R/opt/room-kit/room.env"
+# Hippius snapshot offload (AB#1187): appended only when on, so an off build writes room.env byte for byte.
+if [ "$SNAPSHOT_OFFLOAD" = 1 ]; then
+  echo "ROOM_SNAPSHOT_OFFLOAD=1" >> "$R/opt/room-kit/room.env"
+  [ -z "$SNAPSHOT_S3_HOST" ] || echo "ROOM_SNAPSHOT_S3_HOST=$SNAPSHOT_S3_HOST" >> "$R/opt/room-kit/room.env"
+fi
 
 if [ -n "$VOLUME_ENV" ]; then
   { echo "# Synced volumes (AB#789): install.sh fetches the pinned restic and the receipts front runs the"

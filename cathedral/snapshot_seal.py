@@ -24,6 +24,7 @@ on any exception.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -35,8 +36,10 @@ from typing import Any, BinaryIO
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
 MAGIC = b"CSNAP1"
 SALT_BYTES = 8
@@ -51,6 +54,8 @@ OBJECT_INFO = b"cathedral.snapshot.object.v1"
 KEK_INFO = b"cathedral.snapshot-kek.v1"
 KEK_ID_LABEL = b"cathedral.snapshot-kek-id.v1"
 WRAP_SCHEMA = "cathedral.snapshot.dek-wrap/v1"
+X25519_WRAP_SCHEMA = "cathedral.snapshot.dek-wrap-x25519/v1"
+X25519_WRAP_INFO = b"cathedral.snapshot.dek-wrap-x25519.v1"
 MANIFEST_SCHEMA = "cathedral.snapshot.manifest/v1"
 
 OBJECT_NAMES = ("manifest.sealed", "work.tar.gz.sealed", "image.tar.sealed")
@@ -297,6 +302,145 @@ def unwrap_dek(wrap: Mapping[str, Any], kek: bytes, *, hotel: str, snapshot_id: 
             raise ValueError
         return AESGCM(kek).decrypt(nonce, sealed, _wrap_aad(hotel, snapshot_id, label))
     except (KeyError, ValueError, InvalidTag):
+        raise SnapshotSealError("wrap_does_not_open") from None
+
+
+def generate_x25519_keypair() -> tuple[bytes, str]:
+    """Generate a 32-byte X25519 keypair: (raw_private_32, raw_public_base64)."""
+    priv = X25519PrivateKey.generate()
+    priv_raw = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+    pub_raw = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    return priv_raw, base64.b64encode(pub_raw).decode("ascii")
+
+
+def x25519_public_b64(private_raw: bytes) -> str:
+    if not isinstance(private_raw, bytes) or len(private_raw) != KEY_BYTES:
+        raise SnapshotSealError("bad_key")
+    pub = X25519PrivateKey.from_private_bytes(private_raw).public_key()
+    return base64.b64encode(pub.public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
+
+
+def _x25519_wrap_aad(
+    *,
+    source_hotel: str,
+    target_hotel: str,
+    target_binding_sha256: str,
+    snapshot_id: str,
+    ephemeral_public_b64: str,
+) -> bytes:
+    return canonical({
+        "schema": X25519_WRAP_SCHEMA,
+        "source_hotel": source_hotel,
+        "target_hotel": target_hotel,
+        "target_binding_sha256": target_binding_sha256,
+        "snapshot_id": snapshot_id,
+        "ephemeral_public_b64": ephemeral_public_b64,
+    })
+
+
+def _decode_x25519_pub(public_b64: str) -> X25519PublicKey:
+    if not isinstance(public_b64, str) or not public_b64:
+        raise SnapshotSealError("bad_target_key")
+    try:
+        raw = base64.b64decode(public_b64, validate=True)
+        if len(raw) != KEY_BYTES:
+            raise ValueError
+        return X25519PublicKey.from_public_bytes(raw)
+    except ValueError:
+        raise SnapshotSealError("bad_target_key") from None
+
+
+def seal_dek_x25519(
+    dek: bytes,
+    recipient_public_b64: str,
+    *,
+    source_hotel: str,
+    target_hotel: str,
+    snapshot_id: str,
+    target_binding_sha256: str = "",
+) -> dict[str, str]:
+    """Seal *dek* to a target hotel's attested X25519 public key (AB#897 cross-hotel re-seal)."""
+    if not isinstance(dek, bytes) or len(dek) != KEY_BYTES:
+        raise SnapshotSealError("bad_key")
+    if not HOTEL_RE.fullmatch(source_hotel) or not HOTEL_RE.fullmatch(target_hotel):
+        raise SnapshotSealError("bad_hotel")
+    if not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+        raise SnapshotSealError("bad_snapshot_id")
+    if target_binding_sha256 and not SHA256_RE.fullmatch(target_binding_sha256):
+        raise SnapshotSealError("bad_binding")
+    recipient = _decode_x25519_pub(recipient_public_b64)
+    eph = X25519PrivateKey.generate()
+    shared = eph.exchange(recipient)
+    if shared == bytes(KEY_BYTES):
+        raise SnapshotSealError("bad_target_key")
+    eph_pub_b64 = base64.b64encode(eph.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
+    aad = _x25519_wrap_aad(
+        source_hotel=source_hotel,
+        target_hotel=target_hotel,
+        target_binding_sha256=target_binding_sha256,
+        snapshot_id=snapshot_id,
+        ephemeral_public_b64=eph_pub_b64,
+    )
+    info = X25519_WRAP_INFO + b"\0" + hashlib.sha256(aad).digest()
+    wk = HKDF(algorithm=hashes.SHA256(), length=KEY_BYTES, salt=None, info=info).derive(shared)
+    nonce = os.urandom(12)
+    sealed = AESGCM(wk).encrypt(nonce, dek, aad)
+    return {
+        "schema": X25519_WRAP_SCHEMA,
+        "source_hotel": source_hotel,
+        "target_hotel": target_hotel,
+        "target_binding_sha256": target_binding_sha256,
+        "ephemeral_public_b64": eph_pub_b64,
+        "nonce": nonce.hex(),
+        "ciphertext": sealed.hex(),
+    }
+
+
+def open_dek_x25519(
+    wrap: Mapping[str, Any],
+    private_raw: bytes,
+    *,
+    source_hotel: str,
+    target_hotel: str,
+    snapshot_id: str,
+    target_binding_sha256: str = "",
+) -> bytes:
+    """Open a cross-hotel X25519 DEK wrap, verifying hotel, snapshot and binding AAD."""
+    if not isinstance(wrap, Mapping) or wrap.get("schema") != X25519_WRAP_SCHEMA:
+        raise SnapshotSealError("wrap_does_not_open")
+    if not isinstance(private_raw, bytes) or len(private_raw) != KEY_BYTES:
+        raise SnapshotSealError("bad_key")
+    if wrap.get("source_hotel") != source_hotel or wrap.get("target_hotel") != target_hotel:
+        raise SnapshotSealError("wrap_does_not_open")
+    wrap_binding = wrap.get("target_binding_sha256")
+    if not isinstance(wrap_binding, str):
+        raise SnapshotSealError("wrap_does_not_open")
+    if target_binding_sha256 and wrap_binding != target_binding_sha256:
+        raise SnapshotSealError("wrap_does_not_open")
+    if wrap_binding and not SHA256_RE.fullmatch(wrap_binding):
+        raise SnapshotSealError("wrap_does_not_open")
+    try:
+        eph_pub_b64 = str(wrap["ephemeral_public_b64"])
+        eph_pub = _decode_x25519_pub(eph_pub_b64)
+        priv = X25519PrivateKey.from_private_bytes(private_raw)
+        shared = priv.exchange(eph_pub)
+        if shared == bytes(KEY_BYTES):
+            raise ValueError
+        nonce = bytes.fromhex(str(wrap["nonce"]))
+        sealed = bytes.fromhex(str(wrap["ciphertext"]))
+        if len(nonce) != 12 or len(sealed) != KEY_BYTES + TAG_BYTES:
+            raise ValueError
+        aad = _x25519_wrap_aad(
+            source_hotel=source_hotel,
+            target_hotel=target_hotel,
+            target_binding_sha256=wrap_binding,
+            snapshot_id=snapshot_id,
+            ephemeral_public_b64=eph_pub_b64,
+        )
+        info = X25519_WRAP_INFO + b"\0" + hashlib.sha256(aad).digest()
+        wk = HKDF(algorithm=hashes.SHA256(), length=KEY_BYTES, salt=None, info=info).derive(shared)
+        return AESGCM(wk).decrypt(nonce, sealed, aad)
+    except (KeyError, ValueError, InvalidTag, SnapshotSealError):
         raise SnapshotSealError("wrap_does_not_open") from None
 
 

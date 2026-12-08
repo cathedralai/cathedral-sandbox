@@ -588,9 +588,58 @@ def main(argv):
         return 0
 
     if cmd == "save":
+        ref = argv[-1]
         with Locked() as st:
-            st.setdefault("saved", []).append(argv[-1])
-        return 1 if b.get("save_fail") else 0
+            st.setdefault("saved", []).append(ref)
+            present = ref in st["images"]
+            image_id = image_id_for(ref, b)
+        if b.get("save_fail") or not present:
+            print(f"Error response from daemon: No such image: {ref}", file=sys.stderr)
+            return 1
+        import io, tarfile
+        manifest = json.dumps([{"RepoTags": [ref], "ImageId": image_id}]).encode("utf-8")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            info = tarfile.TarInfo("manifest.json")
+            info.size = len(manifest)
+            tf.addfile(info, io.BytesIO(manifest))
+        raw = buf.getvalue()
+        if "-o" in argv:
+            with open(argv[argv.index("-o") + 1], "wb") as out_f:
+                out_f.write(raw)
+        else:
+            sys.stdout.buffer.write(raw)
+            sys.stdout.buffer.flush()
+        return 0
+
+    if cmd == "load":
+        if b.get("load_fail"):
+            print("Error response from daemon: load failed", file=sys.stderr)
+            return 1
+        import io, tarfile
+        raw = sys.stdin.buffer.read()
+        try:
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+                mf = tf.extractfile("manifest.json")
+                entries = json.loads(mf.read().decode("utf-8")) if mf else []
+        except Exception:
+            print("Error response from daemon: invalid tar archive", file=sys.stderr)
+            return 1
+        loaded_tags = []
+        with Locked() as st:
+            ids = st["behaviour"].setdefault("image_ids", {})
+            for entry in entries:
+                img_id = entry.get("ImageId")
+                for tag in entry.get("RepoTags") or []:
+                    if tag not in st["images"]:
+                        st["images"].append(tag)
+                    if img_id:
+                        ids[tag] = img_id
+                    loaded_tags.append(tag)
+            st.setdefault("loaded", []).extend(loaded_tags)
+        for tag in loaded_tags:
+            print(f"Loaded image: {tag}")
+        return 0
 
     if cmd == "build":
         tag = argv[argv.index("-t") + 1]

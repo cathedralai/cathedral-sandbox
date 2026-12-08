@@ -248,10 +248,24 @@ fetch "$RESTIC_URL" sha256 "$RESTIC_SHA256" "$ROOM_OPT/cache/restic-$RESTIC_VERS
   "$ROOM_OPT/cache/restic-$RESTIC_VERSION.bz2" "$ROOM_OPT/bin/restic.new"
 chmod 0755 "$ROOM_OPT/bin/restic.new" && mv "$ROOM_OPT/bin/restic.new" "$ROOM_OPT/bin/restic"
 fi
+if [ "${ROOM_SNAPSHOT_OFFLOAD:-0}" = 1 ]; then
+# Hippius snapshot offload (AB#1187): pinned upstream rclone 1.76.0 (#955). Off: nothing is fetched.
+fetch "$RCLONE_URL" sha256 "$RCLONE_SHA256" "$ROOM_OPT/cache/rclone-v$RCLONE_VERSION-linux-amd64.zip"
+"$ROOM_OPT/venv/bin/python" -c 'import shutil, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    member = next(n for n in zf.namelist() if n.endswith("/rclone"))
+    with zf.open(member) as src, open(sys.argv[2], "wb") as dst:
+        shutil.copyfileobj(src, dst)' \
+  "$ROOM_OPT/cache/rclone-v$RCLONE_VERSION-linux-amd64.zip" "$ROOM_OPT/bin/rclone.new"
+chmod 0755 "$ROOM_OPT/bin/rclone.new" && mv "$ROOM_OPT/bin/rclone.new" "$ROOM_OPT/bin/rclone"
+fi
 chown -R root:root "$ROOM_OPT/bin" "$ROOM_OPT/src" "$ROOM_OPT/gvisor-$GVISOR_RELEASE"
 
 # ---------------------------------------------------------------- 6. service user
 id poolroom >/dev/null 2>&1 || { useradd --system --home-dir /var/lib/pool-room --shell /usr/sbin/nologin poolroom; mark "user:poolroom"; }
+if [ -f /run/sealed-snapshot-kek ]; then
+  chgrp poolroom /run/sealed-snapshot-kek && chmod 0440 /run/sealed-snapshot-kek
+fi
 
 # ---------------------------------------------------------------- 7. room Docker daemon (runsc default)
 # The firewall for room bridges comes from room-net.sh and the bridge settings;
