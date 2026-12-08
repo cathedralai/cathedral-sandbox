@@ -351,8 +351,11 @@ class SandboxApplication:
         self._add("GET", s + r"/(?P<id>[^/]+)/desktop", self.desktop)
         self._add("GET", s + r"/(?P<id>[^/]+)/logs", self.logs)
         self._add("GET", r"/v1/snapshots", self.list_snapshots)
+        self._add("POST", r"/v1/snapshots/import", self.import_snapshot)
         self._add("DELETE", r"/v1/snapshots/(?P<id>[^/]+)", self.delete_snapshot)
         self._add("POST", r"/v1/snapshots/(?P<id>[^/]+)/push", self.push_snapshot)
+        self._add("POST", r"/v1/snapshots/(?P<id>[^/]+)/offload", self.offload_snapshot)
+        self._add("POST", r"/v1/snapshots/(?P<id>[^/]+)/reseal", self.reseal_snapshot)
         w = r"/v1/workspaces"
         self._add("POST", w, self.create_workspace)
         self._add("GET", w, self.list_workspaces)
@@ -766,6 +769,46 @@ class SandboxApplication:
             push(id, image=image.image, registry_auth=image.registry_auth, owner=owner),
         )
 
+    def offload_snapshot(self, *, id, headers, body, api_key, **_):
+        payload = self._json(body)
+        offload = getattr(self.provider, "offload_snapshot", None)
+        if offload is None:
+            return Response.error(501, "offload_not_supported", "this runtime cannot offload a snapshot")
+        owner = self._owner(headers, api_key) if getattr(self.provider, "takes_owner", False) else None
+        # Optional receipt + binding bundle injected by the local receipts front (never trusted from external callers).
+        snap_receipt_hdr = headers.get("X-Room-Snapshot-Receipt") or headers.get("x-room-snapshot-receipt")
+        snap_binding_hdr = headers.get("X-Room-Snapshot-Binding") or headers.get("x-room-snapshot-binding")
+        receipt_bundle: str | None = None
+        if snap_receipt_hdr and snap_binding_hdr:
+            try:
+                rc_raw = base64.urlsafe_b64decode(snap_receipt_hdr + "=" * (-len(snap_receipt_hdr) % 4))
+                bd_raw = base64.urlsafe_b64decode(snap_binding_hdr + "=" * (-len(snap_binding_hdr) % 4))
+                receipt_bundle = json.dumps(
+                    {"receipt": json.loads(rc_raw), "binding": json.loads(bd_raw)},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                )
+            except (ValueError, UnicodeDecodeError):
+                receipt_bundle = None
+        return Response.json(200, offload(id, payload, owner=owner, snapshot_receipt=receipt_bundle))
+
+    def reseal_snapshot(self, *, id, headers, body, api_key, **_):
+        payload = self._json(body)
+        reseal = getattr(self.provider, "reseal_snapshot", None)
+        if reseal is None:
+            return Response.error(501, "reseal_not_supported", "this runtime cannot reseal a snapshot")
+        owner = self._owner(headers, api_key) if getattr(self.provider, "takes_owner", False) else None
+        return Response.json(200, reseal(id, payload, owner=owner))
+
+    def import_snapshot(self, *, headers, body, api_key, **_):
+        payload = self._json(body)
+        importer = getattr(self.provider, "import_snapshot", None)
+        if importer is None:
+            return Response.error(501, "import_not_supported", "this runtime cannot import a snapshot")
+        owner = self._owner(headers, api_key) if getattr(self.provider, "takes_owner", False) else None
+        return Response.json(200, importer(payload, owner=owner, api_key=api_key))
+
     def delete_snapshot(self, *, id, headers, api_key, **_):
         owner = self._owner(headers, api_key) if getattr(self.provider, "takes_owner", False) else None
         detailed = getattr(self.provider, "delete_snapshot_ex", None)
@@ -1098,8 +1141,11 @@ _PATH_ITEMS: list[tuple[str, str, str, str]] = [
     ("/v1/sandbox-templates/{uid}", "get", "Get sandbox template", "Agent IDE G6"),
     ("/v1/sandboxes/{id}/logs", "get", "Container + exec logs", "§3.13; kept 24 h after delete; entrypoint log from ?entrypoint_cursor= (AB#419)"),
     ("/v1/snapshots", "get", "List snapshots", "§3.5"),
+    ("/v1/snapshots/import", "post", "Import an offloaded sealed snapshot from Hippius", "AB#1187/AB#897"),
     ("/v1/snapshots/{id}", "delete", "Delete a snapshot", "§3.5"),
     ("/v1/snapshots/{id}/push", "post", "Push a snapshot image to a registry", "§3.5"),
+    ("/v1/snapshots/{id}/offload", "post", "Seal and offload a snapshot to Hippius", "AB#1187"),
+    ("/v1/snapshots/{id}/reseal", "post", "Re-seal a snapshot DEK to an attested target hotel", "AB#897"),
     ("/v1/images/prefetch", "post", "Prefetch an image", "§3.9"),
     ("/v1/images/build", "post", "Build an image from a Dockerfile and a context", "§3.9"),
     ("/v1/images", "get", "Images this caller holds on the hotel", "§3.9"),

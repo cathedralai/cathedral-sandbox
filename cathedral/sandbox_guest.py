@@ -14,6 +14,7 @@ import base64
 import contextlib
 import hashlib
 import http.client
+import io
 import json
 import math
 import os
@@ -36,7 +37,7 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
@@ -970,11 +971,12 @@ class _DockerSocketConnection(http.client.HTTPConnection):
 class DockerClient:
     """Real docker CLI only — every call hits the local daemon."""
 
-    def __init__(self, *, kata_runtime: str | None = None) -> None:
+    def __init__(self, *, kata_runtime: str | None = None, extra_env: Mapping[str, str] | None = None) -> None:
         self.kata_runtime = kata_runtime or os.environ.get("CATHEDRAL_KATA_RUNTIME", "kata-runtime")
         # Optional OCI runtime for non-Kata guests (for example runsc). Empty means
         # the daemon default runtime.
         self.guest_runtime = os.environ.get("CATHEDRAL_DOCKER_RUNTIME", "").strip() or None
+        self.extra_env: dict[str, str] | None = dict(extra_env) if extra_env is not None else None
         self.dind = DindConfig.from_env()
         self.pull_gate = PullGate.from_env()
         # Anonymous Hub tag -> the manifest digest registry-1.docker.io gave it at the last pull.
@@ -1004,7 +1006,10 @@ class DockerClient:
         With output_cap, at most cap + 1 bytes of each stream are kept (the
         extra byte shows the overflow) and the rest is drained and dropped.
         """
-        merged = None if env is None else {**os.environ, **dict(env)}
+        if env is None and self.extra_env is None:
+            merged = None
+        else:
+            merged = {**os.environ, **(self.extra_env or {}), **(dict(env) if env is not None else {})}
         try:
             if output_cap is None:
                 raw = subprocess.run(argv, capture_output=True, timeout=timeout, input=input_bytes, check=False, env=merged)
@@ -2695,10 +2700,25 @@ class DockerGuestProvider:
         use_kata: bool = False,
         default_image: str = "alpine:3.20",
         inner: InMemorySandboxProvider | None = None,
+        client: DockerClient | None = None,
+        snapshot_kek: bytes | None = None,
+        snapshot_cluster_kek: bytes | None = None,
+        snapshot_x25519_private: bytes | None = None,
+        snapshot_hotel_name: str | None = None,
+        snapshot_binding_sha256: str | None = None,
+        rclone_bin: str | None = None,
     ) -> None:
-        self._client = DockerClient()
+        self._client = client if client is not None else DockerClient()
         self._use_kata = use_kata
         self._default_image = default_image
+        self._snapshot_kek = snapshot_kek
+        self._snapshot_cluster_kek = snapshot_cluster_kek
+        self._snapshot_x25519_private = snapshot_x25519_private
+        self._snapshot_hotel_name = snapshot_hotel_name
+        self._snapshot_binding_sha256 = snapshot_binding_sha256 or ""
+        self._rclone_bin = rclone_bin
+        self._snapshot_offload: dict[str, dict[str, Any]] = {}  # snap_id -> offload metadata & K1-wrapped DEK
+        self._snapshot_offload_inflight: set[str] = set()  # snap_ids with an offload currently running
         self._guests: dict[str, GuestRecord] = {}
         self._snapshot_images: dict[str, str] = {}
         # Reconcile state, all under self._inner._lock (see _converge): room id -> what the engine last said.
@@ -4986,6 +5006,7 @@ class DockerGuestProvider:
             self._doom_image_locked(snap_id)
         self._snapshot_meta.pop(snap_id, None)
         self._snapshot_owners.pop(snap_id, None)
+        self._snapshot_offload.pop(snap_id, None)
         image = self._snapshot_images.pop(snap_id, None)
         removed = True
         if image:
@@ -5021,6 +5042,517 @@ class DockerGuestProvider:
             # key on this hotel with no pull and no credentials.
             self._client.run(["docker", "image", "rm", image], timeout=60.0)
         return {"snapshot_id": snap_id, "image": image, "digest": digest, "includes_work": False}
+
+    # ------------------------------------------------------------------ Hippius snapshot offload / reseal / import (AB#1187, AB#897)
+    def _require_snapshot_offload_enabled(self) -> tuple[Any, Any]:
+        """Lazy-load snapshot_seal and snapshot_offload only when ROOM_SNAPSHOT_OFFLOAD=1."""
+        if os.environ.get("ROOM_SNAPSHOT_OFFLOAD", "0").strip() != "1":
+            raise SandboxOpError("snapshot_offload_disabled", 404, "snapshot offload is disabled on this hotel")
+        from cathedral import snapshot_offload as so
+        from cathedral import snapshot_seal as ss
+
+        return ss, so
+
+    def _snapshot_hotel_id(self) -> str:
+        if self._snapshot_hotel_name:
+            return self._snapshot_hotel_name
+        return os.environ.get("ROOM_HOTEL_NAME", "").strip()
+
+    def offload_snapshot(
+        self,
+        snapshot_id: str,
+        payload: Mapping[str, Any],
+        *,
+        owner: str | None = None,
+        snapshot_receipt: str | None = None,
+    ) -> dict[str, Any]:
+        """Seal and upload a local snapshot to Hippius using the broker's scoped sub-token (AB#1187 Step 2)."""
+        ss, so = self._require_snapshot_offload_enabled()
+        snap_id = self._snapshot_by_id(snapshot_id)
+        if snap_id is None:
+            raise SandboxOpError("snapshot_not_found", 404, f"no snapshot {snapshot_id} on this host")
+        if owner is not None:
+            self._require_snapshot_owner(snap_id, owner)
+
+        kek, cluster_kek = so.resolve_keks(
+            explicit_kek=self._snapshot_kek,
+            explicit_cluster_kek=self._snapshot_cluster_kek,
+        )
+        if kek is None:
+            raise SandboxOpError("snapshot_offload_nokey", 503, "snapshot encryption key is not available on this hotel", retry_after=30)
+
+        hotel_hint = self._snapshot_hotel_id() or None
+        try:
+            target = so.validate_s3_target(payload, expected_snapshot_id=snap_id, expected_hotel=hotel_hint)
+            rclone_bin = so.resolve_rclone_bin(self._rclone_bin)
+        except so.SnapshotOffloadError as exc:
+            raise SandboxOpError(exc.code, exc.http_status, exc.message, retry_after=exc.retry_after) from None
+
+        with self._inner._lock:  # noqa: SLF001
+            if snap_id in self._snapshot_offload_inflight:
+                raise SandboxOpError(
+                    "snapshot_offload_in_progress",
+                    409,
+                    f"snapshot {snap_id} offload is already in progress",
+                    retry_after=30,
+                )
+            self._snapshot_offload_inflight.add(snap_id)
+
+        try:
+            pin = self._pin_snapshot(snap_id)
+            info = self._inner.snapshot_archive_info(snap_id)
+            if info is None:
+                raise SandboxOpError("snapshot_not_found", 404, f"no snapshot {snap_id} on this host")
+            tar_path, rec, raw_api_key, cap = info
+            with self._inner._lock:  # noqa: SLF001
+                snap_owner = self._snapshot_owners.get(snap_id) or owner_id(raw_api_key, None)
+                meta = dict(self._snapshot_meta.get(snap_id) or {})
+            work_sha = meta.get("work_archive_sha256") or (cap.get("result") or {}).get("work_archive_sha256")
+            if not work_sha or not tar_path.is_file():
+                raise SandboxOpError("snapshot_corrupt", 409, f"snapshot {snap_id} archive is missing")
+
+            dek = ss.new_dek()
+            api_key_sha = hashlib.sha256((raw_api_key or "").encode("utf-8")).hexdigest()
+            created_iso = rec.created_at.isoformat() if rec.created_at else datetime.now(timezone.utc).isoformat()
+            try:
+                work_info = so.seal_file_to_rclone(
+                    tar_path,
+                    rclone_bin=rclone_bin,
+                    target=target,
+                    object_name="work.tar.gz.sealed",
+                    dek=dek,
+                    snapshot_id=snap_id,
+                )
+                if work_info["plain_sha256"] != work_sha:
+                    raise SandboxOpError("snapshot_corrupt", 409, f"snapshot {snap_id} archive hash mismatch during offload")
+
+                if not self._pin_still_holds(pin):
+                    raise SandboxOpError("snapshot_not_found", 404, f"snapshot {snap_id} was removed during offload")
+
+                image_info = so.docker_save_sealed_to_rclone(
+                    pin.image_name,
+                    docker_env=self._client.extra_env,
+                    rclone_bin=rclone_bin,
+                    target=target,
+                    dek=dek,
+                    snapshot_id=snap_id,
+                )
+                manifest_raw = ss.build_manifest(
+                    hotel=target.hotel,
+                    snapshot_id=snap_id,
+                    name=rec.name,
+                    labels=dict(rec.labels or {}),
+                    created_at=created_iso,
+                    ttl_seconds=rec.ttl_seconds,
+                    size_bytes=rec.size_bytes,
+                    owner_id=snap_owner,
+                    api_key_sha256=api_key_sha,
+                    committed_image_id=pin.image_id,
+                    work_archive_sha256=work_sha,
+                    work=work_info,
+                    image=image_info,
+                    snapshot_receipt=snapshot_receipt,
+                )
+                manifest_info = so.seal_bytes_to_rclone(
+                    manifest_raw,
+                    rclone_bin=rclone_bin,
+                    target=target,
+                    object_name="manifest.sealed",
+                    dek=dek,
+                    snapshot_id=snap_id,
+                )
+
+                # Spec 3.3: read back every object in full and verify sealed length + sha256
+                # (plus open and parse manifest.sealed) before reporting stored.
+                so.rclone_cat_verify(
+                    rclone_bin,
+                    target,
+                    "work.tar.gz.sealed",
+                    expected_bytes=work_info["sealed_bytes"],
+                    expected_sha256=work_info["sealed_sha256"],
+                )
+                so.rclone_cat_verify(
+                    rclone_bin,
+                    target,
+                    "image.tar.sealed",
+                    expected_bytes=image_info["sealed_bytes"],
+                    expected_sha256=image_info["sealed_sha256"],
+                )
+                readback_manifest_sealed = so.rclone_cat_verify(
+                    rclone_bin,
+                    target,
+                    "manifest.sealed",
+                    expected_bytes=manifest_info["sealed_bytes"],
+                    expected_sha256=manifest_info["sealed_sha256"],
+                    collect_max=manifest_info["sealed_bytes"] + 16,
+                )
+                opened_buf = io.BytesIO()
+                ss.open_stream(
+                    io.BytesIO(readback_manifest_sealed),
+                    opened_buf,
+                    dek=dek,
+                    snapshot_id=snap_id,
+                    name="manifest.sealed",
+                    max_plain_bytes=len(manifest_raw),
+                )
+                ss.parse_manifest(opened_buf.getvalue(), hotel=target.hotel, snapshot_id=snap_id)
+            except so.SnapshotOffloadError as exc:
+                raise SandboxOpError(exc.code, exc.http_status, exc.message, retry_after=exc.retry_after) from None
+            except ss.SnapshotSealError as exc:
+                raise SandboxOpError("snapshot_offload_verify_failed", 502, f"manifest verify failed ({exc.code})") from None
+
+            manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+            sealed_bytes = work_info["sealed_bytes"] + image_info["sealed_bytes"] + manifest_info["sealed_bytes"]
+            k1_wrap = ss.wrap_dek(dek, kek, hotel=target.hotel, snapshot_id=snap_id)
+            key_wraps: list[dict[str, str]] = [k1_wrap]
+            if cluster_kek is not None:
+                key_wraps.append(ss.wrap_dek(dek, cluster_kek, hotel=target.hotel, snapshot_id=snap_id))
+
+            with self._inner._lock:  # noqa: SLF001
+                if not self._pin_still_holds(pin):
+                    raise SandboxOpError("snapshot_not_found", 404, f"snapshot {snap_id} was removed during offload")
+                self._snapshot_offload[snap_id] = {
+                    "hotel": target.hotel,
+                    "state": "stored",
+                    "k1_wrap": k1_wrap,
+                    "manifest_sha256": manifest_sha,
+                    "sealed_bytes": sealed_bytes,
+                }
+
+            return {
+                "snapshot_id": snap_id,
+                "state": "stored",
+                "sealed_bytes": sealed_bytes,
+                "manifest_sha256": manifest_sha,
+                "key_wraps": key_wraps,
+            }
+        finally:
+            with self._inner._lock:  # noqa: SLF001
+                self._snapshot_offload_inflight.discard(snap_id)
+
+    def reseal_snapshot(
+        self,
+        snapshot_id: str,
+        payload: Mapping[str, Any],
+        *,
+        owner: str | None = None,
+    ) -> dict[str, Any]:
+        """Re-wrap an offloaded snapshot's DEK to an attested target hotel without exposing plaintext DEK."""
+        ss, so = self._require_snapshot_offload_enabled()
+        snap_id = self._snapshot_by_id(snapshot_id)
+        if snap_id is None:
+            raise SandboxOpError("snapshot_not_found", 404, f"no snapshot {snapshot_id} on this host")
+        if owner is not None:
+            self._require_snapshot_owner(snap_id, owner)
+        if not isinstance(payload, Mapping):
+            raise SandboxOpError("invalid_reseal_request", 400, "request body must be a JSON object")
+
+        target_hotel = payload.get("target_hotel")
+        if not isinstance(target_hotel, str) or not ss.HOTEL_RE.fullmatch(target_hotel):
+            raise SandboxOpError("invalid_reseal_request", 400, "invalid target_hotel")
+        target_binding = payload.get("target_binding_sha256") or ""
+        if not isinstance(target_binding, str) or (target_binding and not ss.SHA256_RE.fullmatch(target_binding)):
+            raise SandboxOpError("invalid_reseal_request", 400, "invalid target_binding_sha256")
+        if payload.get("target_x25519_public_b64") is not None:
+            raise SandboxOpError(
+                "snapshot_reseal_x25519_unverified",
+                422,
+                "caller-supplied target_x25519_public_b64 is refused until target attestation verification is wired",
+            )
+
+        kek, cluster_kek = so.resolve_keks(
+            explicit_kek=self._snapshot_kek,
+            explicit_cluster_kek=self._snapshot_cluster_kek,
+        )
+        if kek is None:
+            raise SandboxOpError("snapshot_offload_nokey", 503, "snapshot encryption key is not available on this hotel", retry_after=30)
+
+        with self._inner._lock:  # noqa: SLF001
+            offload = dict(self._snapshot_offload.get(snap_id) or {})
+        k1_wrap = offload.get("k1_wrap")
+        source_hotel = offload.get("hotel") or self._snapshot_hotel_id()
+        if not k1_wrap or not source_hotel:
+            raise SandboxOpError("snapshot_not_offloaded", 404, f"snapshot {snap_id} has not been offloaded on this hotel")
+
+        try:
+            dek = ss.unwrap_dek(k1_wrap, kek, hotel=source_hotel, snapshot_id=snap_id)
+        except ss.SnapshotSealError:
+            raise SandboxOpError("snapshot_wrap_unopenable", 500, "failed to open local snapshot DEK wrap") from None
+
+        try:
+            if target_hotel == source_hotel:
+                new_wrap = ss.wrap_dek(dek, kek, hotel=target_hotel, snapshot_id=snap_id)
+            elif cluster_kek is not None:
+                new_wrap = ss.wrap_dek(dek, cluster_kek, hotel=target_hotel, snapshot_id=snap_id)
+            else:
+                raise SandboxOpError(
+                    "snapshot_reseal_target_key_required",
+                    422,
+                    "cross-hotel reseal requires a configured shared snapshot KEK until attested target key verification is wired",
+                )
+        except ss.SnapshotSealError as exc:
+            raise SandboxOpError(exc.code, 400, f"reseal failed ({exc.code})") from None
+
+        return {"snapshot_id": snap_id, "target_hotel": target_hotel, "key_wrap": new_wrap}
+
+    def import_snapshot(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        owner: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch, verify, decrypt and register a snapshot from Hippius (AB#1187 Step 4, AB#897)."""
+        ss, so = self._require_snapshot_offload_enabled()
+        if not isinstance(payload, Mapping):
+            raise SandboxOpError("invalid_import_request", 400, "request body must be a JSON object")
+        snap_id = payload.get("snapshot_id")
+        if not isinstance(snap_id, str) or not ss.SNAPSHOT_ID_RE.fullmatch(snap_id):
+            raise SandboxOpError("invalid_snapshot_id", 400, "invalid snapshot_id")
+        source_hotel = payload.get("source_hotel")
+        if not isinstance(source_hotel, str) or not ss.HOTEL_RE.fullmatch(source_hotel):
+            raise SandboxOpError("invalid_import_request", 400, "invalid source_hotel")
+
+        kek, cluster_kek = so.resolve_keks(
+            explicit_kek=self._snapshot_kek,
+            explicit_cluster_kek=self._snapshot_cluster_kek,
+        )
+        keks = [k for k in (kek, cluster_kek) if k is not None]
+        target_hotel = self._snapshot_hotel_id() or source_hotel
+        if not keks and self._snapshot_x25519_private is None:
+            raise SandboxOpError("snapshot_offload_nokey", 503, "snapshot encryption key is not available on this hotel", retry_after=30)
+
+        try:
+            target = so.validate_s3_target(payload, expected_snapshot_id=snap_id, expected_hotel=source_hotel)
+            rclone_bin = so.resolve_rclone_bin(self._rclone_bin)
+            dek = so.unwrap_dek_candidates(
+                key_wrap=payload.get("key_wrap"),
+                key_wraps=payload.get("key_wraps"),
+                keks=keks,
+                x25519_private=self._snapshot_x25519_private,
+                source_hotel=source_hotel,
+                target_hotel=target_hotel,
+                snapshot_id=snap_id,
+                target_binding_sha256=self._snapshot_binding_sha256,
+            )
+            manifest, manifest_raw = so.fetch_and_parse_manifest(
+                rclone_bin=rclone_bin,
+                target=target,
+                dek=dek,
+                expected_manifest_sha256=payload.get("manifest_sha256") if isinstance(payload.get("manifest_sha256"), str) else None,
+            )
+        except so.SnapshotOffloadError as exc:
+            raise SandboxOpError(exc.code, exc.http_status, exc.message, retry_after=exc.retry_after) from None
+
+        # Verify tenant ownership: guest suffix must match across hotels (and full owner when unbrokered).
+        effective_owner = owner if owner is not None else owner_id(api_key, None)
+        manifest_owner = str(manifest["owner_id"])
+        manifest_guest = manifest_owner.split(":", 1)[1] if ":" in manifest_owner else ""
+        caller_guest = effective_owner.split(":", 1)[1] if ":" in effective_owner else ""
+        if manifest_guest or caller_guest:
+            if manifest_guest != caller_guest:
+                raise SandboxOpError("snapshot_owner_mismatch", 403, "snapshot belongs to another guest")
+        elif manifest_owner != effective_owner:
+            raise SandboxOpError("snapshot_owner_mismatch", 403, "snapshot belongs to another owner")
+
+        try:
+            created_at = datetime.fromisoformat(manifest["created_at"])
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise SandboxOpError("snapshot_corrupt", 409, "invalid created_at in snapshot manifest") from None
+        ttl_seconds = int(manifest["ttl_seconds"])
+        if datetime.now(timezone.utc) - created_at >= timedelta(seconds=ttl_seconds):
+            raise SandboxOpError("snapshot_expired", 410, f"snapshot {snap_id} has expired")
+
+        committed_image_id = manifest["committed_image_id"]
+        work_sha = manifest["work_archive_sha256"]
+        work_spec = manifest["objects"]["work.tar.gz.sealed"]
+        image_spec = manifest["objects"]["image.tar.sealed"]
+        image_name = f"cathedral-snap-{snap_id}:latest"
+
+        # Parse embedded source snapshot receipt bundle (if present in manifest).
+        source_receipt_doc: dict[str, Any] | None = None
+        source_binding_doc: dict[str, Any] | None = None
+        source_sandbox_id = "imported"
+        raw_receipt_field = manifest.get("snapshot_receipt")
+        if isinstance(raw_receipt_field, str) and raw_receipt_field:
+            try:
+                bundle = json.loads(raw_receipt_field)
+                if isinstance(bundle, dict):
+                    if isinstance(bundle.get("receipt"), dict):
+                        source_receipt_doc = bundle["receipt"]
+                        st = source_receipt_doc.get("statement")
+                        if isinstance(st, dict):
+                            src_room = st.get("sandbox_id") or st.get("snapshot_source_sandbox_id")
+                            if isinstance(src_room, str) and src_room:
+                                source_sandbox_id = src_room
+                    if isinstance(bundle.get("binding"), dict):
+                        source_binding_doc = bundle["binding"]
+            except ValueError:
+                pass
+
+        # Idempotent check: if this snapshot is already imported with identical content and owner, return 200.
+        existing_id = self._snapshot_by_id(snap_id)
+        if existing_id is not None:
+            with self._inner._lock:  # noqa: SLF001
+                existing_owner = self._snapshot_owners.get(snap_id)
+                existing_meta = dict(self._snapshot_meta.get(snap_id) or {})
+            if (
+                existing_owner == effective_owner
+                and existing_meta.get("committed_image_id") == committed_image_id
+                and existing_meta.get("work_archive_sha256") == work_sha
+                and self._image_id_of(image_name) == committed_image_id
+            ):
+                return {
+                    "imported": True,
+                    "snapshot_id": snap_id,
+                    "source_hotel": source_hotel,
+                    "size_bytes": int(manifest["size_bytes"]),
+                    "committed_image_id": committed_image_id,
+                    "work_archive_sha256": work_sha,
+                    "source_sandbox_id": source_sandbox_id,
+                    **({"source_snapshot_receipt": source_receipt_doc} if source_receipt_doc is not None else {}),
+                    **({"source_binding": source_binding_doc} if source_binding_doc is not None else {}),
+                }
+            raise SandboxOpError("snapshot_conflict", 409, f"snapshot {snap_id} already exists with different content")
+
+        # Pre-flight quota and TTL check BEFORE downloading work/image archives or running docker load.
+        size_bytes = int(manifest["size_bytes"])
+        self._inner.begin_import(snap_id, size_bytes=size_bytes, ttl_seconds=ttl_seconds)
+
+        work_tmp = self._inner._base / f".import-{snap_id}-{uuid.uuid4().hex[:8]}.tar.gz"  # noqa: SLF001
+        img_tmp = self._inner._base / f".import-{snap_id}-{uuid.uuid4().hex[:8]}.image.tar"  # noqa: SLF001
+        loaded_image = False
+        granted: tuple[str, str] | None = None
+        try:
+            with work_tmp.open("wb") as wfh:
+                work_opened = so.rclone_cat_open(
+                    rclone_bin,
+                    target,
+                    "work.tar.gz.sealed",
+                    wfh,
+                    dek=dek,
+                    snapshot_id=snap_id,
+                    max_plain_bytes=work_spec["plain_bytes"],
+                )
+            if (
+                work_opened["plain_bytes"] != work_spec["plain_bytes"]
+                or work_opened["plain_sha256"] != work_spec["plain_sha256"]
+                or work_opened["plain_sha256"] != work_sha
+                or work_opened["sealed_bytes"] != work_spec["sealed_bytes"]
+                or work_opened["sealed_sha256"] != work_spec["sealed_sha256"]
+            ):
+                raise SandboxOpError("snapshot_corrupt", 409, f"snapshot {snap_id} work archive failed manifest check")
+
+            with img_tmp.open("wb") as ifh:
+                image_opened = so.rclone_cat_open(
+                    rclone_bin,
+                    target,
+                    "image.tar.sealed",
+                    ifh,
+                    dek=dek,
+                    snapshot_id=snap_id,
+                    max_plain_bytes=image_spec["plain_bytes"],
+                )
+            if (
+                image_opened["plain_bytes"] != image_spec["plain_bytes"]
+                or image_opened["plain_sha256"] != image_spec["plain_sha256"]
+                or image_opened["sealed_bytes"] != image_spec["sealed_bytes"]
+                or image_opened["sealed_sha256"] != image_spec["sealed_sha256"]
+            ):
+                raise SandboxOpError("snapshot_corrupt", 409, f"snapshot {snap_id} image archive failed manifest check")
+
+            so.docker_load_from_file(img_tmp, docker_env=self._client.extra_env)
+            loaded_image = True
+            actual_image_id = self._image_id_of(image_name)
+            if actual_image_id != committed_image_id:
+                raise SandboxOpError("snapshot_corrupt", 409, f"snapshot {snap_id} loaded image id mismatch")
+
+            self._image_owners.grant(committed_image_id, effective_owner, provenance="snapshot", ref=image_name)
+            granted = (committed_image_id, effective_owner)
+
+            import_name = payload.get("name") if isinstance(payload.get("name"), str) and payload.get("name") else manifest.get("name")
+            size_bytes = int(manifest["size_bytes"])
+            work_bytes = int(work_spec["plain_bytes"])
+            image_size = self._client.image_size(image_name)
+            layer_size = max(0, size_bytes - work_bytes)
+            meta = {
+                "size_bytes": size_bytes,
+                "layer_size_bytes": layer_size,
+                "image_size_bytes": image_size or image_spec["plain_bytes"],
+                "work_archive_bytes": work_bytes,
+                "image": image_name,
+                "committed_image_id": committed_image_id,
+                "work_archive_sha256": work_sha,
+            }
+            extra = {k: v for k, v in meta.items() if k not in ("size_bytes", "work_archive_bytes", "work_archive_sha256")}
+            local_k1_wrap = ss.wrap_dek(dek, kek, hotel=target_hotel, snapshot_id=snap_id) if kek is not None else None
+            manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+
+            def publish() -> None:
+                self._snapshot_images[snap_id] = image_name
+                self._snapshot_owners[snap_id] = effective_owner
+                self._snapshot_meta[snap_id] = meta
+                if local_k1_wrap is not None:
+                    self._snapshot_offload[snap_id] = {
+                        "hotel": target_hotel,
+                        "state": "stored",
+                        "k1_wrap": local_k1_wrap,
+                        "manifest_sha256": manifest_sha,
+                        "sealed_bytes": work_spec["sealed_bytes"] + image_spec["sealed_bytes"],
+                    }
+
+            self._inner.import_snapshot(
+                snapshot_id=snap_id,
+                temp_tar_path=work_tmp,
+                size_bytes=size_bytes,
+                ttl_seconds=ttl_seconds,
+                created_at=created_at,
+                name=import_name,
+                labels=dict(manifest.get("labels") or {}),
+                api_key=api_key,
+                work_archive_bytes=work_bytes,
+                work_archive_sha256=work_sha,
+                source_sandbox_id=source_sandbox_id,
+                extra=extra,
+                publish=publish,
+            )
+        except so.SnapshotOffloadError as exc:
+            if granted is not None:
+                try:
+                    self._image_owners.drop_owner(*granted)
+                except Exception:  # noqa: BLE001
+                    pass
+            if loaded_image:
+                self._remove_snapshot_image(image_name)
+            raise SandboxOpError(exc.code, exc.http_status, exc.message, retry_after=exc.retry_after) from None
+        except BaseException:
+            if granted is not None:
+                try:
+                    self._image_owners.drop_owner(*granted)
+                except Exception:  # noqa: BLE001
+                    pass
+            if loaded_image:
+                self._remove_snapshot_image(image_name)
+            raise
+        finally:
+            self._inner.end_import(snap_id)
+            work_tmp.unlink(missing_ok=True)
+            img_tmp.unlink(missing_ok=True)
+
+        return {
+            "imported": True,
+            "snapshot_id": snap_id,
+            "source_hotel": source_hotel,
+            "size_bytes": size_bytes,
+            "committed_image_id": committed_image_id,
+            "work_archive_sha256": work_sha,
+            "source_sandbox_id": source_sandbox_id,
+            **({"name": import_name} if import_name else {}),
+            **({"source_snapshot_receipt": source_receipt_doc} if source_receipt_doc is not None else {}),
+            **({"source_binding": source_binding_doc} if source_binding_doc is not None else {}),
+        }
 
     def expose(self, sandbox_id: str, request: Any) -> dict[str, Any]:
         # The inherited in-memory expose builds a URL from the hotel's own
@@ -5663,6 +6195,7 @@ class DockerGuestProvider:
                     self._snapshot_images.pop(sid, None)
                     self._snapshot_meta.pop(sid, None)
                     self._snapshot_owners.pop(sid, None)
+                    self._snapshot_offload.pop(sid, None)
 
     def _reconcile_snapshot_images(self) -> None:
         """Remove cathedral-snap-* images no snapshot record names (left by a restart).

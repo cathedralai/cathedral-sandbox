@@ -84,6 +84,15 @@ EOV
   if [ "${ROOM_EGRESS:-1}" = 1 ]; then
     echo "CATHEDRAL_ROOM_EGRESS_SOCKET=/run/pool-room-egress/control.sock"
   fi
+  # Hippius snapshot offload & import (AB#1187 / AB#897), default off.
+  if [ "${ROOM_SNAPSHOT_OFFLOAD:-0}" = 1 ]; then
+    echo "ROOM_SNAPSHOT_OFFLOAD=1"
+    echo "ROOM_SNAPSHOT_RCLONE_BIN=$ROOM_OPT/bin/rclone"
+    echo "ROOM_SNAPSHOT_KEK_FILE=${ROOM_SNAPSHOT_KEK_FILE:-/run/sealed-snapshot-kek}"
+    [ -z "${ROOM_HOTEL_NAME:-}" ] || echo "ROOM_HOTEL_NAME=$ROOM_HOTEL_NAME"
+    [ -z "${ROOM_SNAPSHOT_S3_HOST:-}" ] || echo "ROOM_SNAPSHOT_S3_HOST=$ROOM_SNAPSHOT_S3_HOST"
+    [ -z "${ROOM_SNAPSHOT_CLUSTER_KEK_FILE:-}" ] || echo "ROOM_SNAPSHOT_CLUSTER_KEK_FILE=$ROOM_SNAPSHOT_CLUSTER_KEK_FILE"
+  fi
   # Room networks: one bridge per ROOM_NETS CIDR, ROOM_NET_SIZE guests each.
   # install.sh resolves unset and auto to this list before the profile runs.
   # Empty (none, off, or a host the main bridge can hold) sets no room networks.
