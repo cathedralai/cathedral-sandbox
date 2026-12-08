@@ -173,7 +173,6 @@ import importlib.util
 import json
 import os
 import re
-import select
 import selectors
 import shutil
 import socket
@@ -5031,8 +5030,10 @@ class Handler(BaseHTTPRequestHandler):
     def client_gone(self) -> bool:
         """True when the caller closed its connection (a pipelined next request is data, not a close)."""
         try:
-            readable, _, _ = select.select([self.connection], [], [], 0)
-            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            with selectors.DefaultSelector() as sel:
+                sel.register(self.connection, selectors.EVENT_READ)
+                readable = bool(sel.select(0))
+            return readable and self.connection.recv(1, socket.MSG_PEEK) == b""
         except ValueError:
             return False  # a TLS socket takes no peek flags: the wait runs to its bound
         except BlockingIOError:
