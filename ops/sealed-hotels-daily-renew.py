@@ -33,6 +33,7 @@ from all output and alerts.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import html
@@ -40,15 +41,18 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import urllib.error
 import urllib.request
-from datetime import UTC, datetime, timedelta
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,6 +77,7 @@ DEFAULT_SITE_BASE_BRANCH = "main"
 DEFAULT_BRANCH_PREFIX = "data/hotel-list-"
 DEFAULT_ALARM_THRESHOLD_HOURS = 6.0
 DEFAULT_ALARM_REPEAT_SECONDS = 3600
+DEFAULT_OPEN_PR_FRESH_HOURS = 18.0
 DEFAULT_GIT_AUTHOR_NAME = "Cathedral Sealed Hotels Renewal"
 DEFAULT_GIT_AUTHOR_EMAIL = "ops@cathedral.computer"
 
@@ -82,6 +87,7 @@ _CHIP_ID_RE = re.compile(r"^[0-9a-f]{128}$")
 _MEASUREMENT_RE = re.compile(r"^[0-9a-f]{96}$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SAFE_TEXT_RE = re.compile(r"[^A-Za-z0-9_ .:,/()\-]")
+_PR_URL_NUM_RE = re.compile(r"/pull/(\d+)$")
 
 
 class RefusalError(RuntimeError):
@@ -649,6 +655,334 @@ def _format_duration(seconds: float) -> str:
     return f"{minutes}m"
 
 
+def _load_tz(name: str, fallback_hours: int, fallback_abbr: str) -> Any:
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        return timezone(timedelta(hours=fallback_hours), fallback_abbr)
+
+
+def format_team_time(dt: datetime) -> str:
+    """Format a UTC datetime for Core chat: US Eastern, Tanzania (EAT), and UTC."""
+    utc_dt = dt.astimezone(UTC)
+    et_dt = utc_dt.astimezone(_load_tz("America/New_York", -5, "EST"))
+    eat_dt = utc_dt.astimezone(_load_tz("Africa/Dar_es_Salaam", 3, "EAT"))
+    return (
+        f"{et_dt.strftime('%b %d %H:%M %Z')} / "
+        f"{eat_dt.strftime('%b %d %H:%M %Z')} "
+        f"({utc_dt.strftime('%H:%M UTC')})"
+    )
+
+
+def _gh_env(environ: dict[str, str], gh_token: str | None) -> dict[str, str]:
+    env = dict(environ)
+    if gh_token:
+        env["GH_TOKEN"] = gh_token
+    return env
+
+
+def _parse_pr_number_from_url(url: str) -> int | None:
+    match = _PR_URL_NUM_RE.search(url.strip())
+    return int(match.group(1)) if match else None
+
+
+def _branch_release_num(head_ref: str, branch_prefix: str) -> int:
+    suffix = head_ref.removeprefix(branch_prefix)
+    return int(suffix) if suffix.isdigit() else 0
+
+
+def _list_open_renewal_prs(
+    *,
+    gh_bin: str,
+    gh_repo: str,
+    site_base: str,
+    branch_prefix: str,
+    env: dict[str, str],
+    secrets: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    proc = _run_cmd(
+        [
+            gh_bin,
+            "pr",
+            "list",
+            "--repo",
+            gh_repo,
+            "--state",
+            "open",
+            "--base",
+            site_base,
+            "--json",
+            "number,url,headRefName,createdAt",
+            "--limit",
+            "100",
+        ],
+        env=env,
+        secrets=secrets,
+    )
+    if proc.returncode != 0:
+        err = _scrub(proc.stderr.strip() or proc.stdout.strip(), secrets)
+        raise RefusalError(f"gh pr list failed: {err}")
+    try:
+        items = json.loads(proc.stdout or "[]")
+    except ValueError as exc:
+        raise RefusalError("gh pr list returned invalid JSON") from exc
+    if not isinstance(items, list):
+        raise RefusalError("gh pr list did not return a JSON list")
+
+    prs: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        head_ref = item.get("headRefName")
+        number = item.get("number")
+        url = item.get("url")
+        if (
+            isinstance(head_ref, str)
+            and head_ref.startswith(branch_prefix)
+            and isinstance(number, int)
+            and not isinstance(number, bool)
+            and isinstance(url, str)
+            and url
+        ):
+            prs.append(
+                {
+                    "number": number,
+                    "url": url,
+                    "headRefName": head_ref,
+                    "createdAt": str(item.get("createdAt") or ""),
+                    "release_hint": _branch_release_num(head_ref, branch_prefix),
+                }
+            )
+    prs.sort(key=lambda pr: (pr["release_hint"], pr["number"]))
+    return prs
+
+
+def _best_effort_open_renewal_pr(environ: dict[str, str]) -> dict[str, Any] | None:
+    """Best-effort lookup of the newest open renewal PR for check-served alerts."""
+    gh_bin = environ.get("SEALED_HOTELS_GH_BIN", "").strip() or "gh"
+    gh_repo = environ.get("SEALED_HOTELS_GH_REPO", "").strip() or DEFAULT_GH_REPO
+    site_base = environ.get("SEALED_HOTELS_SITE_BASE_BRANCH", "").strip() or DEFAULT_SITE_BASE_BRANCH
+    branch_prefix = environ.get("SEALED_HOTELS_BRANCH_PREFIX", "").strip() or DEFAULT_BRANCH_PREFIX
+    gh_token_file = environ.get("SEALED_HOTELS_GITHUB_TOKEN_FILE", "").strip()
+    if not gh_token_file or shutil.which(gh_bin) is None:
+        return None
+    try:
+        gh_token = read_secret_file(gh_token_file, "GitHub token")
+        prs = _list_open_renewal_prs(
+            gh_bin=gh_bin,
+            gh_repo=gh_repo,
+            site_base=site_base,
+            branch_prefix=branch_prefix,
+            env=_gh_env(environ, gh_token),
+            secrets=(gh_token,),
+        )
+    except RefusalError:
+        return None
+    if not prs:
+        return {}
+    newest = prs[-1]
+    return {
+        "number": newest["number"],
+        "url": newest["url"],
+        "branch": newest["headRefName"],
+        "release": newest["release_hint"] or None,
+    }
+
+
+def _close_superseded_prs(
+    *,
+    gh_bin: str,
+    gh_repo: str,
+    stale_prs: list[dict[str, Any]],
+    keep_number: int | None,
+    replacement_url: str,
+    replacement_number: int | None,
+    replacement_release: int | None,
+    replacement_valid_until: str | None,
+    env: dict[str, str],
+    secrets: tuple[str, ...],
+) -> list[int]:
+    closed: list[int] = []
+    ref = f"#{replacement_number} ({replacement_url})" if replacement_number else replacement_url
+    details: list[str] = []
+    if replacement_release is not None:
+        details.append(f"release {replacement_release}")
+    if replacement_valid_until:
+        details.append(f"valid until {replacement_valid_until}")
+    suffix = f" ({', '.join(details)})" if details else ""
+    comment = f"Superseded by {ref}{suffix}."
+    for pr in stale_prs:
+        num = pr["number"]
+        if keep_number is not None and num == keep_number:
+            continue
+        proc = _run_cmd(
+            [
+                gh_bin,
+                "pr",
+                "close",
+                str(num),
+                "--repo",
+                gh_repo,
+                "--comment",
+                comment,
+            ],
+            env=env,
+            secrets=secrets,
+        )
+        if proc.returncode == 0:
+            closed.append(num)
+            _log(f"closed superseded renewal PR #{num} ({pr['headRefName']})")
+        else:
+            err = _scrub(proc.stderr.strip() or proc.stdout.strip(), secrets)
+            _log(f"warning: failed to close superseded renewal PR #{num}: {err}")
+    return closed
+
+
+def _parse_iso_utc(raw: str) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def _inspect_open_pr(
+    pr: dict[str, Any],
+    *,
+    git_bin: str,
+    site_repo: Path,
+    site_remote: str,
+    inventory_hotels: dict[str, dict[str, Any]],
+    environ: dict[str, str],
+    pins_path: str | None,
+    git_env: dict[str, str],
+    secrets: tuple[str, ...],
+    now: datetime,
+    fresh_threshold_seconds: float,
+) -> dict[str, Any]:
+    """Inspect an open data/hotel-list-* PR's signed envelope for inventory match and freshness."""
+    head_ref = pr["headRefName"]
+    fetch = _run_cmd(
+        [git_bin, "-C", str(site_repo), "fetch", "--no-tags", site_remote, f"refs/heads/{head_ref}"],
+        env=git_env,
+        secrets=secrets,
+    )
+    if fetch.returncode == 0:
+        try:
+            pr_bytes = _git_show_bytes(git_bin, site_repo, f"FETCH_HEAD:{SIGNED_REL_PATH}", git_env, secrets)
+            pr_doc = strict_json(pr_bytes, what=f"PR #{pr['number']} signed list")
+            pr_hotels = canonicalize_hotels(pr_doc.get("hotels"), f"PR #{pr['number']} signed list")
+            if canonical_json(pr_hotels) != canonical_json(inventory_hotels):
+                diff = describe_hotels_diff(inventory_hotels, pr_hotels)
+                return {"inventory_mismatch": True, "diff": diff, "fresh": False}
+            valid_until_dt = parse_utc(pr_doc.get("valid_until"), "PR valid_until")
+            generated_at_dt = parse_utc(pr_doc.get("generated_at"), "PR generated_at")
+            effective_expiry = min(valid_until_dt, generated_at_dt + MAX_POLICY_AGE)
+            key_id = pr_doc.get("key_id")
+            if isinstance(key_id, str) and key_id:
+                pin_lookup = pins_path
+                if not pin_lookup:
+                    default_pins = _repo_root(environ) / "docs" / "keys" / "sealed-hotels-pins.json"
+                    if default_pins.is_file():
+                        pin_lookup = str(default_pins)
+                pin_end = _pin_not_after(pin_lookup, key_id)
+                if pin_end is not None:
+                    effective_expiry = min(effective_expiry, pin_end)
+            remaining = (effective_expiry - now).total_seconds()
+            pr_release = pr_doc.get("release")
+            release_int = (
+                pr_release
+                if isinstance(pr_release, int) and not isinstance(pr_release, bool)
+                else pr["release_hint"] or None
+            )
+            return {
+                "inventory_mismatch": False,
+                "fresh": remaining >= fresh_threshold_seconds,
+                "remaining_seconds": int(remaining),
+                "release": release_int,
+                "valid_until": str(pr_doc.get("valid_until") or ""),
+            }
+        except RefusalError:
+            pass
+
+    created_dt = _parse_iso_utc(pr.get("createdAt", ""))
+    max_age_seconds = max(3600.0, MAX_POLICY_AGE.total_seconds() - fresh_threshold_seconds)
+    is_fresh = created_dt is not None and (now - created_dt).total_seconds() < max_age_seconds
+    return {
+        "inventory_mismatch": False,
+        "fresh": is_fresh,
+        "remaining_seconds": None,
+        "release": pr["release_hint"] or None,
+        "valid_until": None,
+    }
+
+
+def _cleanup_orphan_worktrees_and_branches(
+    *,
+    git_bin: str,
+    site_repo: Path,
+    branch_prefix: str,
+    git_env: dict[str, str],
+    secrets: tuple[str, ...],
+) -> None:
+    """Clean up leftover worktrees/local branches if a previous run was killed (e.g. SIGKILL)."""
+    _run_cmd([git_bin, "-C", str(site_repo), "worktree", "prune"], env=git_env, secrets=secrets)
+    wt_list = _run_cmd(
+        [git_bin, "-C", str(site_repo), "worktree", "list", "--porcelain"],
+        env=git_env,
+        secrets=secrets,
+    )
+    if wt_list.returncode == 0:
+        for line in wt_list.stdout.splitlines():
+            if not line.startswith("worktree "):
+                continue
+            wt_dir = Path(line.removeprefix("worktree ").strip())
+            if wt_dir.resolve() == site_repo.resolve():
+                continue
+            if "sealed-hotels-site-wt-" in str(wt_dir):
+                _run_cmd(
+                    [git_bin, "-C", str(site_repo), "worktree", "remove", "--force", str(wt_dir)],
+                    env=git_env,
+                    secrets=secrets,
+                )
+                if wt_dir.parent.name.startswith("sealed-hotels-site-wt-"):
+                    shutil.rmtree(wt_dir.parent, ignore_errors=True)
+        _run_cmd([git_bin, "-C", str(site_repo), "worktree", "prune"], env=git_env, secrets=secrets)
+
+    head_proc = _run_cmd(
+        [git_bin, "-C", str(site_repo), "symbolic-ref", "--short", "HEAD"],
+        env=git_env,
+        secrets=secrets,
+    )
+    current_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+
+    refs_proc = _run_cmd(
+        [
+            git_bin,
+            "-C",
+            str(site_repo),
+            "for-each-ref",
+            "--format=%(refname:short)",
+            f"refs/heads/{branch_prefix}*",
+        ],
+        env=git_env,
+        secrets=secrets,
+    )
+    if refs_proc.returncode == 0:
+        for local_branch in [b.strip() for b in refs_proc.stdout.splitlines() if b.strip()]:
+            if local_branch == current_head:
+                continue
+            del_proc = _run_cmd(
+                [git_bin, "-C", str(site_repo), "branch", "-D", local_branch],
+                env=git_env,
+                secrets=secrets,
+            )
+            if del_proc.returncode == 0:
+                _log(f"cleaned up orphan local branch {local_branch}")
+
+
 def evaluate_served_list(
     http: Any,
     *,
@@ -668,6 +1002,7 @@ def evaluate_served_list(
             "reason": "unreachable",
             "detail": "The website did not answer when checking the signed hotel list.",
             "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "checked_at_display": format_team_time(now),
         }
     if status != 200:
         return {
@@ -675,6 +1010,7 @@ def evaluate_served_list(
             "reason": "http_error",
             "detail": f"The website returned HTTP {status} when checking the signed hotel list.",
             "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "checked_at_display": format_team_time(now),
         }
 
     release_num: int | None = None
@@ -728,11 +1064,14 @@ def evaluate_served_list(
                 "remaining_seconds": int(remaining_seconds),
                 "valid_until": valid_until_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if valid_until_dt else None,
                 "effective_expiry": effective_expiry.strftime("%Y-%m-%dT%H:%M:%SZ") if effective_expiry else None,
+                "effective_expiry_display": format_team_time(effective_expiry) if effective_expiry else None,
                 "detail": (
-                    f"{label} expired {ago} ago. Sealed terminal and client tools will refuse sends "
-                    f"until a fresh signed list ships."
+                    f"{label} expired {ago} ago"
+                    + (f" ({format_team_time(effective_expiry)})" if effective_expiry else "")
+                    + ". Sealed terminal and client tools will refuse sends until a fresh signed list ships."
                 ),
                 "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "checked_at_display": format_team_time(now),
             }
         return {
             "state": "alarm",
@@ -740,6 +1079,7 @@ def evaluate_served_list(
             "release": release_num,
             "detail": f"The served signed hotel list failed verification ({_safe_detail(verify_detail)}).",
             "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "checked_at_display": format_team_time(now),
         }
 
     assert effective_expiry is not None and remaining_seconds is not None
@@ -755,13 +1095,15 @@ def evaluate_served_list(
             "digest": verified["digest"],
             "valid_until": valid_until_str,
             "effective_expiry": effective_str,
+            "effective_expiry_display": format_team_time(effective_expiry),
             "remaining_seconds": int(remaining_seconds),
             "threshold_hours": threshold_hours,
             "detail": (
                 f"Release {verified['release']} has {left} left before clients refuse sends "
-                f"(expires {effective_str})."
+                f"(expires {format_team_time(effective_expiry)})."
             ),
             "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "checked_at_display": format_team_time(now),
         }
 
     return {
@@ -771,14 +1113,29 @@ def evaluate_served_list(
         "digest": verified["digest"],
         "valid_until": valid_until_str,
         "effective_expiry": effective_str,
+        "effective_expiry_display": format_team_time(effective_expiry),
         "remaining_seconds": int(remaining_seconds),
         "threshold_hours": threshold_hours,
         "detail": (
             f"Release {verified['release']} is valid with {_format_duration(remaining_seconds)} left "
-            f"(expires {effective_str})."
+            f"(expires {format_team_time(effective_expiry)})."
         ),
         "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "checked_at_display": format_team_time(now),
     }
+
+
+@contextlib.contextmanager
+def _alarm_state_lock(path: Path) -> Iterator[None]:
+    """Serialize read-modify-write access to the shared alarm state file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f"{path.name}.lock")
+    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _load_alarm_state(path: Path) -> dict[str, Any]:
@@ -791,7 +1148,7 @@ def _load_alarm_state(path: Path) -> dict[str, Any]:
 
 def _save_alarm_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
         os.write(fd, (json.dumps(state, sort_keys=True, indent=2) + "\n").encode("utf-8"))
@@ -801,12 +1158,37 @@ def _save_alarm_state(path: Path, state: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _record_open_pr_in_state(alarm_state_path: Path, open_pr: dict[str, Any] | None) -> None:
+    with _alarm_state_lock(alarm_state_path):
+        state = _load_alarm_state(alarm_state_path)
+        if open_pr:
+            state["open_pr"] = open_pr
+        else:
+            state.pop("open_pr", None)
+        _save_alarm_state(alarm_state_path, state)
+
+
+def _format_open_pr_ref(open_pr: dict[str, Any] | None) -> str | None:
+    if not isinstance(open_pr, dict):
+        return None
+    url = str(open_pr.get("url") or "").strip()
+    num = open_pr.get("number")
+    if url and isinstance(num, int) and not isinstance(num, bool):
+        return f'<a href="{html.escape(url, quote=True)}">PR #{num}</a>'
+    if url:
+        return f'<a href="{html.escape(url, quote=True)}">{html.escape(url)}</a>'
+    if isinstance(num, int) and not isinstance(num, bool):
+        return f"PR #{num}"
+    return None
+
+
 def build_core_alert_message(
     check: dict[str, Any],
     previous_state: dict[str, Any],
     *,
     now_epoch: float,
     repeat_seconds: int,
+    open_pr: dict[str, Any] | None = None,
 ) -> tuple[str | None, float]:
     """Return (HTML alert text or None, next last_alert_at).
 
@@ -818,7 +1200,12 @@ def build_core_alert_message(
     last_alert_at = float(previous_state.get("last_alert_at", 0) or 0)
     cur = check["state"]
     detail = html.escape(str(check.get("detail", "")))
-    checked = html.escape(str(check.get("checked_at", "")))
+    checked_display = check.get("checked_at_display")
+    if not checked_display and check.get("checked_at"):
+        parsed_checked = _parse_iso_utc(str(check["checked_at"]))
+        checked_display = format_team_time(parsed_checked) if parsed_checked else str(check["checked_at"])
+    checked = html.escape(str(checked_display or ""))
+    pr_ref = _format_open_pr_ref(open_pr)
 
     if cur == "alarm":
         should_send = prev != "alarm" or (now_epoch - last_alert_at >= repeat_seconds)
@@ -826,10 +1213,22 @@ def build_core_alert_message(
             return None, last_alert_at
         if check.get("reason") == "expired":
             title = "Signed hotel list has expired"
-            action = "Merge and ship the latest renewal pull request right away."
+            if pr_ref:
+                action = f"Merge and ship open renewal {pr_ref} right away."
+            else:
+                action = (
+                    "No open renewal pull request was found. Run the renewal job or manual "
+                    "signed_list flow right away."
+                )
         elif check.get("reason") == "expiring_soon":
             title = "Signed hotel list expires soon"
-            action = "Please review and merge the open renewal pull request before it lapses."
+            if pr_ref:
+                action = f"Please review and merge open renewal {pr_ref} before it lapses."
+            else:
+                action = (
+                    "No open renewal pull request was found. Check the renewal job or open a "
+                    "renewal pull request before it lapses."
+                )
         else:
             title = "Signed hotel list check failed"
             action = "Check the website response and the renewal job before clients refuse sends."
@@ -916,47 +1315,81 @@ def run_check_served(
         pins_path=verify_pins,
         now_utc=now,
     )
-    prev_state = _load_alarm_state(alarm_state_path)
-    now_epoch = now.timestamp()
-    alert_text, next_alert_at = build_core_alert_message(
-        check, prev_state, now_epoch=now_epoch, repeat_seconds=repeat_seconds
-    )
+    live_open_pr = _best_effort_open_renewal_pr(environ) if check["state"] == "alarm" else None
 
     alert_sent = False
-    if alert_text and not no_telegram:
-        token_file = environ.get("SEALED_HOTELS_TELEGRAM_TOKEN_FILE", "").strip()
-        chat_id = environ.get("SEALED_HOTELS_TELEGRAM_CHAT_ID", "").strip()
-        if not token_file or not chat_id:
-            raise RefusalError(
-                "Core chat alarm triggered but SEALED_HOTELS_TELEGRAM_TOKEN_FILE or "
-                "SEALED_HOTELS_TELEGRAM_CHAT_ID is not set"
-            )
-        token = read_secret_file(token_file, "Telegram bot token")
-        try:
-            send_telegram_alert(
-                http,
-                api_base=api_base,
-                token=token,
-                chat_id=chat_id,
-                message_html=alert_text,
-            )
-        except RefusalError:
-            # Keep previous state untouched so the next run retries delivery.
-            raise
-        alert_sent = True
+    effective_open_pr: dict[str, Any] | None = None
+    with _alarm_state_lock(alarm_state_path):
+        prev_state = _load_alarm_state(alarm_state_path)
+        if live_open_pr is not None:
+            effective_open_pr = live_open_pr or None
+        else:
+            saved_pr = prev_state.get("open_pr")
+            if isinstance(saved_pr, dict) and saved_pr.get("url"):
+                served_rel = check.get("release")
+                pr_rel = saved_pr.get("release")
+                if not (
+                    isinstance(served_rel, int)
+                    and isinstance(pr_rel, int)
+                    and pr_rel <= served_rel
+                ):
+                    effective_open_pr = saved_pr
 
-    _save_alarm_state(
-        alarm_state_path,
-        {
+        now_epoch = now.timestamp()
+        alert_text, next_alert_at = build_core_alert_message(
+            check,
+            prev_state,
+            now_epoch=now_epoch,
+            repeat_seconds=repeat_seconds,
+            open_pr=effective_open_pr,
+        )
+
+        if alert_text and not no_telegram:
+            token_file = environ.get("SEALED_HOTELS_TELEGRAM_TOKEN_FILE", "").strip()
+            chat_id = environ.get("SEALED_HOTELS_TELEGRAM_CHAT_ID", "").strip()
+            if not token_file or not chat_id:
+                raise RefusalError(
+                    "Core chat alarm triggered but SEALED_HOTELS_TELEGRAM_TOKEN_FILE or "
+                    "SEALED_HOTELS_TELEGRAM_CHAT_ID is not set"
+                )
+            token = read_secret_file(token_file, "Telegram bot token")
+            try:
+                send_telegram_alert(
+                    http,
+                    api_base=api_base,
+                    token=token,
+                    chat_id=chat_id,
+                    message_html=alert_text,
+                )
+            except RefusalError:
+                # Keep previous state untouched so the next run retries delivery.
+                raise
+            alert_sent = True
+
+        next_state: dict[str, Any] = {
             "state": check["state"],
             "reason": check.get("reason"),
             "release": check.get("release"),
             "last_alert_at": next_alert_at,
             "checked_at": check["checked_at"],
-        },
-    )
+        }
+        preserved_open_pr = (
+            live_open_pr if live_open_pr is not None else prev_state.get("open_pr")
+        )
+        if isinstance(preserved_open_pr, dict) and preserved_open_pr.get("url"):
+            served_rel = check.get("release")
+            pr_rel = preserved_open_pr.get("release")
+            if not (
+                isinstance(served_rel, int)
+                and isinstance(pr_rel, int)
+                and pr_rel <= served_rel
+            ):
+                next_state["open_pr"] = preserved_open_pr
+        _save_alarm_state(alarm_state_path, next_state)
+
     output = {
         **check,
+        "open_pr": effective_open_pr,
         "alert_needed": bool(alert_text),
         "alert_sent": alert_sent,
     }
@@ -1012,6 +1445,18 @@ def run_renew(
     secrets = (gh_token,) if gh_token else ()
     use_gh_credential = environ.get("SEALED_HOTELS_GIT_USE_GH_CREDENTIAL", "").strip() == "1"
 
+    fresh_str = environ.get("SEALED_HOTELS_OPEN_PR_FRESH_HOURS", "").strip()
+    try:
+        open_pr_fresh_hours = float(fresh_str) if fresh_str else DEFAULT_OPEN_PR_FRESH_HOURS
+    except ValueError as exc:
+        raise RefusalError("SEALED_HOTELS_OPEN_PR_FRESH_HOURS is not a number") from exc
+    if open_pr_fresh_hours < 0 or open_pr_fresh_hours > 24:
+        raise RefusalError("SEALED_HOTELS_OPEN_PR_FRESH_HOURS must be between 0 and 24")
+
+    alarm_state_path = Path(
+        environ.get("SEALED_HOTELS_ALARM_STATE", "").strip() or DEFAULT_ALARM_STATE
+    )
+
     # Exclusive non-blocking lock across the full pre-sign -> sign -> PR flow.
     lock_path = Path(environ.get("SEALED_HOTELS_DAILY_LOCK", "").strip() or f"{state_path}.daily-renew.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1022,6 +1467,12 @@ def run_renew(
         except BlockingIOError as exc:
             raise RefusalError(f"another daily renewal holds {lock_path}") from exc
 
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            raise RefusalError("interrupted by SIGTERM")
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
         alarm_result: dict[str, Any] | None = None
         alarm_error: str | None = None
         try:
@@ -1029,6 +1480,7 @@ def run_renew(
                 environ=environ,
                 state_path=state_path,
                 out_dir=out_dir,
+                alarm_state_path=alarm_state_path,
                 inventory_path=Path(inventory_str),
                 site_repo=site_repo,
                 site_remote=site_remote,
@@ -1041,11 +1493,13 @@ def run_renew(
                 renew_script=renew_script,
                 gh_token=gh_token,
                 use_gh_credential=use_gh_credential,
+                open_pr_fresh_hours=open_pr_fresh_hours,
                 secrets=secrets,
                 now_utc=now_utc,
                 dry_run_pr=dry_run_pr,
             )
         finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
             # Always check the live served list when configured, even if signing/PR failed,
             # so Core chat still gets alerted if < 6 h remain.
             if not skip_alarm and environ.get("SEALED_HOTELS_SERVED_URL", "").strip():
@@ -1072,6 +1526,7 @@ def _run_renew_locked(
     environ: dict[str, str],
     state_path: Path,
     out_dir: Path,
+    alarm_state_path: Path,
     inventory_path: Path,
     site_repo: Path,
     site_remote: str,
@@ -1084,18 +1539,28 @@ def _run_renew_locked(
     renew_script: Path,
     gh_token: str | None,
     use_gh_credential: bool,
+    open_pr_fresh_hours: float,
     secrets: tuple[str, ...],
     now_utc: datetime | None,
     dry_run_pr: bool,
 ) -> dict[str, Any]:
+    now = (now_utc or datetime.now(UTC)).replace(microsecond=0)
     # 1. Read state and inventory BEFORE signing.
     last_release, last_digest = _read_publisher_state(state_path)
     expected_release = last_release + 1
     branch_name = f"{branch_prefix}{expected_release}"
     inventory_hotels = _load_inventory_hotels(inventory_path)
 
-    # 2. Fetch cathedral-site base branch and inspect current published files BEFORE signing.
+    # 2. Clean up any orphan worktrees/local branches left by a prior SIGKILL,
+    # then fetch cathedral-site base branch and inspect published files BEFORE signing.
     git_env = _git_env(environ, gh_token=gh_token, use_gh_credential=use_gh_credential, gh_bin=gh_bin)
+    _cleanup_orphan_worktrees_and_branches(
+        git_bin=git_bin,
+        site_repo=site_repo,
+        branch_prefix=branch_prefix,
+        git_env=git_env,
+        secrets=secrets,
+    )
     fetch_proc = _run_cmd(
         [git_bin, "-C", str(site_repo), "fetch", "--prune", site_remote, site_base],
         env=git_env,
@@ -1117,7 +1582,9 @@ def _run_renew_locked(
         raise RefusalError(f"{base_ref}:{SIGNED_REL_PATH} has invalid release")
     if site_release > last_release:
         raise RefusalError(
-            f"site {base_ref} holds release {site_release}, ahead of local publisher state {last_release}"
+            f"site {base_ref} holds release {site_release}, ahead of local publisher state {last_release}; "
+            "sync local publisher state and inventory with the latest manual signed_list release "
+            "before resuming daily renewal"
         )
     site_hotels = canonicalize_hotels(site_doc.get("hotels"), f"{base_ref}:{SIGNED_REL_PATH}")
 
@@ -1130,24 +1597,98 @@ def _run_renew_locked(
         diff = describe_hotels_diff(local_last_hotels, inventory_hotels)
         raise RefusalError(
             f"inventory differs from last release {last_release} ({diff}); "
-            "daily renewal only re-signs unchanged inventory"
+            "daily renewal only re-signs unchanged inventory. If this change is intentional, "
+            "run the manual signed_list flow (scripts/cathedral_sealed_hotels_publish.py) "
+            "and update cathedral-site before resuming daily renewal"
         )
     if canonical_json(inventory_hotels) != canonical_json(site_hotels):
         diff = describe_hotels_diff(site_hotels, inventory_hotels)
         raise RefusalError(
             f"inventory differs from site {base_ref} release {site_release} ({diff}); "
-            "daily renewal only re-signs unchanged inventory"
+            "daily renewal only re-signs unchanged inventory. If this change is intentional, "
+            "run the manual signed_list flow (scripts/cathedral_sealed_hotels_publish.py) "
+            "and update cathedral-site before resuming daily renewal"
         )
     check_unsigned_matches_signed(site_unsigned_bytes, inventory_hotels)
 
-    # 4. Refuse before signing if the target branch already exists locally or on the remote.
-    local_ref = _run_cmd(
-        [git_bin, "-C", str(site_repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
-        env=git_env,
-        secrets=secrets,
-    )
-    if local_ref.returncode == 0:
-        raise RefusalError(f"local branch {branch_name} already exists in {site_repo}")
+    # 4. Check existing open renewal PRs BEFORE signing so repeated runs stay idempotent
+    # and never pile up conflicting data/hotel-list-* PRs.
+    pr_env = _gh_env(environ, gh_token)
+    open_renewal_prs: list[dict[str, Any]] = []
+    if not dry_run_pr:
+        open_renewal_prs = _list_open_renewal_prs(
+            gh_bin=gh_bin,
+            gh_repo=gh_repo,
+            site_base=site_base,
+            branch_prefix=branch_prefix,
+            env=pr_env,
+            secrets=secrets,
+        )
+        fresh_threshold_seconds = open_pr_fresh_hours * 3600.0
+        inspected: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for pr in open_renewal_prs:
+            info = _inspect_open_pr(
+                pr,
+                git_bin=git_bin,
+                site_repo=site_repo,
+                site_remote=site_remote,
+                inventory_hotels=inventory_hotels,
+                environ=environ,
+                pins_path=verify_pins,
+                git_env=git_env,
+                secrets=secrets,
+                now=now,
+                fresh_threshold_seconds=fresh_threshold_seconds,
+            )
+            if info.get("inventory_mismatch"):
+                raise RefusalError(
+                    f"open PR #{pr['number']} ({pr['headRefName']}) changes hotels/measurements "
+                    f"({info.get('diff')}); merge or close it via the manual signed_list flow "
+                    "before resuming daily renewal"
+                )
+            inspected.append((pr, info))
+
+        if inspected:
+            newest_pr, newest_info = inspected[-1]
+            if newest_info["fresh"]:
+                closed_older = _close_superseded_prs(
+                    gh_bin=gh_bin,
+                    gh_repo=gh_repo,
+                    stale_prs=[p for p, _ in inspected[:-1]],
+                    keep_number=newest_pr["number"],
+                    replacement_url=newest_pr["url"],
+                    replacement_number=newest_pr["number"],
+                    replacement_release=newest_info.get("release"),
+                    replacement_valid_until=newest_info.get("valid_until"),
+                    env=pr_env,
+                    secrets=secrets,
+                )
+                _record_open_pr_in_state(
+                    alarm_state_path,
+                    {
+                        "number": newest_pr["number"],
+                        "url": newest_pr["url"],
+                        "branch": newest_pr["headRefName"],
+                        "release": newest_info.get("release"),
+                    },
+                )
+                _log(
+                    f"fresh renewal PR #{newest_pr['number']} ({newest_pr['url']}) is already open; "
+                    "skipping signing"
+                )
+                return {
+                    "skipped": True,
+                    "reason": "fresh_pr_open",
+                    "release": newest_info.get("release"),
+                    "previous_release": site_release,
+                    "branch": newest_pr["headRefName"],
+                    "pushed": False,
+                    "pr_number": newest_pr["number"],
+                    "pr_url": newest_pr["url"],
+                    "closed_superseded": closed_older,
+                }
+
+    # 5. Refuse before signing if the target branch already exists on the remote.
     remote_ref = _run_cmd(
         [git_bin, "-C", str(site_repo), "ls-remote", "--heads", site_remote, branch_name],
         env=git_env,
@@ -1160,7 +1701,7 @@ def _run_renew_locked(
     if remote_ref.stdout.strip():
         raise RefusalError(f"remote branch {branch_name} already exists on {site_remote}")
 
-    # 5. Sign and verify unchanged inventory via ops/sealed-hotels-renew.sh --no-upload.
+    # 6. Sign and verify unchanged inventory via ops/sealed-hotels-renew.sh --no-upload.
     renew_env = {
         k: v
         for k, v in environ.items()
@@ -1318,6 +1859,7 @@ def _run_renew_locked(
 
             if dry_run_pr:
                 return {
+                    "skipped": False,
                     "release": release,
                     "previous_release": site_release,
                     "digest": digest,
@@ -1325,7 +1867,9 @@ def _run_renew_locked(
                     "valid_from": new_doc["valid_from"],
                     "valid_until": new_doc["valid_until"],
                     "pushed": False,
+                    "pr_number": None,
                     "pr_url": None,
+                    "closed_superseded": [],
                 }
 
             push_proc = _run_cmd(
@@ -1369,9 +1913,6 @@ def _run_renew_locked(
             for label in labels:
                 pr_cmd.extend(["--label", label])
 
-            pr_env = dict(environ)
-            if gh_token:
-                pr_env["GH_TOKEN"] = gh_token
             pr_proc = _run_cmd(
                 pr_cmd,
                 cwd=wt_path,
@@ -1385,8 +1926,31 @@ def _run_renew_locked(
                     f"{_scrub(pr_proc.stderr.strip() or pr_proc.stdout.strip(), secrets)}"
                 )
             pr_url = pr_proc.stdout.strip().splitlines()[-1].strip() if pr_proc.stdout.strip() else ""
+            pr_number = _parse_pr_number_from_url(pr_url)
+            _record_open_pr_in_state(
+                alarm_state_path,
+                {
+                    "number": pr_number,
+                    "url": pr_url,
+                    "branch": branch_name,
+                    "release": release,
+                },
+            )
+            closed_superseded = _close_superseded_prs(
+                gh_bin=gh_bin,
+                gh_repo=gh_repo,
+                stale_prs=open_renewal_prs,
+                keep_number=pr_number,
+                replacement_url=pr_url,
+                replacement_number=pr_number,
+                replacement_release=release,
+                replacement_valid_until=str(new_doc["valid_until"]),
+                env=pr_env,
+                secrets=secrets,
+            )
             _log(f"opened renewal PR for release {release}: {pr_url}")
             return {
+                "skipped": False,
                 "release": release,
                 "previous_release": site_release,
                 "digest": digest,
@@ -1394,7 +1958,9 @@ def _run_renew_locked(
                 "valid_from": new_doc["valid_from"],
                 "valid_until": new_doc["valid_until"],
                 "pushed": True,
+                "pr_number": pr_number,
                 "pr_url": pr_url,
+                "closed_superseded": closed_superseded,
             }
         finally:
             _run_cmd(

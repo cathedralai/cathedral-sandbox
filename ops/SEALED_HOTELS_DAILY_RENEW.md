@@ -20,18 +20,31 @@ console sealed terminals and `ctcli` do not hit `valid_until` / 24 h age refusal
 
 - **Refuses before signing** (burns zero release numbers) if `SEALED_HOTELS_INVENTORY`
   differs in any hotel, `chip_id`, or measurement from either the local last release
-  (verified against `last_digest` in publisher state) or `origin/main` in `cathedral-site`.
+  (verified against `last_digest` in publisher state) or `origin/main` in `cathedral-site`,
+  instructing the operator to run the manual `signed_list` flow
+  (`scripts/cathedral_sealed_hotels_publish.py`) when an inventory change is intentional.
+- **Idempotent while a renewal PR is open**: lists open `data/hotel-list-*` PRs before
+  signing. If a fresh renewal PR is already open (`>= 18 h` remaining validity by default),
+  skips cleanly without burning a release number. If an older renewal PR is stale (`< 18 h`
+  left), opens the fresh renewal PR and closes the superseded one(s) with a link to the new
+  PR so at most one renewal PR stays open. Refuses before signing if an open `data/hotel-list-*`
+  PR changes hotels or measurements.
 - **Refuses before signing** if `origin/main` holds a release newer than local publisher
-  state, if the target branch `data/hotel-list-<N>` already exists, if
+  state, if the target branch `data/hotel-list-<N>` already exists on the remote, if
   `public/approved-measurements.json` disagrees with `signed.hotels`, or if token file
   permissions are wider than `0600`.
+- **Recovers from interrupted runs**: handles `SIGTERM` gracefully and prunes any orphaned
+  worktrees or leftover local `data/hotel-list-*` branches under the exclusive lock before
+  starting.
 - **Never merges or pushes to `main`**: creates a fresh branch and non-draft PR only.
 - **Self-checks the commit with `verify-pr`** before `git push`.
 - **Core chat expiry alarm (`check-served`)**: fetches the live served
   `approved-measurements.signed.json` every 30 minutes and alerts the Core Telegram chat if
   less than 6 hours remain before the earliest client cutoff (`min(valid_until,
   generated_at + 24h, pin.not_after)`), or if the list is expired, invalid, or unreachable.
-  Alerts repeat at most once per hour while in alarm and send one recovery notice once fresh.
+  Alerts name the exact open renewal PR, show times in US Eastern, Tanzania (EAT), and UTC,
+  serialize state updates with a file lock shared with `renew`, repeat at most once per hour
+  while in alarm, and send one recovery notice once fresh.
 
 ## Switch-on and rollback (custodian only — not installed by this PR)
 

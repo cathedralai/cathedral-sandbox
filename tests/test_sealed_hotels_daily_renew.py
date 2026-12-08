@@ -164,14 +164,26 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return proc
 
 
-def _write_fake_gh(path: Path, record_file: Path, *, fail: bool = False) -> Path:
+def _write_fake_gh(
+    path: Path,
+    record_file: Path,
+    state_file: Path,
+    *,
+    fail_list: bool = False,
+    fail_create: bool = False,
+    fail_close: bool = False,
+) -> Path:
     script = (
         f"#!{sys.executable}\n"
+        "from datetime import UTC, datetime\n"
         "import json, os, sys\n"
         f"record = {str(record_file)!r}\n"
+        f"state_path = {str(state_file)!r}\n"
+        "argv = sys.argv[1:]\n"
+        "stdin_text = sys.stdin.read()\n"
         "entry = {\n"
-        "    'argv': sys.argv[1:],\n"
-        "    'stdin': sys.stdin.read(),\n"
+        "    'argv': argv,\n"
+        "    'stdin': stdin_text,\n"
         "    'gh_token_present': bool(os.environ.get('GH_TOKEN')),\n"
         "    'gh_token_matches': os.environ.get('GH_TOKEN') == "
         f"{GH_TOKEN_CANARY!r},\n"
@@ -181,8 +193,52 @@ def _write_fake_gh(path: Path, record_file: Path, *, fail: bool = False) -> Path
         "    existing = json.load(open(record, 'r', encoding='utf-8'))\n"
         "existing.append(entry)\n"
         "json.dump(existing, open(record, 'w', encoding='utf-8'))\n"
-        + ("print('simulated gh failure', file=sys.stderr)\nsys.exit(1)\n" if fail else
-           "print('https://github.com/cathedralai/cathedral-site/pull/9999')\n")
+        "state = {'next_number': 9999, 'prs': []}\n"
+        "if os.path.exists(state_path):\n"
+        "    state = json.load(open(state_path, 'r', encoding='utf-8'))\n"
+        "if argv[:2] == ['pr', 'list']:\n"
+        + (
+            "    print('simulated gh pr list failure', file=sys.stderr)\n    sys.exit(1)\n"
+            if fail_list
+            else "    open_prs = [p for p in state['prs'] if p.get('state', 'open') == 'open']\n"
+            "    print(json.dumps(open_prs))\n"
+            "    sys.exit(0)\n"
+        )
+        + "if argv[:2] == ['pr', 'create']:\n"
+        + (
+            "    print('simulated gh pr create failure', file=sys.stderr)\n    sys.exit(1)\n"
+            if fail_create
+            else "    head = argv[argv.index('--head') + 1] if '--head' in argv else ''\n"
+            "    num = int(state['next_number'])\n"
+            "    state['next_number'] = num + 1\n"
+            "    url = f'https://github.com/cathedralai/cathedral-site/pull/{num}'\n"
+            "    state['prs'].append({\n"
+            "        'number': num,\n"
+            "        'url': url,\n"
+            "        'headRefName': head,\n"
+            "        'createdAt': datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ'),\n"
+            "        'state': 'open',\n"
+            "        'close_comments': [],\n"
+            "    })\n"
+            "    json.dump(state, open(state_path, 'w', encoding='utf-8'))\n"
+            "    print(url)\n"
+            "    sys.exit(0)\n"
+        )
+        + "if argv[:2] == ['pr', 'close']:\n"
+        + (
+            "    print('simulated gh pr close failure', file=sys.stderr)\n    sys.exit(1)\n"
+            if fail_close
+            else "    num = int(argv[2])\n"
+            "    comment = argv[argv.index('--comment') + 1] if '--comment' in argv else ''\n"
+            "    for p in state['prs']:\n"
+            "        if p['number'] == num:\n"
+            "            p['state'] = 'closed'\n"
+            "            p.setdefault('close_comments', []).append(comment)\n"
+            "    json.dump(state, open(state_path, 'w', encoding='utf-8'))\n"
+            "    sys.exit(0)\n"
+        )
+        + "print(f'unexpected gh argv: {argv}', file=sys.stderr)\n"
+        "sys.exit(2)\n"
     )
     path.write_text(script, encoding="utf-8")
     path.chmod(0o755)
@@ -308,7 +364,8 @@ def world(tmp_path: Path):
     assert clone_proc.returncode == 0, clone_proc.stderr
 
     gh_record = tmp_path / "gh-calls.json"
-    fake_gh = _write_fake_gh(tmp_path / "fake-gh", gh_record)
+    gh_state = tmp_path / "gh-state.json"
+    fake_gh = _write_fake_gh(tmp_path / "fake-gh", gh_record, gh_state)
     gh_token_file = _private(keydir / "gh-token", (GH_TOKEN_CANARY + "\n").encode())
     tg_token_file = _private(keydir / "tg-token", (TG_TOKEN_CANARY + "\n").encode())
 
@@ -351,6 +408,7 @@ def world(tmp_path: Path):
         "config1": config1,
         "config2": config2,
         "gh_record": gh_record,
+        "gh_state": gh_state,
         "gh_token_file": gh_token_file,
         "tg_token_file": tg_token_file,
         "http": http,
@@ -432,10 +490,13 @@ def test_daily_renew_signs_pushes_branch_and_opens_non_draft_pr(world) -> None:
     assert pushed_unsigned == world["unsigned_bytes"]
     assert not pushed_signed.endswith(b"\n")
 
-    # Fake gh was called for a non-draft PR, with token in env only (not argv or body).
+    # Fake gh was called for pr list + non-draft pr create, with token in env only (not argv or body).
     calls = json.loads(world["gh_record"].read_text(encoding="utf-8"))
-    assert len(calls) == 1
-    call = calls[0]
+    list_calls = [c for c in calls if c["argv"][:2] == ["pr", "list"]]
+    create_calls = [c for c in calls if c["argv"][:2] == ["pr", "create"]]
+    assert len(list_calls) >= 1
+    assert len(create_calls) == 1
+    call = create_calls[0]
     assert "--draft" not in call["argv"]
     assert call["argv"][:4] == ["pr", "create", "--repo", "cathedralai/cathedral-site"]
     assert "--head" in call["argv"] and "data/hotel-list-2" in call["argv"]
@@ -445,6 +506,9 @@ def test_daily_renew_signs_pushes_branch_and_opens_non_draft_pr(world) -> None:
     assert GH_TOKEN_CANARY not in call["stdin"]
     assert "Time-only renewal" in call["stdin"]
     assert "public/approved-measurements.json` is unchanged" in call["stdin"]
+    assert summary["skipped"] is False
+    assert summary["pr_number"] == 9999
+    assert summary["closed_superseded"] == []
 
     # Local clone stayed clean on main with no leftover temp branches.
     assert _git(world["site"], "status", "--porcelain").stdout == ""
@@ -510,12 +574,178 @@ def test_inventory_diff_refuses_before_signing(world, mutation: str) -> None:
     proc = _run(world["env"], "renew")
     assert proc.returncode != 0
     assert "inventory differs from last release" in proc.stderr
+    assert "manual signed_list flow" in proc.stderr
     _no_secrets(proc)
     # Zero release numbers burned, no branch pushed, no PR opened.
     assert _last_release(world["state"]) == 1
     assert not (world["out"] / "release-2.json").exists()
     assert not world["gh_record"].exists()
     assert _git(world["bare"], "branch", "--list", "data/hotel-list-2").stdout == ""
+
+
+def test_site_main_hotels_diff_refuses_before_signing(world) -> None:
+    """Prove the origin/main guard independently refuses even when local state matches inventory."""
+    # Advance local publisher state to release 2 with a modified measurement while site main stays on release 1.
+    mutated = json.loads(json.dumps({"hotels": HOTELS}))
+    mutated["hotels"]["renew-hotel-a"]["measurements"].append("77" * 48)
+    world["inventory"].write_text(json.dumps(mutated), encoding="utf-8")
+    _sign_release(
+        config=world["config1"],
+        pins=world["pins"],
+        inventory=world["inventory"],
+        state=world["state"],
+        out=world["out"],
+        lifetime_hours=24,
+    )
+    assert _last_release(world["state"]) == 2
+
+    proc = _run(world["env"], "renew")
+    assert proc.returncode != 0
+    assert "inventory differs from site origin/main release 1" in proc.stderr
+    assert "manual signed_list flow" in proc.stderr
+    _no_secrets(proc)
+    # Local release 2 was NOT bumped to 3; zero releases burned.
+    assert _last_release(world["state"]) == 2
+    assert not (world["out"] / "release-3.json").exists()
+    assert not world["gh_record"].exists()
+
+
+def test_back_to_back_renew_is_idempotent_and_supersedes_when_stale(world) -> None:
+    """Back-to-back runs skip while a fresh PR is open; a stale PR is superseded and closed."""
+    # Run 1: opens PR #9999 for release 2 (24 h validity).
+    r1 = _run(world["env"], "renew")
+    assert r1.returncode == 0, r1.stderr
+    s1 = json.loads(r1.stdout)
+    assert s1["skipped"] is False
+    assert s1["release"] == 2
+    assert s1["pr_number"] == 9999
+    assert _last_release(world["state"]) == 2
+
+    # Run 2 immediately after: sees PR #9999 is fresh (>= 18 h left) -> skips without signing!
+    r2 = _run(world["env"], "renew")
+    assert r2.returncode == 0, r2.stderr
+    s2 = json.loads(r2.stdout)
+    assert s2["skipped"] is True
+    assert s2["reason"] == "fresh_pr_open"
+    assert s2["pr_number"] == 9999
+    assert s2["pr_url"] == "https://github.com/cathedralai/cathedral-site/pull/9999"
+    assert _last_release(world["state"]) == 2
+    assert not (world["out"] / "release-3.json").exists()
+    assert _git(world["bare"], "branch", "--list", "data/hotel-list-3").stdout == ""
+    calls = json.loads(world["gh_record"].read_text(encoding="utf-8"))
+    assert len([c for c in calls if c["argv"][:2] == ["pr", "create"]]) == 1
+
+    # Run 3 at +12 h (PR #9999 now has 12 h < 18 h left): signs release 3, opens #10000, closes #9999!
+    rel2_doc = json.loads((world["out"] / "release-2.json").read_bytes())
+    gen2 = datetime.strptime(rel2_doc["generated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    t_stale = (gen2 + timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    r3 = _run(world["env"], "renew", "--now", t_stale)
+    assert r3.returncode == 0, r3.stderr
+    s3 = json.loads(r3.stdout)
+    assert s3["skipped"] is False
+    assert s3["release"] == 3
+    assert s3["pr_number"] == 10000
+    assert s3["closed_superseded"] == [9999]
+    assert _last_release(world["state"]) == 3
+
+    gh_state = json.loads(world["gh_state"].read_text(encoding="utf-8"))
+    open_prs = [p for p in gh_state["prs"] if p["state"] == "open"]
+    assert [p["number"] for p in open_prs] == [10000]
+    closed_9999 = [p for p in gh_state["prs"] if p["number"] == 9999][0]
+    assert closed_9999["state"] == "closed"
+    assert "#10000" in closed_9999["close_comments"][0]
+
+
+def test_open_manual_pr_with_changed_hotels_refuses_before_signing(world) -> None:
+    """Never auto-close or supersede an open data/hotel-list-* PR that changes hotels."""
+    mutated_inv = world["tmp"] / "manual-inv.json"
+    mutated = json.loads(json.dumps({"hotels": HOTELS}))
+    mutated["hotels"]["renew-hotel-c"] = {"chip_id": "ef" * 64, "measurements": ["66" * 48]}
+    mutated_inv.write_text(json.dumps(mutated), encoding="utf-8")
+
+    other_state = world["tmp"] / "manual-state.json"
+    other_out = world["tmp"] / "manual-out"
+    other_out.mkdir()
+    _sign_release(
+        config=world["config1"],
+        pins=world["pins"],
+        inventory=mutated_inv,
+        state=other_state,
+        out=other_out,
+        init_state=True,
+        release=9,
+    )
+    rel9 = (other_out / "release-9.json").read_bytes()
+    rel9_hex = hashlib.sha256(rel9).hexdigest()
+    _commit_site_branch(
+        world["seed"],
+        "data/hotel-list-9",
+        {
+            "public/approved-measurements.signed.json": rel9,
+            f"public/approved-measurements/{rel9_hex}.json": rel9,
+        },
+    )
+    _git(world["seed"], "push", "origin", "data/hotel-list-9")
+    world["gh_state"].write_text(
+        json.dumps(
+            {
+                "next_number": 500,
+                "prs": [
+                    {
+                        "number": 499,
+                        "url": "https://github.com/cathedralai/cathedral-site/pull/499",
+                        "headRefName": "data/hotel-list-9",
+                        "createdAt": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "state": "open",
+                        "close_comments": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proc = _run(world["env"], "renew")
+    assert proc.returncode != 0
+    assert "open PR #499" in proc.stderr
+    assert "manual signed_list flow" in proc.stderr
+    assert _last_release(world["state"]) == 1
+    assert not (world["out"] / "release-2.json").exists()
+
+
+def test_gh_pr_list_failure_refuses_before_signing(world) -> None:
+    failing_gh = _write_fake_gh(
+        world["tmp"] / "fake-gh-list-fail",
+        world["gh_record"],
+        world["gh_state"],
+        fail_list=True,
+    )
+    env = dict(world["env"], SEALED_HOTELS_GH_BIN=str(failing_gh))
+    proc = _run(env, "renew")
+    assert proc.returncode != 0
+    assert "gh pr list failed" in proc.stderr
+    _no_secrets(proc)
+    assert _last_release(world["state"]) == 1
+    assert not (world["out"] / "release-2.json").exists()
+
+
+def test_orphan_worktree_and_branch_from_killed_run_cleaned_automatically(world) -> None:
+    """Simulate systemd SIGKILL leaving an orphan worktree metadata entry + local branch."""
+    orphan_dir = world["tmp"] / "sealed-hotels-site-wt-orphan" / "site"
+    orphan_dir.parent.mkdir(parents=True)
+    _git(world["site"], "worktree", "add", "-b", "data/hotel-list-2", str(orphan_dir), "origin/main")
+    # Simulate PrivateTmp vanishing after SIGKILL without git worktree remove.
+    import shutil
+
+    shutil.rmtree(orphan_dir.parent)
+    assert "data/hotel-list-2" in _git(world["site"], "branch", "--list").stdout
+
+    proc = _run(world["env"], "renew")
+    assert proc.returncode == 0, proc.stderr
+    summary = json.loads(proc.stdout)
+    assert summary["release"] == 2
+    assert summary["pr_number"] == 9999
+    assert "data/hotel-list-2" not in _git(world["site"], "branch", "--list").stdout
 
 
 def test_site_ahead_of_local_state_refuses_before_signing(world) -> None:
@@ -801,8 +1031,14 @@ def test_served_alarm_lifecycle_under_6h_dedup_repeat_and_recovery(world) -> Non
     d2 = json.loads(r2.stdout)
     assert d2["state"] == "alarm" and d2["reason"] == "expiring_soon" and d2["alert_sent"] is True
     assert len(world["http"].tg_messages) == 1
-    assert "Release 1 has 5h left" in str(world["http"].tg_messages[0]["text"])
-    assert TG_TOKEN_CANARY not in str(world["http"].tg_messages[0]["text"])
+    msg2_text = str(world["http"].tg_messages[0]["text"])
+    assert "Release 1 has 5h left" in msg2_text
+    assert ("EST" in msg2_text or "EDT" in msg2_text) and "EAT" in msg2_text and "UTC" in msg2_text
+    assert TG_TOKEN_CANARY not in msg2_text
+    # Alarm state lock file was created with mode 0600.
+    lock_file = world["alarm_state"].with_name(f"{world['alarm_state'].name}.lock")
+    assert lock_file.is_file()
+    assert (lock_file.stat().st_mode & 0o777) == 0o600
 
     # 3. At +7h 20m: still < 6h, inside 1h repeat window -> NO duplicate alert!
     t3 = (gen_at + timedelta(hours=7, minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -927,8 +1163,42 @@ def test_unsigned_list_mismatch_refuses_before_signing(world) -> None:
     assert not (world["out"] / "release-2.json").exists()
 
 
+def test_served_alarm_names_exact_open_renewal_pr_and_uses_state_fallback(world) -> None:
+    # Open renewal PR #9999 for release 2 while served list is still release 1.
+    r_renew = _run(world["env"], "renew", "--skip-alarm")
+    assert r_renew.returncode == 0, r_renew.stderr
+
+    rel1_doc = json.loads(world["rel1_bytes"])
+    gen_at = datetime.strptime(rel1_doc["generated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    t_low = (gen_at + timedelta(hours=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 1. check-served queries gh pr list and names exact open PR #9999 in the Core alert.
+    r1 = _run(world["env"], "check-served", "--now", t_low)
+    assert r1.returncode == 2, r1.stderr
+    d1 = json.loads(r1.stdout)
+    assert d1["open_pr"]["number"] == 9999
+    text1 = str(world["http"].tg_messages[-1]["text"])
+    assert "PR #9999" in text1
+    assert "https://github.com/cathedralai/cathedral-site/pull/9999" in text1
+
+    # 2. If gh is unavailable, check-served falls back to the locked alarm state's saved open_pr.
+    env_no_gh = dict(world["env"])
+    env_no_gh.pop("SEALED_HOTELS_GITHUB_TOKEN_FILE", None)
+    t_repeat = (gen_at + timedelta(hours=8, minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    r2 = _run(env_no_gh, "check-served", "--now", t_repeat)
+    assert r2.returncode == 2, r2.stderr
+    text2 = str(world["http"].tg_messages[-1]["text"])
+    assert "PR #9999" in text2
+    assert "https://github.com/cathedralai/cathedral-site/pull/9999" in text2
+
+
 def test_gh_pr_create_failure_scrubs_token_and_cleans_local_repo(world) -> None:
-    failing_gh = _write_fake_gh(world["tmp"] / "fake-gh-fail", world["gh_record"], fail=True)
+    failing_gh = _write_fake_gh(
+        world["tmp"] / "fake-gh-fail",
+        world["gh_record"],
+        world["gh_state"],
+        fail_create=True,
+    )
     env = dict(world["env"], SEALED_HOTELS_GH_BIN=str(failing_gh))
     proc = _run(env, "renew")
     assert proc.returncode != 0
