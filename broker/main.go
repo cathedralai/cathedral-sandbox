@@ -807,6 +807,8 @@ type broker struct {
 	freshReplays     freshReplays                    // AB#683 fresh creates by attempt and launch (escape_fresh_create.go)
 	freshEnforcement freshGuestGuarantees            // AB#683 guarantees this broker enforces, set at start from cfg (fresh_guest.go)
 	escSlots         map[string]*escapeSlotState     // AB#683 fresh slot launches and destroys by hotel (escape_destroy.go); guarded by mu
+	escSaveMu        sync.Mutex                      // serialises escape-slots.json writes and destroy/retire transitions outside b.mu (escape_destroy.go)
+	escSlotsDirty    atomic.Bool                     // set when noteEscapeLaunch adds a launch under b.mu; flushed outside b.mu
 	escDestroyWait   time.Duration                   // escape-destroy wait for the host's stop; 0: defaultEscapeDestroyWait
 	portWSRecheck    time.Duration                   // room re-check period of a live port socket; 0: guestPortWSRecheck
 	portWSMaxSession time.Duration                   // session bound of a guest port socket; 0: guestPortWSMaxSession (guest_port_ws.go)
@@ -910,7 +912,8 @@ type broker struct {
 	holdGraceUntil    time.Time
 	holdPressureDirty atomic.Bool // saveLoop writes the pressure (hold_persist.go)
 	// listSilentSaved: hotels that were listSilent across restart (list_silence_persist.go).
-	listSilentSaved map[string]time.Time
+	listSilentSaved  map[string]time.Time
+	listSilentSaveMu sync.Mutex // serialises hotel-list-silent.json writes outside b.mu
 
 	reservations map[string]reservationRecord
 
@@ -3922,6 +3925,12 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 			b.saveLendStateLogged(h)
 		}
 	}()
+	listSilentChanged := false // listSilent transitioned below: write hotel-list-silent.json once b.mu is free
+	defer func() {
+		if listSilentChanged {
+			b.saveListSilent()
+		}
+	}()
 
 	// A run this pass turned not billable is made durable after b.mu is
 	// released, with a bound (usage_meter.go): no disk I/O under b.mu.
@@ -3952,7 +3961,8 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	wasListSilent := h.listSilent
 	h.noteList(lerr == nil, listAsked, listedAt) // before the meter's pass, deferred above, reads it
 	if h.listSilent != wasListSilent {
-		b.noteListSilentLocked(h) // list_silence_persist.go
+		b.recordListSilentLocked(h) // list_silence_persist.go; saved outside b.mu by defer above
+		listSilentChanged = true
 	}
 	hadHealth := !h.lastOK.IsZero()
 	if herr == nil {

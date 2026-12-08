@@ -103,15 +103,21 @@ func (b *broker) noteConfigReservationLocked(h *hotel) bool {
 	return true
 }
 
-// saveConfigReservationsLocked writes state_dir/hotel-reservations.json.
-// Caller holds b.mu and hotelsMutationMu.
-func (b *broker) saveConfigReservationsLocked() error {
-	if b.cfg.StateDir == "" {
-		return errors.New("no state_dir")
-	}
-	out := map[string]reservationRecord{}
+// snapshotConfigReservationsLocked copies b.reservations so marshalling and
+// writeFileDurable can run outside b.mu. Caller holds b.mu.
+func (b *broker) snapshotConfigReservationsLocked() map[string]reservationRecord {
+	out := make(map[string]reservationRecord, len(b.reservations))
 	for id, r := range b.reservations {
 		out[id] = r
+	}
+	return out
+}
+
+// writeConfigReservations writes state_dir/hotel-reservations.json durably.
+// Caller holds hotelsMutationMu (or runs at startup) and should not hold b.mu.
+func (b *broker) writeConfigReservations(out map[string]reservationRecord) error {
+	if b.cfg.StateDir == "" {
+		return errors.New("no state_dir")
 	}
 	raw, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
@@ -121,6 +127,12 @@ func (b *broker) saveConfigReservationsLocked() error {
 		return err
 	}
 	return writeFileDurable(filepath.Join(b.cfg.StateDir, reservationsFile), raw)
+}
+
+// saveConfigReservationsLocked writes state_dir/hotel-reservations.json.
+// Caller holds b.mu and hotelsMutationMu.
+func (b *broker) saveConfigReservationsLocked() error {
+	return b.writeConfigReservations(b.snapshotConfigReservationsLocked())
 }
 
 // applySavedReservationLocked applies the saved record to the config file

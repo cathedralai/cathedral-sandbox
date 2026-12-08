@@ -647,4 +647,5 @@ func (b *broker) syncAdmission(ctx context.Context, h *hotel, healthOK bool) {
 		b.noteAttestation(h, res, err, time.Now())
 	}
 	b.mu.Unlock()
+	b.saveEscapeSlotsIfDirty()
 }

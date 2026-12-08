@@ -16,8 +16,9 @@ func TestListSilentSurvivesRestart(t *testing.T) {
 	h.listSilent = true
 	h.listFails = listSilentFails
 	h.listAnswered = time.Now().Add(-listSilentAfter)
-	rg.b.noteListSilentLocked(h)
+	rg.b.recordListSilentLocked(h)
 	rg.b.mu.Unlock()
+	rg.b.saveListSilent()
 
 	raw, err := os.ReadFile(filepath.Join(c.StateDir, listSilentFile))
 	if err != nil {

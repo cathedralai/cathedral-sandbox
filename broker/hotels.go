@@ -623,6 +623,7 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 			b.mu.Lock()
 			err = b.noteAttestation(h, res, nil, time.Now())
 			b.mu.Unlock()
+			b.saveEscapeSlotsIfDirty()
 			if err != nil {
 				writeErr(w, 409, "chip_in_use", err.Error())
 				return
@@ -697,15 +698,18 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 		return
 	}
 	b.mu.Lock()
-	err := b.saveRuntimeHotelsLocked()
+	rtSnap := b.snapshotRuntimeHotelsLocked()
+	b.mu.Unlock()
+	err := b.writeRuntimeHotels(rtSnap)
 	if err == nil {
+		b.mu.Lock()
 		h.leaving = false
 		// Only now that the join stands and before its sync loop starts: a
 		// revoked claimed room of this hotel, replayed while the hotel was
 		// away, is held revoked and its cleanup starts (claims_state.go).
 		b.installRevocationsLocked()
+		b.mu.Unlock()
 	}
-	b.mu.Unlock()
 	if err != nil {
 		log.Printf("runtime hotels not saved: %v", err)
 		b.dropHotel(h.cfg.ID)
@@ -1221,8 +1225,9 @@ func (b *broker) leaveHotel(w http.ResponseWriter, id string, enroller, forget b
 		return
 	}
 	b.mu.Lock()
-	err := b.saveRuntimeHotelsLocked()
+	rtSnap := b.snapshotRuntimeHotelsLocked()
 	b.mu.Unlock()
+	err := b.writeRuntimeHotels(rtSnap)
 	if err != nil {
 		log.Printf("runtime hotels not saved: %v", err)
 		if addErr := b.addHotelRestored(h); addErr != nil {
@@ -1305,21 +1310,35 @@ func (b *broker) guestExists(id string) bool {
 
 const runtimeHotelsFile = "hotels.json"
 
-// saveRuntimeHotelsLocked keeps the current runtime snapshot stable through
-// the atomic file replacement. Callers hold b.mu and hotelsMutationMu.
-func (b *broker) saveRuntimeHotelsLocked() error {
+// snapshotRuntimeHotelsLocked copies the current runtime hotel configs so
+// marshalling and writeFileDurable can run outside b.mu. Caller holds b.mu.
+func (b *broker) snapshotRuntimeHotelsLocked() []hotelConfig {
 	var list []hotelConfig
 	for _, h := range b.hotelList() {
 		if h.runtime {
+			h.cfgMu.RLock()
 			list = append(list, h.cfg)
+			h.cfgMu.RUnlock()
 		}
 	}
+	return list
+}
+
+// writeRuntimeHotels writes state_dir/hotels.json durably. Caller holds
+// hotelsMutationMu and should not hold b.mu.
+func (b *broker) writeRuntimeHotels(list []hotelConfig) error {
 	raw, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
 	}
 	// A joined hotel's drain lives here: synced like the drains file (AB#875).
 	return writeFileDurable(filepath.Join(b.cfg.StateDir, runtimeHotelsFile), raw)
+}
+
+// saveRuntimeHotelsLocked keeps the current runtime snapshot stable through
+// the atomic file replacement. Callers hold b.mu and hotelsMutationMu.
+func (b *broker) saveRuntimeHotelsLocked() error {
+	return b.writeRuntimeHotels(b.snapshotRuntimeHotelsLocked())
 }
 
 // loadRuntimeHotels adds the hotels that joined at runtime before a restart,

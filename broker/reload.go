@@ -515,10 +515,9 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		delete(b.drains, hc.ID) // the file wins over a saved PATCH
 		sum.HotelsDrainChanged = append(sum.HotelsDrainChanged, hc.ID)
 	}
+	var drainsSnap map[string]drainRecord
 	if len(sum.HotelsDrainChanged) > 0 || drainKept {
-		if err := b.saveConfigDrainsLocked(); err != nil {
-			log.Printf("config reload: drains not saved: %v; a restart reads the file's drain", err)
-		}
+		drainsSnap = b.snapshotConfigDrainsLocked()
 	}
 
 	// disk_admit_used_pct: swap the pointer, never write through it. Readers
@@ -691,12 +690,22 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 			delete(b.lendsOnDisk, h.cfg.ID)
 		}
 	}
+	var reservationsSnap map[string]reservationRecord
 	if reservationsChanged {
-		if err := b.saveConfigReservationsLocked(); err != nil {
+		reservationsSnap = b.snapshotConfigReservationsLocked()
+	}
+	b.mu.Unlock()
+	// Durable writes run outside b.mu while hotelsMutationMu serialises them.
+	if drainsSnap != nil {
+		if err := b.writeConfigDrains(drainsSnap); err != nil {
+			log.Printf("config reload: drains not saved: %v; a restart reads the file's drain", err)
+		}
+	}
+	if reservationsSnap != nil {
+		if err := b.writeConfigReservations(reservationsSnap); err != nil {
 			log.Printf("config reload: reservations not saved: %v; a restart applies the same file-wins rule", err)
 		}
 	}
-	b.mu.Unlock()
 	for _, h := range added {
 		if err := b.addHotel(h); err != nil {
 			// Checked above under hotelsMutationMu, which every join takes
