@@ -43,6 +43,8 @@ from typing import Any, Callable, Iterable, Mapping
 from cathedral import exec_cancel
 from cathedral.agent_pty import PtyProcess
 from cathedral.exec_spill import StreamSpill, close_spill, open_spill, read_spill, spill_path_parts
+from cathedral.image_cache import MISMATCH as _CACHE_MISMATCH
+from cathedral.image_cache import ImageCache, run_idle_bounded, split_ref
 from cathedral.sandbox_api import (
     CreateSandboxRequest,
     ExecRecord,
@@ -1150,17 +1152,27 @@ class DockerClient:
         registry_auth: Mapping[str, str] | None = None,
         refresh: bool = False,
         mirror: str | None = None,
+        cache: ImageCache | None = None,
     ) -> bool:
         """Make *image* present locally. Return True when a pull ran.
 
         Skip the pull when the image is already present, unless *refresh* is set.
-        With *mirror* set, a Docker Hub image is pulled from the mirror first and
-        tagged with its original name; on mirror failure the pull goes direct.
+        With *cache* set and no login, the image is pulled by digest from the host
+        cache first (docs/REBOOT_PROOF_IMAGE_STORE.md); any cache failure goes on to
+        the paths below. With *mirror* set, a Docker Hub image is pulled from the
+        mirror first and tagged with its original name; on mirror failure the pull
+        goes direct.
         """
         if not refresh and self.image_exists(image):
             return False
         # Any other pull may move the local name; only a digest pull below sets it again.
         self.hub_resolved.pop(image, None)
+        if cache is not None:
+            if registry_auth is not None:
+                # Phase 1: a login never goes near the host cache; private images pull direct.
+                cache.count("bypass_login")
+            elif self._pull_via_cache(image, cache):
+                return True
         direct = hub_direct_ref(image) if registry_auth is not None else None
         if direct is not None:
             # The guest's own Docker Hub login (AB#817): pull from Hub itself.
@@ -1237,6 +1249,110 @@ class DockerClient:
                 f"docker tag failed for {image}: {(tagged.stderr or '').strip()[:300]}",
             )
         raise last  # type: ignore[misc]  # sources is never empty
+
+    def resolve_digest(self, image: str, *, timeout: float = REGISTRY_CHECK_TIMEOUT_S) -> str | None:
+        """The manifest digest *image* names at its real registry, or None.
+
+        Shared tag -> digest step: a digest ref answers its own digest; a tag is asked
+        of the upstream registry through dockerd (GET /distribution/<name>/json, no
+        login). A Docker Hub tag is asked of registry-1.docker.io itself, never of
+        dockerd's registry-mirrors, so no mirror (and no host cache) decides what a
+        Hub tag means (spec 4.6). Any failure is None: the caller pulls as before.
+        """
+        ref = split_ref(image)
+        if ref is None:
+            return None
+        if ref.digest is not None:
+            return ref.digest
+        name = hub_direct_ref(image) or image
+        try:
+            conn = _DockerSocketConnection(_docker_socket_path(image), timeout)
+        except SandboxOpError:
+            return None
+        try:
+            conn.request("GET", "/distribution/" + urllib.parse.quote(name, safe="/:@") + "/json")
+            response = conn.getresponse()
+            body = response.read(64 * 1024)
+            if response.status != 200:
+                return None
+            digest = (json.loads(body.decode("utf-8", "replace")).get("Descriptor") or {}).get("digest")
+        except (OSError, ValueError, AttributeError, http.client.HTTPException):
+            return None
+        finally:
+            conn.close()
+        return digest if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None
+
+    def pull_from_cache(self, source: str, *, local_as: str, cache: ImageCache) -> None:
+        """docker pull *source* (a cache name, by digest) under the cache's own budgets.
+
+        Same disk gate as pull(). No login is ever sent: the call runs with an empty
+        DOCKER_CONFIG, so the hotel's own docker config cannot reach the host.
+        """
+        local = self.image_exists(local_as)
+        gate = self.pull_gate.admit(local_as, refuse=not local)
+        empty = Path(tempfile.mkdtemp(prefix="cathedral-docker-nocreds-"))
+        try:
+            with gate:
+                try:
+                    code, err = run_idle_bounded(
+                        ["docker", "pull", source],
+                        idle_timeout=cache.idle_timeout,
+                        total_timeout=cache.total_timeout,
+                        env={"DOCKER_CONFIG": str(empty)},
+                    )
+                except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                    raise SandboxOpError("image_pull_failed", 504, f"cache pull of {source}: {exc}") from None
+                except OSError as exc:
+                    raise SandboxOpError(
+                        "image_pull_failed", 502, f"cache pull of {source}: {type(exc).__name__}"
+                    ) from None
+        finally:
+            shutil.rmtree(empty, ignore_errors=True)
+        if code != 0:
+            raise SandboxOpError("image_pull_failed", 502, f"cache pull of {source} failed: {err.strip()[:300]}")
+
+    def _pull_via_cache(self, image: str, cache: ImageCache) -> bool:
+        """Make anonymous *image* local from the host cache, by digest. Never raises.
+
+        True: the image is local under *image* (and under its real repo@digest name).
+        False: anything went wrong; the caller runs the normal pull.
+        """
+        ref = split_ref(image)
+        if ref is None or ref.registry not in cache.endpoints:
+            cache.count("bypass_registry")
+            return False
+        # Tags resolve at the real registry, never at the cache (spec 4.1 step 2).
+        digest = ref.digest or self.resolve_digest(image, timeout=cache.resolve_timeout)
+        source = cache.cache_ref(ref, digest) if digest else None
+        if digest is None or source is None:
+            cache.count("unresolved")
+            return False
+        try:
+            self.pull_from_cache(source, local_as=image, cache=cache)
+        except SandboxOpError as exc:
+            if _CACHE_MISMATCH.search(str(exc)):
+                cache.mismatch(image, source, str(exc))
+            else:
+                cache.count("fallback", str(exc))
+            return False
+        try:
+            # Record the image under its real name. dockerd fetches only the manifest
+            # from the registry (and checks it against the digest): the config and
+            # every layer are local from the cache pull, so no layer bytes move.
+            # Rooms run by image Id (#457), the allowlist and receipts read the digest.
+            named = f"{ref.name}@{digest}"
+            self.pull(named, local_as=source)
+            if named != image:
+                tagged = self.run(["docker", "tag", source, image], timeout=30.0)
+                if tagged.returncode != 0:
+                    cache.count("fallback", f"docker tag failed for {image}")
+                    return False
+        except SandboxOpError as exc:
+            cache.count("fallback", str(exc))
+            return False
+        cache.count("pulled")
+        return True
+
 
     def registry_access(self, image: str, *, registry_auth: Mapping[str, str] | None = None) -> bool:
         """Ask the registry now whether *image* is served to exactly this login.
@@ -2696,6 +2812,8 @@ class DockerGuestProvider:
         # "always" restores the old pull-on-every-create behaviour.
         self._pull_policy = (os.environ.get("CATHEDRAL_SANDBOX_PULL_POLICY", "").strip().lower() or "missing")
         self._registry_mirror = os.environ.get("CATHEDRAL_SANDBOX_REGISTRY_MIRROR", "").strip() or None
+        # Host pull-through image cache (docs/REBOOT_PROOF_IMAGE_STORE.md): anonymous pulls only, by digest.
+        self._image_cache = ImageCache.from_env()
         # Images pulled with registry credentials. A create of one of these always
         # pulls, so the registry still checks the caller's credentials.
         self._auth_pulled: set[str] = _load_auth_pulled()
@@ -3398,6 +3516,7 @@ class DockerGuestProvider:
                     registry_auth=registry_auth,
                     refresh=refresh,
                     mirror=self._registry_mirror,
+                    cache=getattr(self, "_image_cache", None),  # counted as a bypass, never used with a login
                 )
             else:
                 self._pull_anonymous_once(image, refresh=refresh)
@@ -3448,7 +3567,7 @@ class DockerGuestProvider:
             with self._pull_guard:
                 if self._pull_gen.get(image, 0) != before:
                     return
-            self._client.ensure_image(image, refresh=refresh, mirror=self._registry_mirror)
+            self._client.ensure_image(image, refresh=refresh, mirror=self._registry_mirror, cache=getattr(self, "_image_cache", None))
             with self._pull_guard:
                 self._pull_gen[image] = before + 1
 
@@ -5493,6 +5612,9 @@ class DockerGuestProvider:
         doc = self._inner.quota()
         if self._net_pool is not None:
             doc["room_networks"] = self._net_pool.document()
+        cache = getattr(self, "_image_cache", None)
+        if cache is not None:
+            doc["image_cache"] = cache.document()
         return doc
 
     def sweep(self) -> int:

@@ -733,6 +733,38 @@ build, a miner, a dedicated hotel, or a binding the proof cannot carry. Rooms
 still serve. Off adds nothing to the measured room.env; on appends the one line
 `ROOM_VM_SIGNER=1`, so it changes the measurement at that build.
 
+## Host image cache (reboot-proof images, phase 1)
+
+The guest's image store is on the per-boot scratch, so every guest restart and
+every new build starts with no images (docs/REBOOT_PROOF_IMAGE_STORE.md, PR
+#1005). `SEALED_ROOM_IMAGE_CACHE=1` makes them come back from this host's disk:
+
+- **Host** (`image-cache.sh`, run by `install-sealed.sh`; not measured): one
+  CNCF distribution `registry` (pinned 3.1.3, sha256 checked) per upstream in
+  pull-through mode, ghcr.io on port 5101 and Docker Hub on 5102, on the
+  host-only address `10.215.255.254` (dummy interface `cathcache0`), data in
+  `SEALED_IMAGE_CACHE_DIR`. No upstream login. A host INPUT chain drops the
+  ports from non-private sources; `host-net.sh` opens them to this hotel's
+  guest only. `image_cache_guard.py` (timer, every minute) evicts the least
+  recently read blobs above `SEALED_IMAGE_CACHE_CAP_GIB` (200) and keeps
+  `SEALED_MIN_HOST_FREE_GIB` free after every sealed disk is full, stopping the
+  cache if it must. Manifest digests in `/etc/cathedral-image-cache/keep.txt`
+  are never evicted. `image-cache.sh status sealed.env` prints the guard's last
+  run; `image-cache.sh remove sealed.env` turns it off (blobs stay on disk).
+- **Guest** (measured): one appended room.env line, `ROOM_IMAGE_CACHE`. dockerd
+  trusts plain HTTP to the two cache endpoints only. The hotel API pulls an
+  image with no login from the cache **by digest only**; a tag is resolved at
+  the real registry first (Hub tags at `registry-1.docker.io`, not a mirror),
+  then the image is recorded under its real name (a manifest-only pull: the
+  layers are already local). dockerd checks every byte against its digest.
+- **Fallback**: a cache error, an idle cache pull (120 s with no progress), a
+  tag that does not resolve, or a digest mismatch runs the normal pull. A
+  mismatch also logs `ALERT digest mismatch`. Counters are in `/v1/quota`
+  under `image_cache`. Images with a registry login never use the cache.
+
+The first boot with the cache fills it at today's speed; the payoff starts at
+the second restart, same build or not.
+
 ## Remove
 
 ```

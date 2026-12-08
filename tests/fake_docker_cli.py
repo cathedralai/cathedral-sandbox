@@ -191,22 +191,38 @@ def main(argv):
     if cmd == "pull":
         ref = argv[-1]
         config = os.environ.get("DOCKER_CONFIG")
-        if config:
+        if config and os.path.exists(os.path.join(config, "config.json")):
             with open(os.path.join(config, "config.json")) as f:
                 auth = json.load(f)
             with Locked() as st:
                 st.setdefault("pull_auth", []).append({"ref": ref, "auth": auth, "config_dir": config})
         if b.get("pull_delay"):
             time.sleep(b["pull_delay"])
+        if (b.get("pull_hang") or {}).get(ref):
+            time.sleep(b["pull_hang"][ref])  # a host that holds the connection open
         fails = b.get("pull_fail", [])
         # A tag that fails also fails when pulled by the digest the fake Docker Hub gave it.
         if ref in fails or (hub_pinned(ref, b) and b["hub_pins"][ref.rsplit("@", 1)[-1]] in fails):
             print(f"Error response from daemon: pull access denied for {ref}", file=sys.stderr)
             return 1
+        if (b.get("pull_fail_msg") or {}).get(ref):
+            print(b["pull_fail_msg"][ref], file=sys.stderr)
+            return 1
         with Locked() as st:
             held = st.setdefault("hub_pulled", []) if hub_pinned(ref, b) else st["images"]
             if ref not in held:
                 held.append(ref)
+            # Host pull-through cache model: a ref on a cache endpoint is filled from the
+            # upstream once per repo@digest and served from the cache after that. The store
+            # outlives forget_images() (a guest restart empties the guest, not the host).
+            if ref.split("/", 1)[0] in (b.get("cache_endpoints") or []):
+                key = ref.split("/", 1)[1]
+                store = st.setdefault("cache_store", [])
+                if key in store:
+                    st.setdefault("cache_hits", []).append(ref)
+                else:
+                    store.append(key)
+                    st.setdefault("cache_fills", []).append(ref)
         print(f"Status: Downloaded newer image for {ref}")
         return 0
 
@@ -654,6 +670,13 @@ class FakeDocker:
             state.setdefault("behaviour", {}).setdefault("image_aliases", {})[ref] = alias_of
         self._save(state)
 
+    def forget_images(self) -> None:
+        """A guest restart: the guest's images are gone, the host cache store stays."""
+        state = self._load()
+        state["images"] = []
+        state["calls"] = []
+        self._save(state)
+
     def set_image_id(self, ref: str, image_id: str) -> None:
         state = self._load()
         state.setdefault("behaviour", {}).setdefault("image_ids", {})[ref] = image_id
@@ -764,6 +787,7 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
         "CATHEDRAL_SANDBOX_OWNER",
         "CATHEDRAL_SANDBOX_IMAGE_ALLOWLIST",
         "CATHEDRAL_SANDBOX_REGISTRY_MIRROR",
+        "CATHEDRAL_SANDBOX_IMAGE_CACHE",
         "CATHEDRAL_SANDBOX_PULL_POLICY",
         "CATHEDRAL_DOCKER_RUNTIME",
         "CATHEDRAL_DIND_RUNTIME",
