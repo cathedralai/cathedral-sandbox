@@ -242,3 +242,64 @@ func TestDiskProtectReloadTurnsOffAndClearsLatches(t *testing.T) {
 		t.Fatalf("bad reload: %d live %+v", code, rg.b.diskProtectNow())
 	}
 }
+
+func TestInterplayCIYieldBeforeSpilloverAndNeverHeld(t *testing.T) {
+	tc := newChain(t)
+	ch := (&createHoldConfig{WaitSeconds: ip(5), MaxWaiting: ip(8), MaxWaitingPerGuest: ip(4)}).resolve()
+	tc.b.createHold.Store(&ch)
+
+	var aCalls, bCalls, cCalls atomic.Int32
+	mkSrv := func(calls *atomic.Int32, status int) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/v1/sandboxes" && r.Method == "POST":
+				calls.Add(1)
+				if status == 202 {
+					writeJSON(w, 202, map[string]any{"id": "sbx_ok", "state": "running"})
+					return
+				}
+				writeErr(w, status, "image_store_full", "store full")
+			case r.URL.Path == "/v1/sandboxes" && r.Method == "GET":
+				_ = json.NewEncoder(w).Encode(map[string]any{"sandboxes": []any{}})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"slots": 10})
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	srvA := mkSrv(&aCalls, 202)
+	srvB := mkSrv(&bCalls, 507)
+	srvC := mkSrv(&cCalls, 202)
+	setHotel(tc, "a", func(h *hotel) { h.cfg.API, h.cfg.Health = srvA.URL, srvA.URL })
+	setHotel(tc, "b", func(h *hotel) { h.cfg.API, h.cfg.Health = srvB.URL, srvB.URL })
+	setHotel(tc, "c", func(h *hotel) { h.cfg.API, h.cfg.Health = srvC.URL, srvC.URL })
+
+	setAdmitByUse(tc, "a", 86, pctp(75))
+	setAdmitByUse(tc, "b", 86, pctp(50))
+	setAdmitByUse(tc, "c", 86, pctp(50))
+	setHotel(tc, "a", func(h *hotel) { h.slots = 10 })
+	setHotel(tc, "b", func(h *hotel) { h.slots = 10 })
+	setHotel(tc, "c", func(h *hotel) { h.slots = 4 })
+	setYield(tc, yieldRule{Labels: map[string]string{"purpose": "ci"}, DiskUsedPct: pctp(70), MinFreeRooms: 4})
+
+	// CI tries b (507), then spillover must not move CI to a (75% >= 70%) or c (4 free <= 4),
+	// and create_hold must not hold CI.
+	t0 := time.Now()
+	s, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", diskBody(50, ciLabels))
+	if s == 202 || time.Since(t0) > 2*time.Second {
+		t.Fatalf("CI create after b 507: %d %v after %s", s, doc, time.Since(t0))
+	}
+	if bCalls.Load() != 1 || aCalls.Load() != 0 || cCalls.Load() != 0 {
+		t.Fatalf("CI calls [a=%d b=%d c=%d], want [0 1 0]", aCalls.Load(), bCalls.Load(), cCalls.Load())
+	}
+
+	// Paying customer still spills over to a or c while b is 507-latched by disk_protect.
+	s, doc = tc.call(t, "key1", "POST", "/v1/sandboxes", diskBody(50, nil))
+	if s != 202 {
+		t.Fatalf("customer create while b 507-latched: %d %v, want 202", s, doc)
+	}
+	if id, _ := doc["id"].(string); !strings.HasPrefix(id, "a.") && !strings.HasPrefix(id, "c.") {
+		t.Fatalf("customer room %q, want a.* or c.*", id)
+	}
+}
