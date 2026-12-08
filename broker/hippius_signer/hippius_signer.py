@@ -25,7 +25,7 @@ import json
 import logging
 import os
 import re
-import select
+import selectors
 import socket
 import stat
 import sys
@@ -532,27 +532,28 @@ class Server:
             self._slots.release()
 
     def serve_forever(self, poll_s: float = 0.5) -> None:
-        # select with a timeout, not a bare accept: closing a listener does not
+        # selector with a timeout, not a bare accept: closing a listener does not
         # wake a blocked accept on every platform, and shutdown() must return.
-        while not self._stopping.is_set():
-            ready, _, _ = select.select([self.listener], [], [], poll_s)
-            if not ready:
-                continue
-            self._slots.acquire()
-            try:
-                conn, _ = self.listener.accept()
-            except OSError as exc:
-                # A client that went away before accept, or a full fd table:
-                # keep serving rather than drop every later request.
-                self._slots.release()
-                LOG.warning("accept failed (errno %s)", exc.errno)
-                time.sleep(0.1)
-                continue
-            try:
-                threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
-            except RuntimeError:
-                self._slots.release()
-                conn.close()
+        with selectors.DefaultSelector() as sel:
+            sel.register(self.listener, selectors.EVENT_READ)
+            while not self._stopping.is_set():
+                if not sel.select(poll_s):
+                    continue
+                self._slots.acquire()
+                try:
+                    conn, _ = self.listener.accept()
+                except OSError as exc:
+                    # A client that went away before accept, or a full fd table:
+                    # keep serving rather than drop every later request.
+                    self._slots.release()
+                    LOG.warning("accept failed (errno %s)", exc.errno)
+                    time.sleep(0.1)
+                    continue
+                try:
+                    threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+                except RuntimeError:
+                    self._slots.release()
+                    conn.close()
 
     def shutdown(self) -> None:
         """Stop accepting within one poll interval. The caller closes the listener."""
