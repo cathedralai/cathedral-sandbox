@@ -1073,11 +1073,11 @@ func loadBroker(path string) (*broker, error) {
 		}
 		h.roomsUnchecked = true
 	}
-	b.loadConfigDrains()    // PATCHed drains of config file hotels (drains.go, AB#946)
-	b.loadConfigMaxSlots()  // PATCHed max_slots of config file hotels (max_slots.go)
-	b.loadHoldPressure()    // create/fork wait pressure across restart (hold_persist.go)
-	b.loadListSilent()      // listSilent hotels across restart (list_silence_persist.go)
-	b.loadRefillLists()     // the images to pull back after a reboot (refill.go)
+	b.loadConfigDrains()   // PATCHed drains of config file hotels (drains.go, AB#946)
+	b.loadConfigMaxSlots() // PATCHed max_slots of config file hotels (max_slots.go)
+	b.loadHoldPressure()   // create/fork wait pressure across restart (hold_persist.go)
+	b.loadListSilent()     // listSilent hotels across restart (list_silence_persist.go)
+	b.loadRefillLists()    // the images to pull back after a reboot (refill.go)
 	// PATCHed reservations of config file hotels (reservations.go, AB#982),
 	// before the lend state below, which wins over reserved_for.
 	b.loadConfigReservations()
