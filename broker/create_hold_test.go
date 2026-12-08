@@ -199,9 +199,10 @@ func TestCreateHoldPerGuestCapDoesNotStarveOtherGuest(t *testing.T) {
 	w2 := goHoldKey(ctx, tc, "key1", map[string]any{"image": "alpine:3.20"})
 	waitCreateLine(t, tc, 2)
 
-	// Guest 1's 3rd hits per-guest cap (2) immediately with Retry-After 30.
+	// Guest 1's 3rd hits per-guest cap (2) immediately and falls through to
+	// the normal pre-create_hold refusal path (429 no_free_rooms, Retry-After 5, reason).
 	s3, doc3, ra3 := holdCallKey(context.Background(), tc, "key1", map[string]any{"image": "alpine:3.20"})
-	if s3 != 429 || errCode(doc3) != "no_free_rooms" || ra3 != "30" {
+	if r := reasonOf(doc3); s3 != 429 || errCode(doc3) != "no_free_rooms" || ra3 != "5" || r["full"] != float64(3) {
 		t.Fatalf("g1 3rd create over per-guest cap: %d %v Retry-After=%q", s3, doc3, ra3)
 	}
 
@@ -239,7 +240,7 @@ func TestCreateHoldGlobalCap(t *testing.T) {
 	waitCreateLine(t, tc, 1)
 
 	s2, doc2, ra2 := holdCallKey(context.Background(), tc, "key2", map[string]any{"image": "alpine:3.20"})
-	if s2 != 429 || errCode(doc2) != "no_free_rooms" || ra2 != "30" {
+	if r := reasonOf(doc2); s2 != 429 || errCode(doc2) != "no_free_rooms" || ra2 != "5" || r["full"] != float64(3) {
 		t.Fatalf("global cap hit: %d %v Retry-After=%q", s2, doc2, ra2)
 	}
 	releaseRoom(tc, rooms["a"])
@@ -496,4 +497,68 @@ func TestInterplayCreateHoldAndSnapshotHoldNeverDoubleHold(t *testing.T) {
 	if s != 503 || time.Since(t0) > 2*time.Second {
 		t.Fatalf("fork with snapshot_hold off: %d %v after %s, want immediate 503 (never held by create_hold)", s, doc, time.Since(t0))
 	}
+}
+
+// Regression test for PR #1042 HOLD at 1815aaa:
+// When waitCreateTurnLocked exits with last.status == 0 (either wait expired or
+// queue full), it must fall through to createOne's normal pre-#1042 refusal path
+// so 1 hotel down + 2 full returns 503 hotels_unavailable with reason counts
+// (down=1, full=2), never 429 no_free_rooms, 0, or a hang.
+func TestCreateHoldExitPreservesNormalRefusalOneDownTwoFull(t *testing.T) {
+	old := createHoldPoll
+	createHoldPoll = 10 * time.Millisecond
+	t.Cleanup(func() { createHoldPoll = old })
+
+	t.Run("wait_expired", func(t *testing.T) {
+		tc := newChain(t)
+		ch := (&createHoldConfig{WaitSeconds: ip(1), MaxWaiting: ip(8), MaxWaitingPerGuest: ip(4)}).resolve()
+		tc.b.createHold.Store(&ch)
+		setHotel(tc, "a", func(h *hotel) { h.ok = false })
+		tc.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"b"}})
+		tc.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"c"}})
+		setFull(tc, "b", 0)
+		setFull(tc, "c", 0)
+
+		t0 := time.Now()
+		s, doc, ra := holdCallKey(context.Background(), tc, "key1", map[string]any{"image": "alpine:3.20"})
+		r := reasonOf(doc)
+		if s != 503 || errCode(doc) != "hotels_unavailable" || ra != "5" ||
+			r["matching"] != float64(3) || r["down"] != float64(1) || r["full"] != float64(2) {
+			t.Fatalf("wait expired (1 down, 2 full): status=%d doc=%v Retry-After=%q, want 503 hotels_unavailable down=1 full=2", s, doc, ra)
+		}
+		if elapsed := time.Since(t0); elapsed > 4*time.Second {
+			t.Fatalf("wait expired took %v, expected ~1s", elapsed)
+		}
+		waitCreateLine(t, tc, 0)
+	})
+
+	t.Run("line_full", func(t *testing.T) {
+		tc := newChain(t)
+		ch := (&createHoldConfig{WaitSeconds: ip(30), MaxWaiting: ip(1), MaxWaitingPerGuest: ip(4)}).resolve()
+		tc.b.createHold.Store(&ch)
+		setHotel(tc, "a", func(h *hotel) { h.ok = false })
+		tc.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"b"}})
+		tc.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"c"}})
+		setFull(tc, "b", 0)
+		setFull(tc, "c", 0)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w1 := goHoldKey(ctx, tc, "key1", map[string]any{"image": "alpine:3.20"})
+		waitCreateLine(t, tc, 1)
+
+		t0 := time.Now()
+		s, doc, ra := holdCallKey(context.Background(), tc, "key2", map[string]any{"image": "alpine:3.20"})
+		r := reasonOf(doc)
+		if s != 503 || errCode(doc) != "hotels_unavailable" || ra != "5" ||
+			r["matching"] != float64(3) || r["down"] != float64(1) || r["full"] != float64(2) {
+			t.Fatalf("line full (1 down, 2 full): status=%d doc=%v Retry-After=%q, want 503 hotels_unavailable down=1 full=2", s, doc, ra)
+		}
+		if elapsed := time.Since(t0); elapsed > 2*time.Second {
+			t.Fatalf("line full took %v, want immediate refusal", elapsed)
+		}
+		cancel()
+		<-w1
+		waitCreateLine(t, tc, 0)
+	})
 }
