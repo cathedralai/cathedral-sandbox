@@ -1987,10 +1987,11 @@ class InMemorySandboxProvider:
             sandbox.deleted_at = _now()
             self._record_end_locked(sandbox, "deleted", sandbox.deleted_at)
             self._retain_logs(sandbox)
-            shutil.rmtree(sandbox.root, ignore_errors=True)
+            root = sandbox.root
             del self._sandboxes[sandbox_id]
             terms = self._pop_terminals_locked(sandbox_id)
         self._close_ptys(terms)
+        shutil.rmtree(root, ignore_errors=True)
 
     def _retain_logs(self, sandbox: _Sandbox) -> None:
         """§3.13/§3.18: snapshot the log record so it survives the deleted sandbox for 24 h."""
@@ -2063,6 +2064,7 @@ class InMemorySandboxProvider:
         """
         now = _now()
         removed = 0
+        roots: list[Path] = []
         with self._lock:
             for sid, sandbox in list(self._sandboxes.items()):
                 reason = self._collect_reason_locked(sandbox, now)
@@ -2071,12 +2073,14 @@ class InMemorySandboxProvider:
                     sandbox.deleted_at = now
                     self._record_end_locked(sandbox, reason, now)
                     self._retain_logs(sandbox)
-                    shutil.rmtree(sandbox.root, ignore_errors=True)
+                    roots.append(sandbox.root)
                     del self._sandboxes[sid]
                     removed += 1
             for sid, tomb in list(self._log_tombstones.items()):
                 if now > tomb["retained_until"]:
                     del self._log_tombstones[sid]
+        for root in roots:
+            shutil.rmtree(root, ignore_errors=True)
         return removed
 
     def sweep_tombstones(self) -> None:
@@ -2223,7 +2227,9 @@ class InMemorySandboxProvider:
             if sandbox.state not in _LEAVING:
                 self._retain_logs(sandbox)
             sandbox.state = "deleted"
-            shutil.rmtree(sandbox.root, ignore_errors=True)
+            root = sandbox.root
+        # AB#1204: never hold self._lock across recursive directory removal.
+        shutil.rmtree(root, ignore_errors=True)
 
     def deleting_seconds(self, sandbox_id: str) -> float | None:
         """Seconds since a "deleting" record's delete began; None in any other state (AB#1162)."""
@@ -2770,6 +2776,10 @@ class InMemorySandboxProvider:
                 name = agent_ux.validate_template_name(name)
             except ValueError as exc:
                 raise SandboxOpError("invalid_template_name", 400, str(exc)) from exc
+        # AB#1204: walk room disk outside self._lock (and once, not twice).
+        size_bytes = self._disk_bytes(sandbox)
+        with self._lock:
+            sandbox = self._require_running(sandbox_id)
             uid = agent_ux.new_template_uid(name)
             image_ref = sandbox.image_id or f"cathedral-template-{uid}"
             tmpl = agent_ux.SandboxTemplate(
@@ -2785,8 +2795,8 @@ class InMemorySandboxProvider:
             )
             self._templates[uid] = tmpl
             # Reference provider: snapshot FS into a named image entry and mark READY.
-            self._images[uid] = {"cached": True, "size_bytes": self._disk_bytes(sandbox), "digest": None}
-            self._images[image_ref] = {"cached": True, "size_bytes": self._disk_bytes(sandbox), "digest": None}
+            self._images[uid] = {"cached": True, "size_bytes": size_bytes, "digest": None}
+            self._images[image_ref] = {"cached": True, "size_bytes": size_bytes, "digest": None}
             tmpl.status = "READY"
             tmpl.updated_at = agent_ux.utc_now()
             return tmpl.to_document()
