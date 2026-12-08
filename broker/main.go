@@ -1432,6 +1432,10 @@ func (h *hotel) doHeadersMaxSend(ctx context.Context, base, method, path string,
 		// One buffer of the stated length: ReadAll would grow to about twice it.
 		out = make([]byte, resp.ContentLength)
 		_, err = io.ReadFull(reader, out)
+		if err == nil {
+			// Ensure http.Transport observes io.EOF so the keep-alive socket is reused.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1))
+		}
 	} else {
 		out, err = io.ReadAll(reader)
 	}
@@ -1451,6 +1455,31 @@ func (h *hotel) doHeadersMaxSend(ctx context.Context, base, method, path string,
 	return resp.StatusCode, resp.Header, out, release, err
 }
 
+const drainBodyLimit = 1 << 20
+
+// drainAndClose reads any trailing body bytes up to drainBodyLimit before
+// closing so Go's http.Transport returns the connection to its idle pool
+// instead of tearing down and reopening a tunnel socket on every call.
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, drainBodyLimit))
+	_ = body.Close()
+}
+
+// closeIdle drops cached keep-alive connections to h immediately when a hotel
+// leaves so its tunnel sockets do not linger until IdleConnTimeout.
+func (h *hotel) closeIdle() {
+	for _, client := range []*http.Client{h.client, h.ctl} {
+		if client != nil {
+			if tr, ok := client.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		}
+	}
+}
+
 func (h *hotel) getJSON(ctx context.Context, base, path string, query url.Values, v any) error {
 	if err := h.keyedCallErr(base); err != nil {
 		return err
@@ -1467,7 +1496,7 @@ func (h *hotel) getJSON(ctx context.Context, base, path string, query url.Values
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("%s: HTTP %d", path, resp.StatusCode)
 	}

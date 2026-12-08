@@ -34,6 +34,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -78,12 +79,27 @@ func newHotel(hc hotelConfig, key string) *hotel {
 	// The data pool is capped by h.conns (hotelconns.go), which logs, counts and
 	// bounds the wait for a free connection; the transport cap is a backstop.
 	conns := dataConns(hc)
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	// +16: Go frees a closed connection's count a moment after the call ends,
 	// and /room/ calls on a shared port are not gated.
-	tr := &http.Transport{MaxIdleConns: 1024, MaxIdleConnsPerHost: conns, MaxConnsPerHost: conns + 16, IdleConnTimeout: 90 * time.Second}
+	tr := &http.Transport{
+		DialContext:           dialer.DialContext,
+		MaxIdleConns:          1024,
+		MaxIdleConnsPerHost:   conns,
+		MaxConnsPerHost:       conns + 16,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
 	// The sync loop (health, quota, list) uses its own small pool: when one
 	// guest's long execs hold every data connection, the hotel must not look down.
-	ctl := &http.Transport{MaxIdleConns: 8, MaxIdleConnsPerHost: 8, MaxConnsPerHost: 8, IdleConnTimeout: 90 * time.Second}
+	ctl := &http.Transport{
+		DialContext:           dialer.DialContext,
+		MaxIdleConns:          8,
+		MaxIdleConnsPerHost:   8,
+		MaxConnsPerHost:       8,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
 	h := &hotel{cfg: hc, key: key, client: &http.Client{Transport: tr}, ctl: &http.Client{Transport: ctl}, conns: newConnGate(hc), sem: make(chan struct{}, hc.Concurrency), rooms: map[string]*room{}}
 	// A POST a proxy kept from before this broker started is not in memory:
 	// until one create deadline has passed, a drain records no anchor (lend.go).
@@ -1202,6 +1218,7 @@ func (b *broker) leaveHotel(w http.ResponseWriter, id string, enroller, forget b
 	if h.stop != nil {
 		h.stop()
 	}
+	h.closeIdle()
 	_ = os.Remove(h.cfg.KeyFile)
 	b.saveProbationLogged()
 	w.WriteHeader(204)
