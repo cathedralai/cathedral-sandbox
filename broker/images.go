@@ -107,6 +107,9 @@ type placement struct {
 	// (room_storage.go); without it the overflow is refused for a room that
 	// cannot reach Hippius.
 	storageNet bool
+	// forkReserve: pick's first pass for a create that is not a fork; it
+	// leaves each hotel's fork reserve free (snapshot_hold.go).
+	forkReserve bool
 	// ownHostsOnly: "own_hosts_only": true. No miner hotel (isMinerHotel)
 	// matches, whatever the guest policy says, so no retry, fallback or
 	// queue move can reach one either.

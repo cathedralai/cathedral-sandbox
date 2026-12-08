@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-import select
+import selectors
 import socket
 import subprocess
 import sys
@@ -268,21 +268,26 @@ try:
     sys.stdout.buffer.write(json.dumps(meta).encode() + b"\n")
     sys.stdout.buffer.write(rest)
     sys.stdout.buffer.flush()
-    import select
-    rlist = [sock, sys.stdin.buffer]
-    while True:
-        readable, _, _ = select.select(rlist, [], [], None)
-        if sock in readable:
-            data = sock.recv(65536)
-            if not data:
-                break
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
-        if sys.stdin.buffer in readable:
-            data = sys.stdin.buffer.read1(65536)
-            if not data:
-                break
-            sock.sendall(data)
+    import selectors
+    with selectors.DefaultSelector() as sel:
+        sel.register(sock, selectors.EVENT_READ)
+        sel.register(sys.stdin.buffer, selectors.EVENT_READ)
+        done = False
+        while not done:
+            for key, _ in sel.select():
+                if key.fileobj is sock:
+                    data = sock.recv(65536)
+                    if not data:
+                        done = True
+                        break
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+                else:
+                    data = sys.stdin.buffer.read1(65536)
+                    if not data:
+                        done = True
+                        break
+                    sock.sendall(data)
     sock.close()
 except Exception as exc:
     sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
@@ -387,9 +392,10 @@ def _read_pipe_chunk(stream, max_bytes: int, deadline: float) -> bytes | None:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None
-    ready, _, _ = select.select([stream], [], [], remaining)
-    if not ready:
-        return None
+    with selectors.DefaultSelector() as sel:
+        sel.register(stream, selectors.EVENT_READ)
+        if not sel.select(remaining):
+            return None
     return stream.read(max_bytes)
 
 

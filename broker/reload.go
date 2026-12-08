@@ -98,6 +98,7 @@ func (b *broker) keyGuest(hash string) *guestState {
 // hotels are compared entry by entry.
 var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_measurements": true,
 	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true, "placement_mem_strategy": true,
+	"snapshot_hold":              true, // swapped like placement_mem_strategy (snapshot_hold.go)
 	"autopilot_alarms":           true, // autopilot_alarms: read from fileCfg each pass (autopilot_alarms.go)
 	"strict_signed_measurements": true, "min_tcb": true, "signed_measurements_max_age_seconds": true}
 
@@ -105,7 +106,7 @@ var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_m
 var guestLimitFields = map[string]bool{"key_sha256": true, "next_key_sha256": true, "max_rooms": true,
 	"max_creates_per_minute": true, "default_sealed": true, "hotels": true, "policy": true,
 	"own_hosts_only": true, "pin_max_gib": true, "native_idempotency": true, "claim_names_sandbox": true,
-	"yield": true}
+	"honest_refusals": true, "yield": true}
 
 // reloadSummary is the reload answer: ids and counts only.
 type reloadSummary struct {
@@ -129,6 +130,7 @@ type reloadSummary struct {
 	HotelsDiskDeclaredChanged []string `json:"hotels_disk_declared_admit_changed"`
 	MemStrategyChanged        bool     `json:"placement_mem_strategy_changed"`
 	AutopilotAlarmsChanged    bool     `json:"autopilot_alarms_changed"`
+	SnapshotHoldChanged       bool     `json:"snapshot_hold_changed"`
 	// strict_signed_measurements, min_tcb or signed_measurements_max_age_seconds
 	// changed (strict_admission.go).
 	StrictChanged bool `json:"strict_changed"`
@@ -136,7 +138,7 @@ type reloadSummary struct {
 
 func (s reloadSummary) empty() bool {
 	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
-		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.AutopilotAlarmsChanged && !s.StrictChanged
+		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.SnapshotHoldChanged && !s.AutopilotAlarmsChanged && !s.StrictChanged
 }
 
 // reloadErr is a refused reload.
@@ -650,6 +652,12 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		b.memStrategy.Store(&s)
 		sum.MemStrategyChanged = true
 	}
+	// snapshot_hold (snapshot_hold.go): swapped the same way.
+	if !reflect.DeepEqual(old.SnapshotHold, nc.SnapshotHold) {
+		v := nc.SnapshotHold.resolve()
+		b.snapHold.Store(&v)
+		sum.SnapshotHoldChanged = true
+	}
 	// Strict admission (strict_admission.go): swapped like memStrategy. Every
 	// gated hotel is asked again at once; passes stand until that check.
 	if strictChanged(*old, nc) {
@@ -747,6 +755,9 @@ func applyGuestLimits(g *guestState, was, now guestLimits) bool {
 	}
 	if was.ClaimNamesSandbox != now.ClaimNamesSandbox {
 		g.limits.ClaimNamesSandbox, changed = now.ClaimNamesSandbox, true
+	}
+	if was.HonestRefusals != now.HonestRefusals {
+		g.limits.HonestRefusals, changed = now.HonestRefusals, true
 	}
 	if !reflect.DeepEqual(was.Yield, now.Yield) {
 		g.limits.Yield, changed = now.Yield, true // never changed in place (yield.go copies a rule per create)

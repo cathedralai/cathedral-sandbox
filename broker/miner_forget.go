@@ -162,6 +162,7 @@ func (b *broker) forgetAndLeave(w http.ResponseWriter, h *hotel, id string) {
 	if h.stop != nil {
 		h.stop()
 	}
+	h.closeIdle()
 	_ = os.Remove(h.cfg.KeyFile)
 	b.saveProbationLogged()
 	log.Printf("hotel %s: the operator forgot %d rooms of a dead miner guest and the hotel left", id, n)
@@ -185,7 +186,7 @@ func (h *hotel) answersOnPin() bool {
 	if err != nil {
 		return false
 	}
-	resp.Body.Close()
+	drainAndClose(resp.Body)
 	return true
 }
 
