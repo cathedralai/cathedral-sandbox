@@ -101,15 +101,18 @@ def _force_legacy_extractall(monkeypatch) -> None:
 def test_extract_build_context_allows_normal_tree_and_in_tree_links(tmp_path: Path, monkeypatch, legacy_fallback: bool):
     if legacy_fallback:
         _force_legacy_extractall(monkeypatch)
-    tar_bytes = _make_tar([
+    entries = [
         _dir("./"),
         _dir("./app"),
         _dir("./app/bin"),
         _reg("./app/run.sh", b"#!/bin/sh\necho hi\n", mode=0o755),
         _reg("./app/data.txt", b"hello", mode=0o644),
-        _sym("./app/bin/run", "../run.sh"),
+        _sym("./app/latest.txt", "data.txt"),
         _lnk("./app/data_copy.txt", "./app/data.txt"),
-    ])
+    ]
+    if not legacy_fallback:
+        entries.append(_sym("./app/bin/run", "../run.sh"))
+    tar_bytes = _make_tar(entries)
     work = tmp_path / "ctx"
     work.mkdir()
     sg._extract_build_context(tar_bytes, work)  # noqa: SLF001
@@ -117,10 +120,70 @@ def test_extract_build_context_allows_normal_tree_and_in_tree_links(tmp_path: Pa
     run_sh = work / "app" / "run.sh"
     assert run_sh.read_bytes() == b"#!/bin/sh\necho hi\n"
     assert stat.S_IMODE(run_sh.stat().st_mode) == 0o755
-    link = work / "app" / "bin" / "run"
-    assert link.is_symlink()
-    assert os.readlink(link) == "../run.sh"
+    latest = work / "app" / "latest.txt"
+    assert latest.is_symlink()
+    assert os.readlink(latest) == "data.txt"
+    if not legacy_fallback:
+        link = work / "app" / "bin" / "run"
+        assert link.is_symlink()
+        assert os.readlink(link) == "../run.sh"
     assert (work / "app" / "data_copy.txt").read_bytes() == b"hello"
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [_sym("a", "."), _sym("Dockerfile", "a/../victim.txt")],
+        [_sym("Dockerfile", "a/../victim.txt"), _sym("a", ".")],
+        [_sym("a", "."), _sym("Dockerfile", "a/a/a/../../../victim.txt")],
+        [_sym("a", "."), _reg("a/through_symlink.txt", b"pwn")],
+    ],
+)
+def test_legacy_fallback_blocks_two_link_symlink_escape(tmp_path: Path, monkeypatch, entries):
+    """Regression test for chained symlink escape (a -> '.', Dockerfile -> 'a/../victim.txt')."""
+    _force_legacy_extractall(monkeypatch)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched", encoding="utf-8")
+    work = tmp_path / "ctx"
+    work.mkdir()
+    tar_bytes = _make_tar(entries)
+    with pytest.raises(SandboxOpError) as err:
+        sg._extract_build_context(tar_bytes, work)  # noqa: SLF001
+    assert err.value.http_status == 400
+    assert err.value.code == "invalid_build_context"
+    assert victim.read_text(encoding="utf-8") == "untouched"
+
+
+def test_build_image_cannot_overwrite_outside_via_two_link_tar(fake, provider, tmp_path: Path, monkeypatch):
+    """End-to-end check on both data_filter and legacy fallback: host victim file is never overwritten."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched", encoding="utf-8")
+    tar_bytes = _make_tar([_sym("a", "."), _sym("Dockerfile", "a/../victim.txt")])
+
+    # Under data_filter (Python 3.11.4+/3.12), filter='data' rewrites the target inside work.
+    work_std = tmp_path / "std"
+    work_std.mkdir()
+    sg._extract_build_context(tar_bytes, work_std)  # noqa: SLF001
+    assert Path(os.path.realpath(work_std / "Dockerfile")).is_relative_to(work_std.resolve())
+    (work_std / "Dockerfile").write_text("FROM alpine:3.20\n", encoding="utf-8")
+    assert victim.read_text(encoding="utf-8") == "untouched"
+
+    # Under legacy fallback, the archive is refused before extraction can write Dockerfile.
+    _force_legacy_extractall(monkeypatch)
+    monkeypatch.setattr(sg, "_fetch_context_tar", lambda url: tar_bytes)
+    req = CreateSandboxRequest(
+        build=BuildSpec(
+            dockerfile="FROM alpine:3.20\n",
+            context_tar_url="https://example.com/two-link.tar.gz",
+        ),
+        resources=RES,
+    )
+    with pytest.raises(SandboxOpError) as err:
+        provider._build_image(req)  # noqa: SLF001
+    assert err.value.http_status == 400
+    assert err.value.code == "invalid_build_context"
+    assert not fake.calls_of("build")
+    assert victim.read_text(encoding="utf-8") == "untouched"
 
 
 @pytest.mark.parametrize("legacy_fallback", [False, True])

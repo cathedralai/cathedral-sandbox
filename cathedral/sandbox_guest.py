@@ -2139,6 +2139,12 @@ def _validate_build_tar_members(members: list[Any], cap: int) -> list[tuple[Any,
             linkname = member.linkname
             if not linkname or "\x00" in linkname or linkname.startswith("/"):
                 raise SandboxOpError("invalid_build_context", 400, f"build context symlink escapes root: {member.name!r}")
+            # The fallback extractor does not rewrite link targets the way
+            # tarfile.data_filter does: refuse any symlink containing a '..'
+            # component so chained links (e.g. a -> '.', Dockerfile -> 'a/../x')
+            # cannot escape work_root when resolved by the kernel.
+            if ".." in linkname.split("/"):
+                raise SandboxOpError("invalid_build_context", 400, f"build context symlink escapes root: {member.name!r}")
             parent = posixpath.dirname(norm)
             resolved = posixpath.normpath(posixpath.join(parent, linkname))
             if resolved == ".." or resolved.startswith("../") or resolved.startswith("/"):
@@ -2211,11 +2217,18 @@ def _extract_members_safe(tf: Any, validated: list[tuple[Any, str]], work: Path,
             continue
         if member.issym():
             os.symlink(member.linkname, target)
+            if not Path(os.path.realpath(target)).is_relative_to(work_root):
+                raise SandboxOpError("invalid_build_context", 400, f"build context symlink escapes root: {member.name!r}")
             continue
         if member.islnk():
             link_norm = _normalize_tar_relpath(member.linkname, allow_root=False)
+            link_cur = work_root
+            for part in [p for p in link_norm.split("/") if p]:
+                link_cur = link_cur / part
+                if link_cur.is_symlink():
+                    raise SandboxOpError("invalid_build_context", 400, f"build context hardlink target invalid: {member.name!r}")
             link_target = work_root / link_norm
-            if link_target.is_symlink() or not link_target.exists():
+            if not link_target.exists():
                 raise SandboxOpError("invalid_build_context", 400, f"build context hardlink target invalid: {member.name!r}")
             if not link_target.resolve().is_relative_to(work_root):
                 raise SandboxOpError("invalid_build_context", 400, f"build context hardlink escapes root: {member.name!r}")
