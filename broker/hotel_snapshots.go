@@ -55,7 +55,13 @@ func (b *broker) handleHotelSnapshots(w http.ResponseWriter, r *http.Request, id
 			}
 			for _, s := range list {
 				guestSnapshot(g, h, s)
-				snaps = append(snaps, map[string]any{"guest": g.cfg.ID, "snapshot_id": s["snapshot_id"], "name": s["name"]})
+				row := map[string]any{"guest": g.cfg.ID, "snapshot_id": s["snapshot_id"], "name": s["name"]}
+				if sid, _ := s["snapshot_id"].(string); sid != "" {
+					if copyState := b.snapshotCopyState(sid); copyState != "" {
+						row["shared_copy"] = copyState
+					}
+				}
+				snaps = append(snaps, row)
 			}
 		}(g)
 	}

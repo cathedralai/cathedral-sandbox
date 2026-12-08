@@ -398,6 +398,9 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 			// admin view shows it; the capacity sweeper's low-use test reads it
 			// (sweeper spec PR 9). Operator view only.
 			d["rooms_in_use"] = e.h.used()
+			// forks_waiting: snapshot forks queued on this hotel (snapshot_hold.go).
+			// Operator/autopilot only: shows the Reliquary-style single-hotel fork cap.
+			d["forks_waiting"] = len(e.h.forkLine)
 			diskDoc(e.h, d) // disk budget (disk.go, AB#831)
 			b.diskFullDoc(e.h, d)
 			b.memQuotaDoc(e.h, now, docs, d) // memory quota rule (quota_mem.go)

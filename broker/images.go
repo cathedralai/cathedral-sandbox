@@ -71,8 +71,10 @@ type placement struct {
 	exclude map[string]string // the hotel has none of the pairs
 	only    *hotel            // a fork: the hotel that holds the snapshot
 	// snapshotRef is the broker snapshot id the guest sent; hotelSnap is the
-	// id on the hotel.
+	// id on the hotel. snapshotFallback is set only after the source hotel
+	// could not take the fork and a verified shared copy exists (snapshot_restore.go).
 	snapshotRef, hotelSnap string
+	snapshotFallback       *snapshotFallbackEntry
 	allowed                map[string]bool // non-empty: the guest may use only these hotels (guests.go)
 	// hotelWorkspace: the hotel name of the workspace the create mounts
 	// (workspaces.go). only is then the hotel that holds it.
@@ -747,6 +749,11 @@ func matchSnapshot(g *guestState, list []map[string]any, ref string) string {
 	return ""
 }
 
+type snapshotHit struct {
+	h   *hotel
+	sid string
+}
+
 // findSnapshot finds the hotel and hotel snapshot id of a guest snapshot.
 // ref is "<hotel>.<snapshot id or name>", or a bare snapshot name or id.
 // The hotel must list the snapshot under the guest's label.
@@ -759,20 +766,23 @@ func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*
 		}
 		list, err := b.hotelSnapshots(ctx, g, h)
 		if err != nil {
+			if fh, fsid, ok := b.snapshotStoreResolveRef(g.cfg.ID, ref); ok {
+				return fh, fsid, nil
+			}
 			return nil, "", hotelAPIErr(h, err)
 		}
 		if sid := matchSnapshot(g, list, rest); sid != "" {
 			return h, sid, nil
 		}
+		if fh, fsid, ok := b.snapshotStoreResolveRef(g.cfg.ID, ref); ok {
+			return fh, fsid, nil
+		}
 		return nil, "", notFound
 	}
-	// A bare name or id: ask every hotel. It must match on exactly one.
-	type hit struct {
-		h   *hotel
-		sid string
-	}
+	// A bare name or id: ask every hotel. It must match on exactly one
+	// logical snapshot (replicas restored via Hippius are deduplicated).
 	var mu sync.Mutex
-	var hits []hit
+	var hits []snapshotHit
 	var busy []string
 	var unanswered []*hotel
 	var wg sync.WaitGroup
@@ -798,7 +808,7 @@ func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*
 			}
 			if sid := matchSnapshot(g, list, ref); sid != "" {
 				mu.Lock()
-				hits = append(hits, hit{h, sid})
+				hits = append(hits, snapshotHit{h, sid})
 				mu.Unlock()
 			}
 		}(h)
@@ -838,19 +848,31 @@ func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*
 		}
 		return nil, "", notFound
 	default:
+		if dh, dsid, ok := b.snapshotStoreDedupeHits(g.cfg.ID, hits); ok {
+			return dh, dsid, nil
+		}
 		return nil, "", &apiErr{409, "snapshot_ambiguous", "several hotels have a snapshot " + ref + "; use the id <hotel>.<snapshot id>"}
 	}
 }
 
 // roomSnapshot: POST /v1/sandboxes/<room>/snapshot goes to the room's hotel.
-// sid is the hotel's id of the snapshot a 2xx answer names, "" if none: a
-// claimed room's answer the fence withholds deletes it (claims_revoke.go).
+// Returns the snapshot metadata a 2xx answer names (sid "" if none): a claimed
+// room's answer the fence withholds deletes it (claims_revoke.go), and an
+// unfenced 2xx enqueues async Hippius copy-on-save (snapshot_store.go).
 // ctx is the hotel call's context (handleRoom says why it is not r's).
-func (b *broker) roomSnapshot(w http.ResponseWriter, r *http.Request, ctx context.Context, g *guestState, h *hotel, hid string, body []byte) (sid string) {
+func (b *broker) roomSnapshot(w http.ResponseWriter, r *http.Request, ctx context.Context, g *guestState, h *hotel, hid string, body []byte) (saved savedSnapshot) {
 	payload := map[string]any{}
 	if len(body) > 0 && json.Unmarshal(body, &payload) != nil {
 		writeErr(w, 400, "invalid_json", "request body is not JSON")
-		return ""
+		return saved
+	}
+	var reqTTL int64
+	if rawTTL, ok := payload["ttl_seconds"].(float64); ok && rawTTL > 0 {
+		reqTTL = int64(rawTTL)
+	}
+	var reqName string
+	if name, ok := payload["name"].(string); ok && name != "" {
+		reqName = name
 	}
 	labels, _ := payload["labels"].(map[string]any)
 	if labels == nil {
@@ -858,30 +880,47 @@ func (b *broker) roomSnapshot(w http.ResponseWriter, r *http.Request, ctx contex
 	}
 	labels[guestLabel] = g.cfg.ID
 	payload["labels"] = labels
-	if name, ok := payload["name"].(string); ok && name != "" {
-		payload["name"] = snapshotName(g, name)
+	if reqName != "" {
+		payload["name"] = snapshotName(g, reqName)
 	}
 	out, _ := json.Marshal(payload)
 	status, hdr, resp, err := h.do(ctx, "POST", "/v1/sandboxes/"+url.PathEscape(hid)+"/snapshot", nil, out, 10*time.Minute)
 	if err != nil {
 		writeHotelErr(w, h, err)
-		return ""
+		return saved
 	}
 	// The machine's signed receipt travels in X-Room-* headers, as on every other room route.
 	copyRoomHeaders(w.Header(), hdr)
 	var doc map[string]any
 	if json.Unmarshal(resp, &doc) != nil {
 		writeRaw(w, status, resp)
-		return ""
+		return saved
 	}
 	if res, ok := doc["result"].(map[string]any); ok {
 		if s, _ := res["snapshot_id"].(string); s != "" && status/100 == 2 {
-			sid = s
+			saved.sid = s
+			if ttl, ok := res["ttl_seconds"].(float64); ok && ttl > 0 {
+				saved.expiresAt = time.Now().Unix() + int64(ttl)
+			} else if reqTTL > 0 {
+				saved.expiresAt = time.Now().Unix() + reqTTL
+			}
+			if expStr, ok := res["expires_at"].(string); ok {
+				if t, terr := time.Parse(time.RFC3339, expStr); terr == nil {
+					saved.expiresAt = t.Unix()
+				}
+			}
 		}
 		guestSnapshot(g, h, res)
+		if saved.sid != "" {
+			if n, _ := res["name"].(string); n != "" {
+				saved.name = n
+			} else {
+				saved.name = reqName
+			}
+		}
 	}
 	writeJSON(w, status, doc)
-	return sid
+	return saved
 }
 
 func writeRaw(w http.ResponseWriter, status int, body []byte) {
@@ -947,6 +986,9 @@ func (b *broker) handleSnapshot(w http.ResponseWriter, r *http.Request, g *guest
 	if err != nil {
 		writeHotelErr(w, h, err)
 		return
+	}
+	if r.Method == "DELETE" && status/100 == 2 {
+		b.onSnapshotDeleted(r.Context(), g, h.cfg.ID, sid)
 	}
 	copyRoomHeaders(w.Header(), hdr)
 	var doc map[string]any
