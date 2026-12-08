@@ -17,6 +17,7 @@ import http.client
 import json
 import math
 import os
+import posixpath
 import re
 import selectors
 import shlex
@@ -2071,6 +2072,197 @@ def _fetch_context_tar(url: str) -> bytes:
     return data
 
 
+def _normalize_tar_relpath(raw_name: str, *, allow_root: bool = False) -> str:
+    """Return a clean relative POSIX path inside the build context, or raise SandboxOpError.
+
+    Matches tarfile's filter="data" rules: leading slashes are stripped, and a
+    path is refused only when it is empty, holds a NUL or resolves outside the root.
+    """
+    if not raw_name or "\x00" in raw_name:
+        raise SandboxOpError("invalid_build_context", 400, f"build context has unsafe path: {raw_name!r}")
+    stripped = raw_name.lstrip("/")
+    norm = posixpath.normpath(stripped) if stripped else "."
+    if norm == ".." or norm.startswith("../"):
+        raise SandboxOpError("invalid_build_context", 400, f"build context has unsafe path: {raw_name!r}")
+    if norm == ".":
+        if allow_root:
+            return ""
+        raise SandboxOpError("invalid_build_context", 400, f"build context has unsafe path: {raw_name!r}")
+    return norm
+
+
+def _build_context_expanded_cap() -> int:
+    """Expanded-size cap for a build context, read live.
+
+    CATHEDRAL_BUILD_CONTEXT_EXPANDED_CAP_BYTES overrides it; unset, empty or
+    invalid keeps BUILD_CONTEXT_EXPANDED_CAP (1 GiB), the limit the multipart
+    build route has always applied.
+    """
+    raw = os.environ.get("CATHEDRAL_BUILD_CONTEXT_EXPANDED_CAP_BYTES", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    return BUILD_CONTEXT_EXPANDED_CAP
+
+
+def _expanded_cap_detail(cap: int) -> str:
+    # The 1 GiB wording is what clients have always seen; keep it for the default.
+    if cap == 1 << 30:
+        return "build context expands past 1 GiB"
+    return f"build context expands past {cap} bytes"
+
+
+def _validate_build_tar_members(members: list[Any], cap: int) -> list[tuple[Any, str]]:
+    """Validate every tar member before extraction so path traversal, escaping links,
+    special nodes, and oversized expansions are refused regardless of Python version."""
+    validated: list[tuple[Any, str]] = []
+    total_bytes = 0
+    for member in members:
+        if member.size < 0:
+            raise SandboxOpError("invalid_build_context", 400, f"build context has negative member size: {member.name!r}")
+        total_bytes += member.size
+        if total_bytes > cap:
+            raise SandboxOpError("invalid_build_context", 400, _expanded_cap_detail(cap))
+        if member.isdir():
+            norm = _normalize_tar_relpath(member.name, allow_root=True)
+            validated.append((member, norm))
+            continue
+        norm = _normalize_tar_relpath(member.name, allow_root=False)
+        if member.isreg():
+            validated.append((member, norm))
+            continue
+        if member.issym():
+            linkname = member.linkname
+            if not linkname or "\x00" in linkname or linkname.startswith("/"):
+                raise SandboxOpError("invalid_build_context", 400, f"build context symlink escapes root: {member.name!r}")
+            # The fallback extractor does not rewrite link targets the way
+            # tarfile.data_filter does: refuse any symlink containing a '..'
+            # component so chained links (e.g. a -> '.', Dockerfile -> 'a/../x')
+            # cannot escape work_root when resolved by the kernel.
+            if ".." in linkname.split("/"):
+                raise SandboxOpError("invalid_build_context", 400, f"build context symlink escapes root: {member.name!r}")
+            parent = posixpath.dirname(norm)
+            resolved = posixpath.normpath(posixpath.join(parent, linkname))
+            if resolved == ".." or resolved.startswith("../") or resolved.startswith("/"):
+                raise SandboxOpError("invalid_build_context", 400, f"build context symlink escapes root: {member.name!r}")
+            validated.append((member, norm))
+            continue
+        if member.islnk():
+            if member.linkname.startswith("/"):
+                raise SandboxOpError("invalid_build_context", 400, f"build context hardlink escapes root: {member.name!r}")
+            link_norm = _normalize_tar_relpath(member.linkname, allow_root=False)
+            if link_norm == ".." or link_norm.startswith("../") or link_norm.startswith("/"):
+                raise SandboxOpError("invalid_build_context", 400, f"build context hardlink escapes root: {member.name!r}")
+            validated.append((member, norm))
+            continue
+        raise SandboxOpError("invalid_build_context", 400, f"build context contains unsupported member type: {member.name!r}")
+    return validated
+
+
+def _ensure_no_symlink_parents(work_root: Path, rel: str) -> Path:
+    """Resolve *work_root / rel* while refusing any symlink ancestor inside *work_root*."""
+    cur = work_root
+    parts = [p for p in rel.split("/") if p]
+    for part in parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise SandboxOpError("invalid_build_context", 400, f"build context path traverses symlink: {rel!r}")
+        if not cur.exists():
+            cur.mkdir(mode=0o755)
+    target = cur / parts[-1] if parts else work_root
+    if target.is_symlink():
+        target.unlink()
+    return target
+
+
+def _extract_members_safe(tf: Any, validated: list[tuple[Any, str]], work: Path, cap: int) -> None:
+    """Version-independent safe extractor (used when tarfile.extractall lacks filter='data')."""
+    work_root = work.resolve()
+    written_bytes = 0
+    for member, norm in validated:
+        if member.isdir():
+            if not norm:
+                continue
+            target = _ensure_no_symlink_parents(work_root, norm)
+            target.mkdir(mode=0o755, exist_ok=True)
+            mode = (member.mode & 0o777) | 0o700
+            os.chmod(target, mode)
+            continue
+        target = _ensure_no_symlink_parents(work_root, norm)
+        if member.isreg():
+            src_fh = tf.extractfile(member)
+            if src_fh is None:
+                raise SandboxOpError("invalid_build_context", 400, f"build context member is unreadable: {member.name!r}")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(target, flags, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as out_fh:
+                    while True:
+                        chunk = src_fh.read(65536)
+                        if not chunk:
+                            break
+                        written_bytes += len(chunk)
+                        if written_bytes > cap:
+                            raise SandboxOpError("invalid_build_context", 400, _expanded_cap_detail(cap))
+                        out_fh.write(chunk)
+            finally:
+                src_fh.close()
+            # Same mode rule as filter="data": owner may read and write, no
+            # setuid/setgid/sticky, no group or other write.
+            os.chmod(target, (member.mode & 0o755) | 0o600)
+            continue
+        if member.issym():
+            os.symlink(member.linkname, target)
+            if not Path(os.path.realpath(target)).is_relative_to(work_root):
+                raise SandboxOpError("invalid_build_context", 400, f"build context symlink escapes root: {member.name!r}")
+            continue
+        if member.islnk():
+            link_norm = _normalize_tar_relpath(member.linkname, allow_root=False)
+            link_cur = work_root
+            for part in [p for p in link_norm.split("/") if p]:
+                link_cur = link_cur / part
+                if link_cur.is_symlink():
+                    raise SandboxOpError("invalid_build_context", 400, f"build context hardlink target invalid: {member.name!r}")
+            link_target = work_root / link_norm
+            if not link_target.exists():
+                raise SandboxOpError("invalid_build_context", 400, f"build context hardlink target invalid: {member.name!r}")
+            if not link_target.resolve().is_relative_to(work_root):
+                raise SandboxOpError("invalid_build_context", 400, f"build context hardlink escapes root: {member.name!r}")
+            os.link(link_target, target)
+
+
+def _extract_build_context(raw: bytes, work: Path) -> None:
+    """Safely extract a tenant build-context tar into *work* within the expanded cap.
+
+    Where tarfile has filter="data" (Python 3.12, the hotel image) extraction is
+    exactly what the multipart route has always done: size check, then
+    extractall(filter="data"). Only a Python without the data filter takes the
+    member-by-member extractor; it never falls back to an unfiltered extractall.
+    """
+    import io
+    import tarfile
+
+    cap = _build_context_expanded_cap()
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+            members = tf.getmembers()
+            if hasattr(tarfile, "data_filter"):
+                if sum(max(m.size, 0) for m in members) > cap:
+                    raise SandboxOpError("invalid_build_context", 400, _expanded_cap_detail(cap))
+                tf.extractall(work, filter="data")
+            else:
+                validated = _validate_build_tar_members(members, cap)
+                _extract_members_safe(tf, validated, work, cap)
+    except SandboxOpError:
+        raise
+    except (tarfile.TarError, OSError) as exc:
+        raise SandboxOpError("invalid_build_context", 400, f"build context is not a valid tar: {exc}") from exc
+
+
 def _in_work(path: str) -> str:
     """Refuse a file path outside /work, the only directory mounted into the room.
 
@@ -2810,16 +3002,7 @@ class DockerGuestProvider:
                 work = Path(tempfile.mkdtemp(prefix="cathedral-build-"))
                 try:
                     if context:
-                        import io
-                        import tarfile
-
-                        try:
-                            with tarfile.open(fileobj=io.BytesIO(context), mode="r:*") as tf:
-                                if sum(max(m.size, 0) for m in tf.getmembers()) > BUILD_CONTEXT_EXPANDED_CAP:
-                                    raise SandboxOpError("invalid_build_context", 400, "build context expands past 1 GiB")
-                                tf.extractall(work, filter="data")
-                        except (tarfile.TarError, OSError) as exc:
-                            raise SandboxOpError("invalid_build_context", 400, f"build context is not a valid tar: {exc}") from exc
+                        _extract_build_context(context, work)
                     (work / "Dockerfile").write_text(dockerfile, encoding="utf-8")
                     self._client.build(tag=tag, context_dir=work)
                 finally:
@@ -2851,14 +3034,7 @@ class DockerGuestProvider:
         try:
             if request.build.context_tar_url:
                 raw = _fetch_context_tar(request.build.context_tar_url)
-                import io
-                import tarfile
-
-                with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
-                    try:
-                        tf.extractall(work, filter="data")
-                    except TypeError:
-                        tf.extractall(work)
+                _extract_build_context(raw, work)
             (work / "Dockerfile").write_text(request.build.dockerfile, encoding="utf-8")
             self._client.build(tag=tag, context_dir=work)
         finally:
