@@ -1307,6 +1307,9 @@ func buildGuests(c config) (map[string]*guestState, map[string]*guestState, erro
 		if err := validateFreshGuestConfig(gc); err != nil {
 			return nil, nil, err
 		}
+		if err := validateYield(gc.Yield); err != nil {
+			return nil, nil, fmt.Errorf("config: guest %q: %w", gc.ID, err)
+		}
 		g := &guestState{cfg: gc, limits: gc.guestLimits}
 		g.limits.Hotels = append([]string(nil), gc.Hotels...)
 		guests[gc.ID] = g
@@ -1616,7 +1619,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 	total := 0.0
 	weight := make([]float64, len(hotels))
 	for i, h := range hotels {
-		if exclude[h] || !pl.allows(h) || !b.diskFitsPlaced(h, pl) {
+		if exclude[h] || !pl.allows(h) || !b.diskFitsPlaced(h, pl) || !pl.yieldAllows(h) {
 			continue
 		}
 		// require_chip_id is a hard constraint: a hotel on another chip never gets weight,
@@ -1628,7 +1631,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 		if pl.forkReserve {
 			f -= b.reservedForForks(h, now) // keep rooms for forks (snapshot_hold.go)
 		}
-		if f > 0 {
+		if f = pl.yieldFree(f); f > 0 { // a yielding create (our CI) keeps min_free_rooms free (yield.go)
 			weight[i] = h.weight(f)
 			total += weight[i]
 		}
@@ -1776,7 +1779,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 	origBody := body
 	// size: read from body at the first retry of a metered create (allowance.go).
 	var size *createSize
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for attempt := 0; attempt < maxAttempts; {
 		if attempt > 0 && pl.fresh != nil {
 			// A fresh create goes to its one hotel once (AB#683): what that
 			// hotel answered, or that it was never sent, is the answer.
@@ -1784,6 +1787,11 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				return finish(last)
 			}
 			return finish(freshUnavailable(pl.fresh))
+		}
+		if attempt > 0 && ctx.Err() != nil {
+			// The guest went away after an earlier hotel failed: do not start
+			// a room on another hotel.
+			return finish(clientGone())
 		}
 		if attempt > 0 && createDeadlinePassed(pl) {
 			// A retry (the first hotel refused or had no free connection)
@@ -1853,7 +1861,6 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 					hp, needNet := b.roomStorageFallback(g, pl, body)
 					if hp != nil {
 						hip, pl, body = hp, hp.pl, hp.body
-						attempt--
 						continue
 					}
 					if needNet {
@@ -1866,6 +1873,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			return finish(b.noRoom(asked))
 		}
 		tried[h] = true
+		attempt++
 		h.queued++
 		g.queued++
 		h.holdCreate(pl, 1)

@@ -107,7 +107,7 @@ var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_m
 var guestLimitFields = map[string]bool{"key_sha256": true, "next_key_sha256": true, "max_rooms": true,
 	"max_creates_per_minute": true, "default_sealed": true, "hotels": true, "policy": true,
 	"own_hosts_only": true, "pin_max_gib": true, "native_idempotency": true, "claim_names_sandbox": true,
-	"honest_refusals": true}
+	"honest_refusals": true, "yield": true}
 
 // reloadSummary is the reload answer: ids and counts only.
 type reloadSummary struct {
@@ -767,6 +767,9 @@ func applyGuestLimits(g *guestState, was, now guestLimits) bool {
 	}
 	if was.HonestRefusals != now.HonestRefusals {
 		g.limits.HonestRefusals, changed = now.HonestRefusals, true
+	}
+	if !reflect.DeepEqual(was.Yield, now.Yield) {
+		g.limits.Yield, changed = now.Yield, true // never changed in place (yield.go copies a rule per create)
 	}
 	return changed
 }

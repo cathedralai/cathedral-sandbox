@@ -147,9 +147,8 @@ func refusalOf(t *testing.T, doc map[string]any) (string, bool, map[string]any) 
 	return reason, sold, hotels
 }
 
-// With honest_refusals off a create tries 3 hotels and answers the last
-// refusal as it is (no refusal object): today's answer, byte for byte in its
-// fields. With it on, the same create tries all five hotels, and the answer
+// Every guest tries all admissible hotels once before refusing. With
+// honest_refusals off the answer has no refusal object; with it on, the answer
 // keeps its status and error.code and adds the refusal: sold out, no slots.
 func TestHonestRefusalsTryEveryHotelThenSaySoldOut(t *testing.T) {
 	for _, honest := range []bool{false, true} {
@@ -164,8 +163,8 @@ func TestHonestRefusalsTryEveryHotelThenSaySoldOut(t *testing.T) {
 		}
 		tried := rf.tried()
 		if !honest {
-			if len(tried) != 3 {
-				t.Fatalf("honest off tried %d hotels (%v), want 3 as before", len(tried), tried)
+			if len(tried) != 5 {
+				t.Fatalf("honest off tried %d hotels (%v), want all 5", len(tried), tried)
 			}
 			if _, ok := doc["refusal"]; ok {
 				t.Fatalf("honest off added a refusal object: %v", doc)

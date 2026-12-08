@@ -202,10 +202,14 @@ func (b *broker) forkMayGo(h *hotel, t *forkTicket, pl placement, tried map[*hot
 // No hold for a fresh create (it goes to its hotel once, AB#683) or for a
 // create no caller can end (a keyed native create runs detached,
 // native_claim.go keyedCreateContext): a gone client must not keep a place.
+// No hold for a create a guest yield rule matches (yield.go): its rule may
+// keep it off the hotel however long it waits, and a waiting fork takes a
+// place in the line and holds every free room of the hotel from other
+// creates (reservedForForks). The hold is for customers.
 func (b *broker) lockForkTurn(ctx context.Context, pl placement, tried map[*hotel]bool) (res *createResult) {
 	b.mu.Lock()
-	if !pl.isFork() || tried[pl.only] || pl.fresh != nil || ctx.Done() == nil {
-		return nil // as before
+	if !pl.isFork() || tried[pl.only] || pl.fresh != nil || ctx.Done() == nil || len(pl.yield) > 0 {
+		return nil // as before; a yielding fork (our CI, yield.go) is never held either
 	}
 	h := pl.only
 	now := time.Now()
