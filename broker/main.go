@@ -1760,7 +1760,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 	origBody := body
 	// size: read from body at the first retry of a metered create (allowance.go).
 	var size *createSize
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for attempt := 0; attempt < maxAttempts; {
 		if attempt > 0 && pl.fresh != nil {
 			// A fresh create goes to its one hotel once (AB#683): what that
 			// hotel answered, or that it was never sent, is the answer.
@@ -1768,6 +1768,11 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				return finish(last)
 			}
 			return finish(freshUnavailable(pl.fresh))
+		}
+		if attempt > 0 && ctx.Err() != nil {
+			// The guest went away after an earlier hotel failed: do not start
+			// a room on another hotel.
+			return finish(clientGone())
 		}
 		if attempt > 0 && createDeadlinePassed(pl) {
 			// A retry (the first hotel refused or had no free connection)
@@ -1826,7 +1831,6 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 					hp, needNet := b.roomStorageFallback(g, pl, body)
 					if hp != nil {
 						hip, pl, body = hp, hp.pl, hp.body
-						attempt--
 						continue
 					}
 					if needNet {
@@ -1839,6 +1843,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			return finish(b.noRoom(asked))
 		}
 		tried[h] = true
+		attempt++
 		h.queued++
 		g.queued++
 		h.holdCreate(pl, 1)

@@ -83,13 +83,10 @@ var refusalOrder = []string{
 	refusalDiskFull, refusalMemory, refusalNoSlots,
 }
 
-// createMaxAttempts is how many hotels createOne may try for one room: 3, as
-// before, or with honest_refusals every hotel of the broker (at least 3).
+// createMaxAttempts is how many hotels createOne may try for one room: every
+// hotel of the broker (at least 3), for every guest with no manual switch.
 // Caller holds b.mu.
-func (b *broker) createMaxAttempts(g *guestState) int {
-	if !g.limits.HonestRefusals {
-		return 3
-	}
+func (b *broker) createMaxAttempts(_ *guestState) int {
 	return max(3, len(b.hotelList()))
 }
 
