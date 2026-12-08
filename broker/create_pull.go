@@ -192,6 +192,11 @@ func (b *broker) runCreatePull(g *guestState, h *hotel, f *createPullFlight) {
 		if err != nil {
 			why = hotelAPIErr(h, err).code
 		}
+		if err == nil && status == 507 && why == "image_store_full" {
+			b.mu.Lock()
+			b.noteImageStoreFullLocked(h, time.Now())
+			b.mu.Unlock()
+		}
 		// The guest's own image errors (no such image, denied) reach it in
 		// the create's answer; only a hotel-side failure is logged.
 		if err != nil || (status >= 500 && why != "image_pull_failed") {

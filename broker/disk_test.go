@@ -253,6 +253,9 @@ func TestSyncLoopRelearnsRoomDiskAfterRestart(t *testing.T) {
 
 func TestRoomDataFullSkipsBigRoomsOnly(t *testing.T) {
 	tc := newChain(t)
+	// Legacy disk_extra_gib rule test (base 10 GiB room still allowed at 80%):
+	// disable broker-wide 80% disk_protect here.
+	noDiskProtect(tc)
 	setDiskBudget(tc, "a", intp(0))
 	setDiskBudget(tc, "b", intp(500))
 	setDiskBudget(tc, "c", intp(500))

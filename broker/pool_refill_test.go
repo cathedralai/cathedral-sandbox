@@ -264,6 +264,9 @@ func TestPoolRespectsSlotDiskAndMemoryBounds(t *testing.T) {
 	})
 	t.Run("room disk at 80%", func(t *testing.T) {
 		pc := newPoolChain(t, []string{"a"}, nil)
+		// Legacy poolDiskFullPct test (resumes at 79.9% without 75% hysteresis):
+		// disable broker-wide 80/75 disk_protect here.
+		noDiskProtectBroker(pc.b)
 		f := pc.hotels["a"]
 		pc.up("a") // warm first: the catalog pre-pull itself waits at 80% (prewarm.go)
 		full := 80.0
