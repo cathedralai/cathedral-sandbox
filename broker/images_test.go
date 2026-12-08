@@ -103,6 +103,7 @@ type fakeHotel struct {
 	// (cathedral/sandbox_guest.py list_snapshots and delete_snapshot, AB#650).
 	ownerScoped       bool
 	bulkFailAfterBusy bool // one transient bulk-delete failure after a claim-busy refusal
+	snapRoute         func(w http.ResponseWriter, r *http.Request, p string, req map[string]any) bool
 
 	// createFail: answer creates with this status and no room id (AB#338).
 	// createFailAfterStart: start the room first, as a hotel or a proxy in
@@ -493,13 +494,20 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"image": "cathedral-build-0123456789abcdef:latest", "cached": false})
 	case strings.HasSuffix(p, "/snapshot") && r.Method == "POST":
 		f.n++
-		sid := "snap_" + string(rune('a'+f.n))
+		var sid string
+		if f.n <= 25 {
+			sid = "snap_" + string(rune('a'+f.n))
+		} else {
+			sid = fmt.Sprintf("snap_%d", f.n)
+		}
 		doc := map[string]any{"snapshot_id": sid, "labels": req["labels"], "size_bytes": 10}
 		if name, ok := req["name"].(string); ok {
 			doc["name"] = name
 		}
 		f.snaps[sid] = doc
 		writeJSON(w, 202, map[string]any{"operation_id": "op_1", "status": "done", "result": doc})
+	case f.snapRoute != nil && strings.HasPrefix(p, "/v1/snapshots") && f.snapRoute(w, r, p, req):
+		// handled by snapshot storage test hook
 	case p == "/v1/snapshots" && r.Method == "GET" && f.snapListFail:
 		writeErr(w, 500, "internal", "snapshot store unavailable")
 	case p == "/v1/snapshots" && r.Method == "GET":

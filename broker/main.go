@@ -1622,6 +1622,9 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 		if exclude[h] || !pl.allows(h) || !b.diskFitsPlaced(h, pl) || !pl.yieldAllows(h) {
 			continue
 		}
+		if pl.snapshotFallback != nil && roomStorageEgressIP(h) == "" {
+			continue
+		}
 		// require_chip_id is a hard constraint: a hotel on another chip never gets weight,
 		// so neither preferWarm nor the soft preferChip fallback can place the room there.
 		if pl.requireChipID && !strings.EqualFold(h.adm.chipFull, pl.preferChipID) {
@@ -1807,6 +1810,14 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			if last.status != 0 {
 				return finish(last)
 			}
+			// Source hotel could not take the fork within the hold: fall back to
+			// another admissible hotel when a verified shared copy exists (snapshot_restore.go).
+			if pl.isFork() {
+				if entry := b.snapshotStoreReadyForRestore(g.cfg.ID, pl.snapshotRef); entry != nil {
+					pl, fellBack = enterSnapshotFallback(pl, tried, entry)
+					continue
+				}
+			}
 			return finish(*r)
 		}
 		if size != nil {
@@ -1853,6 +1864,14 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			b.mu.Unlock()
 			if last.status != 0 {
 				return finish(last)
+			}
+			// Source hotel draining, down, silent or not admitted: if a verified
+			// shared copy exists, widen to another admissible hotel (snapshot_restore.go).
+			if pl.isFork() {
+				if entry := b.snapshotStoreReadyForRestore(g.cfg.ID, pl.snapshotRef); entry != nil {
+					pl, fellBack = enterSnapshotFallback(pl, tried, entry)
+					continue
+				}
 			}
 			if diskOnly {
 				if hip == nil {
@@ -1971,6 +1990,36 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		guarded := h.pinGuardedLocked()
 		h.place(rm)
 		b.mu.Unlock()
+
+		// Cross-hotel snapshot restore: ensure the picked target hotel holds the
+		// snapshot imported from Hippius before sending POST /v1/sandboxes.
+		if pl.snapshotFallback != nil {
+			if rerr := b.restoreSnapshotToHotel(ctx, g, h, pl.snapshotFallback); rerr != nil {
+				log.Printf("snapshots: cross-hotel restore of %s onto %s failed: %v", pl.snapshotFallback.SnapshotID, h.cfg.ID, rerr)
+				b.mu.Lock()
+				h.creating--
+				h.holdCreate(pl, -1)
+				h.release(rm)
+				b.signalRoomFreedLocked()
+				reasons[h] = refusalHotelError
+				b.mu.Unlock()
+				<-h.sem
+				if ctx.Err() != nil {
+					return finish(clientGone())
+				}
+				continue
+			}
+			if ctx.Err() != nil {
+				b.mu.Lock()
+				h.creating--
+				h.holdCreate(pl, -1)
+				h.release(rm)
+				b.signalRoomFreedLocked()
+				b.mu.Unlock()
+				<-h.sem
+				return finish(clientGone())
+			}
+		}
 
 		// The hotel does not stop a create when the guest goes away. Keep the
 		// call open, so the broker learns the room id and can delete the room.
@@ -2108,6 +2157,9 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			if pl.snapshotRef != "" {
 				doc["snapshot_id"] = pl.snapshotRef
 			}
+			if pl.snapshotFallback != nil {
+				doc["snapshot_restored"] = true
+			}
 			queue, call := tDispatch.Sub(tRecv), tDone.Sub(tDispatch)
 			h.lat.queue = append(h.lat.queue, ms(queue))
 			h.lat.hotel = append(h.lat.hotel, ms(call))
@@ -2122,6 +2174,9 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			hdrs.Set("X-Broker-Hotel", h.cfg.ID)
 			if fellBack {
 				hdrs.Set("X-Broker-Fallback", "true")
+			}
+			if pl.snapshotFallback != nil {
+				hdrs.Set("X-Broker-Snapshot-Restored", "true")
 			}
 			if tier != "" {
 				hdrs.Set("X-Broker-Placement-Tier", tier)
@@ -2212,6 +2267,9 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			if (status >= 400 && status < 500) || guestImage { // the request itself is wrong: no retry
 				g.failed++
 				b.mu.Unlock()
+				if pl.snapshotFallback != nil && status == 404 {
+					b.invalidateImportedOnHotel(h.cfg.ID, pl.snapshotFallback.SnapshotID)
+				}
 				return finish(last)
 			}
 			b.mu.Unlock()
@@ -3050,9 +3108,12 @@ func (b *broker) handleRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		// captures a snapshot inside the request and finishes it when the
 		// broker goes away, so a cancel would stop nothing there and only
 		// lose the id the delete needs. A client that goes away still ends it.
-		var sid string
-		if b.fenceAnswer(w, rm, claimed, false, func(w http.ResponseWriter) { sid = b.roomSnapshot(w, r, reqCtx, g, h, hid, body) }) && sid != "" {
-			b.deleteFencedSnapshot(rm, g, sid)
+		var saved savedSnapshot
+		fenced := b.fenceAnswer(w, rm, claimed, false, func(w http.ResponseWriter) { saved = b.roomSnapshot(w, r, reqCtx, g, h, hid, body) })
+		if fenced && saved.sid != "" {
+			b.deleteFencedSnapshot(rm, g, saved.sid)
+		} else if !fenced && saved.sid != "" {
+			b.onSnapshotSaved(g, h, saved)
 		}
 		return
 	}
@@ -4667,6 +4728,7 @@ func main() {
 		if b.vms.st != nil {
 			go b.vms.storageLoop(ctx) // Hippius folders: tokens, teardown, master key, balance (vm_storage_wiring.go)
 			go b.roomStorageLoop(ctx) // sandbox folders: keys and gone rooms (room_storage.go)
+			go b.snapshotStoreLoop(ctx)
 		}
 	}
 	if err := b.loadCompat(); err != nil {

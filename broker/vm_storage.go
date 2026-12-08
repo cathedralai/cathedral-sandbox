@@ -242,6 +242,12 @@ type vmStorageState struct {
 	// s.mu, so a room answer of a broker with none never takes the lock.
 	roomsSeen atomic.Bool
 
+	// Snapshots (snapshot_store.go, snapshot_restore.go). Atomics let the hot
+	// snapshot save and same-hotel fork paths skip s.mu when off.
+	snap          *snapshotStoreState
+	snapOn        atomic.Bool
+	snapRestoreOn atomic.Bool
+
 	post            func(chat, text string) // Core and top-up posts (b.alerts.send)
 	saveHook        func(file string) error // tests: fail a save before it writes
 	loopEvery       time.Duration
@@ -303,7 +309,8 @@ func (s *vmStore) loadStorageAtStart(cfg *hippiusConfig, post func(chat, text st
 		return
 	}
 	st.topup = topup
-	s.loadRoomStorage() // sandbox folders: its own file and fence (room_storage.go)
+	s.loadRoomStorage()     // sandbox folders: its own file and fence (room_storage.go)
+	s.loadSnapshotStore()   // shared snapshot catalog: its own file and fence (snapshot_store.go)
 	orphans := 0
 	for id, e := range entries {
 		st.entries[id] = e

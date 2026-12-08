@@ -54,6 +54,10 @@ func (b *broker) handleStorageAdmin(w http.ResponseWriter, r *http.Request, rest
 		b.storageFallbackSwitch(w, r)
 	case rest == "sandbox-fallback" && r.Method == "POST":
 		b.storageRoomFallbackSwitch(w, r) // room_storage.go
+	case rest == "snapshots" && r.Method == "GET":
+		b.storageSnapshotsGet(w, r) // snapshot_store.go
+	case rest == "snapshots" && r.Method == "POST":
+		b.storageSnapshotsSwitch(w, r) // snapshot_store.go
 	case rest == "balance" && r.Method == "GET":
 		b.storageBalanceGet(w, r)
 	case rest == "topup" && r.Method == "POST":

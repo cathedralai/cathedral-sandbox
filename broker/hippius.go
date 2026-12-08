@@ -127,6 +127,7 @@ const (
 // Actions for a read+write sub-token: docs.hippius.com/llms-full.txt,
 // "Sub-tokens" (actions: ["read"] or ["read", "write"]); step 0 test 3.
 var hippiusReadWrite = []string{"read", "write"}
+var hippiusReadOnly = []string{"read"}
 
 // errHippiusBalance marks a 402: the account's balance cannot cover the call.
 var errHippiusBalance = errors.New("hippius: insufficient balance")
@@ -350,12 +351,19 @@ type hippiusSubTokenCreate struct {
 // expiresAt. A create whose answer was lost is not repeated here: the caller
 // lists by name and revokes what it did not record.
 func (c *hippiusClient) createSubToken(ctx context.Context, name, bucket, prefix string, ipAllowlist []string, expiresAt time.Time) (tokenID, accessKeyID string, secret hippiusSecret, err error) {
+	return c.createSubTokenWithActions(ctx, name, bucket, prefix, ipAllowlist, expiresAt, hippiusReadWrite)
+}
+
+func (c *hippiusClient) createSubTokenWithActions(ctx context.Context, name, bucket, prefix string, ipAllowlist []string, expiresAt time.Time, actions []string) (tokenID, accessKeyID string, secret hippiusSecret, err error) {
 	const op = "API sub-token create"
 	if !hippiusNameRe.MatchString(name) {
 		return "", "", "", fmt.Errorf("hippius %s: bad name %q", op, name)
 	}
 	if err := checkHippiusFolder(bucket, prefix); err != nil {
 		return "", "", "", fmt.Errorf("hippius %s: %w", op, err)
+	}
+	if len(actions) == 0 {
+		return "", "", "", fmt.Errorf("hippius %s: actions is empty", op)
 	}
 	if len(ipAllowlist) == 0 {
 		return "", "", "", fmt.Errorf("hippius %s: ip_allowlist is empty; a VM key names its host's IP", op)
@@ -381,7 +389,7 @@ func (c *hippiusClient) createSubToken(ctx context.Context, name, bucket, prefix
 		Name:            name,
 		ScopeType:       "single_bucket",
 		BucketNames:     []string{bucket},
-		Actions:         hippiusReadWrite,
+		Actions:         actions,
 		AllowedPrefixes: []string{prefix},
 		IPAllowlist:     ips,
 		ExpiresAt:       expiresAt.UTC().Truncate(time.Second).Format(time.RFC3339),
