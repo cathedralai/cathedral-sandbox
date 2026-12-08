@@ -457,7 +457,7 @@ def test_readback_verify_catches_hippius_tampering_on_offload(tmp_path, monkeypa
         provider.close()
 
 
-def test_reseal_x25519_and_fail_closed_without_target_key(tmp_path, monkeypatch) -> None:
+def test_reseal_refuses_unverified_x25519_and_fails_closed_without_cluster_kek(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("ROOM_SNAPSHOT_OFFLOAD", "1")
     hippius = FakeHippius(tmp_path)
     for k, v in hippius.env().items():
@@ -481,30 +481,168 @@ def test_reseal_x25519_and_fail_closed_without_target_key(tmp_path, monkeypatch)
             "access_key_id": akid,
             "secret_access_key": secret,
         })
-        # Cross-hotel reseal without target_x25519_public_b64 and without cluster KEK must fail closed (422).
+        # Cross-hotel reseal without a configured cluster KEK must fail closed (422).
         with pytest.raises(SandboxOpError) as exc:
             provider.reseal_snapshot(sid, {"target_hotel": "hotel-b", "target_binding_sha256": "a" * 64})
         assert (exc.value.code, exc.value.http_status) == ("snapshot_reseal_target_key_required", 422)
 
-        # With target_x25519_public_b64, seals DEK cleanly and only target private key + binding opens it.
-        priv_b, pub_b = ss.generate_x25519_keypair()
-        binding_b = "b" * 64
-        out = provider.reseal_snapshot(sid, {
-            "target_hotel": "hotel-b",
-            "target_binding_sha256": binding_b,
-            "target_x25519_public_b64": pub_b,
-        })
-        wrap = out["key_wrap"]
-        assert wrap["schema"] == ss.X25519_WRAP_SCHEMA
-        dek = ss.open_dek_x25519(wrap, priv_b, source_hotel="hotel-a", target_hotel="hotel-b", snapshot_id=sid, target_binding_sha256=binding_b)
-        assert len(dek) == 32
-        # Wrong binding or wrong hotel fails closed.
-        with pytest.raises(ss.SnapshotSealError):
-            ss.open_dek_x25519(wrap, priv_b, source_hotel="hotel-a", target_hotel="hotel-b", snapshot_id=sid, target_binding_sha256="c" * 64)
-        with pytest.raises(ss.SnapshotSealError):
-            ss.open_dek_x25519(wrap, priv_b, source_hotel="hotel-a", target_hotel="hotel-c", snapshot_id=sid, target_binding_sha256=binding_b)
+        # Caller-supplied target_x25519_public_b64 must be refused (422) until target attestation verification is wired,
+        # so an operator/broker cannot exfiltrate a snapshot DEK to an unverified public key.
+        _, attacker_pub = ss.generate_x25519_keypair()
+        with pytest.raises(SandboxOpError) as exc:
+            provider.reseal_snapshot(sid, {
+                "target_hotel": "hotel-b",
+                "target_binding_sha256": "b" * 64,
+                "target_x25519_public_b64": attacker_pub,
+            })
+        assert (exc.value.code, exc.value.http_status) == ("snapshot_reseal_x25519_unverified", 422)
+
+        # Even for same-hotel reseal, caller-supplied target_x25519_public_b64 is refused.
+        with pytest.raises(SandboxOpError) as exc:
+            provider.reseal_snapshot(sid, {
+                "target_hotel": "hotel-a",
+                "target_binding_sha256": "b" * 64,
+                "target_x25519_public_b64": attacker_pub,
+            })
+        assert (exc.value.code, exc.value.http_status) == ("snapshot_reseal_x25519_unverified", 422)
     finally:
         provider.close()
+
+
+def test_offload_concurrent_same_snapshot_returns_409(tmp_path, monkeypatch) -> None:
+    """Two concurrent offloads of the same snapshot must not race (second gets 409 snapshot_offload_in_progress)."""
+    monkeypatch.setenv("ROOM_SNAPSHOT_OFFLOAD", "1")
+    hippius = FakeHippius(tmp_path)
+    for k, v in hippius.env().items():
+        monkeypatch.setenv(k, v)
+    _mk_docker(tmp_path / "dk", monkeypatch)
+    provider = DockerGuestProvider(
+        snapshot_kek=ss.kek_from_root(os.urandom(32)),
+        snapshot_hotel_name="hotel-a",
+        rclone_bin=str(hippius.rclone_bin),
+    )
+    try:
+        src = provider.create(CreateSandboxRequest(image=ImageSource(image="alpine:3.20"), resources=RES), api_key="k", idempotency=None, body_digest="s")["id"]
+        sid = provider.get_operation(provider.snapshot(src))["result"]["snapshot_id"]
+        prefix = f"snap/hotel-a/{sid}/"
+        _, akid, secret = hippius.mint_subtoken(bucket="snaps-1", prefix=prefix, actions=["read", "write"])
+        body = {
+            "endpoint": "https://s3.hippius.com",
+            "region": "decentralized",
+            "bucket": "snaps-1",
+            "prefix": prefix,
+            "access_key_id": akid,
+            "secret_access_key": secret,
+        }
+
+        entered = threading.Event()
+        release = threading.Event()
+        from cathedral import snapshot_offload as so
+
+        orig_seal = so.seal_file_to_rclone
+
+        def slow_seal(*args, **kwargs):
+            entered.set()
+            assert release.wait(timeout=10.0)
+            return orig_seal(*args, **kwargs)
+
+        monkeypatch.setattr(so, "seal_file_to_rclone", slow_seal)
+        first_result: dict[str, Any] = {}
+        first_error: list[BaseException] = []
+
+        def run_first() -> None:
+            try:
+                first_result.update(provider.offload_snapshot(sid, body))
+            except BaseException as exc:  # noqa: BLE001
+                first_error.append(exc)
+
+        t = threading.Thread(target=run_first, daemon=True)
+        t.start()
+        assert entered.wait(timeout=10.0)
+
+        # Second concurrent offload of the same snapshot fails fast with 409.
+        with pytest.raises(SandboxOpError) as exc:
+            provider.offload_snapshot(sid, body)
+        assert (exc.value.code, exc.value.http_status) == ("snapshot_offload_in_progress", 409)
+
+        release.set()
+        t.join(timeout=15.0)
+        assert not first_error, first_error
+        assert first_result.get("state") == "stored"
+
+        # After completion, the in-flight guard is cleared and a subsequent offload is permitted.
+        monkeypatch.setattr(so, "seal_file_to_rclone", orig_seal)
+        second = provider.offload_snapshot(sid, body)
+        assert second["state"] == "stored"
+    finally:
+        provider.close()
+
+
+def test_import_rejects_full_store_before_downloading_archives(tmp_path, monkeypatch) -> None:
+    """When the target store lacks quota for manifest size_bytes, import fails 429 BEFORE downloading work/image or docker load."""
+    monkeypatch.setenv("ROOM_SNAPSHOT_OFFLOAD", "1")
+    hippius = FakeHippius(tmp_path)
+    for k, v in hippius.env().items():
+        monkeypatch.setenv(k, v)
+    cluster_kek = ss.kek_from_root(os.urandom(32))
+    _mk_docker(tmp_path / "dk-a", monkeypatch)
+    _mk_docker(tmp_path / "dk-b", monkeypatch)
+    prov_a = DockerGuestProvider(
+        client=DockerClient(extra_env={"FAKE_DOCKER_STATE": str(tmp_path / "dk-a" / "fake-docker-state.json")}),
+        snapshot_kek=ss.kek_from_root(os.urandom(32)),
+        snapshot_cluster_kek=cluster_kek,
+        snapshot_hotel_name="hotel-a",
+        rclone_bin=str(hippius.rclone_bin),
+    )
+    # Target hotel with a tiny snapshot byte cap (1 byte) so any non-empty snapshot exceeds quota.
+    prov_b = DockerGuestProvider(
+        inner=InMemorySandboxProvider(max_snapshot_bytes=1),
+        client=DockerClient(extra_env={"FAKE_DOCKER_STATE": str(tmp_path / "dk-b" / "fake-docker-state.json")}),
+        snapshot_kek=ss.kek_from_root(os.urandom(32)),
+        snapshot_cluster_kek=cluster_kek,
+        snapshot_hotel_name="hotel-b",
+        rclone_bin=str(hippius.rclone_bin),
+    )
+    try:
+        src = prov_a.create(CreateSandboxRequest(image=ImageSource(image="alpine:3.20"), resources=RES), api_key="k", idempotency=None, body_digest="s")["id"]
+        prov_a.write_file(src, "/work/data.bin", b"x" * 2048, None)
+        sid = prov_a.get_operation(prov_a.snapshot(src))["result"]["snapshot_id"]
+        prefix = f"snap/hotel-a/{sid}/"
+        _, up_ak, up_sk = hippius.mint_subtoken(bucket="snaps-1", prefix=prefix, actions=["read", "write"])
+        off = prov_a.offload_snapshot(sid, {
+            "endpoint": "https://s3.hippius.com",
+            "region": "decentralized",
+            "bucket": "snaps-1",
+            "prefix": prefix,
+            "access_key_id": up_ak,
+            "secret_access_key": up_sk,
+        })
+        calls_before = len(hippius.state()["calls"])
+
+        _, rd_ak, rd_sk = hippius.mint_subtoken(bucket="snaps-1", prefix=prefix, actions=["read"])
+        with pytest.raises(SandboxOpError) as exc:
+            prov_b.import_snapshot({
+                "snapshot_id": sid,
+                "source_hotel": "hotel-a",
+                "bucket": "snaps-1",
+                "prefix": prefix,
+                "endpoint": "https://s3.hippius.com",
+                "region": "decentralized",
+                "access_key_id": rd_ak,
+                "secret_access_key": rd_sk,
+                "manifest_sha256": off["manifest_sha256"],
+                "key_wraps": off["key_wraps"],
+            }, api_key="k")
+        assert (exc.value.code, exc.value.http_status) == ("snapshot_store_sold_out", 429)
+
+        # Only manifest.sealed was fetched; work.tar.gz.sealed and image.tar.sealed were NEVER downloaded.
+        new_calls = hippius.state()["calls"][calls_before:]
+        remotes = [c["remote"] for c in new_calls]
+        assert len(remotes) == 1 and remotes[0].endswith("/manifest.sealed"), remotes
+        assert prov_b.list_snapshots() == []
+    finally:
+        prov_a.close()
+        prov_b.close()
 
 
 # ---------------------------------------------------------------- E2E fake test: broker(#1045) + guest
@@ -609,7 +747,7 @@ def test_e2e_broker_1045_plus_guest_cross_hotel_fallback_and_receipts(tmp_path, 
         assert st in (429, 503), (st, out)
 
         # 5. Broker (#1045) cross-hotel fallback to Hotel B:
-        #    a) POST /v1/snapshots/{id}/reseal on Hotel A (exact #1045 body, plus X25519 key test too).
+        #    a) POST /v1/snapshots/{id}/reseal on Hotel A (exact #1045 body).
         st, _, out = hotel_a.call(
             "POST",
             f"/v1/snapshots/{sid}/reseal",
@@ -618,13 +756,12 @@ def test_e2e_broker_1045_plus_guest_cross_hotel_fallback_and_receipts(tmp_path, 
                 "target_binding_sha256": hotel_b.ledger.binding_sha256,
                 "target_measurement": "",
                 "target_chip_id": "",
-                "target_x25519_public_b64": hotel_b.x25519_pub,
             },
             guest=guest,
         )
         assert st == 200, out
         resealed_wrap = json.loads(out)["key_wrap"]
-        assert resealed_wrap["schema"] == ss.X25519_WRAP_SCHEMA
+        assert resealed_wrap["schema"] == ss.WRAP_SCHEMA
 
         #    b) Broker mints short-lived read-only sub-token (actions: ["read"]) for Hotel B.
         _, rd_akid, rd_secret = hippius.mint_subtoken(bucket=bucket, prefix=prefix, actions=["read"])

@@ -647,6 +647,7 @@ class InMemorySandboxProvider:
         # _captures takes no API writes and no second capture; _reserved_names holds the names of
         # captures that run; _snapshot_capture holds the finished record's source room and answer.
         self._captures: dict[str, SnapshotCapture] = {}
+        self._imports_in_flight: dict[str, int] = {}  # snap_id -> reserved manifest size_bytes during Hippius import
         self._reserved_names: dict[tuple[str | None, str], str] = {}
         self._snapshot_capture: dict[str, dict[str, Any]] = {}
         self._writes_in_flight: dict[str, int] = {}
@@ -1905,6 +1906,44 @@ class InMemorySandboxProvider:
             cap = dict(self._snapshot_capture.get(snapshot_id) or {})
             return tar_path, rec, self._snapshot_owner.get(snapshot_id), cap
 
+    def begin_import(self, snapshot_id: str, *, size_bytes: int, ttl_seconds: int) -> None:
+        """Reserve snapshot store quota before downloading an imported snapshot from Hippius.
+
+        Prevents a nearly full hotel from downloading multi-GiB archives and running
+        `docker load` only to fail the store quota check at registration time.
+        """
+        if not (1 <= ttl_seconds <= api.SNAPSHOT_TTL_MAX_SECONDS):
+            raise SandboxContractError(
+                "invalid_ttl", f"snapshot ttl_seconds must be between 1 and {api.SNAPSHOT_TTL_MAX_SECONDS}"
+            )
+        if size_bytes < 0:
+            raise SandboxOpError("snapshot_corrupt", 409, "invalid size_bytes in snapshot manifest")
+        with self._lock:
+            self._sweep_snapshots_locked()
+            if snapshot_id in self._imports_in_flight:
+                raise SandboxOpError(
+                    "snapshot_import_in_progress",
+                    409,
+                    f"snapshot {snapshot_id} import is already in progress",
+                    retry_after=15,
+                )
+            used_count = len(self._snapshots) + len(self._captures) + len(self._imports_in_flight)
+            used_bytes = (
+                self._stored_bytes_locked()
+                + sum(c.max_bytes for c in self._captures.values())
+                + sum(self._imports_in_flight.values())
+            )
+            if used_count >= self._max_snapshots or used_bytes + size_bytes > self._max_snapshot_bytes:
+                raise SandboxOpError(
+                    "snapshot_store_sold_out", 429, "the snapshot store is sold out; try again later", retry_after=30
+                )
+            self._imports_in_flight[snapshot_id] = size_bytes
+
+    def end_import(self, snapshot_id: str) -> None:
+        """Release any in-flight import reservation for *snapshot_id*."""
+        with self._lock:
+            self._imports_in_flight.pop(snapshot_id, None)
+
     def import_snapshot(
         self,
         *,
@@ -1976,6 +2015,7 @@ class InMemorySandboxProvider:
                 "result": result,
                 "disk_cap_bytes": disk_cap,
             }
+            self._imports_in_flight.pop(snapshot_id, None)
             try:
                 if publish is not None:
                     publish()
