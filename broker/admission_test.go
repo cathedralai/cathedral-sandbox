@@ -829,6 +829,9 @@ func TestSpillFromPreferredToAllowedAndClearReasons(t *testing.T) {
 	if n := creates(tc, "m3"); n != 0 {
 		t.Fatalf("pending hotel got %d creates", n)
 	}
+	// All matching hotels are full and no room ends in this test: turn off
+	// create_hold (create_hold.go) so the refusal answers at once.
+	noCreateHold(tc)
 	// Nothing fits: 503 with the count of each state (5 full, 1 not admitted).
 	status, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", plain)
 	r := reasonOf(doc)
