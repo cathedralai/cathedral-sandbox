@@ -227,6 +227,9 @@ func (b *broker) createMayWaitLocked(pl placement, tried map[*hotel]bool, fellBa
 		if !pl.allows(h) && (!hasFB || !fb.allows(h)) {
 			continue
 		}
+		if !pl.yieldAllows(h) {
+			continue
+		}
 		if pl.requireChipID && !strings.EqualFold(h.adm.chipFull, pl.preferChipID) {
 			continue
 		}
@@ -256,10 +259,11 @@ func (b *broker) createMayWaitLocked(pl placement, tried map[*hotel]bool, fellBa
 }
 
 // canEnterCreateHoldLocked reports whether a create that found no immediate
-// hotel should enter b.createLine. Fresh, fork, and detached keyed creates
-// (ctx.Done() == nil) are never held. Caller holds b.mu.
+// hotel should enter b.createLine. Fresh, fork, detached keyed creates
+// (ctx.Done() == nil), and creates matching a guest yield rule (yield.go) are
+// never held. Caller holds b.mu.
 func (b *broker) canEnterCreateHoldLocked(ctx context.Context, pl placement, tried map[*hotel]bool, fellBack bool, now time.Time) bool {
-	if pl.isFork() || pl.fresh != nil || ctx.Done() == nil {
+	if pl.isFork() || pl.fresh != nil || ctx.Done() == nil || len(pl.yield) > 0 {
 		return false
 	}
 	if b.createHoldNow().wait <= 0 {

@@ -372,3 +372,128 @@ func TestCreateHoldReloadTurnsOffLive(t *testing.T) {
 		t.Fatalf("reload default: %d %v live %+v", code, doc, rg.b.createHoldNow())
 	}
 }
+
+// Regression test for Task 045 interplay (#1042 create_hold x #1037 yield):
+// without len(pl.yield) > 0 in canEnterCreateHoldLocked (and pl.yieldAllows(h)
+// in createMayWaitLocked), a yielding CI create blocked by its 70% disk yield
+// line on a hotel with running rooms entered b.createLine and hung for the
+// full hold timeout (the exact hang caught in TestRepro7DecAfterYieldCustomerAdmittedCICapped).
+func TestCreateHoldNeverHoldsYieldingCreate(t *testing.T) {
+	tc := newChain(t)
+	ch := (&createHoldConfig{WaitSeconds: ip(30), MaxWaiting: ip(8), MaxWaitingPerGuest: ip(4)}).resolve()
+	tc.b.createHold.Store(&ch)
+	for _, id := range []string{"a", "b", "c"} {
+		setAdmitByUse(tc, id, 86, pctp(75))
+	}
+	// One room running on a so h.used() > 0 (the trigger for createMayWaitLocked).
+	setHotel(tc, "a", func(h *hotel) { h.slots = 10; h.rooms["sbx_seed"] = &room{} })
+	setYield(tc, yieldRule{Labels: map[string]string{"purpose": "ci"}, DiskUsedPct: pctp(70), MinFreeRooms: 4})
+
+	t0 := time.Now()
+	s, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", diskBody(50, ciLabels))
+	tc.b.mu.Lock()
+	clLen := len(tc.b.createLine)
+	tc.b.mu.Unlock()
+	if s != 429 || errCode(doc) != "disk_sold_out" || time.Since(t0) > 2*time.Second || clLen != 0 {
+		t.Fatalf("CI over disk yield with create_hold on: %d %v after %s, createLine=%d; want immediate 429 disk_sold_out",
+			s, doc, time.Since(t0), clLen)
+	}
+	// Customer create still places on a.
+	s, doc = tc.call(t, "key1", "POST", "/v1/sandboxes", diskBody(50, nil))
+	if s != 202 {
+		t.Fatalf("customer create after CI yield refusal: %d %v, want 202", s, doc)
+	}
+
+	// Same when blocked by min_free_rooms on a hotel with rooms running: never held.
+	for _, id := range []string{"a", "b", "c"} {
+		setAdmitByUse(tc, id, 86, pctp(50))
+		setHotel(tc, id, func(h *hotel) { h.slots = 5; h.rooms["sbx_seed_"+id] = &room{} }) // 4 free == min_free_rooms
+	}
+	t0 = time.Now()
+	s, doc = tc.call(t, "key1", "POST", "/v1/sandboxes", diskBody(50, ciLabels))
+	tc.b.mu.Lock()
+	clLen = len(tc.b.createLine)
+	tc.b.mu.Unlock()
+	if s == 202 || time.Since(t0) > 2*time.Second || clLen != 0 {
+		t.Fatalf("CI at min_free_rooms with create_hold on: %d %v after %s, createLine=%d; want immediate refusal",
+			s, doc, time.Since(t0), clLen)
+	}
+}
+
+func TestInterplayCreateHoldAndSnapshotHoldNeverDoubleHold(t *testing.T) {
+	tc, snapID := holdSetup(t, snapshotHoldConfig{WaitSeconds: ip(10), ReserveRooms: ip(2)})
+	ch := (&createHoldConfig{WaitSeconds: ip(10), MaxWaiting: ip(8), MaxWaitingPerGuest: ip(4)}).resolve()
+	tc.b.createHold.Store(&ch)
+	oldCreatePoll := createHoldPoll
+	createHoldPoll = 20 * time.Millisecond
+	t.Cleanup(func() { createHoldPoll = oldCreatePoll })
+
+	setFull(tc, "a", 0)
+	setFull(tc, "b", 0)
+	setFull(tc, "c", 0)
+
+	type callRes struct {
+		status int
+		doc    map[string]any
+	}
+	forkCh := make(chan callRes, 1)
+	go func() {
+		s, doc, _ := holdCall(context.Background(), t, tc, map[string]any{"snapshot_id": snapID})
+		forkCh <- callRes{s, doc}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if lineLen(tc, "c") == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if lineLen(tc, "c") != 1 {
+		t.Fatalf("fork line on c = %d, want 1", lineLen(tc, "c"))
+	}
+	tc.b.mu.Lock()
+	clLen := len(tc.b.createLine)
+	tc.b.mu.Unlock()
+	if clLen != 0 {
+		t.Fatalf("fork entered createLine too (double hold): createLine=%d", clLen)
+	}
+
+	genCh := make(chan callRes, 1)
+	go func() {
+		s, doc := tc.call(t, "key1", "POST", "/v1/sandboxes", map[string]any{"image": "alpine:3.20"})
+		genCh <- callRes{s, doc}
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tc.b.mu.Lock()
+		clLen = len(tc.b.createLine)
+		tc.b.mu.Unlock()
+		if clLen == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if clLen != 1 || lineLen(tc, "c") != 1 || lineLen(tc, "a") != 0 || lineLen(tc, "b") != 0 {
+		t.Fatalf("queues: createLine=%d forkLines=[a:%d b:%d c:%d], want 1 and [0 0 1]",
+			clLen, lineLen(tc, "a"), lineLen(tc, "b"), lineLen(tc, "c"))
+	}
+
+	setFull(tc, "c", 1)
+	if fr := <-forkCh; fr.status != 202 {
+		t.Fatalf("fork after 1 room freed on c: %d %v", fr.status, fr.doc)
+	}
+	setFull(tc, "a", 1)
+	if gr := <-genCh; gr.status != 202 {
+		t.Fatalf("general create after 1 room freed on a: %d %v", gr.status, gr.doc)
+	}
+
+	off := (&snapshotHoldConfig{WaitSeconds: ip(0)}).resolve()
+	tc.b.snapHold.Store(&off)
+	setFull(tc, "c", 0)
+	t0 := time.Now()
+	s, doc, _ := holdCall(context.Background(), t, tc, map[string]any{"snapshot_id": snapID})
+	if s != 503 || time.Since(t0) > 2*time.Second {
+		t.Fatalf("fork with snapshot_hold off: %d %v after %s, want immediate 503 (never held by create_hold)", s, doc, time.Since(t0))
+	}
+}
