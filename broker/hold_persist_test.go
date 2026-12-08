@@ -15,6 +15,10 @@ func TestHoldPressureSurvivesRestart(t *testing.T) {
 	rg.b.createLine = []*createTicket{{since: time.Now(), guest: "g1"}}
 	rg.b.noteHoldPressureLocked()
 	rg.b.mu.Unlock()
+	if _, err := os.Stat(filepath.Join(c.StateDir, holdPressureFile)); !os.IsNotExist(err) {
+		t.Fatalf("hold pressure must not be written under b.mu: %v", err)
+	}
+	rg.b.saveHoldPressureIfChanged()
 
 	raw, err := os.ReadFile(filepath.Join(c.StateDir, holdPressureFile))
 	if err != nil {
@@ -51,5 +55,30 @@ func TestHoldPressureStaleSkipped(t *testing.T) {
 	rg := newReloadRig(t, c)
 	if rg.b.underHoldGrace() {
 		t.Fatal("stale pressure must not arm grace")
+	}
+}
+
+func TestHoldGraceOnlyRewritesPlainNoRoom(t *testing.T) {
+	c := reloadBase(t, t.TempDir())
+	rg := newReloadRig(t, c)
+	b := rg.b
+	full := createResult{status: 429, doc: errDoc("no_free_rooms", "all hotels are full; retry later")}
+	if got := b.holdGraceRefusal(placement{}, full); got.status != 429 {
+		t.Fatalf("no grace: want the refusal unchanged, got %d", got.status)
+	}
+	b.holdGraceUntil = time.Now().Add(time.Minute)
+	got := b.holdGraceRefusal(placement{}, full)
+	if got.status != 503 || got.header.Get("Retry-After") != "30" || got.doc["error"].(map[string]string)["code"] != "capacity_recovering" {
+		t.Fatalf("grace: want capacity_recovering 503, got %d %v", got.status, got.doc)
+	}
+	for _, code := range []string{"disk_sold_out", "no_matching_hotel"} {
+		res := createResult{status: 409, doc: errDoc(code, "x")}
+		if got := b.holdGraceRefusal(placement{}, res); got.status != 409 {
+			t.Fatalf("%s must keep its reason under grace, got %v", code, got.doc)
+		}
+	}
+	snap := createResult{status: 503, doc: errDoc("no_free_rooms", "x")}
+	if got := b.holdGraceRefusal(placement{only: &hotel{}}, snap); got.doc["error"].(map[string]string)["code"] != "no_free_rooms" {
+		t.Fatalf("a pinned create keeps its refusal under grace, got %v", got.doc)
 	}
 }

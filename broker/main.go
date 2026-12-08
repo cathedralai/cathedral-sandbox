@@ -906,8 +906,10 @@ type broker struct {
 	maxSlots map[string]maxSlotsRecord
 	// holdPressure / holdGraceUntil: last wait pressure and post-restart grace
 	// (hold_persist.go). Guarded by b.mu for pressure; graceUntil read unlocked.
-	holdPressure   holdPressureRecord
-	holdGraceUntil time.Time
+	holdPressure holdPressureRecord
+	// holdPressureDirty: holdPressure changed since the save loop wrote it.
+	holdPressureDirty atomic.Bool
+	holdGraceUntil    time.Time
 	// listSilentSaved: hotels that were listSilent across restart (list_silence_persist.go).
 	listSilentSaved map[string]time.Time
 
@@ -1860,16 +1862,6 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			if last.status >= 500 {
 				g.failed++
 			}
-			// After a restart that dropped live waiters, do not pretend the
-			// queue was empty: clients get Retry-After (hold_persist.go).
-			if last.status == 0 && b.underHoldGrace() {
-				b.mu.Unlock()
-				return finish(createResult{
-					status: 503,
-					header: http.Header{"Retry-After": {"30"}},
-					doc:    errDoc("capacity_recovering", "the broker just restarted while creates were waiting; retry after Retry-After seconds"),
-				})
-			}
 			// A hotel would take the room but for its disk: sold out of disk,
 			// not of rooms.
 			// The disk extra is held on the hotel (holdCreate) from pick until
@@ -1895,7 +1887,7 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				}
 				return finish(diskSoldOut(hip.ordered))
 			}
-			return finish(b.noRoom(asked))
+			return finish(b.holdGraceRefusal(asked, b.noRoom(asked)))
 		}
 		tried[h] = true
 		attempt++

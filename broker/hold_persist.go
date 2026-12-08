@@ -3,14 +3,15 @@
 // create_hold / snapshot_hold tickets are bound to live HTTP waits, so a
 // restart cannot resume those connections. What we keep is the *pressure*:
 // how many creates and forks were waiting, by hotel, written to
-// state_dir/hold-pressure.json. After start, for holdGrace, placement prefers
-// the hold path and refusals carry Retry-After instead of pretending the
-// queue was empty (which caused instant 429/503 storms after restarts).
+// state_dir/hold-pressure.json. After start, for holdGrace, a create that finds
+// no room (and no disk fallback) gets capacity_recovering with Retry-After
+// instead of an instant 429/503 storm.
 package main
 
 import (
 	"encoding/json"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -28,8 +29,9 @@ type holdPressureRecord struct {
 	ForkWaitingByHotel map[string]int `json:"fork_waiting_by_hotel"`
 }
 
-// noteHoldPressureLocked snapshots the live queues to memory and disk.
-// Caller holds b.mu.
+// noteHoldPressureLocked snapshots the live queues to memory and marks them
+// for the save loop. Caller holds b.mu. No disk I/O here: it runs on every
+// hold join and leave, under the lock that gates placement for the fleet.
 func (b *broker) noteHoldPressureLocked() {
 	rec := holdPressureRecord{
 		SavedAt:            time.Now().UTC(),
@@ -42,9 +44,18 @@ func (b *broker) noteHoldPressureLocked() {
 		}
 	}
 	b.holdPressure = rec
-	if b.cfg.StateDir == "" {
+	b.holdPressureDirty.Store(true)
+}
+
+// saveHoldPressureIfChanged writes the last snapshot outside b.mu (state.go
+// saveLoop). It only arms a 2-minute grace, so a plain write is enough.
+func (b *broker) saveHoldPressureIfChanged() {
+	if b.cfg.StateDir == "" || !b.holdPressureDirty.Swap(false) {
 		return
 	}
+	b.mu.Lock()
+	rec := b.holdPressure
+	b.mu.Unlock()
 	raw, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return
@@ -52,7 +63,13 @@ func (b *broker) noteHoldPressureLocked() {
 	if err := os.MkdirAll(b.cfg.StateDir, 0o700); err != nil {
 		return
 	}
-	if err := writeFileDurable(filepath.Join(b.cfg.StateDir, holdPressureFile), raw); err != nil {
+	path := filepath.Join(b.cfg.StateDir, holdPressureFile)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		log.Printf("%s not written: %v", holdPressureFile, err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		log.Printf("%s not written: %v", holdPressureFile, err)
 	}
 }
@@ -103,4 +120,28 @@ func (b *broker) loadHoldPressure() {
 // a restart that dropped live waiters.
 func (b *broker) underHoldGrace() bool {
 	return !b.holdGraceUntil.IsZero() && time.Now().Before(b.holdGraceUntil)
+}
+
+// holdGraceRefusal: after a restart that dropped live waiters, a plain
+// "no room" answer becomes capacity_recovering with Retry-After. It runs after
+// the disk / Hippius fallback, and the fresh, snapshot and workspace refusals
+// keep their own reasons.
+func (b *broker) holdGraceRefusal(pl placement, res createResult) createResult {
+	if !b.underHoldGrace() || pl.fresh != nil || pl.only != nil {
+		return res
+	}
+	code := ""
+	if e, ok := res.doc["error"].(map[string]string); ok {
+		code = e["code"]
+	}
+	switch code {
+	case "no_free_rooms", "hotels_unavailable", "hotels_not_admitted":
+	default:
+		return res
+	}
+	doc := errDoc("capacity_recovering", "the broker just restarted while creates were waiting; retry after Retry-After seconds")
+	if reason, ok := res.doc["reason"]; ok {
+		doc["reason"] = reason
+	}
+	return createResult{status: 503, header: http.Header{"Retry-After": {"30"}}, doc: doc}
 }
