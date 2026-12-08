@@ -224,6 +224,9 @@ func (b *broker) diskFits(h *hotel, diskGiB int) bool {
 // checks (its 10 GiB pull floor, its 507 answers) still refuse a create
 // they cannot take. Caller holds b.mu.
 func (b *broker) diskFitsPlaced(h *hotel, pl placement) bool {
+	if pl.diskGiB == noDiskCheck {
+		return true
+	}
 	if b.imageStoreFullLatchedLocked(h, time.Now()) {
 		return false
 	}
