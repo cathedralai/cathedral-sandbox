@@ -1261,7 +1261,7 @@ func (b *broker) hotelDoc(h *hotel) map[string]any {
 		"rooms_in_use": h.used(),
 		// forks_waiting: snapshot forks held for a free room here (snapshot_hold.go).
 		"forks_waiting": len(h.forkLine),
-		"mem_pct":      h.memPct, "mem_full_pct": b.memFullLimit(h), "mem_full": b.memFull(h),
+		"mem_pct":       h.memPct, "mem_full_pct": b.memFullLimit(h), "mem_full": b.memFull(h),
 		"custom_guest_hold": holdDoc(v.hold)} // null when unset (custom_guest_hold.go)
 	diskDoc(h, d)
 	var mb *minerBudget // as reportedFree reads the miner caps
