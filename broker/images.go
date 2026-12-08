@@ -749,6 +749,11 @@ func matchSnapshot(g *guestState, list []map[string]any, ref string) string {
 	return ""
 }
 
+type snapshotHit struct {
+	h   *hotel
+	sid string
+}
+
 // findSnapshot finds the hotel and hotel snapshot id of a guest snapshot.
 // ref is "<hotel>.<snapshot id or name>", or a bare snapshot name or id.
 // The hotel must list the snapshot under the guest's label.
@@ -774,13 +779,10 @@ func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*
 		}
 		return nil, "", notFound
 	}
-	// A bare name or id: ask every hotel. It must match on exactly one.
-	type hit struct {
-		h   *hotel
-		sid string
-	}
+	// A bare name or id: ask every hotel. It must match on exactly one
+	// logical snapshot (replicas restored via Hippius are deduplicated).
 	var mu sync.Mutex
-	var hits []hit
+	var hits []snapshotHit
 	var busy []string
 	var unanswered []*hotel
 	var wg sync.WaitGroup
@@ -806,7 +808,7 @@ func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*
 			}
 			if sid := matchSnapshot(g, list, ref); sid != "" {
 				mu.Lock()
-				hits = append(hits, hit{h, sid})
+				hits = append(hits, snapshotHit{h, sid})
 				mu.Unlock()
 			}
 		}(h)
@@ -846,6 +848,9 @@ func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*
 		}
 		return nil, "", notFound
 	default:
+		if dh, dsid, ok := b.snapshotStoreDedupeHits(g.cfg.ID, hits); ok {
+			return dh, dsid, nil
+		}
 		return nil, "", &apiErr{409, "snapshot_ambiguous", "several hotels have a snapshot " + ref + "; use the id <hotel>.<snapshot id>"}
 	}
 }
@@ -983,7 +988,7 @@ func (b *broker) handleSnapshot(w http.ResponseWriter, r *http.Request, g *guest
 		return
 	}
 	if r.Method == "DELETE" && status/100 == 2 {
-		b.onSnapshotDeleted(h.cfg.ID + "." + sid)
+		b.onSnapshotDeleted(r.Context(), g, h.cfg.ID, sid)
 	}
 	copyRoomHeaders(w.Header(), hdr)
 	var doc map[string]any

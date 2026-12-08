@@ -92,24 +92,26 @@ type snapSaveJob struct {
 // snapshotStoreLine is one snapshot's shared-storage catalog record in
 // state_dir/snapshot-store.json. Never stores any secret key.
 type snapshotStoreLine struct {
-	SnapshotID     string            `json:"snapshot_id"`
-	SourceHotel    string            `json:"source_hotel"`
-	HotelSnapID    string            `json:"hotel_snap_id"`
-	Guest          string            `json:"guest"`
-	Name           string            `json:"name,omitempty"`
-	Bucket         string            `json:"bucket"`
-	Prefix         string            `json:"prefix"`
-	State          string            `json:"state"`
-	Created        int64             `json:"created"`
-	ExpiresAt      int64             `json:"expires_at"`
-	SealedBytes    int64             `json:"sealed_bytes,omitempty"`
-	ManifestSHA    string            `json:"manifest_sha256,omitempty"`
-	KeyWraps       []json.RawMessage `json:"key_wraps,omitempty"`
-	PendingTokenID string            `json:"pending_token_id,omitempty"`
-	Attempts       int               `json:"attempts,omitempty"`
-	RetryAt        int64             `json:"retry_at,omitempty"`
-	DeletingSince  int64             `json:"deleting_since,omitempty"`
-	LastError      string            `json:"last_error,omitempty"`
+	SnapshotID          string            `json:"snapshot_id"`
+	SourceHotel         string            `json:"source_hotel"`
+	HotelSnapID         string            `json:"hotel_snap_id"`
+	Guest               string            `json:"guest"`
+	Name                string            `json:"name,omitempty"`
+	Bucket              string            `json:"bucket"`
+	Prefix              string            `json:"prefix"`
+	State               string            `json:"state"`
+	Created             int64             `json:"created"`
+	ExpiresAt           int64             `json:"expires_at"`
+	SealedBytes         int64             `json:"sealed_bytes,omitempty"`
+	ManifestSHA         string            `json:"manifest_sha256,omitempty"`
+	KeyWraps            []json.RawMessage `json:"key_wraps,omitempty"`
+	ImportedHotels      []string          `json:"imported_hotels,omitempty"`
+	PendingHotelDeletes []string          `json:"pending_hotel_deletes,omitempty"`
+	PendingTokenID      string            `json:"pending_token_id,omitempty"`
+	Attempts            int               `json:"attempts,omitempty"`
+	RetryAt             int64             `json:"retry_at,omitempty"`
+	DeletingSince       int64             `json:"deleting_since,omitempty"`
+	LastError           string            `json:"last_error,omitempty"`
 }
 
 type snapshotStoreDoc struct {
@@ -178,6 +180,16 @@ func (l *snapshotStoreLine) check() error {
 		return errors.New("bad manifest_sha256")
 	case l.PendingTokenID != "" && !hippiusTokenIDRe.MatchString(l.PendingTokenID):
 		return errors.New("bad pending_token_id")
+	}
+	for _, h := range l.ImportedHotels {
+		if !snapStoreHotelRe.MatchString(h) {
+			return errors.New("bad imported_hotel")
+		}
+	}
+	for _, h := range l.PendingHotelDeletes {
+		if !snapStoreHotelRe.MatchString(h) {
+			return errors.New("bad pending_hotel_delete")
+		}
 	}
 	return nil
 }
@@ -638,12 +650,76 @@ func snapTokenName(kind, hotelID, sid string, ts int64) string {
 	return base[:keep] + suffix
 }
 
-// onSnapshotDeleted marks a catalog entry deleting after customer delete and
-// wakes the teardown loop.
-func (b *broker) onSnapshotDeleted(snapID string) {
+// snapshotStoreLookupByHotelSIDLocked returns the catalog entry matching
+// (guestID, hotelID, sid) whether hotelID is the source hotel or a recorded
+// imported target hotel. Caller holds s.mu.
+func snapshotStoreLookupByHotelSIDLocked(ss *snapshotStoreState, guestID, hotelID, sid string) *snapshotStoreLine {
+	if e := ss.entries[hotelID+"."+sid]; e != nil && (guestID == "" || e.Guest == guestID) {
+		return e
+	}
+	for _, e := range ss.entries {
+		if guestID != "" && e.Guest != guestID {
+			continue
+		}
+		if e.HotelSnapID != sid {
+			continue
+		}
+		if e.SourceHotel == hotelID || slices.Contains(e.ImportedHotels, hotelID) {
+			return e
+		}
+	}
+	return nil
+}
+
+// recordImportedHotel persists targetHotel on snapID's catalog entry before
+// importing onto targetHotel so a later delete always knows to clean it up,
+// even across a broker restart.
+func (b *broker) recordImportedHotel(snapID, targetHotel string) {
+	s := b.vms
+	if s == nil || s.st == nil || s.st.snap == nil || targetHotel == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ss := s.st.snap
+	if ss.err != nil {
+		return
+	}
+	e := ss.entries[snapID]
+	if e == nil || e.SourceHotel == targetHotel || slices.Contains(e.ImportedHotels, targetHotel) {
+		return
+	}
+	e.ImportedHotels = append(e.ImportedHotels, targetHotel)
+	sort.Strings(e.ImportedHotels)
+	_ = s.saveSnapshotStoreLocked()
+}
+
+// deleteSnapshotOnHotel sends DELETE /v1/snapshots/<sid> to one hotel.
+// Returns true when the copy is confirmed gone (2xx or 404).
+func (b *broker) deleteSnapshotOnHotel(ctx context.Context, g *guestState, hotelID, sid string) bool {
+	h := b.hotelByID(hotelID)
+	if h == nil {
+		return true
+	}
+	status, _, _, err := h.doGuest(ctx, g, http.MethodDelete, "/v1/snapshots/"+url.PathEscape(sid), nil, nil, 15*time.Second)
+	if err != nil {
+		return false
+	}
+	return status/100 == 2 || status == http.StatusNotFound
+}
+
+// onSnapshotDeleted marks a catalog entry deleting after customer delete,
+// removes any restored copies on other hotels (immediately when reachable,
+// persisted in PendingHotelDeletes for teardown retry otherwise), and wakes
+// the teardown loop.
+func (b *broker) onSnapshotDeleted(ctx context.Context, g *guestState, deletedHotel, sid string) {
 	s := b.vms
 	if s == nil || s.st == nil || s.st.snap == nil {
 		return
+	}
+	guestID := ""
+	if g != nil {
+		guestID = g.cfg.ID
 	}
 	s.mu.Lock()
 	ss := s.st.snap
@@ -651,16 +727,76 @@ func (b *broker) onSnapshotDeleted(snapID string) {
 		s.mu.Unlock()
 		return
 	}
-	e := ss.entries[snapID]
-	if e == nil || e.State == snapStateDeleting {
+	e := snapshotStoreLookupByHotelSIDLocked(ss, guestID, deletedHotel, sid)
+	if e == nil {
 		s.mu.Unlock()
 		return
 	}
+	canonicalID := e.SnapshotID
+	hotelSnapID := e.HotelSnapID
+	var others []string
+	if e.SourceHotel != "" && e.SourceHotel != deletedHotel {
+		others = append(others, e.SourceHotel)
+	}
+	for _, ih := range e.ImportedHotels {
+		if ih != deletedHotel && !slices.Contains(others, ih) {
+			others = append(others, ih)
+		}
+	}
+	for _, ph := range e.PendingHotelDeletes {
+		if ph != deletedHotel && !slices.Contains(others, ph) {
+			others = append(others, ph)
+		}
+	}
+	sort.Strings(others)
 	e.State = snapStateDeleting
-	e.DeletingSince = s.now().Unix()
+	if e.DeletingSince == 0 {
+		e.DeletingSince = s.now().Unix()
+	}
+	e.PendingHotelDeletes = others
+	e.ImportedHotels = slices.DeleteFunc(slices.Clone(e.ImportedHotels), func(hid string) bool { return hid == deletedHotel })
 	_ = s.saveSnapshotStoreLocked()
 	s.mu.Unlock()
-	b.clearImportedSnapshot(snapID)
+
+	b.clearImportedSnapshot(canonicalID)
+
+	if len(others) > 0 && g != nil {
+		delCtx := context.WithoutCancel(ctx)
+		if _, hasDeadline := delCtx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			delCtx, cancel = context.WithTimeout(delCtx, 20*time.Second)
+			defer cancel()
+		}
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var gone []string
+		for _, hid := range others {
+			wg.Add(1)
+			go func(hid string) {
+				defer wg.Done()
+				if b.deleteSnapshotOnHotel(delCtx, g, hid, hotelSnapID) {
+					mu.Lock()
+					gone = append(gone, hid)
+					mu.Unlock()
+				}
+			}(hid)
+		}
+		wg.Wait()
+		if len(gone) > 0 {
+			s.mu.Lock()
+			if cur := ss.entries[canonicalID]; cur != nil {
+				cur.PendingHotelDeletes = slices.DeleteFunc(cur.PendingHotelDeletes, func(hid string) bool {
+					return slices.Contains(gone, hid)
+				})
+				cur.ImportedHotels = slices.DeleteFunc(cur.ImportedHotels, func(hid string) bool {
+					return slices.Contains(gone, hid)
+				})
+				_ = s.saveSnapshotStoreLocked()
+			}
+			s.mu.Unlock()
+		}
+	}
+
 	select {
 	case ss.wake <- struct{}{}:
 	default:
@@ -741,6 +877,9 @@ func (b *broker) snapshotStoreTeardownOne(ctx context.Context, snapID string) {
 	ss.inFlight[snapID] = true
 	pending := e.PendingTokenID
 	bucket, prefix := e.Bucket, e.Prefix
+	hotelSnapID := e.HotelSnapID
+	guestID := e.Guest
+	pendingDeletes := append([]string(nil), e.PendingHotelDeletes...)
 	client := st.client
 	s.mu.Unlock()
 
@@ -749,6 +888,30 @@ func (b *broker) snapshotStoreTeardownOne(ctx context.Context, snapID string) {
 		delete(ss.inFlight, snapID)
 		s.mu.Unlock()
 	}()
+
+	if len(pendingDeletes) > 0 {
+		g := b.guestByID(guestID)
+		var remaining []string
+		for _, hid := range pendingDeletes {
+			if g == nil || b.deleteSnapshotOnHotel(ctx, g, hid, hotelSnapID) {
+				continue
+			}
+			remaining = append(remaining, hid)
+		}
+		s.mu.Lock()
+		if cur := ss.entries[snapID]; cur != nil {
+			cur.PendingHotelDeletes = remaining
+			cur.ImportedHotels = slices.DeleteFunc(cur.ImportedHotels, func(hid string) bool {
+				return !slices.Contains(remaining, hid)
+			})
+			_ = s.saveSnapshotStoreLocked()
+		}
+		s.mu.Unlock()
+		if len(remaining) > 0 {
+			// Keep deleting entry until unreachable replica hotels confirm deletion.
+			log.Printf("snapshots: delete of %s still pending on hotels %v", snapID, remaining)
+		}
+	}
 
 	if pending != "" {
 		if err := client.revokeSubToken(ctx, pending); err != nil {
@@ -768,6 +931,13 @@ func (b *broker) snapshotStoreTeardownOne(ctx context.Context, snapID string) {
 		return
 	}
 	s.mu.Lock()
+	if cur := ss.entries[snapID]; cur != nil && len(cur.PendingHotelDeletes) > 0 {
+		// Hippius prefix is gone, but keep the entry until remaining replica hotels are cleaned.
+		_ = s.saveSnapshotStoreLocked()
+		s.mu.Unlock()
+		b.clearImportedSnapshot(snapID)
+		return
+	}
 	delete(ss.entries, snapID)
 	delete(st.retry, "snap-copy/"+snapID)
 	_ = s.saveSnapshotStoreLocked()
@@ -814,6 +984,7 @@ func (b *broker) storageSnapshotsGet(w http.ResponseWriter, r *http.Request) {
 			"expires_at":      e.ExpiresAt,
 			"sealed_bytes":    e.SealedBytes,
 			"manifest_sha256": e.ManifestSHA,
+			"imported_hotels": append([]string{}, e.ImportedHotels...),
 			"attempts":        e.Attempts,
 			"last_error":      e.LastError,
 		})

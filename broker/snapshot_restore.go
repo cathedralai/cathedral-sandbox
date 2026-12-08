@@ -70,6 +70,11 @@ func (b *broker) snapshotStoreReadyForRestore(guestID, snapshotRef string) *snap
 		return nil
 	}
 	e := ss.entries[snapshotRef]
+	if e == nil {
+		if hotelPart, restPart, ok := strings.Cut(snapshotRef, "."); ok {
+			e = snapshotStoreLookupByHotelSIDLocked(ss, guestID, hotelPart, restPart)
+		}
+	}
 	if e == nil || e.Guest != guestID || e.State != snapStateStored {
 		return nil
 	}
@@ -140,6 +145,69 @@ func (b *broker) snapshotStoreResolveRef(guestID, ref string) (*hotel, string, b
 		return nil, "", false
 	}
 	return h, match.HotelSnapID, true
+}
+
+// snapshotStoreDedupeHits resolves multiple hotel hits for a bare snapshot name
+// or id when every hit is a known replica of the same catalog snapshot (same
+// hotel snapshot id across source_hotel and imported_hotels). Genuine name
+// collisions between distinct snapshots remain ambiguous (returns false).
+func (b *broker) snapshotStoreDedupeHits(guestID string, hits []snapshotHit) (*hotel, string, bool) {
+	if len(hits) < 2 {
+		return nil, "", false
+	}
+	sid0 := hits[0].sid
+	for _, h := range hits[1:] {
+		if h.sid != sid0 {
+			return nil, "", false
+		}
+	}
+	s := b.vms
+	if s == nil || s.st == nil || s.st.snap == nil {
+		return nil, "", false
+	}
+	s.mu.Lock()
+	ss := s.st.snap
+	var match *snapshotStoreLine
+	if ss.err == nil {
+		for _, e := range ss.entries {
+			if e.Guest != guestID || e.HotelSnapID != sid0 || e.State == snapStateDeleting {
+				continue
+			}
+			allKnown := true
+			for _, h := range hits {
+				if h.h.cfg.ID != e.SourceHotel && !slices.Contains(e.ImportedHotels, h.h.cfg.ID) {
+					allKnown = false
+					break
+				}
+			}
+			if allKnown {
+				match = e
+				break
+			}
+		}
+	}
+	var srcHotel string
+	if match != nil {
+		srcHotel = match.SourceHotel
+	}
+	s.mu.Unlock()
+	if match == nil {
+		return nil, "", false
+	}
+	// Prefer the canonical source hotel when present so same-hotel fast path and
+	// fallback catalog lookup stay canonical.
+	for _, h := range hits {
+		if h.h.cfg.ID == srcHotel {
+			return h.h, sid0, true
+		}
+	}
+	best := hits[0]
+	for _, h := range hits[1:] {
+		if h.h.cfg.ID < best.h.cfg.ID {
+			best = h
+		}
+	}
+	return best.h, sid0, true
 }
 
 // enterSnapshotFallback widens a single-hotel fork placement to any other
@@ -271,6 +339,9 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 				"target_chip_id":        targetChip,
 			})
 			status, _, out, rerr := src.doGuest(ctx, g, http.MethodPost, "/v1/snapshots/"+url.PathEscape(entry.HotelSnapID)+"/reseal", nil, resealReq, snapStoreResealTimeout)
+			if rerr == nil && status == http.StatusUnprocessableEntity {
+				return fmt.Errorf("source hotel %s refused cross-hotel reseal (HTTP 422)", entry.SourceHotel)
+			}
 			if rerr == nil && status/100 == 2 {
 				var res struct {
 					KeyWrap json.RawMessage `json:"key_wrap"`
@@ -328,6 +399,10 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 	if err != nil {
 		return err
 	}
+	// Persist target hotel BEFORE sending /import so a customer delete always
+	// knows to clean target even if the broker crashes mid-import.
+	b.recordImportedHotel(entry.SnapshotID, target.cfg.ID)
+
 	status, _, _, err := target.doGuest(ctx, g, http.MethodPost, "/v1/snapshots/import", nil, body, snapStoreImportTimeout)
 	if err != nil {
 		return fmt.Errorf("target hotel %s import unreachable: %w", target.cfg.ID, err)

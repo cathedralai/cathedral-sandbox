@@ -250,3 +250,217 @@ func TestForkSameHotelNormalPathLatencyBeforeAfter(t *testing.T) {
 	}
 	_ = fmt.Sprintf("ok")
 }
+
+func TestForkBareNameAndBareIDAfterCrossHotelRestore(t *testing.T) {
+	old := forkHoldPoll
+	forkHoldPoll = 10 * time.Millisecond
+	t.Cleanup(func() { forkHoldPoll = old })
+
+	st := newSnapStoreTest(t, true, true, "g1")
+	room := st.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"c"}})
+	_, sDoc := st.call(t, "key1", "POST", "/v1/sandboxes/"+room+"/snapshot", map[string]any{"name": "reliquary-ckpt"})
+	snapID := sDoc["result"].(map[string]any)["snapshot_id"].(string)
+	entry := st.waitCatalogState(t, snapID, snapStateStored)
+
+	v := (&snapshotHoldConfig{WaitSeconds: ip(0)}).resolve()
+	st.b.snapHold.Store(&v)
+	setFull(st.testChain, "c", 0)
+	setFull(st.testChain, "a", 0)
+
+	// 1. First bare-name fork falls back to b and imports snap onto b.
+	code, doc, _ := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": "reliquary-ckpt"})
+	if code != 202 || doc["hotel"] != "b" {
+		t.Fatalf("first bare-name fallback fork: %d %v", code, doc)
+	}
+
+	// Both c and b now hold the same hotelSnapID and name.
+	// 2. Subsequent bare-name fork must NOT return 409 snapshot_ambiguous.
+	code2, doc2, _ := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": "reliquary-ckpt"})
+	if code2 != 202 || doc2["hotel"] != "b" {
+		t.Fatalf("second bare-name fork after restore: %d %v", code2, doc2)
+	}
+
+	// 3. Subsequent bare-id fork must NOT return 409 snapshot_ambiguous.
+	code3, doc3, _ := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": entry.HotelSnapID})
+	if code3 != 202 || doc3["hotel"] != "b" {
+		t.Fatalf("bare-id fork after restore: %d %v", code3, doc3)
+	}
+
+	// 4. When canonical source c has room again, bare-name fork lands on c.
+	setFull(st.testChain, "c", 5)
+	code4, doc4, _ := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": "reliquary-ckpt"})
+	if code4 != 202 || doc4["hotel"] != "c" {
+		t.Fatalf("bare-name fork after c recovered: %d %v", code4, doc4)
+	}
+
+	// 5. Two genuinely distinct snapshots with the same bare name still return 409 snapshot_ambiguous.
+	setFull(st.testChain, "a", 5)
+	roomA := st.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"a"}})
+	_, _ = st.call(t, "key1", "POST", "/v1/sandboxes/"+roomA+"/snapshot", map[string]any{"name": "dup-name"})
+	_, _ = st.call(t, "key1", "POST", "/v1/sandboxes/"+room+"/snapshot", map[string]any{"name": "dup-name"})
+	codeDup, docDup, _ := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": "dup-name"})
+	if codeDup != 409 || errCode(docDup) != "snapshot_ambiguous" {
+		t.Fatalf("distinct same-name snapshots should remain 409 snapshot_ambiguous, got %d %v", codeDup, docDup)
+	}
+}
+
+func TestSnapshotDeleteRemovesRestoredCopiesOnOtherHotels(t *testing.T) {
+	old := forkHoldPoll
+	forkHoldPoll = 10 * time.Millisecond
+	t.Cleanup(func() { forkHoldPoll = old })
+
+	st := newSnapStoreTest(t, true, true, "g1")
+	room := st.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"c"}})
+	_, sDoc := st.call(t, "key1", "POST", "/v1/sandboxes/"+room+"/snapshot", map[string]any{"name": "delete-replica"})
+	snapID := sDoc["result"].(map[string]any)["snapshot_id"].(string)
+	entry := st.waitCatalogState(t, snapID, snapStateStored)
+
+	v := (&snapshotHoldConfig{WaitSeconds: ip(0)}).resolve()
+	st.b.snapHold.Store(&v)
+	setFull(st.testChain, "c", 0)
+	setFull(st.testChain, "a", 0)
+
+	// Restore onto b via cross-hotel fallback.
+	code, doc, _ := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": "delete-replica"})
+	if code != 202 || doc["hotel"] != "b" {
+		t.Fatalf("fallback fork: %d %v", code, doc)
+	}
+
+	// Verify imported_hotels is persisted on the catalog entry and b holds the copy.
+	st.s.mu.Lock()
+	imp := append([]string(nil), st.s.st.snap.entries[snapID].ImportedHotels...)
+	st.s.mu.Unlock()
+	if len(imp) != 1 || imp[0] != "b" {
+		t.Fatalf("expected imported_hotels=[b], got %v", imp)
+	}
+	st.hotels["b"].mu.Lock()
+	_, onB := st.hotels["b"].snaps[entry.HotelSnapID]
+	st.hotels["b"].mu.Unlock()
+	if !onB {
+		t.Fatalf("expected replica %s on hotel b before delete", entry.HotelSnapID)
+	}
+
+	// Customer deletes by bare name: both source c and restored replica b must be gone immediately.
+	dCode, dDoc := st.call(t, "key1", "DELETE", "/v1/snapshots/delete-replica", nil)
+	if dCode != 200 {
+		t.Fatalf("delete snapshot: %d %v", dCode, dDoc)
+	}
+	st.hotels["b"].mu.Lock()
+	_, stillOnB := st.hotels["b"].snaps[entry.HotelSnapID]
+	st.hotels["b"].mu.Unlock()
+	if stillOnB {
+		t.Fatalf("restored replica %s left behind on hotel b after customer delete", entry.HotelSnapID)
+	}
+	st.hotels["c"].mu.Lock()
+	_, stillOnC := st.hotels["c"].snaps[entry.HotelSnapID]
+	st.hotels["c"].mu.Unlock()
+	if stillOnC {
+		t.Fatalf("source snapshot %s still on hotel c after delete", entry.HotelSnapID)
+	}
+	// Follow-up fork must return 404 snapshot_not_found.
+	fCode, fDoc, _ := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": "delete-replica"})
+	if fCode != 404 || errCode(fDoc) != "snapshot_not_found" {
+		t.Fatalf("fork after delete should be 404 snapshot_not_found, got %d %v", fCode, fDoc)
+	}
+
+	// Catalog entry and Hippius prefix tear down cleanly.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st.s.mu.Lock()
+		_, exists := st.s.st.snap.entries[snapID]
+		st.s.mu.Unlock()
+		if !exists {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st.s.mu.Lock()
+	_, exists := st.s.st.snap.entries[snapID]
+	st.s.mu.Unlock()
+	if exists {
+		t.Fatalf("catalog entry %s still present after teardown", snapID)
+	}
+}
+
+func TestSnapshotDeleteRetriesUnreachableReplicaHotelOnTeardown(t *testing.T) {
+	old := forkHoldPoll
+	forkHoldPoll = 10 * time.Millisecond
+	t.Cleanup(func() { forkHoldPoll = old })
+
+	st := newSnapStoreTest(t, true, true, "g1")
+	room := st.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"c"}})
+	_, sDoc := st.call(t, "key1", "POST", "/v1/sandboxes/"+room+"/snapshot", map[string]any{"name": "del-retry"})
+	snapID := sDoc["result"].(map[string]any)["snapshot_id"].(string)
+	entry := st.waitCatalogState(t, snapID, snapStateStored)
+
+	v := (&snapshotHoldConfig{WaitSeconds: ip(0)}).resolve()
+	st.b.snapHold.Store(&v)
+	setFull(st.testChain, "c", 0)
+	setFull(st.testChain, "a", 0)
+
+	code, doc, _ := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": snapID})
+	if code != 202 || doc["hotel"] != "b" {
+		t.Fatalf("fallback fork: %d %v", code, doc)
+	}
+
+	// Simulate b temporarily returning 503 on DELETE during customer delete.
+	st.hotels["b"].mu.Lock()
+	origRoute := st.hotels["b"].snapRoute
+	blockDel := true
+	st.hotels["b"].snapRoute = func(w http.ResponseWriter, r *http.Request, p string, req map[string]any) bool {
+		if blockDel && r.Method == http.MethodDelete && p == "/v1/snapshots/"+entry.HotelSnapID {
+			writeErr(w, 503, "busy", "temporarily unavailable")
+			return true
+		}
+		return origRoute(w, r, p, req)
+	}
+	st.hotels["b"].mu.Unlock()
+
+	dCode, _ := st.call(t, "key1", "DELETE", "/v1/snapshots/"+snapID, nil)
+	if dCode != 200 {
+		t.Fatalf("delete on c: %d", dCode)
+	}
+
+	// Wait for any in-flight wake teardown triggered by DELETE to settle, then verify
+	// catalog entry stays in deleting with pending_hotel_deletes=[b] while b returns 503.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st.s.mu.Lock()
+		inFl := st.s.st.snap.inFlight[snapID]
+		st.s.mu.Unlock()
+		if !inFl {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	st.b.snapshotStoreTick(context.Background())
+	st.s.mu.Lock()
+	cur := st.s.st.snap.entries[snapID]
+	var pend []string
+	if cur != nil {
+		pend = append([]string(nil), cur.PendingHotelDeletes...)
+	}
+	st.s.mu.Unlock()
+	if cur == nil || len(pend) != 1 || pend[0] != "b" {
+		t.Fatalf("expected pending_hotel_deletes=[b] while b fails DELETE, got cur=%+v pend=%v", cur, pend)
+	}
+
+	// Once b recovers, teardown tick deletes the replica on b and removes the catalog entry.
+	st.hotels["b"].mu.Lock()
+	blockDel = false
+	st.hotels["b"].mu.Unlock()
+
+	st.b.snapshotStoreTick(context.Background())
+	st.hotels["b"].mu.Lock()
+	_, stillOnB := st.hotels["b"].snaps[entry.HotelSnapID]
+	st.hotels["b"].mu.Unlock()
+	if stillOnB {
+		t.Fatalf("replica %s still on b after teardown retry", entry.HotelSnapID)
+	}
+	st.s.mu.Lock()
+	_, stillEntry := st.s.st.snap.entries[snapID]
+	st.s.mu.Unlock()
+	if stillEntry {
+		t.Fatalf("catalog entry %s not removed after replica delete succeeded", snapID)
+	}
+}
