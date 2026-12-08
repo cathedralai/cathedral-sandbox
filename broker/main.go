@@ -748,6 +748,9 @@ type hotel struct {
 	// fileDrain: this config file hotel's drain in the last file applied
 	// (drains.go). Guarded by broker.mu.
 	fileDrain bool
+	// fileMaxSlots: this config file hotel's max_slots in the last file
+	// applied (max_slots.go). Guarded by broker.mu.
+	fileMaxSlots int
 	// fileReservedFor: this config file hotel's reserved_for in the last
 	// file applied (reservations.go). Guarded by broker.mu.
 	fileReservedFor string
@@ -898,6 +901,15 @@ type broker struct {
 	guestsMu sync.RWMutex
 	admGen   atomic.Uint64
 	drains   map[string]drainRecord
+	// maxSlots: saved runtime max_slots of config file hotels (max_slots.go),
+	// guarded by b.mu.
+	maxSlots map[string]maxSlotsRecord
+	// holdPressure / holdGraceUntil: last wait pressure and post-restart grace
+	// (hold_persist.go). Guarded by b.mu for pressure; graceUntil read unlocked.
+	holdPressure   holdPressureRecord
+	holdGraceUntil time.Time
+	// listSilentSaved: hotels that were listSilent across restart (list_silence_persist.go).
+	listSilentSaved map[string]time.Time
 
 	reservations map[string]reservationRecord
 
@@ -1061,8 +1073,11 @@ func loadBroker(path string) (*broker, error) {
 		}
 		h.roomsUnchecked = true
 	}
-	b.loadConfigDrains() // PATCHed drains of config file hotels (drains.go, AB#946)
-	b.loadRefillLists()  // the images to pull back after a reboot (refill.go)
+	b.loadConfigDrains()    // PATCHed drains of config file hotels (drains.go, AB#946)
+	b.loadConfigMaxSlots()  // PATCHed max_slots of config file hotels (max_slots.go)
+	b.loadHoldPressure()    // create/fork wait pressure across restart (hold_persist.go)
+	b.loadListSilent()      // listSilent hotels across restart (list_silence_persist.go)
+	b.loadRefillLists()     // the images to pull back after a reboot (refill.go)
 	// PATCHed reservations of config file hotels (reservations.go, AB#982),
 	// before the lend state below, which wins over reserved_for.
 	b.loadConfigReservations()
@@ -1844,6 +1859,16 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 		if h == nil {
 			if last.status >= 500 {
 				g.failed++
+			}
+			// After a restart that dropped live waiters, do not pretend the
+			// queue was empty: clients get Retry-After (hold_persist.go).
+			if last.status == 0 && b.underHoldGrace() {
+				b.mu.Unlock()
+				return finish(createResult{
+					status: 503,
+					header: http.Header{"Retry-After": {"30"}},
+					doc:    errDoc("capacity_recovering", "the broker just restarted while creates were waiting; retry after Retry-After seconds"),
+				})
 			}
 			// A hotel would take the room but for its disk: sold out of disk,
 			// not of rooms.
@@ -3868,7 +3893,11 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.lastErr = err.Error()
 	}
 	h.listOK = lerr == nil
+	wasListSilent := h.listSilent
 	h.noteList(lerr == nil, listAsked, listedAt) // before the meter's pass, deferred above, reads it
+	if h.listSilent != wasListSilent {
+		b.noteListSilentLocked(h) // list_silence_persist.go
+	}
 	hadHealth := !h.lastOK.IsZero()
 	if herr == nil {
 		h.lastOK, h.healthMs = now, healthMs
