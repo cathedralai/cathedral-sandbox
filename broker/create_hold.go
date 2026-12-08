@@ -123,6 +123,7 @@ func (b *broker) addCreateTicketLocked(t *createTicket) {
 		b.createLineByGuest = map[string]int{}
 	}
 	b.createLineByGuest[t.guest]++
+	b.noteHoldPressureLocked()
 }
 
 func (b *broker) removeCreateTicketLocked(t *createTicket) {
@@ -134,6 +135,7 @@ func (b *broker) removeCreateTicketLocked(t *createTicket) {
 			} else {
 				b.createLineByGuest[t.guest]--
 			}
+			b.noteHoldPressureLocked()
 			return
 		}
 	}

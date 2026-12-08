@@ -5,7 +5,7 @@
 //
 //	GET    /v1/broker/hotels/<id>   the hotel document with its admission state
 //	POST   /v1/broker/hotels        {id, name, api, health, key, concurrency, labels, threads, ram_gib, sealed, max_slots, reserved_for, miner_hotkey, require_attestation, commitment}
-//	PATCH  /v1/broker/hotels/<id>   {drain, drain_notice, labels, reserved_for, reservation_ref, expect_generation, max_slots, lend}  (reserved_for null: back to the pool; lend and reclaim: lend.go; drain_notice: drain_notice.go)
+//	PATCH  /v1/broker/hotels/<id>   {drain, drain_notice, labels, reserved_for, reservation_ref, expect_generation, max_slots, lend}  (reserved_for null: back to the pool; lend and reclaim: lend.go; drain_notice: drain_notice.go; max_slots on config hotels: hotel-max-slots.json)
 //	                                (reservation_ref: only with reserved_for; expect_generation: 409 reservation_conflict unless it is the hotel's reservation_generation; reservations.go)
 
 //	DELETE /v1/broker/hotels/<id>   (only a hotel with no rooms; drain it first)
@@ -1071,6 +1071,19 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 			drainSaved = true
 		}
 	}
+	// A config file hotel's max_slots is kept in hotel-max-slots.json
+	// (max_slots.go). Same save-before-200 and put-back rules as drains.
+	var maxSlotsBefore map[string]maxSlotsRecord
+	maxSlotsSaved := false
+	if err == nil && req.MaxSlots != nil && !h.runtime && b.cfg.StateDir != "" {
+		maxSlotsBefore = maps.Clone(b.maxSlots)
+		b.noteConfigMaxSlotsLocked(h)
+		if err = b.saveConfigMaxSlotsLocked(); err != nil {
+			b.maxSlots = maxSlotsBefore
+		} else {
+			maxSlotsSaved = true
+		}
+	}
 	// A config file hotel's reservation is kept in hotel-reservations.json
 	// (reservations.go, AB#982), the same way: saved before the 200 and put
 	// back if a later save fails.
@@ -1096,6 +1109,12 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 		b.drains = drainsBefore
 		if e := b.saveConfigDrainsLocked(); e != nil {
 			log.Printf("hotel %s: %s not put back: %v", h.cfg.ID, drainsFile, e)
+		}
+	}
+	if err != nil && maxSlotsSaved {
+		b.maxSlots = maxSlotsBefore
+		if e := b.saveConfigMaxSlotsLocked(); e != nil {
+			log.Printf("hotel %s: %s not put back: %v", h.cfg.ID, maxSlotsFile, e)
 		}
 	}
 	if err != nil && reservationSaved {
