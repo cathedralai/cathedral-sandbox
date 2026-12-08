@@ -309,8 +309,8 @@ func (s *vmStore) loadStorageAtStart(cfg *hippiusConfig, post func(chat, text st
 		return
 	}
 	st.topup = topup
-	s.loadRoomStorage()     // sandbox folders: its own file and fence (room_storage.go)
-	s.loadSnapshotStore()   // shared snapshot catalog: its own file and fence (snapshot_store.go)
+	s.loadRoomStorage()   // sandbox folders: its own file and fence (room_storage.go)
+	s.loadSnapshotStore() // shared snapshot catalog: its own file and fence (snapshot_store.go)
 	orphans := 0
 	for id, e := range entries {
 		st.entries[id] = e
