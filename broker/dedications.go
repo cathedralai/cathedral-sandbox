@@ -307,7 +307,7 @@ func (b *broker) hotelHoldings(r *http.Request, h *hotel, guests []*guestState) 
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			sl, serr := b.hotelSnapshots(r.Context(), g, h)
-			wl, werr := b.hotelGuestWorkspaces(r, g, h)
+			wl, werr := b.hotelGuestWorkspaces(r.Context(), g, h)
 			mu.Lock()
 			defer mu.Unlock()
 			if serr != nil || werr != nil {

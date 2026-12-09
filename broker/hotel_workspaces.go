@@ -19,6 +19,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -27,12 +28,9 @@ import (
 	"time"
 )
 
-func (b *broker) handleHotelWorkspaces(w http.ResponseWriter, r *http.Request, id string) {
-	h := b.hotelByID(id)
-	if h == nil {
-		writeErr(w, 404, "hotel_not_found", "no hotel "+id)
-		return
-	}
+// hotelAllWorkspaces asks h for every configured guest's workspaces, outside b.mu.
+// A 501 answer means the hotel has no workspaces and counts as a known empty list.
+func (b *broker) hotelAllWorkspaces(ctx context.Context, h *hotel) ([]map[string]any, []string) {
 	b.mu.Lock()
 	guests := make([]*guestState, 0, len(b.guests))
 	for _, g := range b.guests {
@@ -52,7 +50,7 @@ func (b *broker) handleHotelWorkspaces(w http.ResponseWriter, r *http.Request, i
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			docs, err := b.hotelGuestWorkspaces(r, g, h)
+			docs, err := b.hotelGuestWorkspaces(ctx, g, h)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -72,6 +70,16 @@ func (b *broker) handleHotelWorkspaces(w http.ResponseWriter, r *http.Request, i
 		return fmt.Sprint(list[i]["id"]) < fmt.Sprint(list[j]["id"])
 	})
 	sort.Strings(unanswered)
+	return list, unanswered
+}
+
+func (b *broker) handleHotelWorkspaces(w http.ResponseWriter, r *http.Request, id string) {
+	h := b.hotelByID(id)
+	if h == nil {
+		writeErr(w, 404, "hotel_not_found", "no hotel "+id)
+		return
+	}
+	list, unanswered := b.hotelAllWorkspaces(r.Context(), h)
 	writeJSON(w, 200, map[string]any{"hotel": id, "count": len(list), "count_known": len(unanswered) == 0,
 		"workspaces": list, "unanswered_guests": unanswered})
 }
@@ -79,8 +87,8 @@ func (b *broker) handleHotelWorkspaces(w http.ResponseWriter, r *http.Request, i
 // hotelGuestWorkspaces is the hotel's GET /v1/workspaces for guest g, the
 // same call listWorkspaces makes. 501 (no workspaces on this hotel) is an
 // empty answer; any other failure is an error.
-func (b *broker) hotelGuestWorkspaces(r *http.Request, g *guestState, h *hotel) ([]map[string]any, error) {
-	status, _, out, err := h.doGuest(r.Context(), g, "GET", "/v1/workspaces", nil, nil, 30*time.Second)
+func (b *broker) hotelGuestWorkspaces(ctx context.Context, g *guestState, h *hotel) ([]map[string]any, error) {
+	status, _, out, err := h.doGuest(ctx, g, "GET", "/v1/workspaces", nil, nil, 30*time.Second)
 	if err != nil {
 		return nil, err
 	}

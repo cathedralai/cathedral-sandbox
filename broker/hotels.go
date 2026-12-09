@@ -383,7 +383,7 @@ func (b *broker) handleHotelAdmin(w http.ResponseWriter, r *http.Request, id str
 			writeErr(w, 403, "enroller_scope", "miner enrollment cannot check a hotel restart")
 			return
 		}
-		b.handleRestartCheck(w, hotelID)
+		b.handleRestartCheck(w, r, hotelID)
 		return
 	}
 	if hadAction && action == "snapshots" && hotelID != "" && r.Method == "GET" {

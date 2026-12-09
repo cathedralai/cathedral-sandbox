@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -11,7 +12,16 @@ import (
 
 func restartCheckCall(t *testing.T, b *broker, id, key string) (int, map[string]any) {
 	t.Helper()
-	r := httptest.NewRequest("GET", "/v1/broker/hotels/"+id+"/restart-check", nil)
+	return restartCheckCallQuery(t, b, id, "", key)
+}
+
+func restartCheckCallQuery(t *testing.T, b *broker, id, query, key string) (int, map[string]any) {
+	t.Helper()
+	target := "/v1/broker/hotels/" + id + "/restart-check"
+	if query != "" {
+		target += "?" + query
+	}
+	r := httptest.NewRequest("GET", target, nil)
 	r.Header.Set("Authorization", "Bearer "+key)
 	w := httptest.NewRecorder()
 	b.handler().ServeHTTP(w, r)
@@ -30,9 +40,23 @@ func restartMsg(doc map[string]any) string {
 }
 
 // A restart goes only on a drained hotel with a known count of 0 rooms,
-// creates (queued, in flight, pool) and pool claims (AB#875).
+// creates (queued, in flight, pool), pool claims, snapshots and workspaces (AB#875, audit R1d).
 func TestRestartCheckNeedsDrainAndZeroRooms(t *testing.T) {
+	emptyHotel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/snapshots":
+			writeJSON(w, 200, map[string]any{"snapshots": []any{}})
+		case "/v1/workspaces":
+			writeJSON(w, 200, map[string]any{"workspaces": []any{}})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(emptyHotel.Close)
+
 	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].API = emptyHotel.URL
+	c.Hotels[0].Health = emptyHotel.URL
 	rg := newReloadRig(t, c)
 	b := rg.b
 	h := b.hotelByID("h1")
@@ -80,6 +104,121 @@ func TestRestartCheckNeedsDrainAndZeroRooms(t *testing.T) {
 	}
 	if code, _ := restartCheckCall(t, b, "h1", "key-1"); code != 401 {
 		t.Fatalf("guest key: %d", code)
+	}
+}
+
+// Audit R1d: restart-check refuses whenever the hotel holds any snapshot or
+// workspace (for any configured guest), or when either count cannot be read.
+func TestRestartCheckRefusesSnapshotsWorkspacesAndUnknownCounts(t *testing.T) {
+	var (
+		snapsForG2   = 0
+		snapFailG1   = false
+		wsForG2      = 0
+		wsFailG1     = false
+		wsNotEnabled = false
+	)
+	hotelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		guest := r.Header.Get(guestHeader)
+		switch r.URL.Path {
+		case "/v1/snapshots":
+			if snapFailG1 && guest == "g1" {
+				w.WriteHeader(500)
+				return
+			}
+			list := []map[string]any{}
+			if guest == "g2" && snapsForG2 > 0 {
+				for i := 0; i < snapsForG2; i++ {
+					list = append(list, map[string]any{"snapshot_id": "snap_g2", "name": "g2:keep"})
+				}
+			}
+			writeJSON(w, 200, map[string]any{"snapshots": list})
+		case "/v1/workspaces":
+			if wsNotEnabled {
+				w.WriteHeader(501)
+				return
+			}
+			if wsFailG1 && guest == "g1" {
+				w.WriteHeader(503)
+				return
+			}
+			list := []map[string]any{}
+			if guest == "g2" && wsForG2 > 0 {
+				for i := 0; i < wsForG2; i++ {
+					list = append(list, map[string]any{"name": "repo"})
+				}
+			}
+			writeJSON(w, 200, map[string]any{"workspaces": list})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(hotelSrv.Close)
+
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].API = hotelSrv.URL
+	c.Hotels[0].Health = hotelSrv.URL
+	c.Guests = append(c.Guests, guestConfig{ID: "g2", KeySHA256: sha("key-2")})
+	rg := newReloadRig(t, c)
+	b := rg.b
+	h := b.hotelByID("h1")
+	b.mu.Lock()
+	h.roomsUnchecked, h.listOK = false, true
+	b.mu.Unlock()
+	patchDrain(t, b, "h1", true)
+
+	// Empty drained hotel -> 200 OK with known 0 snapshots and 0 workspaces.
+	code, doc := restartCheckCall(t, b, "h1", "operator-key")
+	if code != 200 || doc["restart_ok"] != true || doc["snapshots"] != 0.0 || doc["snapshots_known"] != true ||
+		doc["workspaces"] != 0.0 || doc["workspaces_known"] != true {
+		t.Fatalf("empty drained hotel: %d %v", code, doc)
+	}
+
+	// Snapshot owned by another guest (g2) refuses restart.
+	snapsForG2 = 2
+	code, doc = restartCheckCall(t, b, "h1", "operator-key")
+	if code != 409 || !strings.Contains(restartMsg(doc), "2 snapshot(s) on the hotel") {
+		t.Fatalf("snapshots held: %d %v", code, doc)
+	}
+	// Explicit accept_snapshot_loss=1 bypasses snapshot refusal when workspaces are 0.
+	code, doc = restartCheckCallQuery(t, b, "h1", "accept_snapshot_loss=1", "operator-key")
+	if code != 200 || doc["restart_ok"] != true || doc["snapshots"] != 2.0 {
+		t.Fatalf("accept_snapshot_loss=1: %d %v", code, doc)
+	}
+	snapsForG2 = 0
+
+	// Unanswered snapshot list fails closed.
+	snapFailG1 = true
+	code, doc = restartCheckCall(t, b, "h1", "operator-key")
+	if code != 409 || !strings.Contains(restartMsg(doc), "snapshot count is not known") {
+		t.Fatalf("unknown snapshots: %d %v", code, doc)
+	}
+	chk := doc["check"].(map[string]any)
+	if chk["snapshots_known"] != false {
+		t.Fatalf("expected snapshots_known=false: %v", chk)
+	}
+	snapFailG1 = false
+
+	// Workspace held by g2 refuses restart even if accept_snapshot_loss=1 is passed.
+	wsForG2 = 1
+	code, doc = restartCheckCallQuery(t, b, "h1", "accept_snapshot_loss=1", "operator-key")
+	if code != 409 || !strings.Contains(restartMsg(doc), "1 workspace(s) on the hotel") {
+		t.Fatalf("workspaces held: %d %v", code, doc)
+	}
+	wsForG2 = 0
+
+	// Unanswered workspace list fails closed.
+	wsFailG1 = true
+	code, doc = restartCheckCall(t, b, "h1", "operator-key")
+	if code != 409 || !strings.Contains(restartMsg(doc), "workspace count is not known") {
+		t.Fatalf("unknown workspaces: %d %v", code, doc)
+	}
+	wsFailG1 = false
+
+	// 501 from /v1/workspaces means workspaces are not enabled on this hotel (known 0).
+	wsNotEnabled = true
+	code, doc = restartCheckCall(t, b, "h1", "operator-key")
+	if code != 200 || doc["restart_ok"] != true || doc["workspaces"] != 0.0 || doc["workspaces_known"] != true {
+		t.Fatalf("501 workspaces disabled: %d %v", code, doc)
 	}
 }
 

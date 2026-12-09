@@ -147,6 +147,58 @@ func (b *broker) snapshotStoreResolveRef(guestID, ref string) (*hotel, string, b
 	return h, match.HotelSnapID, true
 }
 
+// snapshotStoreRestorableIDs returns the sorted broker snapshot IDs
+// ("<source_hotel>.<hotel_snap_id>") for which guestID has a verified,
+// unexpired "stored" shared copy, and whether that list is known. known is
+// false when restore is on for this guest but the catalog or storage cannot be
+// read right now: an empty list then means "cannot tell", not "no copy", and
+// the API's lost-snapshot reconciler must not count a miss (polaris#2579).
+// With restore off (or not for this guest) there is no restore path, so an
+// empty list is known.
+func (b *broker) snapshotStoreRestorableIDs(guestID string) ([]string, bool) {
+	s := b.vms
+	if s == nil || s.st == nil || guestID == "" {
+		return []string{}, true // Hippius storage not configured: no restore path exists
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.st
+	ss := st.snap
+	// A fenced VM storage or snapshot catalog leaves the restore flag false, but the
+	// catalog's true contents are then unknown: never report that as "no copy".
+	if st.err != nil || ss == nil || ss.err != nil {
+		return []string{}, false
+	}
+	if !st.snapRestoreOn.Load() || !ss.restoreOn || !slices.Contains(ss.guests, guestID) {
+		return []string{}, true // restore off (or not for this guest): no Hippius fork path
+	}
+	if !s.storageLiveLocked() {
+		return []string{}, false
+	}
+	if ok, _ := s.storageHealthLocked(); !ok {
+		return []string{}, false
+	}
+	now := s.now().Unix()
+	out := make([]string, 0, len(ss.entries))
+	for _, e := range ss.entries {
+		if e == nil || e.Guest != guestID || e.State != snapStateStored {
+			continue
+		}
+		if e.ExpiresAt > 0 && now >= e.ExpiresAt {
+			continue
+		}
+		sid := e.SnapshotID
+		if sid == "" && e.SourceHotel != "" && e.HotelSnapID != "" {
+			sid = e.SourceHotel + "." + e.HotelSnapID
+		}
+		if sid != "" {
+			out = append(out, sid)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out), true
+}
+
 // snapshotStoreDedupeHits resolves multiple hotel hits for a bare snapshot name
 // or id when every hit is a known replica of the same catalog snapshot (same
 // hotel snapshot id across source_hotel and imported_hotels). Genuine name
