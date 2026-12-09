@@ -71,6 +71,13 @@ sys.exit(0 if ok else 1)
 conflicts_stop() {
   # Transient unit Conflicts= the hotel unit so RefuseManualStop cannot block us.
   local transient=cathedral-restart-lock-stop-$HOTEL.service
+  # A guest still in start-pre (kvm wait, host-net up) has a start job queued, and a Conflicts= run
+  # against a unit with a queued start is a destructive transaction that systemd refuses. Cancel the
+  # queued job first; RefuseManualStop does not gate cancel.
+  local job
+  for job in $(systemctl list-jobs --no-legend --plain 2>/dev/null | awk -v u="$UNIT" '$2 == u {print $1}'); do
+    systemctl cancel "$job" 2>/dev/null || true
+  done
   systemd-run --unit="$transient" --property="Conflicts=$UNIT" --property="Before=$UNIT" \
     --wait --collect /bin/true >/dev/null
 }
