@@ -2796,7 +2796,6 @@ class DockerGuestProvider:
         self._snapshot_store: SnapshotIndexStore | None = (
             snapshot_store if snapshot_store is not None else SnapshotIndexStore.from_env()
         )
-        self._orphan_tar_max_age: float = 60.0
         # Images owners keep from the image GC (AB#860). None: no pins file set.
         pins_file = pins_path()
         self._image_pins = ImagePinStore(pins_file) if pins_file is not None else None
@@ -5037,7 +5036,15 @@ class DockerGuestProvider:
         self._snapshot_offload.pop(snap_id, None)
         image = self._snapshot_images.pop(snap_id, None)
         if self._snapshot_store is not None:
-            self._snapshot_store.delete(snap_id)
+            try:
+                self._snapshot_store.delete(snap_id)
+            except OSError as exc:
+                print(
+                    f"ALERT cathedral-sandbox: snapshot store delete failed for {snap_id} "
+                    f"({exc.__class__.__name__}: {exc}); snapshot was already removed",
+                    file=sys.stderr,
+                    flush=True,
+                )
         removed = True
         if image:
             image_id = self._image_id_of(image)
@@ -6213,7 +6220,8 @@ class DockerGuestProvider:
         return marked
 
     def _gc_snapshot_images(self) -> None:
-        """Remove the committed image of a snapshot whose record expired."""
+        """Remove the committed image of a snapshot whose record expired, prune expired
+        unloaded index entries, retry any deferred index flush, and sweep orphan tars."""
         with self._inner._lock:  # noqa: SLF001
             self._inner._sweep_snapshots_locked()  # noqa: SLF001
             live = set(self._inner._snapshots)  # noqa: SLF001
@@ -6230,7 +6238,44 @@ class DockerGuestProvider:
                     self._snapshot_owners.pop(sid, None)
                     self._snapshot_offload.pop(sid, None)
                     if self._snapshot_store is not None:
-                        self._snapshot_store.delete(sid)
+                        try:
+                            self._snapshot_store.delete(sid)
+                        except OSError as exc:
+                            print(
+                                f"ALERT cathedral-sandbox: GC snapshot store delete failed for {sid} "
+                                f"({exc.__class__.__name__}: {exc}); continuing sweep",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+        if self._snapshot_store is not None and not self._snapshot_store.corrupt:
+            with self._inner._lock:  # noqa: SLF001
+                active_ids = set(self._inner._snapshots) | set(self._snapshot_images)  # noqa: SLF001
+            expired_unloaded = self._snapshot_store.expired_entries(
+                exclude_ids=active_ids,
+                now=datetime.now(timezone.utc),
+            )
+            for sid, entry in expired_unloaded:
+                try:
+                    self._snapshot_store.delete(sid)
+                except OSError as exc:
+                    print(
+                        f"ALERT cathedral-sandbox: GC failed to prune expired unloaded snapshot {sid} "
+                        f"({exc.__class__.__name__}: {exc}); continuing sweep",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                image_name = entry.get("image_name")
+                if isinstance(image_name, str) and image_name == f"cathedral-snap-{sid}:latest":
+                    self._remove_snapshot_image(image_name)
+            try:
+                self._snapshot_store.flush_if_dirty()
+            except OSError as exc:
+                print(
+                    f"ALERT cathedral-sandbox: GC snapshot index flush failed ({exc.__class__.__name__}: {exc})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            self._sweep_orphan_tars(startup=False)
 
     def _persist_snapshot_entry_locked(self, snap_id: str) -> None:
         """Write a committed snapshot's non-secret metadata to the scratch index."""
@@ -6332,17 +6377,6 @@ class DockerGuestProvider:
                 dirty = True
                 continue
 
-            api_key = self._inner.resolve_api_key_by_sha256(key_digest)
-            if api_key is None:
-                # Fail closed (Finding 4): never restore with api_key=None or owner=None.
-                print(
-                    f"ALERT cathedral-sandbox: snapshot {snap_id} api_key_sha256 matches no configured key; leaving unloaded",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                kept[snap_id] = entry
-                continue
-
             try:
                 created_at = datetime.fromisoformat(str(entry["created_at"]))
                 if created_at.tzinfo is None:
@@ -6357,10 +6391,25 @@ class DockerGuestProvider:
             tar_path = resolve_safe_tar_path(self._snapshot_store.root, entry.get("work_archive_relpath"))
             if now >= created_at + timedelta(seconds=ttl_seconds):
                 if tar_path is not None and stat_regular_nofollow(tar_path) is not None:
-                    tar_path.unlink(missing_ok=True)
+                    try:
+                        tar_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 if image_name in local_images:
                     self._remove_snapshot_image(image_name)
                 dirty = True
+                continue
+
+            api_key = self._inner.resolve_api_key_by_sha256(key_digest)
+            if api_key is None:
+                # Fail closed (Finding 4): never restore with api_key=None or owner=None.
+                # Non-expired unmatched-key entries stay unloaded until TTL expires.
+                print(
+                    f"ALERT cathedral-sandbox: snapshot {snap_id} api_key_sha256 matches no configured key; leaving unloaded",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                kept[snap_id] = entry
                 continue
 
             if tar_path is None:
@@ -6451,24 +6500,69 @@ class DockerGuestProvider:
             kept[snap_id] = entry
 
         if dirty:
-            self._snapshot_store.replace_all(kept)
+            try:
+                self._snapshot_store.replace_all(kept)
+            except OSError as exc:
+                print(
+                    f"ALERT cathedral-sandbox: startup snapshot index prune failed ({exc.__class__.__name__}: {exc})",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         referenced_tars = {
             Path(e["work_archive_relpath"]).name
             for e in kept.values()
             if isinstance(e.get("work_archive_relpath"), str)
         }
+        self._sweep_orphan_tars(startup=True, referenced=referenced_tars)
         try:
-            for candidate in self._snapshot_store.tars_dir.iterdir():
-                if not candidate.name.endswith(".tar.gz") or candidate.name in referenced_tars:
-                    continue
-                st = stat_regular_nofollow(candidate)
-                if st is None:
-                    continue
-                if time.time() - st.st_mtime >= self._orphan_tar_max_age:
-                    candidate.unlink(missing_ok=True)
+            self._snapshot_store.flush_if_dirty()
         except OSError:
             pass
+
+    def _sweep_orphan_tars(self, *, startup: bool = False, referenced: set[str] | None = None) -> int:
+        """Remove unindexed ``.tar.gz`` files and leftover ``.tmp`` files in ``tars_dir``.
+
+        At startup, no capture from a prior process can still be writing, so any leftover
+        ``.tmp`` or unindexed ``.tar.gz`` is swept immediately regardless of age. On periodic
+        ticks, active in-process captures/imports (tracked under ``_inner._lock``) and indexed
+        tars are read *after* listing ``tars_dir`` so an in-flight capture's temp or final tar
+        is never removed. Symlinks and non-regular files are refused via ``O_NOFOLLOW``.
+        """
+        if self._snapshot_store is None or self._snapshot_store.corrupt:
+            return 0
+        tars_dir = self._snapshot_store.tars_dir
+        try:
+            if self._snapshot_store.root.is_symlink() or tars_dir.is_symlink():
+                return 0
+            candidates = list(tars_dir.iterdir())
+        except OSError:
+            return 0
+
+        # Read known/active filenames *after* listing tars_dir so a capture that started
+        # or finished during iterdir() is always present in `known`.
+        known: set[str] = (
+            set(referenced) if referenced is not None else self._snapshot_store.referenced_tar_names()
+        )
+        if not startup:
+            known |= self._inner.active_snapshot_tar_names()
+
+        removed = 0
+        for candidate in candidates:
+            name = candidate.name
+            if not (name.endswith(".tar.gz") or name.endswith(".tmp")):
+                continue
+            if name in known:
+                continue
+            st = stat_regular_nofollow(candidate)
+            if st is None:
+                continue
+            try:
+                candidate.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+        return removed
 
     def _reconcile_snapshot_images(self) -> None:
         """Remove cathedral-snap-* images no snapshot record names (left by a restart).

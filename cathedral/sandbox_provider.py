@@ -57,6 +57,7 @@ from typing import Callable, Any, Iterable, Iterator, Mapping, Protocol
 
 from cathedral import sandbox_api as api
 from cathedral import agent_interactive as agent_ux
+from cathedral.sandbox_snapshot_store import fsync_dir
 from cathedral.sandbox_api import (
     ApiKey,
     CreateSandboxRequest,
@@ -222,7 +223,9 @@ def _write_work_archive(src: Path, dest: Path, *, max_bytes: int | None = None, 
     Stops as soon as the archive would pass *max_bytes* (nothing past the cap is written) or
     *deadline* (a time.monotonic() value) has passed.
     """
-    with open(dest, "wb") as raw:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(dest, flags, 0o600)
+    with os.fdopen(fd, "wb") as raw:
         out = _CappedWriter(raw, max_bytes, deadline)
         tf = tarfile.open(fileobj=out, mode="w:gz")
         try:
@@ -308,6 +311,7 @@ class SnapshotCapture:
     disk_cap: int = 0  # the room's disk_gib in bytes: what a fork may unpack
     env_names: tuple[str, ...] = ()  # create-time variables of the room, blanked in the commit
     done: bool = False
+    tmp_path: Path | None = None  # in-flight same-dir temp file when durable snapshot dir is enabled
 
 
 @contextlib.contextmanager
@@ -1755,30 +1759,95 @@ class InMemorySandboxProvider:
 
     def write_snapshot_archive(self, capture: SnapshotCapture) -> int:
         """Tar /work to the capture's path. Runs outside the provider lock, stops at the byte cap and at
-        the tar deadline. Returns the archive size."""
+        the tar deadline. Returns the archive size.
+
+        When durable snapshot storage is enabled (``self._snapshot_dir`` is set), writes to a
+        same-directory 0600 temp file (``O_NOFOLLOW``) and atomically renames into place so a
+        crash mid-capture never leaves a partial ``<id>.tar.gz`` behind.
+        """
         too_large = (
             SandboxOpError("snapshot_store_sold_out", 429, "the snapshot store is sold out; try again later", retry_after=30)
             if capture.store_limited
             else SandboxOpError("snapshot_too_large", 413, f"the /work archive is over the room's disk ({capture.max_bytes} bytes)")
         )
+        if self._snapshot_dir is None:
+            try:
+                _write_work_archive(
+                    capture.work, capture.path, max_bytes=capture.max_bytes,
+                    deadline=time.monotonic() + self._snapshot_tar_timeout,
+                )
+                size = capture.path.stat().st_size
+            except SandboxOpError as exc:
+                raise too_large if exc.code == "snapshot_too_large" else exc
+            except (OSError, tarfile.TarError) as exc:
+                raise SandboxOpError("snapshot_failed", 502, f"could not archive /work: {exc}"[:300]) from exc
+            if size > capture.max_bytes:  # a writer that ignored the cap
+                raise too_large
+            return size
+
+        parent = capture.path.parent
+        tmp_path = parent / f".{capture.path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        renamed = False
+        with self._lock:
+            capture.tmp_path = tmp_path
         try:
+            if self._snapshot_dir.is_symlink() or parent.is_symlink():
+                raise OSError(f"refusing symlink snapshot directory: {parent}")
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            pre_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            pre_fd = os.open(tmp_path, pre_flags, 0o600)
+            try:
+                try:
+                    os.fchmod(pre_fd, 0o600)
+                except (AttributeError, OSError):
+                    pass
+            finally:
+                os.close(pre_fd)
+
             _write_work_archive(
-                capture.work, capture.path, max_bytes=capture.max_bytes,
+                capture.work, tmp_path, max_bytes=capture.max_bytes,
                 deadline=time.monotonic() + self._snapshot_tar_timeout,
             )
-            if self._snapshot_dir is not None:
+
+            verify_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            vfd = os.open(tmp_path, verify_flags)
+            try:
+                st = os.fstat(vfd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"snapshot temp archive is not a regular file: {tmp_path}")
                 try:
-                    os.chmod(capture.path, 0o600)
+                    os.fchmod(vfd, 0o600)
+                except (AttributeError, OSError):
+                    pass
+                try:
+                    os.fsync(vfd)
                 except OSError:
                     pass
-            size = capture.path.stat().st_size
+                size = st.st_size
+            finally:
+                os.close(vfd)
+
+            if size > capture.max_bytes:  # a writer that ignored the cap
+                raise too_large
+            if capture.path.is_symlink():
+                raise OSError(f"refusing symlink snapshot destination: {capture.path}")
+            os.replace(tmp_path, capture.path)
+            renamed = True
+            fsync_dir(parent)
+            return size
         except SandboxOpError as exc:
             raise too_large if exc.code == "snapshot_too_large" else exc
         except (OSError, tarfile.TarError) as exc:
             raise SandboxOpError("snapshot_failed", 502, f"could not archive /work: {exc}"[:300]) from exc
-        if size > capture.max_bytes:  # a writer that ignored the cap
-            raise too_large
-        return size
+        finally:
+            if not renamed:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            with self._lock:
+                if capture.tmp_path == tmp_path:
+                    capture.tmp_path = None
 
     def hash_snapshot_archive(self, capture: SnapshotCapture) -> str:
         return _sha256_file(capture.path)
@@ -1840,14 +1909,35 @@ class InMemorySandboxProvider:
         with self._lock:
             return {c.snapshot_id for c in self._captures.values()}
 
+    def active_snapshot_tar_names(self) -> set[str]:
+        """Tar and temp filenames currently owned by live snapshots, active captures, or imports."""
+        with self._lock:
+            names: set[str] = set()
+            for cap in self._captures.values():
+                names.add(cap.path.name)
+                if cap.tmp_path is not None:
+                    names.add(cap.tmp_path.name)
+            for sid in self._imports_in_flight:
+                names.add(f"{sid}.tar.gz")
+            for path, _ in self._snapshots.values():
+                names.add(Path(path).name)
+            return names
+
     def abort_snapshot(self, capture: SnapshotCapture) -> None:
         """End a capture that did not finish; after a finished one it releases nothing. Idempotent.
         The tar is removed after the lock is released."""
         with self._lock:
             self._end_capture_locked(capture)
             remove = not capture.done
+            tmp_path = capture.tmp_path
+            capture.tmp_path = None
         if remove:
             capture.path.unlink(missing_ok=True)
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _end_capture_locked(self, capture: SnapshotCapture) -> None:
         if self._captures.get(capture.sandbox_id) is capture:
@@ -1867,7 +1957,10 @@ class InMemorySandboxProvider:
             path, _ = self._snapshots.pop(sid)
             self._snapshot_owner.pop(sid, None)
             self._snapshot_capture.pop(sid, None)
-            Path(path).unlink(missing_ok=True)
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def list_snapshots(self, labels: Iterable[str] = (), *, owner: str | None = None) -> list[dict[str, Any]]:
         want = _parse_label_filters(labels)
@@ -2022,14 +2115,33 @@ class InMemorySandboxProvider:
             except OSError as exc:
                 if exc.errno != errno.EXDEV:
                     raise
-                staging = dest_path.with_name(f".{dest_path.name}.{os.getpid()}.tmp")
+                staging = dest_path.with_name(f".{dest_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
                 try:
-                    shutil.copyfile(temp_tar_path, staging)
+                    sflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                    sfd = os.open(staging, sflags, 0o600)
+                    fd_owned = True
                     try:
-                        os.chmod(staging, 0o600)
-                    except OSError:
-                        pass
+                        try:
+                            os.fchmod(sfd, 0o600)
+                        except (AttributeError, OSError):
+                            pass
+                        dst_fh = os.fdopen(sfd, "wb")
+                        fd_owned = False
+                        with dst_fh, open(temp_tar_path, "rb") as src_fh:
+                            shutil.copyfileobj(src_fh, dst_fh)
+                            dst_fh.flush()
+                            try:
+                                os.fsync(dst_fh.fileno())
+                            except OSError:
+                                pass
+                    finally:
+                        if fd_owned:
+                            try:
+                                os.close(sfd)
+                            except OSError:
+                                pass
                     os.replace(staging, dest_path)
+                    fsync_dir(dest_path.parent)
                 finally:
                     staging.unlink(missing_ok=True)
                 temp_tar_path.unlink(missing_ok=True)
