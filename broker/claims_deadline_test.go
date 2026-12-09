@@ -569,8 +569,8 @@ func TestTimedOutCallAppliedLater(t *testing.T) {
 	d1 := e1.Add(claimDeadlineSlack)
 	ahead := 500 * time.Second // the late call lands past its grant
 	dr.lh.set(func(lh *termHotel) { lh.plan = func(int) termPlan { return termPlan{late: true, offset: &ahead} } })
-	if r := dr.extend(3000, true); r.status < 500 {
-		t.Fatalf("extension that timed out: %d %s, want a 5xx", r.status, r.body)
+	if r := dr.extend(3000, true); r.status != 504 {
+		t.Fatalf("extension that timed out: %d %s, want 504", r.status, r.body)
 	}
 	if got := dr.deadline(); !got.Equal(d1) {
 		t.Fatalf("deadline %v right after the timeout, want it unchanged at %v", got, d1)
@@ -765,8 +765,8 @@ func TestTimedOutLifetimeCallKeepsTheLongerGrant(t *testing.T) {
 			prev := dr.grantNow()
 			never := make(chan struct{}) // the hotel answers only once the broker gave up
 			dr.lh.set(func(lh *termHotel) { lh.plan = func(int) termPlan { return termPlan{hold: never, none: !landed} } })
-			if r := dr.extend(60, false); r.status < 500 {
-				t.Fatalf("lifetime call that timed out: %d %s, want a 5xx", r.status, r.body)
+			if r := dr.extend(60, false); r.status != 504 {
+				t.Fatalf("lifetime call that timed out: %d %s, want 504", r.status, r.body)
 			}
 			if got := dr.deadline(); !got.Equal(d1) || !dr.grantNow().Equal(prev) {
 				t.Fatalf("deadline %v, grant %v right after the timeout, want both unchanged: %v, %v", got, dr.grantNow(), d1, prev)
@@ -842,8 +842,8 @@ func TestLifetimeDeadlineMovesOnlyOnTheAnswer(t *testing.T) {
 			// A longer call then cut off before it landed raises only the cap:
 			// the deadline stays at what the hotel confirmed.
 			dr.lh.set(func(lh *termHotel) { lh.plan = func(int) termPlan { return termPlan{lost: true} } })
-			if r := dr.extend(3000, false); r.status < 500 {
-				t.Fatalf("lifetime call cut off: %d %s, want a 5xx", r.status, r.body)
+			if r := dr.extend(3000, false); r.status != 502 {
+				t.Fatalf("lifetime call cut off: %d %s, want 502", r.status, r.body)
 			}
 			if got := dr.deadline(); !got.Equal(want) || !dr.grantNow().After(want) {
 				t.Fatalf("deadline %v, grant %v after a longer call that never landed, want the deadline still %v under a raised cap", got, dr.grantNow(), want)
@@ -1057,5 +1057,53 @@ func TestUnmappedRoomHasNoBillingDeadline(t *testing.T) {
 	}
 	if c := dr.lh.snap(1); len(c.body) != 0 || len(dr.d.records("granted")) != 0 {
 		t.Fatalf("hotel got body %q, %d granted records: want the body as sent and none", c.body, len(dr.d.records("granted")))
+	}
+}
+
+func TestClaimLifetimeTimeoutDefaultIs50s(t *testing.T) {
+	if claimLifetimeTimeout != 50*time.Second {
+		t.Fatalf("claimLifetimeTimeout = %v, want 50s", claimLifetimeTimeout)
+	}
+}
+
+func TestClaimedRoomRenewTimeoutAnswers504AndConnectionFailureAnswers502(t *testing.T) {
+	for _, compat := range []bool{false, true} {
+		name := "native"
+		if compat {
+			name = "compat"
+		}
+		t.Run(name+"/timeout_504", func(t *testing.T) {
+			setDur(t, &claimLifetimeTimeout, 200*time.Millisecond)
+			dr := newDeadlineRig(t)
+			dr.claim(expiry(), false)
+			never := make(chan struct{})
+			dr.lh.set(func(lh *termHotel) {
+				lh.plan = func(int) termPlan { return termPlan{hold: never, none: true} }
+			})
+			r := dr.extend(1200, compat)
+			if r.status != 504 || !strings.Contains(string(r.body), `"hotel_timeout"`) {
+				t.Fatalf("timed-out claimed renew (%s): %d %s, want 504 hotel_timeout", name, r.status, r.body)
+			}
+		})
+		t.Run(name+"/dropped_conn_502", func(t *testing.T) {
+			dr := newDeadlineRig(t)
+			dr.claim(expiry(), false)
+			dr.lh.set(func(lh *termHotel) {
+				lh.plan = func(int) termPlan { return termPlan{lost: true} }
+			})
+			r := dr.extend(1200, compat)
+			if r.status != 502 || !strings.Contains(string(r.body), `"hotel_unreachable"`) {
+				t.Fatalf("dropped-conn claimed renew (%s): %d %s, want 502 hotel_unreachable", name, r.status, r.body)
+			}
+		})
+		t.Run(name+"/dial_refused_502", func(t *testing.T) {
+			dr := newDeadlineRig(t)
+			dr.claim(expiry(), false)
+			dr.pc.b.hotelByID("a").cfg.API = "http://127.0.0.1:1"
+			r := dr.extend(1200, compat)
+			if r.status != 502 || !strings.Contains(string(r.body), `"hotel_unreachable"`) {
+				t.Fatalf("unreachable-hotel claimed renew (%s): %d %s, want 502 hotel_unreachable", name, r.status, r.body)
+			}
+		})
 	}
 }

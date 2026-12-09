@@ -1244,7 +1244,7 @@ func (b *broker) compatRoom(w http.ResponseWriter, r *http.Request, g *guestStat
 		if maxTTL > 0 && ttl > float64(maxTTL) {
 			ttl = float64(maxTTL)
 		}
-		hbTimeout := 30 * time.Second
+		hbTimeout := 50 * time.Second
 		if life != nil {
 			life.grant(int(ttl)) // written and awaited before the call
 			hbTimeout = claimLifetimeTimeout

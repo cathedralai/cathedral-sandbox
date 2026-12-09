@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -269,12 +270,30 @@ func (g *connGate) stats() map[string]any {
 
 const hotelBusyMessage = " has no free connection; nothing was sent to it, retry shortly"
 
+// isHotelTimeout reports whether err is a timeout waiting for the hotel to
+// answer (as opposed to a dial/connection failure or dropped socket).
+func isHotelTimeout(err error) bool {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return false
+	}
+	return true
+}
+
 // writeHotelErr answers a failed hotel call on the native API: 503 sold_out
-// with Retry-After when the call never got a connection, else 502.
+// with Retry-After when the call never got a connection, 504 hotel_timeout
+// when the hotel did not answer in time, else 502 hotel_unreachable.
 func writeHotelErr(w http.ResponseWriter, h *hotel, err error) {
 	if errors.Is(err, errHotelBusy) {
 		w.Header().Set("Retry-After", fmt.Sprint(hotelBusyRetryAfter))
 		writeErr(w, 503, "sold_out", "hotel "+h.cfg.ID+hotelBusyMessage)
+		return
+	}
+	if isHotelTimeout(err) {
+		writeErr(w, 504, "hotel_timeout", "hotel "+h.cfg.ID+" did not answer in time")
 		return
 	}
 	writeErr(w, 502, "hotel_unreachable", "hotel "+h.cfg.ID+" did not answer")
@@ -286,6 +305,10 @@ func compatHotelErr(w http.ResponseWriter, err error, msg string) {
 		compatErr(w, 503, "sold_out", "the hotel"+hotelBusyMessage, hotelBusyRetryAfter)
 		return
 	}
+	if isHotelTimeout(err) {
+		compatErr(w, 504, "hotel_timeout", "the hotel did not answer in time", 5)
+		return
+	}
 	compatErr(w, 502, "hotel_unreachable", msg, 5)
 }
 
@@ -293,6 +316,9 @@ func compatHotelErr(w http.ResponseWriter, err error, msg string) {
 func hotelAPIErr(h *hotel, err error) *apiErr {
 	if errors.Is(err, errHotelBusy) {
 		return busyAPIErr("hotel " + h.cfg.ID)
+	}
+	if isHotelTimeout(err) {
+		return &apiErr{504, "hotel_timeout", "hotel " + h.cfg.ID + " did not answer in time"}
 	}
 	return &apiErr{502, "hotel_unreachable", "hotel " + h.cfg.ID + " did not answer"}
 }
