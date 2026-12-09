@@ -981,6 +981,18 @@ def test_sealed_restart_with_live_rooms_is_refused_unless_overridden(host: FakeH
     assert list((images / "20260102T000000Z").glob("attestation-*.json"))
 
 
+def test_sealed_locked_hotel_refuses_restart_with_rooms_override(host: FakeHost) -> None:
+    # A locked hotel never honours SEALED_RESTART_WITH_ROOMS; the wrapper must be asked.
+    lock_dir = host.root / "etc" / "cathedral"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    (lock_dir / "restart-lock-sealed-1.env").write_text("BROKER_URL=http://127.0.0.1:9\nGUARD_KEY_FILE=/dev/null\n")
+    (host.state / "active-units").write_text("room-sealed-sealed-1.service\n")
+    proc, _ = _sealed_step5(host, "ab" * 48, FAKE_SEALED_ROOMS="3", SEALED_RESTART_WITH_ROOMS="1")
+    assert proc.returncode == 1
+    assert "SEALED_RESTART_WITH_ROOMS is refused on a locked hotel" in proc.stderr
+    assert "systemctl restart room-sealed-sealed-1.service" not in host.calls("systemctl")
+
+
 def test_sealed_install_checks_the_link_before_the_build() -> None:
     text = (KIT / "sealed" / "install-sealed.sh").read_text()
     assert text.index('"$KIT/sealed/host-net.sh" clash "$ENV_FILE"') < text.index('"$KIT/sealed/build-guest.sh" "$ENV_FILE"')

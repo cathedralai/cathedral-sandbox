@@ -364,6 +364,23 @@ func validURL(s string) bool {
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
 }
 
+// isHotelGuardKey is true when the Bearer matches this hotel's guard_key_sha256.
+// That key may only call GET restart-check for its own hotel (restart_guard.go).
+func (b *broker) isHotelGuardKey(r *http.Request, hotelID string) bool {
+	h := b.hotelByID(hotelID)
+	if h == nil {
+		return false
+	}
+	h.cfgMu.Lock()
+	want := strings.ToLower(strings.TrimSpace(h.cfg.GuardKeySHA256))
+	h.cfgMu.Unlock()
+	a := r.Header.Get("Authorization")
+	if want == "" || len(a) < 8 || !strings.EqualFold(a[:7], "bearer ") {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(sha(strings.TrimSpace(a[7:]))), []byte(want)) == 1
+}
+
 func (b *broker) handleHotelAdmin(w http.ResponseWriter, r *http.Request, id string) {
 	// The fresh slot's host pulls retires and confirms stops with the slot's
 	// own hotel key, not an administration key (escape_destroy.go).
@@ -371,19 +388,24 @@ func (b *broker) handleHotelAdmin(w http.ResponseWriter, r *http.Request, id str
 		b.handleEscapeRetire(w, r, hotelID)
 		return
 	}
+	hotelID, action, hadAction := strings.Cut(id, "/")
+	if hadAction && action == "restart-check" && hotelID != "" && r.Method == "GET" {
+		operator := b.isOperator(r)
+		if !operator && !b.isHotelGuardKey(r, hotelID) {
+			if b.isMinerEnroller(r) {
+				writeErr(w, 403, "enroller_scope", "miner enrollment cannot check a hotel restart")
+				return
+			}
+			writeErr(w, 401, "unauthorized", "a hotel administration key is required")
+			return
+		}
+		b.handleRestartCheck(w, r, hotelID)
+		return
+	}
 	operator := b.isOperator(r)
 	enroller := !operator && b.isMinerEnroller(r)
 	if !operator && !enroller {
 		writeErr(w, 401, "unauthorized", "a hotel administration key is required")
-		return
-	}
-	hotelID, action, hadAction := strings.Cut(id, "/")
-	if hadAction && action == "restart-check" && hotelID != "" && r.Method == "GET" {
-		if !operator {
-			writeErr(w, 403, "enroller_scope", "miner enrollment cannot check a hotel restart")
-			return
-		}
-		b.handleRestartCheck(w, r, hotelID)
 		return
 	}
 	if hadAction && action == "snapshots" && hotelID != "" && r.Method == "GET" {

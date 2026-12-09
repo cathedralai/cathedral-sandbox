@@ -440,12 +440,18 @@ def sign_envelope(unsigned_document: Mapping[str, object], signer: "Signer") -> 
         "algorithm": "ed25519",
         "value_base64": base64.b64encode(signature).decode("ascii"),
     }
-    return canonical_json(document)
+    envelope = canonical_json(document)
+    if len(envelope) > MAX_ENVELOPE_BYTES:
+        raise SealedHotelsError(
+            f"signed envelope is {len(envelope)} bytes; maximum is {MAX_ENVELOPE_BYTES} bytes"
+        )
+    return envelope
 
 
 __all__ = [
     "HotelEntry",
     "KeyPin",
+    "MAX_ENVELOPE_BYTES",
     "MAX_POLICY_AGE",
     "PINS_SCHEMA",
     "SCHEMA",
