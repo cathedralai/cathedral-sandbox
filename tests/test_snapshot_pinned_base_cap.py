@@ -214,6 +214,91 @@ def test_fork_chain_inherits_root_base_image_without_double_counting(fake, monke
         p.close()
 
 
+def test_default_off_matches_main_with_inflight_import_and_store_limited_413(monkeypatch) -> None:
+    """Default OFF matches main: begin_snapshot ignores in-flight imports, and store-limited finish returns 413."""
+    monkeypatch.delenv(SNAPSHOT_COUNT_BASE_BYTES_ENV, raising=False)
+    # 10 GiB cap, 8 GiB import in flight, 5 GiB room -> main gives capture 5 GiB (not 2 GiB).
+    inner_off = InMemorySandboxProvider(max_snapshot_bytes=10 * GIB, enforce_disk=True)
+    sid_off = inner_off.create(
+        CreateSandboxRequest(image=ImageSource(image="base-a:latest"), resources=RES),
+        api_key="k",
+        idempotency=None,
+        body_digest="off-imp",
+    )["id"]
+    inner_off.begin_import("snap_inflight01", size_bytes=8 * GIB, ttl_seconds=600)
+    _, cap_off = inner_off.begin_snapshot(sid_off)
+    assert cap_off is not None
+    assert cap_off.max_bytes == 5 * GIB
+    assert cap_off.store_limited is False
+    inner_off.abort_snapshot(cap_off)
+    inner_off.end_import("snap_inflight01")
+
+    # Contrast: with switch ON, the same in-flight import leaves 2 GiB (store_limited=True).
+    inner_on = InMemorySandboxProvider(max_snapshot_bytes=10 * GIB, count_base_bytes=True, enforce_disk=True)
+    sid_on = inner_on.create(
+        CreateSandboxRequest(image=ImageSource(image="base-a:latest"), resources=RES),
+        api_key="k",
+        idempotency=None,
+        body_digest="on-imp",
+    )["id"]
+    inner_on.begin_import("snap_inflight02", size_bytes=8 * GIB, ttl_seconds=600)
+    _, cap_on = inner_on.begin_snapshot(sid_on)
+    assert cap_on is not None
+    assert cap_on.max_bytes == 2 * GIB
+    assert cap_on.store_limited is True
+    # Switch ON: store-limited finish exceeding capture.max_bytes (<= disk_cap) raises 429 sold-out.
+    with pytest.raises(SandboxOpError) as err_on:
+        inner_on.finish_snapshot(
+            cap_on, size_bytes=3 * GIB, work_archive_bytes=1024, work_archive_sha256="0" * 64
+        )
+    assert (err_on.value.code, err_on.value.http_status) == ("snapshot_store_sold_out", 429)
+    inner_on.abort_snapshot(cap_on)
+    inner_on.end_import("snap_inflight02")
+
+    # Switch OFF: store-limited finish exceeding capture.max_bytes (<= disk_cap) returns 413 just like main.
+    inner_small = InMemorySandboxProvider(max_snapshot_bytes=3 * GIB, enforce_disk=True)
+    sid_small = inner_small.create(
+        CreateSandboxRequest(image=ImageSource(image="base-a:latest"), resources=RES),
+        api_key="k",
+        idempotency=None,
+        body_digest="off-413",
+    )["id"]
+    _, cap_small = inner_small.begin_snapshot(sid_small)
+    assert cap_small is not None
+    assert cap_small.max_bytes == 3 * GIB
+    assert cap_small.store_limited is True
+    with pytest.raises(SandboxOpError) as err_off:
+        inner_small.finish_snapshot(
+            cap_small, size_bytes=4 * GIB, work_archive_bytes=1024, work_archive_sha256="0" * 64
+        )
+    assert (err_off.value.code, err_off.value.http_status) == ("snapshot_too_large", 413)
+    inner_small.abort_snapshot(cap_small)
+
+
+def test_fork_chain_after_parent_deleted_preserves_root_base_without_double_counting(fake, monkeypatch) -> None:
+    """With switch ON, deleting a parent snapshot after forking does not double-count base bytes on later snapshot."""
+    monkeypatch.setenv(SNAPSHOT_COUNT_BASE_BYTES_ENV, "1")
+    p = DockerGuestProvider(inner=InMemorySandboxProvider(max_snapshot_bytes=50 * GIB, enforce_disk=True))
+    try:
+        r_a = _room(p, "base-a:latest", "a1")
+        s_parent = _snap(p, r_a)
+        s_keep = _snap(p, r_a)
+        forked = p.create(
+            CreateSandboxRequest(snapshot_id=s_parent["snapshot_id"], resources=RES),
+            api_key="k",
+            idempotency=None,
+            body_digest="fork-del-parent",
+        )["id"]
+        # Delete the parent snapshot while s_keep still pins base-a (40 GiB).
+        assert p.delete_snapshot(s_parent["snapshot_id"]) is True
+        # Snapshotting the forked room must still inherit base-a's key/size (40 GiB <= 50 GiB), not double-count.
+        s_child = _snap(p, forked)
+        assert s_child["snapshot_id"]
+        assert {d["snapshot_id"] for d in p.list_snapshots()} == {s_keep["snapshot_id"], s_child["snapshot_id"]}
+    finally:
+        p.close()
+
+
 def test_persisted_snapshot_recovery_preserves_pinned_base_cap(fake, tmp_path, monkeypatch) -> None:
     """After API restart with Spec 070 v2 scratch persistence, recovered snapshots still count pinned base bytes."""
     monkeypatch.setenv(SNAPSHOT_COUNT_BASE_BYTES_ENV, "1")

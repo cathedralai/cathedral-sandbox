@@ -1746,12 +1746,13 @@ class InMemorySandboxProvider:
             if sandbox_id in self._captures:
                 raise SandboxOpError("snapshot_in_progress", 409, f"sandbox {sandbox_id} is already being snapshotted")
             # The store's room before the tar starts: stored bytes plus what captures in flight may still
-            # write (plus deduplicated pinned base-image bytes when count_base_bytes is enabled).
+            # write (plus in-flight imports and deduplicated pinned base-image bytes only when
+            # count_base_bytes is enabled, keeping switch-OFF cap math identical to main).
             # This capture may write up to the smaller of its room's disk and what is left.
             base_bytes = max(0, int(base_image_bytes))
             extra_base = (base_image_key, base_bytes) if base_image_key and base_bytes > 0 else None
             left = self._max_snapshot_bytes - self._used_snapshot_bytes_locked(
-                extra_base=extra_base, include_inflight=True
+                extra_base=extra_base, include_captures=True, include_imports=self._count_base_bytes
             )
             each = sandbox.resources.disk_gib << 30
             # A capture that starts while another runs must fit its whole cap; a lone one is cut at what is left.
@@ -1777,7 +1778,11 @@ class InMemorySandboxProvider:
         return sum(rec.size_bytes for _, rec in self._snapshots.values())
 
     def _pinned_base_bytes_locked(
-        self, *, extra_base: tuple[str, int] | None = None, include_inflight: bool = False
+        self,
+        *,
+        extra_base: tuple[str, int] | None = None,
+        include_captures: bool = False,
+        include_imports: bool = False,
     ) -> int:
         """Deduplicated sum of pinned base-image bytes across live snapshots (and optionally in-flight captures/imports)."""
         bases: dict[str, int] = {}
@@ -1785,10 +1790,11 @@ class InMemorySandboxProvider:
             info = self._snapshot_base.get(sid)
             if info is not None and info[0] and info[1] > 0:
                 bases[info[0]] = max(bases.get(info[0], 0), info[1])
-        if include_inflight:
+        if include_captures:
             for cap in self._captures.values():
                 if cap.base_image_key and cap.base_image_bytes > 0:
                     bases[cap.base_image_key] = max(bases.get(cap.base_image_key, 0), cap.base_image_bytes)
+        if include_imports:
             for key, size in self._imports_base.values():
                 if key and size > 0:
                     bases[key] = max(bases.get(key, 0), size)
@@ -1797,14 +1803,23 @@ class InMemorySandboxProvider:
         return sum(bases.values())
 
     def _used_snapshot_bytes_locked(
-        self, *, extra_size: int = 0, extra_base: tuple[str, int] | None = None, include_inflight: bool = False
+        self,
+        *,
+        extra_size: int = 0,
+        extra_base: tuple[str, int] | None = None,
+        include_captures: bool = False,
+        include_imports: bool = False,
     ) -> int:
         """Total bytes counted against _max_snapshot_bytes under self._lock."""
         used = self._stored_bytes_locked() + extra_size
-        if include_inflight:
-            used += sum(c.max_bytes for c in self._captures.values()) + sum(self._imports_in_flight.values())
+        if include_captures:
+            used += sum(c.max_bytes for c in self._captures.values())
+        if include_imports:
+            used += sum(self._imports_in_flight.values())
         if self._count_base_bytes:
-            used += self._pinned_base_bytes_locked(extra_base=extra_base, include_inflight=include_inflight)
+            used += self._pinned_base_bytes_locked(
+                extra_base=extra_base, include_captures=include_captures, include_imports=include_imports
+            )
         return used
 
     def wait_for_api_writes(self, capture: SnapshotCapture) -> None:
@@ -1931,13 +1946,16 @@ class InMemorySandboxProvider:
         """
         with self._lock:
             sandbox = self._require_active(capture.sandbox_id)  # a room deleted meanwhile: 409/404, no record
-            if capture.disk_cap and size_bytes > capture.disk_cap:
-                raise SandboxOpError("snapshot_too_large", 413, f"the snapshot is {size_bytes} bytes, over the room's disk ({capture.disk_cap})")
-            if size_bytes > capture.max_bytes:
-                if capture.store_limited:
-                    raise SandboxOpError(
-                        "snapshot_store_sold_out", 429, "the snapshot store is sold out; try again later", retry_after=30
-                    )
+            if self._count_base_bytes:
+                if capture.disk_cap and size_bytes > capture.disk_cap:
+                    raise SandboxOpError("snapshot_too_large", 413, f"the snapshot is {size_bytes} bytes, over the room's disk ({capture.disk_cap})")
+                if size_bytes > capture.max_bytes:
+                    if capture.store_limited:
+                        raise SandboxOpError(
+                            "snapshot_store_sold_out", 429, "the snapshot store is sold out; try again later", retry_after=30
+                        )
+                    raise SandboxOpError("snapshot_too_large", 413, f"the snapshot is {size_bytes} bytes, over the room's disk ({capture.max_bytes})")
+            elif size_bytes > capture.max_bytes:
                 raise SandboxOpError("snapshot_too_large", 413, f"the snapshot is {size_bytes} bytes, over the room's disk ({capture.max_bytes})")
             eff_base_key = base_image_key if base_image_key is not None else capture.base_image_key
             eff_base_bytes = max(0, int(base_image_bytes if base_image_bytes is not None else capture.base_image_bytes))
@@ -2121,7 +2139,7 @@ class InMemorySandboxProvider:
                 )
             used_count = len(self._snapshots) + len(self._captures) + len(self._imports_in_flight)
             used_bytes = self._used_snapshot_bytes_locked(
-                extra_size=size_bytes, extra_base=extra_base, include_inflight=True
+                extra_size=size_bytes, extra_base=extra_base, include_captures=True, include_imports=True
             )
             if used_count >= self._max_snapshots or used_bytes > self._max_snapshot_bytes:
                 raise SandboxOpError(

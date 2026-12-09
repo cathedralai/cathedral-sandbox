@@ -629,6 +629,9 @@ class GuestRecord:
     # or a non-empty env overlay), taken before the install lands. Set once; from
     # it on the room's entrypoint log is withheld. None: never sealed.
     sealed_since_ns: int | None = None
+    # Task 104b: root (base_image_key, base_image_bytes) inherited on fork from a snapshot,
+    # preserved even if the parent snapshot is deleted before this room is snapshotted.
+    snapshot_base: tuple[str, int] | None = None
 
 
 # A room's exec output, process log and the API's own log record are capped
@@ -2697,6 +2700,7 @@ class _ForkPin:
     image_name: str
     image_id: str
     entry: tuple
+    base_meta: tuple[str, int] | None = None
 
 
 class DockerGuestProvider:
@@ -3256,13 +3260,14 @@ class DockerGuestProvider:
             entry = self._inner._snapshots.get(snap_id)  # noqa: SLF001
             image = self._snapshot_images.get(snap_id)
             expected = self._snapshot_meta.get(snap_id, {}).get("committed_image_id")
+            base_meta = self._snapshot_base_meta.get(snap_id)
         if entry is None:
             raise SandboxOpError("snapshot_not_found", 404, f"no snapshot {ref} on this host")
         if not image or not expected or not self._client.image_exists(image):
             raise SandboxOpError("snapshot_corrupt", 409, f"snapshot {snap_id} has no committed image on this host")
         if self._image_id_of(image) != expected:
             raise SandboxOpError("snapshot_corrupt", 409, f"snapshot {snap_id}: its image is not the one that was captured")
-        return _ForkPin(snap_id, image, expected, entry)
+        return _ForkPin(snap_id, image, expected, entry, base_meta)
 
     def _snapshot_changed_during_start(
         self, request: CreateSandboxRequest, pin: "_ForkPin | None", run_image: str
@@ -3865,6 +3870,7 @@ class DockerGuestProvider:
             owner=owner,
             tunables=room_tunables[2] if room_tunables is not None else None,
             start_command=start_command,
+            snapshot_base=pin.base_meta if pin is not None else None,
         )
         return self._after_start(doc, sandbox_id, container_id, dind, ready)
 
@@ -4731,7 +4737,10 @@ class DockerGuestProvider:
         base_image_key: str | None = None
         base_image_bytes = 0
         if guest is not None and self._inner.count_base_bytes:
-            base_image_key, base_image_bytes = self._snapshot_base_info(guest.image)
+            if guest.snapshot_base is not None and guest.snapshot_base[0] and guest.snapshot_base[1] > 0:
+                base_image_key, base_image_bytes = guest.snapshot_base
+            else:
+                base_image_key, base_image_bytes = self._snapshot_base_info(guest.image)
         done, capture = self._inner.begin_snapshot(
             sandbox_id,
             ttl_seconds=ttl_seconds,
@@ -4804,7 +4813,10 @@ class DockerGuestProvider:
             meta = {**self._snapshot_sizes(snap_id, image_name, guest.image, size), "committed_image_id": image_id,
                     "work_archive_sha256": sha}
             if base_image_key is None and self._inner.count_base_bytes:
-                base_image_key, base_image_bytes = self._snapshot_base_info(guest.image)
+                if guest.snapshot_base is not None and guest.snapshot_base[0] and guest.snapshot_base[1] > 0:
+                    base_image_key, base_image_bytes = guest.snapshot_base
+                else:
+                    base_image_key, base_image_bytes = self._snapshot_base_info(guest.image)
             if base_image_key is not None and base_image_bytes <= 0:
                 base_image_bytes = max(0, int(meta.get("image_size_bytes", 0)) - int(meta.get("layer_size_bytes", 0)))
             extra = {k: v for k, v in meta.items() if k not in ("size_bytes", "work_archive_bytes", "work_archive_sha256")}
@@ -5564,7 +5576,7 @@ class DockerGuestProvider:
             image_size = self._client.image_size(image_name)
             layer_size = max(0, size_bytes - work_bytes)
             effective_image_size = image_size or image_spec["plain_bytes"]
-            import_base_bytes = max(0, effective_image_size - layer_size)
+            import_base_bytes = max(0, effective_image_size - layer_size) if self._inner.count_base_bytes else 0
             meta = {
                 "size_bytes": size_bytes,
                 "layer_size_bytes": layer_size,
