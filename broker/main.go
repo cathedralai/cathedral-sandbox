@@ -186,6 +186,16 @@ type hotelConfig struct {
 	// setting. Absent key: the per_hotel setting, as before. A config
 	// reload changes it.
 	ReadyRoomsCap map[string]int `json:"ready_rooms_cap,omitempty"`
+	// PoolSlotShare: ready-room bound as this share of hotel slots (pool.go).
+	// Nil: 0.20. Hard maximum 0.50. A config reload changes it.
+	PoolSlotShare *float64 `json:"pool_slot_share,omitempty"`
+	// PoolMemShare: ready-room memory bound as this share of hotel RAM at
+	// idle footprint. Nil: 0.05. Hard maximum 0.25. A config reload changes it.
+	PoolMemShare *float64 `json:"pool_mem_share,omitempty"`
+	// PoolKeepFreeMemGiB: keep at least this many GiB free (min of quota and
+	// limit free); under it, release idle ready rooms and refuse new ones.
+	// Nil: off. Needs a readable free figure. A config reload changes it.
+	PoolKeepFreeMemGiB *float64 `json:"pool_keep_free_mem_gib,omitempty"`
 	// DiskTierAlerts: an OPS-ALERT line each time this hotel's disk crosses
 	// its pool stop line or its disk_admit_used_pct, and again when it is 5
 	// points under (disk_tiers.go). Off by default. A config reload changes it.

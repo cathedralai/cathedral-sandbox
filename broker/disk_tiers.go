@@ -67,6 +67,15 @@ func checkPoolTierConfig(hc hotelConfig, rr *readyRoomsConfig) error {
 			return fmt.Errorf("ready_rooms_cap %q must be between 0 and %d", name, poolTargetMax)
 		}
 	}
+	if p := hc.PoolSlotShare; p != nil && (math.IsNaN(*p) || *p <= 0 || *p > 0.50) {
+		return fmt.Errorf("pool_slot_share must be absent (0.20) or in (0, 0.50]")
+	}
+	if p := hc.PoolMemShare; p != nil && (math.IsNaN(*p) || *p <= 0 || *p > 0.25) {
+		return fmt.Errorf("pool_mem_share must be absent (0.05) or in (0, 0.25]")
+	}
+	if p := hc.PoolKeepFreeMemGiB; p != nil && (math.IsNaN(*p) || *p < 0) {
+		return fmt.Errorf("pool_keep_free_mem_gib must be absent (off) or >= 0")
+	}
 	return nil
 }
 
