@@ -149,23 +149,29 @@ func (b *broker) snapshotStoreResolveRef(guestID, ref string) (*hotel, string, b
 
 // snapshotStoreRestorableIDs returns the sorted broker snapshot IDs
 // ("<source_hotel>.<hotel_snap_id>") for which guestID has a verified,
-// unexpired "stored" shared copy when restore_on is active and storage is
-// healthy. Fast path when off: single atomic bool check.
-func (b *broker) snapshotStoreRestorableIDs(guestID string) []string {
+// unexpired "stored" shared copy, and whether that list is known. known is
+// false when restore is on for this guest but the catalog or storage cannot be
+// read right now: an empty list then means "cannot tell", not "no copy", and
+// the API's lost-snapshot reconciler must not count a miss (polaris#2579).
+// With restore off (or not for this guest) there is no restore path, so an
+// empty list is known.
+func (b *broker) snapshotStoreRestorableIDs(guestID string) ([]string, bool) {
 	s := b.vms
 	if s == nil || s.st == nil || !s.st.snapRestoreOn.Load() || guestID == "" {
-		return []string{}
+		return []string{}, true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.st
 	ss := st.snap
-	if !s.storageLiveLocked() || ss == nil || ss.err != nil || !ss.restoreOn || !slices.Contains(ss.guests, guestID) {
-		return []string{}
+	if ss != nil && ss.err == nil && (!ss.restoreOn || !slices.Contains(ss.guests, guestID)) {
+		return []string{}, true
 	}
-	ok, _ := s.storageHealthLocked()
-	if !ok {
-		return []string{}
+	if !s.storageLiveLocked() || ss == nil || ss.err != nil {
+		return []string{}, false
+	}
+	if ok, _ := s.storageHealthLocked(); !ok {
+		return []string{}, false
 	}
 	now := s.now().Unix()
 	out := make([]string, 0, len(ss.entries))
@@ -185,7 +191,7 @@ func (b *broker) snapshotStoreRestorableIDs(guestID string) []string {
 		}
 	}
 	slices.Sort(out)
-	return slices.Compact(out)
+	return slices.Compact(out), true
 }
 
 // snapshotStoreDedupeHits resolves multiple hotel hits for a bare snapshot name

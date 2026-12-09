@@ -67,6 +67,9 @@ func TestSnapshotListIncludesAnsweredHotelsAndEpochs(t *testing.T) {
 	if len(restorable) != 0 {
 		t.Fatalf("expected empty restorable_snapshot_ids when store off, got %v", restorable)
 	}
+	if doc["restorable_known"] != true {
+		t.Fatalf("restore off: an empty restorable list is known, got restorable_known=%v", doc["restorable_known"])
+	}
 
 	// GET /v1/broker/hotels also exposes api_started_at and binding_sha256 for guest fallback.
 	status, hdoc := tc.call(t, "key1", "GET", "/v1/broker/hotels", nil)
@@ -120,5 +123,21 @@ func TestSnapshotListIncludesRestorableSnapshotIDs(t *testing.T) {
 	}
 	if rest2 := toStringSlice(doc2["restorable_snapshot_ids"]); len(rest2) != 0 {
 		t.Fatalf("restorable_snapshot_ids for g2 = %v, want empty", rest2)
+	}
+	if doc["restorable_known"] != true || doc2["restorable_known"] != true {
+		t.Fatalf("healthy store: restorable_known g1=%v g2=%v, want true", doc["restorable_known"], doc2["restorable_known"])
+	}
+
+	// Storage turns unhealthy (signer late): the list is empty but NOT known, so the
+	// API's reconciler (polaris#2579) must not read it as "no Hippius copy".
+	st.s.mu.Lock()
+	st.s.st.signerOK = false
+	st.s.mu.Unlock()
+	status, doc3 := st.call(t, "key1", "GET", "/v1/snapshots", nil)
+	if status != 200 {
+		t.Fatalf("GET /v1/snapshots g1 unhealthy: %d %v", status, doc3)
+	}
+	if rest3 := toStringSlice(doc3["restorable_snapshot_ids"]); len(rest3) != 0 || doc3["restorable_known"] != false {
+		t.Fatalf("unhealthy store: restorable=%v known=%v, want [] false", rest3, doc3["restorable_known"])
 	}
 }

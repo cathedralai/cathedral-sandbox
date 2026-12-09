@@ -162,6 +162,7 @@ except Exception:
 }
 # guard_rooms: "0" when the broker's restart guard proves the hotel holds no room: it says restart_ok,
 # or it refuses for one reason only, "the hotel is not drained" (preflight runs before the drain).
+# Snapshot and workspace reasons are ignored here (they are not rooms).
 # Anything else prints "?": a broker without the guard (404), an unknown count, any room or create.
 guard_rooms() {
   curl -s -m 20 -w '\n%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL/restart-check" |
@@ -179,7 +180,9 @@ if isinstance(d, dict):
         ok = True
     elif code == "409" and isinstance(d.get("error"), dict) and d["error"].get("code") == "restart_refused":
         c = d.get("check") if isinstance(d.get("check"), dict) else {}
-        ok = c.get("count_known") is True and c.get("reasons") == ["the hotel is not drained"]
+        # Snapshots and workspaces are not rooms; their own gates (snapshot_gate, restart_ok) judge them.
+        rest = [x for x in (c.get("reasons") or []) if not (isinstance(x, str) and ("snapshot" in x or "workspace" in x))]
+        ok = c.get("count_known") is True and rest == ["the hotel is not drained"]
 print("0" if ok else "?")'
 }
 # The broker's own count before a guest restart (AB#875): "<drain> <rooms_in_use>". rooms_in_use
@@ -198,7 +201,9 @@ except Exception:
 # from before the guard reads "<hotel>/restart-check" as a hotel id, or the hotel is unknown) or
 # "unknown <why>".
 restart_check() {
-  curl -s -m 20 -w '\n%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL/restart-check" |
+  # --accept-snapshot-loss must reach the guard too, or its snapshot reason refuses the restart.
+  local q=""; if [ "$ACCEPT_SNAPSHOT_LOSS" = 1 ]; then q="?accept_snapshot_loss=1"; fi
+  curl -s -m 20 -w '\n%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL/restart-check$q" |
     python3 -I -c '
 import json, sys
 raw = sys.stdin.read().rsplit("\n", 1)

@@ -983,13 +983,14 @@ func (b *broker) handleSnapshotList(w http.ResponseWriter, r *http.Request, g *g
 		}
 		b.mu.Unlock()
 	}
-	restorable := b.snapshotStoreRestorableIDs(g.cfg.ID)
+	restorable, restorableKnown := b.snapshotStoreRestorableIDs(g.cfg.ID)
 	writeJSON(w, 200, map[string]any{
 		"snapshots":               all,
 		"count":                   len(all),
 		"hotel_errors":            errs,
 		"answered_hotels":         answered,
 		"restorable_snapshot_ids": restorable,
+		"restorable_known":        restorableKnown,
 		"hotel_epochs":            epochs,
 	})
 }
