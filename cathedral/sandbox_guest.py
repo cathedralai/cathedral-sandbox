@@ -2717,6 +2717,7 @@ class DockerGuestProvider:
         snapshot_x25519_private: bytes | None = None,
         snapshot_hotel_name: str | None = None,
         snapshot_binding_sha256: str | None = None,
+        snapshot_ipc_key: bytes | None = None,
         rclone_bin: str | None = None,
         snapshot_store: SnapshotIndexStore | None = None,
     ) -> None:
@@ -2728,6 +2729,7 @@ class DockerGuestProvider:
         self._snapshot_x25519_private = snapshot_x25519_private
         self._snapshot_hotel_name = snapshot_hotel_name
         self._snapshot_binding_sha256 = snapshot_binding_sha256 or ""
+        self._snapshot_ipc_key = snapshot_ipc_key
         self._rclone_bin = rclone_bin
         self._snapshot_offload: dict[str, dict[str, Any]] = {}  # snap_id -> offload metadata & K1-wrapped DEK
         self._snapshot_offload_inflight: set[str] = set()  # snap_ids with an offload currently running
@@ -5275,6 +5277,7 @@ class DockerGuestProvider:
         payload: Mapping[str, Any],
         *,
         owner: str | None = None,
+        verified_target: tuple[str | None, str | None, str | None] | None = None,
     ) -> dict[str, Any]:
         """Re-wrap an offloaded snapshot's DEK to an attested target hotel without exposing plaintext DEK."""
         ss, so = self._require_snapshot_offload_enabled()
@@ -5296,8 +5299,42 @@ class DockerGuestProvider:
             raise SandboxOpError(
                 "snapshot_reseal_x25519_unverified",
                 422,
-                "caller-supplied target_x25519_public_b64 is refused until target attestation verification is wired",
+                "caller-supplied target_x25519_public_b64 is refused; target attestation must be verified in the TEE",
             )
+
+        verified_pub: str | None = None
+        verified_binding = ""
+        if verified_target is not None:
+            if not ss.attested_reseal_enabled(os.environ):
+                raise SandboxOpError(
+                    "snapshot_attested_reseal_disabled",
+                    404,
+                    "attested cross-hotel snapshot reseal is disabled on this hotel",
+                )
+            ver_x25519, ver_binding, ver_mac = verified_target
+            ipc_key = so.resolve_ipc_key(explicit_ipc_key=self._snapshot_ipc_key)
+            if (
+                not isinstance(ver_x25519, str)
+                or not ver_x25519
+                or not isinstance(ver_binding, str)
+                or not ss.SHA256_RE.fullmatch(ver_binding)
+                or ver_binding != target_binding
+                or not so.verify_reseal_ipc_mac(
+                    ipc_key,
+                    snapshot_id=snap_id,
+                    target_hotel=target_hotel,
+                    target_binding_sha256=ver_binding,
+                    target_x25519_public_b64=ver_x25519,
+                    mac_hex=ver_mac,
+                )
+            ):
+                raise SandboxOpError(
+                    "snapshot_reseal_ipc_unverified",
+                    403,
+                    "verified target reseal directive failed loopback authentication",
+                )
+            verified_pub = ver_x25519
+            verified_binding = ver_binding
 
         kek, cluster_kek = so.resolve_keks(
             explicit_kek=self._snapshot_kek,
@@ -5319,7 +5356,16 @@ class DockerGuestProvider:
             raise SandboxOpError("snapshot_wrap_unopenable", 500, "failed to open local snapshot DEK wrap") from None
 
         try:
-            if target_hotel == source_hotel:
+            if verified_pub is not None:
+                new_wrap = ss.seal_dek_x25519(
+                    dek,
+                    verified_pub,
+                    source_hotel=source_hotel,
+                    target_hotel=target_hotel,
+                    snapshot_id=snap_id,
+                    target_binding_sha256=verified_binding,
+                )
+            elif target_hotel == source_hotel:
                 new_wrap = ss.wrap_dek(dek, kek, hotel=target_hotel, snapshot_id=snap_id)
             elif cluster_kek is not None:
                 new_wrap = ss.wrap_dek(dek, cluster_kek, hotel=target_hotel, snapshot_id=snap_id)
@@ -5327,7 +5373,7 @@ class DockerGuestProvider:
                 raise SandboxOpError(
                     "snapshot_reseal_target_key_required",
                     422,
-                    "cross-hotel reseal requires a configured shared snapshot KEK until attested target key verification is wired",
+                    "cross-hotel reseal requires a configured shared snapshot KEK or attested target verification",
                 )
         except ss.SnapshotSealError as exc:
             raise SandboxOpError(exc.code, 400, f"reseal failed ({exc.code})") from None
@@ -5357,8 +5403,12 @@ class DockerGuestProvider:
             explicit_cluster_kek=self._snapshot_cluster_kek,
         )
         keks = [k for k in (kek, cluster_kek) if k is not None]
+        x25519_private, target_binding = so.resolve_x25519_identity(
+            explicit_private=self._snapshot_x25519_private,
+            explicit_binding=self._snapshot_binding_sha256,
+        )
         target_hotel = self._snapshot_hotel_id() or source_hotel
-        if not keks and self._snapshot_x25519_private is None:
+        if not keks and x25519_private is None:
             raise SandboxOpError("snapshot_offload_nokey", 503, "snapshot encryption key is not available on this hotel", retry_after=30)
 
         try:
@@ -5368,11 +5418,11 @@ class DockerGuestProvider:
                 key_wrap=payload.get("key_wrap"),
                 key_wraps=payload.get("key_wraps"),
                 keks=keks,
-                x25519_private=self._snapshot_x25519_private,
+                x25519_private=x25519_private,
                 source_hotel=source_hotel,
                 target_hotel=target_hotel,
                 snapshot_id=snap_id,
-                target_binding_sha256=self._snapshot_binding_sha256,
+                target_binding_sha256=target_binding,
             )
             manifest, manifest_raw = so.fetch_and_parse_manifest(
                 rclone_bin=rclone_bin,

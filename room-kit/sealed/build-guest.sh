@@ -67,7 +67,7 @@ fi
 
 # Guest ingress for Preview URLs (AB#422): SEALED_ROOM_GUEST_INGRESS=1 makes the key in the
 # guest. With SEALED_INGRESS_ZONE set the guest also serves HTTPS on SEALED_INGRESS_TLS_PORT
-# with it, opens that port in its firewall and gets a certificate through the broker
+# with it, opens that port in its firewall and gets a certificate through the broke
 # (SEALED_INGRESS_BROKER_URL). All of it is in the measured room.env. Checked before the long build.
 # >>> guest ingress (tests/test_ab422_guest_ingress_serve.py runs this block)
 GUEST_INGRESS=${SEALED_ROOM_GUEST_INGRESS:-0}
@@ -145,6 +145,25 @@ if [ "$SNAPSHOT_OFFLOAD" = 1 ] && [ -n "$SNAPSHOT_S3_HOST" ]; then
     echo "SEALED_ROOM_SNAPSHOT_S3_HOST must be a lower-case host[:port]" >&2; exit 1
   fi
 fi
+# Attested cross-hotel snapshot reseal (Spec 068 / AB#897): default 0 (off) writes nothing,
+# keeping room.env byte for byte. Requires SEALED_ROOM_SNAPSHOT_OFFLOAD=1.
+# >>> attested snapshot reseal (tests/test_ab897_attested_reseal.py runs this block)
+SNAPSHOT_ATTESTED_RESEAL=${SEALED_ROOM_SNAPSHOT_ATTESTED_RESEAL:-0}
+case "$SNAPSHOT_ATTESTED_RESEAL" in
+  0|1) ;;
+  *) echo "SEALED_ROOM_SNAPSHOT_ATTESTED_RESEAL must be 0 or 1" >&2; exit 1 ;;
+esac
+if [ "$SNAPSHOT_ATTESTED_RESEAL" = 1 ] && [ "$SNAPSHOT_OFFLOAD" != 1 ]; then
+  echo "SEALED_ROOM_SNAPSHOT_ATTESTED_RESEAL=1 requires SEALED_ROOM_SNAPSHOT_OFFLOAD=1" >&2; exit 1
+fi
+SNAPSHOT_MIN_TCB=${SEALED_ROOM_SNAPSHOT_MIN_TCB:-}
+if [ "$SNAPSHOT_ATTESTED_RESEAL" = 1 ] && [ -n "$SNAPSHOT_MIN_TCB" ]; then
+  _tcb_re='^[A-Za-z0-9:,=;_-]+([[:space:]]+[A-Za-z0-9:,=;_-]+)*$'
+  if ! [[ "$SNAPSHOT_MIN_TCB" =~ $_tcb_re ]]; then
+    echo "SEALED_ROOM_SNAPSHOT_MIN_TCB contains invalid characters" >&2; exit 1
+  fi
+fi
+# <<< attested snapshot reseal
 
 # Docker Hub mirrors for the guest's dockerd (daemon.json registry-mirrors, AB#854). Part of
 # the measured room.env. Unset keeps mirror.gcr.io, so a hotel that does not set it builds the
@@ -169,7 +188,7 @@ fi
 # Host image cache (docs/REBOOT_PROOF_IMAGE_STORE.md, phase 1): SEALED_ROOM_IMAGE_CACHE=1 names the
 # host's pull-through caches (guest-constants.sh: one host-only address, one port per upstream) in
 # the measured room.env. The hotel API then pulls anonymous images from them by digest only and
-# falls back to the normal pull on any error. 0 or unset writes nothing: room.env stays byte for
+# falls back to the normal pull on any error. 0 or unset writes nothing: room.env stays byte fo
 # byte as before. Checked before the long build.
 # >>> image cache (tests/test_image_cache_kit.py runs this block)
 IMAGE_CACHE=${SEALED_ROOM_IMAGE_CACHE:-0}
@@ -212,7 +231,7 @@ fi
 
 # Synced volumes (AB#789, docs/SEALED_DATA_VOLUME.md): SEALED_ROOM_VOLUMES=1 turns on the
 # guest volume agent. The switch, the registry and gateway origins and the registry keys are
-# in the measured room.env, so a guest only trusts the registry its measurement names. 0 or
+# in the measured room.env, so a guest only trusts the registry its measurement names. 0 o
 # unset writes no volume line, so a hotel that does not set it builds the same room.env bytes
 # as before. Checked before the long build.
 # >>> synced volumes (tests/test_ab789_sealed_room_env_volumes.py runs this block)
@@ -372,7 +391,7 @@ qemu_fw_cfg
 dm-crypt
 xfs
 overlay
-br_netfilter
+br_netfilte
 EOF
 [ "$ALLOW_TUN" != 1 ] || echo tun >> "$R/etc/modules-load.d/sealed.conf"
 if [ "$DISK_INTEGRITY" != off ]; then
@@ -489,7 +508,7 @@ cat > "$R/opt/room-kit/room.env" <<EOF
 ROOM_ID=room-sealed
 ROOM_HOSTNAME=room-sealed.local
 ROOM_ACME_EMAIL=
-ROOM_CUSTOMER=broker
+ROOM_CUSTOMER=broke
 ROOM_REGION=EU
 API_PROFILE=v1
 ROOM_API_KEY_FILE=/run/room-api-key
@@ -583,6 +602,12 @@ fi
 # Snapshot persistence on per-boot scratch (Spec 070 v2 PR B): appended only when on,
 # so an off build writes room.env byte for byte.
 [ "$SNAPSHOTS_PERSIST" != 1 ] || echo "ROOM_SNAPSHOTS_PERSIST=1" >> "$R/opt/room-kit/room.env"
+# Attested cross-hotel snapshot reseal (Spec 068 / AB#897): appended only when on,
+# so an off build writes room.env byte for byte.
+if [ "${SNAPSHOT_ATTESTED_RESEAL:-0}" = 1 ]; then
+  echo "ROOM_SNAPSHOT_ATTESTED_RESEAL=1" >> "$R/opt/room-kit/room.env"
+  [ -z "${SNAPSHOT_MIN_TCB:-}" ] || echo "ROOM_SNAPSHOT_MIN_TCB=\"$SNAPSHOT_MIN_TCB\"" >> "$R/opt/room-kit/room.env"
+fi
 
 if [ -n "$VOLUME_ENV" ]; then
   { echo "# Synced volumes (AB#789): install.sh fetches the pinned restic and the receipts front runs the"

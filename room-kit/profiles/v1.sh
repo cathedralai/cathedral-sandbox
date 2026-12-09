@@ -17,7 +17,7 @@ profile_exec() {
 profile_env() {
   cat <<EOV
 PYTHONPATH=$ROOM_OPT/src
-CATHEDRAL_SANDBOX_RUNTIME=docker
+CATHEDRAL_SANDBOX_RUNTIME=docke
 CATHEDRAL_SANDBOX_QUOTA=$SIZE_QUOTA
 CATHEDRAL_SANDBOX_REGION=${ROOM_REGION:-}
 CATHEDRAL_ALLOW_PRIVILEGED_DIND=${ROOM_ALLOW_DIND:-0}
@@ -49,7 +49,7 @@ EOV
     echo "CATHEDRAL_WORKSPACE_ROOT=$ROOM_DATA_DIR/workspaces"
     # Byte cap on each workspace data dir (AB#396).
     echo "CATHEDRAL_WORKSPACE_MAX_BYTES=${ROOM_WORKSPACE_MAX_BYTES:-10737418240}"
-    # Sealed data volume (sealed/README.md): let the API say in a workspace answer
+    # Sealed data volume (sealed/README.md): let the API say in a workspace answe
     # whether it survives a restart, from the boot-time status sealed-data.sh wrote.
     if [ -n "${ROOM_WORKSPACES_SOURCE:-}" ]; then
       echo "ROOM_WORKSPACES_SOURCE=$ROOM_WORKSPACES_SOURCE"
@@ -97,6 +97,12 @@ EOV
     [ -z "${ROOM_HOTEL_NAME:-}" ] || echo "ROOM_HOTEL_NAME=$ROOM_HOTEL_NAME"
     [ -z "${ROOM_SNAPSHOT_S3_HOST:-}" ] || echo "ROOM_SNAPSHOT_S3_HOST=$ROOM_SNAPSHOT_S3_HOST"
     [ -z "${ROOM_SNAPSHOT_CLUSTER_KEK_FILE:-}" ] || echo "ROOM_SNAPSHOT_CLUSTER_KEK_FILE=$ROOM_SNAPSHOT_CLUSTER_KEK_FILE"
+    if [ "${ROOM_SNAPSHOT_ATTESTED_RESEAL:-0}" = 1 ]; then
+      echo "ROOM_SNAPSHOT_ATTESTED_RESEAL=1"
+      echo "ROOM_SNAPSHOT_X25519_FILE=${ROOM_SNAPSHOT_X25519_FILE:-/run/sealed-snapshot-x25519}"
+      echo "ROOM_SNAPSHOT_BINDING_FILE=${ROOM_SNAPSHOT_BINDING_FILE:-/run/sealed-snapshot-binding}"
+      echo "ROOM_SNAPSHOT_IPC_KEY_FILE=${ROOM_SNAPSHOT_IPC_KEY_FILE:-/run/sealed-snapshot-ipc-key}"
+    fi
   fi
   # Room networks: one bridge per ROOM_NETS CIDR, ROOM_NET_SIZE guests each.
   # install.sh resolves unset and auto to this list before the profile runs.
