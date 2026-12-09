@@ -35,6 +35,11 @@ case "$url" in
     # snapshots.later.json: what the broker answers from the second read on (a snapshot made after the preflight)
     if [ -f "$F/snapshots.later.json" ] && [ "$(grep -c '^GET snapshots' "$F/calls.log")" -ge 2 ]; then cat "$F/snapshots.later.json"; else cat "$F/snapshots.json"; fi
     printf '\n%s' "$(cat "$F/snapshots.code")" ;;
+  */restart-check\?*) q="${url#*\?}"; echo "GET restart-check?$q" >> "$F/calls.log"
+    if [ -f "$F/restart.accept.json" ] && [ "$q" = "accept_snapshot_loss=1" ]; then
+      if [ -f "$F/restart.accept.after" ] && grep -q "PATCH.*true}" "$F/calls.log" 2>/dev/null; then cat "$F/restart.accept.after"; printf '\n200'
+      else cat "$F/restart.accept.json"; printf '\n%s' "$(cat "$F/restart.accept.code" 2>/dev/null || echo 200)"; fi
+    else cat "$F/restart.json"; printf '\n%s' "$(cat "$F/restart.code")"; fi ;;
   */restart-check) echo "GET restart-check" >> "$F/calls.log"; cat "$F/restart.json"; printf '\n%s' "$(cat "$F/restart.code")" ;;
   */v1/broker/hotels/*) if [ "$method" = GET ]; then echo "GET hotel" >> "$F/calls.log"; cat "$F/hotel.json"; exit 0; fi
     echo "$method $url $data" >> "$F/calls.log"
@@ -1311,6 +1316,64 @@ def test_accept_snapshot_loss_goes_on_and_logs_what_is_lost(env):
     r = run(e, "apply", HOTEL, "--accept-snapshot-loss")
     assert "holds 1 snapshot(s)" in r.stdout and "--accept-snapshot-loss given" in r.stdout
     assert "ssh check" in calls(fake)  # the preflight went past the snapshot gate
+
+
+@pytest.mark.parametrize("no_list", NO_ROOM_LIST)
+def test_accept_snapshot_loss_passes_query_param_and_rolls_guest_tls_hotel(env, no_list):
+    # Without ?accept_snapshot_loss=1 the guard refuses because of the held snapshot (before and after
+    # drain). With --accept-snapshot-loss, both guard_rooms and restart_check pass ?accept_snapshot_loss=1
+    # so the guest-TLS roll drains, passes restart_ok and installs cleanly.
+    e, fake, home = env
+    (fake / "rooms.txt").write_text(no_list)
+    (fake / "snapshots.json").write_text(snapshots_doc(("guest-a", f"{HOTEL}.snap_1")))
+    guard(fake, 409, {"error": {"code": "restart_refused", "message": "x"},
+                      "check": {"restart_ok": False, "count_known": True, "rooms": 0,
+                                "reasons": ["1 snapshot(s) on the hotel"]}})
+    (fake / "restart.accept.json").write_text(json.dumps(NOT_DRAINED))
+    (fake / "restart.accept.code").write_text("409")
+    (fake / "restart.accept.after").write_text(json.dumps(GUARD_OK))
+    serve_capacity(fake, [capacity(CUR), capacity(NEW, drain=True)])
+    r = run(e, "apply", HOTEL, "--accept-snapshot-loss")
+    assert r.returncode == 0, r.stdout + r.stderr
+    c = calls(fake)
+    assert "ssh install" in c
+    assert "GET restart-check?accept_snapshot_loss=1" in c
+    assert "GET restart-check" not in c
+    assert "PHASE=done" in (home / "state" / f"{HOTEL}.env").read_text()
+
+
+@pytest.mark.parametrize("reasons", [
+    ["1 snapshot(s) on the hotel"],
+    ["the hotel is not drained", "1 snapshot(s) on the hotel"],
+    ["1 workspace(s) on the hotel"],
+    ["the hotel is not drained", "1 workspace(s) on the hotel"],
+])
+def test_guard_rooms_ignores_snapshot_and_workspace_reasons_even_when_drained(env, reasons):
+    e, fake, _ = env
+    (fake / "rooms.txt").write_text("nokey")
+    guard(fake, 409, {"error": {"code": "restart_refused", "message": "x"},
+                      "check": {"restart_ok": False, "count_known": True, "rooms": 0, "reasons": reasons}})
+    r = run(e, "apply", HOTEL, "--check")
+    assert "rooms=0" in r.stdout, r.stdout
+    assert "rooms=?" not in r.stdout, r.stdout
+
+
+def test_without_accept_snapshot_loss_guard_snapshot_refusal_blocks_roll(env):
+    # Default (no --accept-snapshot-loss): restart-check is called without the query param and a
+    # snapshot refusal from the broker's restart guard still blocks the install.
+    e, fake, _ = env
+    guard(fake, 409, {"error": {"code": "restart_refused", "message": "x"},
+                      "check": {"restart_ok": False, "count_known": True, "rooms": 0,
+                                "reasons": ["1 snapshot(s) on the hotel"]}})
+    (fake / "restart.accept.json").write_text(json.dumps(GUARD_OK))
+    (fake / "restart.accept.code").write_text("200")
+    r = run(e, "apply", HOTEL)
+    assert r.returncode == 1
+    assert "1 snapshot(s) on the hotel" in r.stdout, r.stdout
+    c = calls(fake)
+    assert "GET restart-check" in c
+    assert "GET restart-check?accept_snapshot_loss=1" not in c
+    assert "ssh install" not in c
 
 
 def test_an_unreadable_snapshot_list_is_not_read_as_empty(env):

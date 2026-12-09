@@ -150,7 +150,62 @@ func TestSnapshotListIncludesRestorableSnapshotIDs(t *testing.T) {
 	st.s.st.snapRestoreOn.Store(false)
 	st.s.mu.Unlock()
 	_, doc4 := st.call(t, "key1", "GET", "/v1/snapshots", nil)
-	if doc4["restorable_known"] != false {
-		t.Fatalf("fenced catalog: restorable_known=%v, want false", doc4["restorable_known"])
+	if rest4 := toStringSlice(doc4["restorable_snapshot_ids"]); len(rest4) != 0 || doc4["restorable_known"] != false {
+		t.Fatalf("fenced catalog: restorable=%v known=%v, want [] false", rest4, doc4["restorable_known"])
+	}
+
+	// Balance under floor (storageHealthLocked false) -> restorable_known=false.
+	st.s.mu.Lock()
+	st.s.st.snap.err = nil
+	st.s.st.snapRestoreOn.Store(true)
+	st.s.st.balanceOK = false
+	st.s.mu.Unlock()
+	_, doc5 := st.call(t, "key1", "GET", "/v1/snapshots", nil)
+	if rest5 := toStringSlice(doc5["restorable_snapshot_ids"]); len(rest5) != 0 || doc5["restorable_known"] != false {
+		t.Fatalf("balance unhealthy: restorable=%v known=%v, want [] false", rest5, doc5["restorable_known"])
+	}
+
+	// Storage not live (client nil) -> restorable_known=false.
+	st.s.mu.Lock()
+	st.s.st.balanceOK = true
+	savedClient := st.s.st.client
+	st.s.st.client = nil
+	st.s.mu.Unlock()
+	_, doc6 := st.call(t, "key1", "GET", "/v1/snapshots", nil)
+	if rest6 := toStringSlice(doc6["restorable_snapshot_ids"]); len(rest6) != 0 || doc6["restorable_known"] != false {
+		t.Fatalf("storage not live: restorable=%v known=%v, want [] false", rest6, doc6["restorable_known"])
+	}
+
+	// Fenced VM storage (st.err != nil) -> restorable_known=false even with restore off.
+	st.s.mu.Lock()
+	st.s.st.client = savedClient
+	st.s.st.err = errors.New("storage.json corrupt")
+	st.s.st.snapRestoreOn.Store(false)
+	st.s.mu.Unlock()
+	_, doc7 := st.call(t, "key1", "GET", "/v1/snapshots", nil)
+	if rest7 := toStringSlice(doc7["restorable_snapshot_ids"]); len(rest7) != 0 || doc7["restorable_known"] != false {
+		t.Fatalf("fenced VM storage: restorable=%v known=%v, want [] false", rest7, doc7["restorable_known"])
+	}
+
+	// Snapshot catalog not loaded (ss == nil) -> restorable_known=false.
+	st.s.mu.Lock()
+	st.s.st.err = nil
+	savedSnap := st.s.st.snap
+	st.s.st.snap = nil
+	st.s.mu.Unlock()
+	_, doc8 := st.call(t, "key1", "GET", "/v1/snapshots", nil)
+	if rest8 := toStringSlice(doc8["restorable_snapshot_ids"]); len(rest8) != 0 || doc8["restorable_known"] != false {
+		t.Fatalf("catalog nil: restorable=%v known=%v, want [] false", rest8, doc8["restorable_known"])
+	}
+
+	// Restore intentionally off (healthy catalog, no errors) -> restorable_known=true, empty list.
+	st.s.mu.Lock()
+	st.s.st.snap = savedSnap
+	st.s.st.snap.restoreOn = false
+	st.s.st.snapRestoreOn.Store(false)
+	st.s.mu.Unlock()
+	_, doc9 := st.call(t, "key1", "GET", "/v1/snapshots", nil)
+	if rest9 := toStringSlice(doc9["restorable_snapshot_ids"]); len(rest9) != 0 || doc9["restorable_known"] != true {
+		t.Fatalf("restore intentionally off: restorable=%v known=%v, want [] true", rest9, doc9["restorable_known"])
 	}
 }
