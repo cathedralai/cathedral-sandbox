@@ -8,12 +8,13 @@
 //
 // What it may do:
 //   - Resume fleet ready-room refill when the capacity floor is low and
-//     refill_per_second stopped (0) without an operator intent flag, after the
-//     2-minute startup grace, and enough open customer hotels are not
-//     disk-stopped / silent / paused.
+//     refill_per_second stopped (0) with the positive
+//     refill_resumable_by_autopilot mark set, after the 2-minute startup grace,
+//     and enough open customer hotels are not disk-stopped / silent / paused.
 //   - Honour per-hotel autopilot_pause (state_dir/autopilot-pause.json):
-//     paused hotels are skipped by remediate and refused pool creates;
-//     held/dedicated/pin_only/const hotels are page-only (never auto-touched).
+//     paused hotels are skipped by remediate and (when remediate is on) refused
+//     pool creates; held/dedicated/pin_only/const hotels are page-only (never
+//     auto-touched by remediate).
 //
 // What it never does: drain, lower max_slots, delete rooms/snapshots/
 // workspaces, override an operator's deliberate refill_per_second=0, or act on
@@ -109,9 +110,16 @@ type remediateState struct {
 }
 
 // hotelAutopilotPausedLocked reports whether remediate and pool refill must
-// skip h. Caller holds b.mu.
+// skip h. Fails closed if autopilot-pause.json was unreadable or corrupt.
+// Caller holds b.mu.
 func (b *broker) hotelAutopilotPausedLocked(h *hotel) bool {
-	if h == nil || b.autopilotPaused == nil {
+	if h == nil {
+		return false
+	}
+	if b.autopilotPauseCorrupt {
+		return true
+	}
+	if b.autopilotPaused == nil {
 		return false
 	}
 	return b.autopilotPaused[h.cfg.ID]
@@ -133,6 +141,7 @@ func (b *broker) hotelRemediateHeldLocked(h *hotel) bool {
 
 func (b *broker) loadAutopilotPause() {
 	b.autopilotPaused = map[string]bool{}
+	b.autopilotPauseCorrupt = false
 	if b.cfg.StateDir == "" {
 		return
 	}
@@ -141,12 +150,24 @@ func (b *broker) loadAutopilotPause() {
 		return
 	}
 	if err != nil {
-		log.Printf("%s not read: %v", remediateFile, err)
+		b.autopilotPauseCorrupt = true
+		msg := fmt.Sprintf("%s not read (%v); failing closed with all hotels autopilot-paused", remediateFile, err)
+		if b.alerts != nil {
+			b.alerts.send("OPS-ALERT", b.alerts.opsChat, msg, nil, nil)
+		} else {
+			log.Printf("[OPS-ALERT] %s", msg)
+		}
 		return
 	}
 	var saved map[string]bool
 	if err := json.Unmarshal(raw, &saved); err != nil {
-		log.Printf("%s corrupt: %v", remediateFile, err)
+		b.autopilotPauseCorrupt = true
+		msg := fmt.Sprintf("%s corrupt (%v); failing closed with all hotels autopilot-paused", remediateFile, err)
+		if b.alerts != nil {
+			b.alerts.send("OPS-ALERT", b.alerts.opsChat, msg, nil, nil)
+		} else {
+			log.Printf("[OPS-ALERT] %s", msg)
+		}
 		return
 	}
 	for id, on := range saved {
@@ -187,6 +208,10 @@ func (b *broker) setAutopilotPause(hotelID string, pause bool) (bool, error) {
 	if h == nil {
 		b.mu.Unlock()
 		return false, nil
+	}
+	if b.autopilotPauseCorrupt {
+		b.mu.Unlock()
+		return true, fmt.Errorf("%s is corrupt on disk; fix or remove it before changing pauses", remediateFile)
 	}
 	next := make(map[string]bool, len(b.autopilotPaused)+1)
 	for id, on := range b.autopilotPaused {
@@ -287,8 +312,10 @@ func (b *broker) remediatePass(st *remediateState, now time.Time) {
 		if rps > 0 {
 			st.savedRPS, st.savedDuring = rps, during
 		}
-		// Never override an operator's deliberate refill_per_second=0.
-		refillStopped = rps == 0 && !b.pool.settings.RefillStoppedByOperator
+		// Positive opt-in: resume refill only when a non-operator path explicitly
+		// marked refill_resumable_by_autopilot. Pre-deploy files and operator
+		// PUT refill_per_second=0 have this false so Autopilot stays hands off.
+		refillStopped = rps == 0 && b.pool.settings.RefillResumableByAutopilot
 	}
 
 	openOK := 0
@@ -343,7 +370,7 @@ func (b *broker) remediatePass(st *remediateState, now time.Time) {
 		// memory if the write succeeds.
 		p.saveMu.Lock()
 		b.mu.Lock()
-		if p.settings.RefillPerSecond != 0 || p.settings.RefillStoppedByOperator {
+		if p.settings.RefillPerSecond != 0 || !p.settings.RefillResumableByAutopilot || b.autopilotPauseCorrupt {
 			b.mu.Unlock()
 			p.saveMu.Unlock()
 			return
@@ -356,7 +383,7 @@ func (b *broker) remediatePass(st *remediateState, now time.Time) {
 		saveSettings.PerHotel = perHotel
 		saveSettings.RefillPerSecond = newRPS
 		saveSettings.RefillDuringClaims = newDuring
-		saveSettings.RefillStoppedByOperator = false
+		saveSettings.RefillResumableByAutopilot = false
 		b.mu.Unlock()
 
 		if err := b.saveReadyRoomsSettings(saveSettings); err != nil {
@@ -410,13 +437,17 @@ func (b *broker) remediateDocLocked(doc map[string]any, hotels []map[string]any)
 		}
 	}
 	sort.Strings(paused)
-	doc["autopilot_remediate"] = map[string]any{
+	rem := map[string]any{
 		"on":           c != nil,
 		"floor_refill": c != nil && c.floorRefillOn(),
 		"paused":       paused,
 	}
+	if b.autopilotPauseCorrupt {
+		rem["pause_file_corrupt"] = true
+	}
+	doc["autopilot_remediate"] = rem
 	for _, h := range hotels {
 		id, _ := h["id"].(string)
-		h["autopilot_pause"] = b.autopilotPaused != nil && b.autopilotPaused[id]
+		h["autopilot_pause"] = b.autopilotPauseCorrupt || (b.autopilotPaused != nil && b.autopilotPaused[id])
 	}
 }

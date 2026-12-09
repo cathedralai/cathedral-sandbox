@@ -947,8 +947,9 @@ type broker struct {
 	// autopilotPaused: hotels where set-and-forget remediate must not act
 	// (autopilot_remediate.go). Guarded by b.mu; disk writes serialised by
 	// autopilotPauseSaveMu outside b.mu.
-	autopilotPaused      map[string]bool
-	autopilotPauseSaveMu sync.Mutex
+	autopilotPaused       map[string]bool
+	autopilotPauseCorrupt bool
+	autopilotPauseSaveMu  sync.Mutex
 
 	reservations map[string]reservationRecord
 

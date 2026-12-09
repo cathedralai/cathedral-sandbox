@@ -105,10 +105,11 @@ type readyRoomsSettings struct {
 	RefillDuringClaims     float64        `json:"refill_during_claims"`
 	ReserveShare           float64        `json:"reserve_share"`
 	SpilloverStoppedHotels bool           `json:"spillover_stopped_hotels,omitempty"`
-	// RefillStoppedByOperator records that an operator deliberately set
-	// refill_per_second to 0 via PUT /v1/broker/ready-rooms. Autopilot
-	// remediate must respect this intent and never resume refill.
-	RefillStoppedByOperator bool `json:"refill_stopped_by_operator,omitempty"`
+	// RefillResumableByAutopilot is a positive opt-in marker set only when a
+	// non-operator path temporarily stops refill and allows Autopilot to resume
+	// it. Absent/false (including any pre-deploy ready-rooms.json or operator
+	// PUT with refill_per_second=0) means Autopilot keeps hands off.
+	RefillResumableByAutopilot bool `json:"refill_resumable_by_autopilot,omitempty"`
 }
 
 // defaultReadyRoomsSettings: every target 0 (nothing is made); the refill
@@ -500,12 +501,12 @@ func (b *broker) putReadyRooms(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := readyRoomsSettings{
-		PerHotel:                map[string]int{},
-		RefillPerSecond:         *req.RefillPerSecond,
-		RefillDuringClaims:      *req.RefillDuringClaims,
-		ReserveShare:            *req.ReserveShare,
-		SpilloverStoppedHotels:  req.SpilloverStoppedHotels != nil && *req.SpilloverStoppedHotels,
-		RefillStoppedByOperator: *req.RefillPerSecond == 0,
+		PerHotel:                   map[string]int{},
+		RefillPerSecond:            *req.RefillPerSecond,
+		RefillDuringClaims:         *req.RefillDuringClaims,
+		ReserveShare:               *req.ReserveShare,
+		SpilloverStoppedHotels:     req.SpilloverStoppedHotels != nil && *req.SpilloverStoppedHotels,
+		RefillResumableByAutopilot: false,
 	}
 	for k, v := range *req.PerHotel {
 		s.PerHotel[k] = v

@@ -103,15 +103,15 @@ func newRemediatePoolChain(t *testing.T, ids []string) *poolChain {
 	return pc
 }
 
-// setFaultStoppedRefill simulates a refill that stopped without operator
-// intent (e.g. paused by autopilot or cleared by fault).
+// setFaultStoppedRefill simulates a refill that a non-operator path paused and
+// explicitly marked resumable by Autopilot.
 func setFaultStoppedRefill(pc *poolChain) {
 	pc.b.mu.Lock()
 	defer pc.b.mu.Unlock()
 	s := pc.b.pool.settings
 	s.RefillPerSecond = 0
 	s.RefillDuringClaims = 0
-	s.RefillStoppedByOperator = false
+	s.RefillResumableByAutopilot = true
 	pc.b.pool.settings = s
 }
 
@@ -157,7 +157,7 @@ func TestRemediateResumesRefillRespectsStartGraceAndSaveError(t *testing.T) {
 		t.Fatalf("expected refill resumed to 4, got %v", rps)
 	}
 	loaded, err := loadReadyRoomsSettings(pc.stateDir, pc.b.pool)
-	if err != nil || loaded.RefillPerSecond != 4 || loaded.RefillStoppedByOperator {
+	if err != nil || loaded.RefillPerSecond != 4 || loaded.RefillResumableByAutopilot {
 		t.Fatalf("persisted settings mismatch: %+v err=%v", loaded, err)
 	}
 }
@@ -186,8 +186,9 @@ func TestRemediatePauseAndConstBlockRefill(t *testing.T) {
 	}
 
 	// Two hotels (a paused, b open) plus a const hotel (nc-sealed):
-	// remediate resumes refill because b is open, but pool creates stay
-	// refused on both paused hotel a and const hotel nc-sealed.
+	// remediate resumes refill because b is open; paused hotel a refuses pool
+	// creates, while unreserved const hotel nc-sealed is held out of remediate's
+	// openOK count without breaking normal pool creates.
 	pc2 := newRemediatePoolChain(t, []string{"a", "b", "nc-sealed"})
 	setFaultStoppedRefill(pc2)
 	if ok, err := pc2.b.setAutopilotPause("a", true); !ok || err != nil {
@@ -200,7 +201,7 @@ func TestRemediatePauseAndConstBlockRefill(t *testing.T) {
 	rps2 := pc2.b.pool.settings.RefillPerSecond
 	whyA := pc2.b.poolCreateRefusalLocked(pc2.b.hotelByID("a"), pc2.b.pool.hotel("a"), t0.Add(2*time.Second))
 	whyB := pc2.b.poolCreateRefusalLocked(pc2.b.hotelByID("b"), pc2.b.pool.hotel("b"), t0.Add(2*time.Second))
-	whyConst := pc2.b.poolCreateRefusalLocked(pc2.b.hotelByID("nc-sealed"), pc2.b.pool.hotel("nc-sealed"), t0.Add(2*time.Second))
+	constHeld := pc2.b.hotelRemediateHeldLocked(pc2.b.hotelByID("nc-sealed"))
 	pc2.b.mu.Unlock()
 	if rps2 != 4 {
 		t.Fatalf("open hotel b should allow refill resume: got rps=%v", rps2)
@@ -211,8 +212,8 @@ func TestRemediatePauseAndConstBlockRefill(t *testing.T) {
 	if whyB != "" {
 		t.Fatalf("open hotel b must allow pool creates, got %q", whyB)
 	}
-	if whyConst != "const hotel" {
-		t.Fatalf("const hotel nc-sealed must refuse pool creates, got %q", whyConst)
+	if !constHeld {
+		t.Fatal("const hotel nc-sealed must stay held out of remediate openOK")
 	}
 }
 
@@ -229,8 +230,8 @@ func TestRemediateRespectsOperatorZeroRefill(t *testing.T) {
 		t.Fatalf("PUT ready-rooms failed: %d %v", stCode, doc)
 	}
 	loaded, err := loadReadyRoomsSettings(pc.stateDir, pc.b.pool)
-	if err != nil || !loaded.RefillStoppedByOperator {
-		t.Fatalf("operator zero intent must persist: %+v err=%v", loaded, err)
+	if err != nil || loaded.RefillResumableByAutopilot {
+		t.Fatalf("operator zero intent must stay non-resumable: %+v err=%v", loaded, err)
 	}
 
 	t0 := time.Now()
@@ -240,10 +241,158 @@ func TestRemediateRespectsOperatorZeroRefill(t *testing.T) {
 
 	pc.b.mu.Lock()
 	rps := pc.b.pool.settings.RefillPerSecond
-	opStopped := pc.b.pool.settings.RefillStoppedByOperator
+	resumable := pc.b.pool.settings.RefillResumableByAutopilot
 	pc.b.mu.Unlock()
-	if rps != 0 || !opStopped {
-		t.Fatalf("remediate must respect operator refill=0: rps=%v opStopped=%v", rps, opStopped)
+	if rps != 0 || resumable {
+		t.Fatalf("remediate must respect operator refill=0: rps=%v resumable=%v", rps, resumable)
+	}
+}
+
+func TestRemediateRespectsPreDeployZeroRefill(t *testing.T) {
+	pc := newRemediatePoolChain(t, []string{"a"})
+	// Write a pre-PR ready-rooms.json with refill_per_second: 0 and no
+	// refill_resumable_by_autopilot field.
+	prePR := `{"version":1,"per_hotel":{"node-22":2},"refill_per_second":0,"refill_during_claims":0,"reserve_share":0.25}`
+	if err := os.WriteFile(filepath.Join(pc.stateDir, readyRoomsFile), []byte(prePR), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadReadyRoomsSettings(pc.stateDir, pc.b.pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.RefillPerSecond != 0 || loaded.RefillResumableByAutopilot {
+		t.Fatalf("pre-deploy ready-rooms.json did not load with refill=0 non-resumable: %+v", loaded)
+	}
+	pc.b.mu.Lock()
+	pc.b.pool.settings = loaded
+	pc.b.mu.Unlock()
+
+	t0 := time.Now()
+	st := &remediateState{started: t0.Add(-remediateStartGrace - time.Second), savedRPS: 4, savedDuring: 1}
+	pc.b.remediatePass(st, t0)
+	pc.b.remediatePass(st, t0.Add(2*time.Second))
+
+	pc.b.mu.Lock()
+	rps := pc.b.pool.settings.RefillPerSecond
+	pc.b.mu.Unlock()
+	if rps != 0 {
+		t.Fatalf("pre-deploy refill_per_second=0 must not be reversed by remediate: got rps=%v", rps)
+	}
+	// Verify disk file stayed intact with refill_per_second=0 and no corrupt backup.
+	reloaded, err := loadReadyRoomsSettings(pc.stateDir, pc.b.pool)
+	if err != nil || reloaded.RefillPerSecond != 0 || reloaded.RefillResumableByAutopilot {
+		t.Fatalf("pre-deploy ready-rooms.json changed on disk: %+v err=%v", reloaded, err)
+	}
+	corruptFiles, _ := filepath.Glob(filepath.Join(pc.stateDir, readyRoomsFile+".corrupt-*"))
+	if len(corruptFiles) != 0 {
+		t.Fatalf("pre-deploy ready-rooms.json was treated as corrupt: %v", corruptFiles)
+	}
+}
+
+func TestPoolCreateAllowsLentAndUnreservedConstWithAutopilotOff(t *testing.T) {
+	pc := newPoolChain(t, []string{"chi-sealed", "lent-1", "held-1", "paused-1"}, nil)
+	now := time.Now()
+	for _, id := range []string{"chi-sealed", "lent-1", "held-1", "paused-1"} {
+		pc.hotels[id].slots = 20
+		pc.up(id)
+		pc.b.mu.Lock()
+		h := pc.b.hotelByID(id)
+		h.slots = 20
+		h.listOK = true
+		h.listAnswered = now
+		pc.b.pool.hotel(id).listed = true
+		pc.b.mu.Unlock()
+	}
+	pc.b.mu.Lock()
+	pc.b.hotelByID("lent-1").cfg.LentFrom = "const"
+	pc.b.hotelByID("held-1").cfg.CustomGuestHold = &customGuestHold{Launch: "cg-0123456789ab"}
+	pc.b.autopilotPaused = map[string]bool{"paused-1": true}
+	whyConst := pc.b.poolCreateRefusalLocked(pc.b.hotelByID("chi-sealed"), pc.b.pool.hotel("chi-sealed"), now)
+	whyLent := pc.b.poolCreateRefusalLocked(pc.b.hotelByID("lent-1"), pc.b.pool.hotel("lent-1"), now)
+	whyHeld := pc.b.poolCreateRefusalLocked(pc.b.hotelByID("held-1"), pc.b.pool.hotel("held-1"), now)
+	whyPausedOff := pc.b.poolCreateRefusalLocked(pc.b.hotelByID("paused-1"), pc.b.pool.hotel("paused-1"), now)
+	pc.b.mu.Unlock()
+	if whyConst != "" {
+		t.Fatalf("unreserved const hotel must still allow pool creates, got %q", whyConst)
+	}
+	if whyLent != "" {
+		t.Fatalf("lent hotel must still allow pool creates, got %q", whyLent)
+	}
+	if whyHeld != "custom guest hold" {
+		t.Fatalf("held hotel must refuse pool creates, got %q", whyHeld)
+	}
+	if whyPausedOff != "" {
+		t.Fatalf("with autopilot_remediate off, autopilotPaused must not refuse pool creates, got %q", whyPausedOff)
+	}
+
+	// Compare with autopilot_remediate ON: lent and unreserved const hotels still
+	// allow pool creates (matching main), while paused-1 is refused.
+	pc.b.mu.Lock()
+	pc.b.cfg.AutopilotRemediate = &autopilotRemediateConfig{}
+	fc := pc.b.cfg
+	pc.b.fileCfg.Store(&fc)
+	whyConstOn := pc.b.poolCreateRefusalLocked(pc.b.hotelByID("chi-sealed"), pc.b.pool.hotel("chi-sealed"), now)
+	whyLentOn := pc.b.poolCreateRefusalLocked(pc.b.hotelByID("lent-1"), pc.b.pool.hotel("lent-1"), now)
+	whyHeldOn := pc.b.poolCreateRefusalLocked(pc.b.hotelByID("held-1"), pc.b.pool.hotel("held-1"), now)
+	whyPausedOn := pc.b.poolCreateRefusalLocked(pc.b.hotelByID("paused-1"), pc.b.pool.hotel("paused-1"), now)
+	pc.b.mu.Unlock()
+	if whyConstOn != "" {
+		t.Fatalf("unreserved const hotel must still allow pool creates with autopilot on, got %q", whyConstOn)
+	}
+	if whyLentOn != "" {
+		t.Fatalf("lent hotel must still allow pool creates with autopilot on, got %q", whyLentOn)
+	}
+	if whyHeldOn != "custom guest hold" {
+		t.Fatalf("held hotel must refuse pool creates with autopilot on, got %q", whyHeldOn)
+	}
+	if whyPausedOn != "autopilot paused" {
+		t.Fatalf("with autopilot_remediate on, autopilotPaused must refuse pool creates, got %q", whyPausedOn)
+	}
+}
+
+func TestCorruptAutopilotPauseFileFailsClosed(t *testing.T) {
+	pc := newRemediatePoolChain(t, []string{"a"})
+	setFaultStoppedRefill(pc)
+	corruptRaw := []byte("{corrupt json")
+	pausePath := filepath.Join(pc.stateDir, remediateFile)
+	if err := os.WriteFile(pausePath, corruptRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pc.b.loadAutopilotPause()
+	pc.b.mu.Lock()
+	paused := pc.b.hotelAutopilotPausedLocked(pc.b.hotelByID("a"))
+	pc.b.mu.Unlock()
+	if !paused {
+		t.Fatal("corrupt autopilot-pause.json must fail closed (treat hotels as paused)")
+	}
+	t0 := time.Now()
+	st := &remediateState{started: t0.Add(-remediateStartGrace - time.Second), savedRPS: 4, savedDuring: 1}
+	pc.b.remediatePass(st, t0)
+	pc.b.remediatePass(st, t0.Add(2*time.Second))
+	pc.b.mu.Lock()
+	rps := pc.b.pool.settings.RefillPerSecond
+	pc.b.mu.Unlock()
+	if rps != 0 {
+		t.Fatalf("corrupt pause file must block refill resume: got rps=%v", rps)
+	}
+	if _, err := pc.b.setAutopilotPause("a", false); err == nil {
+		t.Fatal("setAutopilotPause must refuse to overwrite corrupt file")
+	}
+	gotRaw, err := os.ReadFile(pausePath)
+	if err != nil || string(gotRaw) != string(corruptRaw) {
+		t.Fatalf("corrupt file was modified: %q err=%v", string(gotRaw), err)
+	}
+	doc := map[string]any{}
+	hotels := []map[string]any{{"id": "a"}}
+	pc.b.mu.Lock()
+	pc.b.remediateDocLocked(doc, hotels)
+	pc.b.mu.Unlock()
+	rem, _ := doc["autopilot_remediate"].(map[string]any)
+	if rem["pause_file_corrupt"] != true {
+		t.Fatalf("expected pause_file_corrupt=true in remediateDocLocked, got %v", rem)
+	}
+	if hotels[0]["autopilot_pause"] != true {
+		t.Fatalf("expected hotel autopilot_pause=true when pause file is corrupt, got %v", hotels[0])
 	}
 }
 
