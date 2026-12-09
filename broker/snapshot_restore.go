@@ -157,17 +157,22 @@ func (b *broker) snapshotStoreResolveRef(guestID, ref string) (*hotel, string, b
 // empty list is known.
 func (b *broker) snapshotStoreRestorableIDs(guestID string) ([]string, bool) {
 	s := b.vms
-	if s == nil || s.st == nil || !s.st.snapRestoreOn.Load() || guestID == "" {
-		return []string{}, true
+	if s == nil || s.st == nil || guestID == "" {
+		return []string{}, true // Hippius storage not configured: no restore path exists
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.st
 	ss := st.snap
-	if ss != nil && ss.err == nil && (!ss.restoreOn || !slices.Contains(ss.guests, guestID)) {
-		return []string{}, true
+	// A fenced VM storage or snapshot catalog leaves the restore flag false, but the
+	// catalog's true contents are then unknown: never report that as "no copy".
+	if st.err != nil || ss == nil || ss.err != nil {
+		return []string{}, false
 	}
-	if !s.storageLiveLocked() || ss == nil || ss.err != nil {
+	if !st.snapRestoreOn.Load() || !ss.restoreOn || !slices.Contains(ss.guests, guestID) {
+		return []string{}, true // restore off (or not for this guest): no Hippius fork path
+	}
+	if !s.storageLiveLocked() {
 		return []string{}, false
 	}
 	if ok, _ := s.storageHealthLocked(); !ok {

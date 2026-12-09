@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -139,5 +140,17 @@ func TestSnapshotListIncludesRestorableSnapshotIDs(t *testing.T) {
 	}
 	if rest3 := toStringSlice(doc3["restorable_snapshot_ids"]); len(rest3) != 0 || doc3["restorable_known"] != false {
 		t.Fatalf("unhealthy store: restorable=%v known=%v, want [] false", rest3, doc3["restorable_known"])
+	}
+
+	// A catalog that cannot be read is fenced (restore flag left false): its contents are
+	// unknown, so the list must not read as known-empty either.
+	st.s.mu.Lock()
+	st.s.st.signerOK = true
+	st.s.st.snap.err = errors.New("snapshot-store.json: not a version 1 snapshot-store document")
+	st.s.st.snapRestoreOn.Store(false)
+	st.s.mu.Unlock()
+	_, doc4 := st.call(t, "key1", "GET", "/v1/snapshots", nil)
+	if doc4["restorable_known"] != false {
+		t.Fatalf("fenced catalog: restorable_known=%v, want false", doc4["restorable_known"])
 	}
 }
