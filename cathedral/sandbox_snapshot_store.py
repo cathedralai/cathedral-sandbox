@@ -26,7 +26,7 @@ import re
 import stat
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -202,7 +202,7 @@ def _sanitize_entry(snap_id: str, entry: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _fsync_dir(directory: Path) -> None:
+def fsync_dir(directory: Path) -> None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
         fd = os.open(directory, flags)
@@ -219,6 +219,9 @@ def _fsync_dir(directory: Path) -> None:
             pass
 
 
+_fsync_dir = fsync_dir
+
+
 class SnapshotIndexStore:
     """Atomic per-boot JSON index for committed snapshots (`$ROOM_DATA_DIR/snapshots`)."""
 
@@ -228,6 +231,7 @@ class SnapshotIndexStore:
         self.index_path = self.root / INDEX_FILENAME
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, Any]] = {}
+        self._dirty: bool = False
         self.corrupt: bool = False
         self.unknown_schema: bool = False
         self.corrupt_reason: str | None = None
@@ -293,6 +297,7 @@ class SnapshotIndexStore:
             self.corrupt = False
             self.unknown_schema = False
             self.corrupt_reason = None
+            self._dirty = False
             try:
                 raw = self.index_path.read_text(encoding="utf-8")
             except FileNotFoundError:
@@ -367,6 +372,7 @@ class SnapshotIndexStore:
                 pass
             raise
         self._entries = entries
+        self._dirty = False
 
     def put(self, snapshot_id: str, entry: Mapping[str, Any]) -> None:
         """Atomically persist one committed snapshot entry."""
@@ -388,22 +394,118 @@ class SnapshotIndexStore:
             updated[snapshot_id]["offload"] = clean_offload
             self._write_locked(updated)
 
-    def delete(self, snapshot_id: str) -> None:
-        """Atomically remove *snapshot_id* from the persisted index if present."""
+    def delete(self, snapshot_id: str) -> bool:
+        """Remove *snapshot_id*'s tar (if still on disk) and remove it from the index.
+
+        Unlinks the tar file first to free scratch space before rewriting ``index.json``.
+        If persisting ``index.json`` fails with ``OSError`` (e.g. ENOSPC), keeps in-memory
+        state consistent, marks the index dirty for later flush, logs an alert, and returns
+        ``False`` rather than raising.
+        """
         with self._lock:
-            if snapshot_id not in self._entries:
-                return
+            entry = self._entries.get(snapshot_id)
+            if entry is None:
+                return True
+            tar_path = resolve_safe_tar_path(self.root, entry.get("work_archive_relpath"))
+            if tar_path is not None and stat_regular_nofollow(tar_path) is not None:
+                try:
+                    tar_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    print(
+                        f"ALERT cathedral-sandbox: failed to unlink tar for deleted snapshot {snapshot_id} "
+                        f"({exc.__class__.__name__}: {exc})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             updated = copy.deepcopy(self._entries)
             updated.pop(snapshot_id, None)
-            self._write_locked(updated)
+            try:
+                self._write_locked(updated)
+                return True
+            except OSError as exc:
+                self._entries = updated
+                self._dirty = True
+                print(
+                    f"ALERT cathedral-sandbox: failed to persist snapshot index after deleting {snapshot_id} "
+                    f"({exc.__class__.__name__}: {exc}); in-memory state updated and flush deferred",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return False
 
-    def replace_all(self, entries: Mapping[str, Mapping[str, Any]]) -> None:
+    def replace_all(self, entries: Mapping[str, Mapping[str, Any]]) -> bool:
         """Atomically replace the persisted index (used after startup pruning)."""
         with self._lock:
             cleaned: dict[str, dict[str, Any]] = {
                 str(sid): copy.deepcopy(dict(val)) for sid, val in entries.items()
             }
-            self._write_locked(cleaned)
+            try:
+                self._write_locked(cleaned)
+                return True
+            except OSError as exc:
+                self._entries = cleaned
+                self._dirty = True
+                print(
+                    f"ALERT cathedral-sandbox: failed to persist pruned snapshot index "
+                    f"({exc.__class__.__name__}: {exc}); in-memory state updated and flush deferred",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return False
+
+    def flush_if_dirty(self) -> bool:
+        """Retry persisting the in-memory index after an earlier disk-full failure."""
+        with self._lock:
+            if not self._dirty or self.corrupt:
+                return True
+            try:
+                self._write_locked(copy.deepcopy(self._entries))
+                return True
+            except OSError as exc:
+                print(
+                    f"ALERT cathedral-sandbox: deferred snapshot index flush failed "
+                    f"({exc.__class__.__name__}: {exc}); will retry on next sweep",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return False
+
+    def referenced_tar_names(self) -> set[str]:
+        """Tar basenames currently referenced by entries in the index."""
+        with self._lock:
+            return {
+                Path(entry["work_archive_relpath"]).name
+                for entry in self._entries.values()
+                if isinstance(entry.get("work_archive_relpath"), str)
+            }
+
+    def expired_entries(
+        self,
+        *,
+        exclude_ids: set[str] | frozenset[str] = frozenset(),
+        now: datetime | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Return persisted entries not in *exclude_ids* whose TTL has elapsed."""
+        current = now if now is not None else datetime.now(timezone.utc)
+        out: list[tuple[str, dict[str, Any]]] = []
+        with self._lock:
+            if self.corrupt:
+                return out
+            for snap_id, entry in self._entries.items():
+                if snap_id in exclude_ids:
+                    continue
+                try:
+                    created_at = datetime.fromisoformat(str(entry["created_at"]))
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    ttl_seconds = int(entry["ttl_seconds"])
+                    if ttl_seconds < 1:
+                        continue
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if current >= created_at + timedelta(seconds=ttl_seconds):
+                    out.append((snap_id, copy.deepcopy(entry)))
+        return out
 
     def named_images(self) -> set[str]:
         """Snapshot image tags currently recorded in the index."""
@@ -422,6 +524,7 @@ __all__ = [
     "SnapshotIndexStore",
     "TARS_SUBDIR",
     "api_key_sha256",
+    "fsync_dir",
     "is_valid_committed_image_id",
     "is_valid_sha256_hex",
     "is_valid_snapshot_id",

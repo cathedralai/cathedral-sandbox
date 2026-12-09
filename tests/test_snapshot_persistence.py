@@ -2,22 +2,25 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from cathedral.sandbox_api import ApiKey, CreateSandboxRequest, ImageSource, Resources
+from cathedral import sandbox_provider
+from cathedral.sandbox_api import ApiKey, CreateSandboxRequest, ImageSource, Resources, SnapshotRecord
 from cathedral.sandbox_guest import DockerClient, DockerGuestProvider
 from cathedral.sandbox_owner import owner_id
-from cathedral.sandbox_provider import InMemorySandboxProvider, QuotaLimits, SandboxOpError
+from cathedral.sandbox_provider import InMemorySandboxProvider, QuotaLimits
 from cathedral.sandbox_server import SandboxApplication
 from cathedral.sandbox_snapshot_store import (
     INDEX_FILENAME,
@@ -25,7 +28,7 @@ from cathedral.sandbox_snapshot_store import (
     SnapshotIndexStore,
     api_key_sha256,
 )
-from tests.fake_docker_cli import FakeDocker, install as install_fake_docker
+from tests.fake_docker_cli import install as install_fake_docker
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 KIT = REPO_ROOT / "room-kit"
@@ -259,12 +262,13 @@ def test_kill9_during_capture_never_persists_uncommitted_entry_and_cleans_orphan
     idx = store_dir / INDEX_FILENAME
     assert not idx.exists() or json.loads(idx.read_text())["snapshots"] == {}
 
-    # Also drop a stale orphan tar (> 60 s old) and an uncommitted entry (missing committed_image_id)
-    # plus an orphan cathedral-snap image.
+    # Drop a brand-new (0s old, NOT aged) leftover partial .tmp from a mid-tar SIGKILL,
+    # a brand-new (0s old, NOT aged) unindexed orphan .tar.gz from a mid-commit SIGKILL,
+    # an uncommitted entry (missing committed_image_id), and an orphan cathedral-snap image.
+    partial_tmp = store_dir / "tars" / ".snap_crashmid0001.tar.gz.99999.1.tmp"
+    partial_tmp.write_bytes(b"half-written-gzip-stream")
     orphan_tar = store_dir / "tars" / "snap_orphan000001.tar.gz"
-    orphan_tar.write_bytes(b"partial-tar")
-    old_ts = time.time() - 120
-    os.utime(orphan_tar, (old_ts, old_ts))
+    orphan_tar.write_bytes(b"unindexed-tar")
     docker.add_image("cathedral-snap-snap_orphan000001:latest")
     idx.write_text(
         json.dumps(
@@ -289,11 +293,155 @@ def test_kill9_during_capture_never_persists_uncommitted_entry_and_cleans_orphan
         p2._reconcile_snapshot_images()  # noqa: SLF001
         app2 = SandboxApplication(p2)
         assert json.loads(app2.dispatch("GET", "/v1/snapshots", hdrs, b"").body)["snapshots"] == []
+        assert not partial_tmp.exists()
         assert not orphan_tar.exists()
         assert "cathedral-snap-snap_orphan000001:latest" not in docker.state["images"]
     finally:
         p2.close()
         p1.close()
+
+
+def test_atomic_tmp_write_rename_and_cleanup_on_capture_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-capture writes go to a same-dir 0600 .tmp file and atomically rename on completion."""
+    docker = install_fake_docker(tmp_path, monkeypatch)
+    docker.add_image("alpine:3.20")
+    store_dir = tmp_path / "snapshots"
+    owners = tmp_path / "image-owners" / "image-owners.json"
+    p = _make_provider(tmp_path, monkeypatch, store_dir=store_dir, owners_file=owners)
+    try:
+        app = SandboxApplication(p)
+        hdrs = {"Authorization": f"Bearer {KEY1}", "X-Cathedral-Guest": "g1"}
+        sid = json.loads(
+            app.dispatch(
+                "POST",
+                "/v1/sandboxes",
+                hdrs,
+                json.dumps({"image": "alpine:3.20", "resources": {"vcpu": 1, "memory_gib": 1, "disk_gib": 5}}).encode(),
+            ).body
+        )["id"]
+        assert app.dispatch("PUT", f"/v1/sandboxes/{sid}/files?path=/work/f.txt", hdrs, b"atomic-tar-payload").status == 200
+
+        real_write = sandbox_provider._write_work_archive  # noqa: SLF001
+        observed: dict = {}
+
+        def spying_write(src: Path, dest: Path, **kw) -> None:
+            observed["dest"] = dest
+            observed["mode_before"] = stat.S_IMODE(dest.stat().st_mode)
+            observed["tars_during"] = sorted(f.name for f in (store_dir / "tars").iterdir())
+            real_write(src, dest, **kw)
+
+        monkeypatch.setattr(sandbox_provider, "_write_work_archive", spying_write)
+        snap_resp = app.dispatch("POST", f"/v1/sandboxes/{sid}/snapshot", hdrs, json.dumps({"ttl_seconds": 3600}).encode())
+        assert snap_resp.status == 202, snap_resp.body
+        snap_id = json.loads(snap_resp.body)["result"]["snapshot_id"]
+
+        assert observed["dest"].parent == store_dir / "tars"
+        assert observed["dest"].name.startswith(f".{snap_id}.tar.gz.")
+        assert observed["dest"].name.endswith(".tmp")
+        assert observed["mode_before"] == 0o600
+        # Final .tar.gz did not exist while tar was being written.
+        assert f"{snap_id}.tar.gz" not in observed["tars_during"]
+        # After completion, tmp is gone and final .tar.gz is 0600.
+        assert not observed["dest"].exists()
+        final_tar = store_dir / "tars" / f"{snap_id}.tar.gz"
+        assert final_tar.is_file()
+        assert stat.S_IMODE(final_tar.stat().st_mode) == 0o600
+
+        # Error mid-tar must clean up .tmp and never leave a partial .tar.gz behind.
+        failed_dest: list[Path] = []
+
+        def failing_write(src: Path, dest: Path, **kw) -> None:
+            failed_dest.append(dest)
+            dest.write_bytes(b"partial-bytes-before-crash")
+            raise OSError(errno.EIO, "simulated mid-tar disk error")
+
+        monkeypatch.setattr(sandbox_provider, "_write_work_archive", failing_write)
+        fail_resp = app.dispatch("POST", f"/v1/sandboxes/{sid}/snapshot", hdrs, json.dumps({"ttl_seconds": 3600}).encode())
+        assert fail_resp.status == 502
+        assert len(failed_dest) == 1
+        assert not failed_dest[0].exists()
+        # Only the first successful snapshot's tar exists; zero .tmp files left behind.
+        assert sorted(f.name for f in (store_dir / "tars").iterdir()) == [f"{snap_id}.tar.gz"]
+    finally:
+        p.close()
+
+
+def test_periodic_orphan_sweep_cleans_fresh_tmp_and_orphan_tar_without_touching_active_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Periodic sweep cleans 0s-old stale .tmp and unindexed .tar.gz without deleting an active capture's .tmp."""
+    docker = install_fake_docker(tmp_path, monkeypatch)
+    docker.add_image("alpine:3.20")
+    store_dir = tmp_path / "snapshots"
+    owners = tmp_path / "image-owners" / "image-owners.json"
+    p = _make_provider(tmp_path, monkeypatch, store_dir=store_dir, owners_file=owners)
+    try:
+        app = SandboxApplication(p)
+        hdrs = {"Authorization": f"Bearer {KEY1}", "X-Cathedral-Guest": "g1"}
+        sid = json.loads(
+            app.dispatch(
+                "POST",
+                "/v1/sandboxes",
+                hdrs,
+                json.dumps({"image": "alpine:3.20", "resources": {"vcpu": 1, "memory_gib": 1, "disk_gib": 5}}).encode(),
+            ).body
+        )["id"]
+        assert app.dispatch("PUT", f"/v1/sandboxes/{sid}/files?path=/work/a.txt", hdrs, b"live-capture-data").status == 200
+
+        real_write = sandbox_provider._write_work_archive  # noqa: SLF001
+        entered = threading.Event()
+        release = threading.Event()
+        active_tmp: list[Path] = []
+        outcome: list[dict] = []
+
+        def gated_write(src: Path, dest: Path, **kw) -> None:
+            active_tmp.append(dest)
+            entered.set()
+            assert release.wait(10)
+            real_write(src, dest, **kw)
+
+        monkeypatch.setattr(sandbox_provider, "_write_work_archive", gated_write)
+
+        def run_snap() -> None:
+            resp = app.dispatch("POST", f"/v1/sandboxes/{sid}/snapshot", hdrs, json.dumps({"ttl_seconds": 3600}).encode())
+            outcome.append({"status": resp.status, "body": json.loads(resp.body)})
+
+        worker = threading.Thread(target=run_snap, daemon=True)
+        worker.start()
+        try:
+            assert entered.wait(10)
+            assert len(active_tmp) == 1
+            assert active_tmp[0].is_file()
+
+            # Drop 0s-old stale .tmp, 0s-old unindexed orphan .tar.gz, and a symlink pointing outside.
+            stale_tmp = store_dir / "tars" / ".snap_deadproc0001.tar.gz.42424.1.tmp"
+            stale_tmp.write_bytes(b"stale-tmp-0s-old")
+            orphan_tar = store_dir / "tars" / "snap_orphanlive01.tar.gz"
+            orphan_tar.write_bytes(b"orphan-tar-0s-old")
+            outside = tmp_path / "do-not-delete.bin"
+            outside.write_bytes(b"keep-me")
+            sym_tmp = store_dir / "tars" / ".snap_evil.tar.gz.1.1.tmp"
+            os.symlink(outside, sym_tmp)
+
+            # Periodic sweep while the active capture is mid-tar:
+            p.sweep()
+
+            assert not stale_tmp.exists(), "0s-old stale .tmp was not swept periodically"
+            assert not orphan_tar.exists(), "0s-old unindexed orphan tar was not swept periodically"
+            assert outside.read_bytes() == b"keep-me", "symlink target was modified/deleted"
+            assert active_tmp[0].is_file(), "periodic sweep deleted an actively-being-written tmp file"
+        finally:
+            release.set()
+            worker.join(10)
+
+        assert len(outcome) == 1 and outcome[0]["status"] == 202, outcome
+        snap_id = outcome[0]["body"]["result"]["snapshot_id"]
+        assert (store_dir / "tars" / f"{snap_id}.tar.gz").is_file()
+        assert not active_tmp[0].exists()
+    finally:
+        p.close()
 
 
 # ---------------------------------------------------------------- 5. Unmatched api_key_sha256 negative test (Finding 4)
@@ -334,6 +482,242 @@ def test_unmatched_api_key_sha256_never_restored_or_exposed(
         p2.close()
 
 
+def test_unmatched_key_expired_pruned_and_non_expired_kept_until_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TTL check runs before unmatched-key skip: expired unmatched entries are pruned; non-expired stay unloaded until TTL."""
+    docker = install_fake_docker(tmp_path, monkeypatch)
+    docker.add_image("alpine:3.20")
+    store_dir = tmp_path / "snapshots"
+    owners = tmp_path / "image-owners" / "image-owners.json"
+
+    p1 = _make_provider(tmp_path, monkeypatch, keys=(KEY1,), store_dir=store_dir, owners_file=owners)
+    _, snap_exp = _create_and_snapshot(p1, api_key=KEY1, guest="g1", ttl_seconds=60)
+    _, snap_live = _create_and_snapshot(p1, api_key=KEY1, guest="g1", ttl_seconds=3600)
+    exp_id = snap_exp["snapshot_id"]
+    live_id = snap_live["snapshot_id"]
+    p1.close()
+
+    # Backdate snap_exp past its TTL in index.json while leaving snap_live unexpired.
+    index_path = store_dir / INDEX_FILENAME
+    doc = json.loads(index_path.read_text(encoding="utf-8"))
+    doc["snapshots"][exp_id]["created_at"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    index_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    # Restart with ONLY KEY2 configured — neither snapshot's api_key_sha256 matches a configured key.
+    p2 = _make_provider(tmp_path, monkeypatch, keys=(KEY2,), store_dir=store_dir, owners_file=owners)
+    try:
+        # Expired unmatched-key entry MUST be pruned immediately (tar + image + index entry).
+        assert not (store_dir / "tars" / f"{exp_id}.tar.gz").exists()
+        assert f"cathedral-snap-{exp_id}:latest" not in docker.state["images"]
+        persisted = json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+        assert exp_id not in persisted
+
+        # Non-expired unmatched-key entry MUST NOT be restored/exposed, and MUST remain on disk until TTL expires.
+        assert live_id in persisted
+        assert (store_dir / "tars" / f"{live_id}.tar.gz").is_file()
+        assert f"cathedral-snap-{live_id}:latest" in docker.state["images"]
+        assert live_id not in p2._inner._snapshots  # noqa: SLF001
+        app2 = SandboxApplication(p2)
+        hdrs2 = {"Authorization": f"Bearer {KEY2}", "X-Cathedral-Guest": "g1"}
+        assert json.loads(app2.dispatch("GET", "/v1/snapshots", hdrs2, b"").body)["snapshots"] == []
+
+        # Periodic sweep while snap_live is still within TTL must keep it intact.
+        p2.sweep()
+        assert (store_dir / "tars" / f"{live_id}.tar.gz").is_file()
+        assert live_id in json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+
+        # Once snap_live passes its TTL while running, periodic sweep prunes it too.
+        assert p2._snapshot_store is not None  # noqa: SLF001
+        p2._snapshot_store._entries[live_id]["created_at"] = (  # noqa: SLF001
+            datetime.now(timezone.utc) - timedelta(hours=2)
+        ).isoformat()
+        p2.sweep()
+        assert not (store_dir / "tars" / f"{live_id}.tar.gz").exists()
+        assert f"cathedral-snap-{live_id}:latest" not in docker.state["images"]
+        assert live_id not in json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+    finally:
+        p2.close()
+
+
+# ---------------------------------------------------------------- 5b. Disk-full (ENOSPC) resilience on delete & GC sweep
+
+
+def test_store_delete_unlinks_tar_first_and_survives_enospc_without_500(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """store.delete unlinks the tar before rewriting index.json and handles ENOSPC without returning 500."""
+    docker = install_fake_docker(tmp_path, monkeypatch)
+    docker.add_image("alpine:3.20")
+    store_dir = tmp_path / "snapshots"
+    owners = tmp_path / "image-owners" / "image-owners.json"
+
+    p1 = _make_provider(tmp_path, monkeypatch, store_dir=store_dir, owners_file=owners)
+    try:
+        _, snap_direct = _create_and_snapshot(p1, api_key=KEY1, guest="g1", ttl_seconds=3600)
+        _, snap_api = _create_and_snapshot(p1, api_key=KEY1, guest="g1", ttl_seconds=3600)
+        _, snap_keep = _create_and_snapshot(p1, api_key=KEY1, guest="g1", ttl_seconds=3600)
+        direct_id = snap_direct["snapshot_id"]
+        api_id = snap_api["snapshot_id"]
+        keep_id = snap_keep["snapshot_id"]
+
+        store = p1._snapshot_store  # noqa: SLF001
+        assert store is not None
+        direct_tar = store_dir / "tars" / f"{direct_id}.tar.gz"
+        api_tar = store_dir / "tars" / f"{api_id}.tar.gz"
+        assert direct_tar.is_file() and api_tar.is_file()
+
+        real_write = store._write_locked  # noqa: SLF001
+        tar_deleted_before_index_write: list[bool] = []
+
+        def enospc_write(entries: dict) -> None:
+            tar_deleted_before_index_write.append(not direct_tar.exists())
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(store, "_write_locked", enospc_write)
+        capsys.readouterr()
+
+        # 1) Direct store.delete: must unlink tar BEFORE attempting index write, and must not raise on ENOSPC.
+        ok = store.delete(direct_id)
+        assert ok is False
+        assert tar_deleted_before_index_write == [True]
+        assert not direct_tar.exists()
+        assert direct_id not in store._entries  # noqa: SLF001
+        assert f"cathedral-snap-{direct_id}:latest" not in store.named_images()
+        assert f"{direct_id}.tar.gz" not in store.referenced_tar_names()
+        assert store._dirty is True  # noqa: SLF001
+        assert "ALERT" in capsys.readouterr().err
+
+        # 2) HTTP DELETE /v1/snapshots/{id} under ENOSPC: must return 200 (never 500), remove tar + image.
+        app1 = SandboxApplication(p1)
+        hdrs = {"Authorization": f"Bearer {KEY1}", "X-Cathedral-Guest": "g1"}
+        del_resp = app1.dispatch("DELETE", f"/v1/snapshots/{api_id}", hdrs, b"")
+        assert del_resp.status == 200, del_resp.body
+        assert json.loads(del_resp.body)["deleted"] is True
+        assert not api_tar.exists()
+        assert f"cathedral-snap-{api_id}:latest" not in docker.state["images"]
+        assert api_id not in store._entries  # noqa: SLF001
+
+        # Also clean direct_id from live state so we can simulate a clean restart with stale on-disk index.json.
+        p1.delete_snapshot(direct_id, owner=owner_id(KEY1, "g1"))
+
+        # Confirm on-disk index.json is still stale (disk was full during deletes).
+        index_path = store_dir / INDEX_FILENAME
+        stale_doc = json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+        assert api_id in stale_doc and direct_id in stale_doc and keep_id in stale_doc
+
+        # 3) Reload on restart handles stale entries (missing tars) cleanly and keeps surviving snapshot.
+        monkeypatch.setattr(store, "_write_locked", real_write)
+        p2 = _make_provider(tmp_path, monkeypatch, store_dir=store_dir, owners_file=owners)
+        try:
+            app2 = SandboxApplication(p2)
+            listed = json.loads(app2.dispatch("GET", "/v1/snapshots", hdrs, b"").body)["snapshots"]
+            assert [s["snapshot_id"] for s in listed] == [keep_id]
+            cleaned_doc = json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+            assert list(cleaned_doc.keys()) == [keep_id]
+        finally:
+            p2.close()
+    finally:
+        p1.close()
+
+
+def test_gc_sweep_continues_after_enospc_on_index_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An ENOSPC / OSError on index writes during GC sweep must not abort sweeping remaining expired snapshots."""
+    docker = install_fake_docker(tmp_path, monkeypatch)
+    docker.add_image("alpine:3.20")
+    store_dir = tmp_path / "snapshots"
+    owners = tmp_path / "image-owners" / "image-owners.json"
+
+    p = _make_provider(tmp_path, monkeypatch, store_dir=store_dir, owners_file=owners)
+    try:
+        snaps = [
+            _create_and_snapshot(p, api_key=KEY1, guest="g1", ttl_seconds=60)[1]["snapshot_id"]
+            for _ in range(3)
+        ]
+        # Expire all 3 snapshots in memory.
+        past = datetime.now(timezone.utc) - timedelta(hours=2)
+        with p._inner._lock:  # noqa: SLF001
+            for sid in snaps:
+                tar_path, rec = p._inner._snapshots[sid]  # noqa: SLF001
+                p._inner._snapshots[sid] = (  # noqa: SLF001
+                    tar_path,
+                    SnapshotRecord(
+                        snapshot_id=rec.snapshot_id,
+                        size_bytes=rec.size_bytes,
+                        ttl_seconds=rec.ttl_seconds,
+                        created_at=past,
+                        name=rec.name,
+                        labels=rec.labels,
+                    ),
+                )
+
+        store = p._snapshot_store  # noqa: SLF001
+        assert store is not None
+        real_write = store._write_locked  # noqa: SLF001
+
+        def enospc_write(entries: dict) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(store, "_write_locked", enospc_write)
+        capsys.readouterr()
+
+        # Sweep must NOT raise and must finish cleaning ALL 3 expired snapshots.
+        p.sweep()
+        err_out = capsys.readouterr().err
+        assert "ALERT" in err_out
+        for sid in snaps:
+            assert not (store_dir / "tars" / f"{sid}.tar.gz").exists()
+            assert f"cathedral-snap-{sid}:latest" not in docker.state["images"]
+            assert sid not in p._snapshot_images  # noqa: SLF001
+            assert sid not in store._entries  # noqa: SLF001
+        assert store._dirty is True  # noqa: SLF001
+
+        # Once disk space returns, next sweep flushes the deferred empty index to disk.
+        monkeypatch.setattr(store, "_write_locked", real_write)
+        p.sweep()
+        assert store._dirty is False  # noqa: SLF001
+        assert json.loads((store_dir / INDEX_FILENAME).read_text(encoding="utf-8"))["snapshots"] == {}
+
+        # Defense-in-depth: even if store.delete itself raises OSError on one entry, GC still sweeps the rest.
+        snaps2 = [
+            _create_and_snapshot(p, api_key=KEY1, guest="g1", ttl_seconds=60)[1]["snapshot_id"]
+            for _ in range(2)
+        ]
+        with p._inner._lock:  # noqa: SLF001
+            for sid in snaps2:
+                tar_path, rec = p._inner._snapshots[sid]  # noqa: SLF001
+                p._inner._snapshots[sid] = (  # noqa: SLF001
+                    tar_path,
+                    SnapshotRecord(
+                        snapshot_id=rec.snapshot_id,
+                        size_bytes=rec.size_bytes,
+                        ttl_seconds=rec.ttl_seconds,
+                        created_at=past,
+                        name=rec.name,
+                        labels=rec.labels,
+                    ),
+                )
+        real_delete = store.delete
+        failed_once = {"done": False}
+
+        def flaky_delete(sid: str) -> bool:
+            if not failed_once["done"]:
+                failed_once["done"] = True
+                raise OSError(errno.ENOSPC, "simulated direct store.delete OSError")
+            return real_delete(sid)
+
+        monkeypatch.setattr(store, "delete", flaky_delete)
+        p.sweep()
+        for sid in snaps2:
+            assert not (store_dir / "tars" / f"{sid}.tar.gz").exists()
+            assert f"cathedral-snap-{sid}:latest" not in docker.state["images"]
+            assert sid not in p._snapshot_images  # noqa: SLF001
+    finally:
+        p.close()
+
+
 # ---------------------------------------------------------------- 6. Corrupt index & unknown schema fail-safe
 
 
@@ -366,11 +750,13 @@ def test_corrupt_or_unknown_schema_skips_image_reconcile(
         err_out = capsys.readouterr().err
         assert "ALERT" in err_out
         assert p2._snapshot_store is not None and p2._snapshot_store.corrupt is True  # noqa: SLF001
+        p2.sweep()
         p2._reconcile_snapshot_images()  # noqa: SLF001
         new_calls = docker.calls[calls_before:]
         rm_calls = [c for c in new_calls if len(c) >= 2 and c[0] == "image" and c[1] == "rm"]
         assert rm_calls == []
         assert image_name in docker.state["images"]
+        assert (store_dir / "tars" / f"{snap_id}.tar.gz").is_file()
 
         if mode == "corrupt_json":
             backups = list(store_dir.glob(f"{INDEX_FILENAME}.corrupt.*"))
