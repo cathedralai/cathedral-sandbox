@@ -196,6 +196,12 @@ def _sanitize_entry(snap_id: str, entry: Mapping[str, Any]) -> dict[str, Any]:
         "size_bytes": int(entry["size_bytes"]),
         "disk_cap_bytes": int(entry.get("disk_cap_bytes", entry["size_bytes"])),
     }
+    raw_base_key = entry.get("base_image_key")
+    if isinstance(raw_base_key, str) and raw_base_key and len(raw_base_key) <= 256:
+        out["base_image_key"] = raw_base_key
+    raw_base_bytes = entry.get("base_image_bytes")
+    if isinstance(raw_base_bytes, int) and not isinstance(raw_base_bytes, bool) and raw_base_bytes > 0:
+        out["base_image_bytes"] = raw_base_bytes
     offload = _sanitize_offload(entry.get("offload"))
     if offload is not None:
         out["offload"] = offload

@@ -11,6 +11,9 @@
 //	disk_tier_alerts       one OPS-ALERT line per crossing of the pool stop
 //	                       line or the create line, and one when the hotel
 //	                       is diskTierClearPts under it again. Off by default.
+//	disk_warn_used_pct     early OPS-ALERT line when room_data_used_pct reaches
+//	                       this value (e.g. 70), clearing diskTierClearPts
+//	                       under it. Nil: off by default.
 //
 // A release always writes one OPS-ALERT line (it is off unless set). Every
 // field defaults to today's behaviour, and a config reload changes it. The
@@ -30,6 +33,7 @@ const diskTierClearPts = 5.0
 
 // diskTierState is what the alerts last said for one hotel. Guarded by b.mu.
 type diskTierState struct {
+	warned        bool // said: room disk reached disk_warn_used_pct
 	poolStopped   bool // said: no ready-room refill here
 	createStopped bool // said: no new room here
 }
@@ -43,6 +47,8 @@ func checkPoolTierConfig(hc hotelConfig, rr *readyRoomsConfig) error {
 		return fmt.Errorf("pool_stop_used_pct must be absent (%v) or 1 to 99", poolDiskFullPct)
 	case bad(hc.PoolReleaseUsedPct):
 		return fmt.Errorf("pool_release_used_pct must be absent (off) or 1 to 99")
+	case bad(hc.DiskWarnUsedPct):
+		return fmt.Errorf("disk_warn_used_pct must be absent (off) or 1 to 99")
 	case hc.PoolReleaseUsedPct != nil && *hc.PoolReleaseUsedPct < poolStopLineOf(hc):
 		// Under the stop line, a released room would be made again at once.
 		return fmt.Errorf("pool_release_used_pct must be at least the pool stop line (%v)", poolStopLineOf(hc))
@@ -72,23 +78,29 @@ func poolStopLineOf(hc hotelConfig) float64 {
 	return poolDiskFullPct
 }
 
+// poolDiskStoppedNow reports whether h's disk stops ready-room refill now
+// without mutating ph.diskStop. Caller holds b.mu.
+func poolDiskStoppedNow(h *hotel, ph *poolHotel) bool {
+	if h.roomDataPct == nil {
+		return false
+	}
+	pct, line := *h.roomDataPct, poolStopLineOf(h.cfg)
+	if pct >= line {
+		return true
+	}
+	if h.cfg.PoolStopUsedPct == nil || pct < line-diskTierClearPts {
+		return false
+	}
+	return ph.diskStop
+}
+
 // poolDiskStoppedLocked reports whether h's disk stops ready-room refill
 // now. Unset pool_stop_used_pct: at 80 or more, as before. Set: refill stops
 // at the line and starts again only diskTierClearPts under it, so a hotel
 // near the line does not stop and start every health tick. No reading
 // stops nothing. Caller holds b.mu.
 func (b *broker) poolDiskStoppedLocked(h *hotel, ph *poolHotel) bool {
-	if h.roomDataPct == nil {
-		ph.diskStop = false
-		return false
-	}
-	pct, line := *h.roomDataPct, poolStopLineOf(h.cfg)
-	switch {
-	case pct >= line:
-		ph.diskStop = true
-	case h.cfg.PoolStopUsedPct == nil || pct < line-diskTierClearPts:
-		ph.diskStop = false
-	}
+	ph.diskStop = poolDiskStoppedNow(h, ph)
 	return ph.diskStop
 }
 
@@ -96,9 +108,14 @@ func (b *broker) poolDiskStoppedLocked(h *hotel, ph *poolHotel) bool {
 // setting, lowered to h's ready_rooms_cap for the key when it has one.
 // Caller holds b.mu.
 func (b *broker) poolTargetLocked(h *hotel, name string) int {
-	t := b.pool.settings.target(name)
-	if c, ok := h.cfg.ReadyRoomsCap[name]; ok && c < t {
-		return c
+	return poolTargetWithBase(h, name, b.pool.settings.target(name))
+}
+
+func poolTargetWithBase(h *hotel, name string, t int) int {
+	if len(h.cfg.ReadyRoomsCap) > 0 {
+		if c, ok := h.cfg.ReadyRoomsCap[name]; ok && c < t {
+			return c
+		}
 	}
 	return t
 }
@@ -130,15 +147,32 @@ func (b *broker) poolDiskReleaseLocked(h *hotel, ph *poolHotel) int {
 }
 
 // noteDiskTiersLocked writes the disk tier alerts of h after a health answer
-// stored its room_data_used_pct: one line when the disk reaches the pool
-// stop line or the create line (disk_admit_used_pct), one when it is
-// diskTierClearPts under again. Only with disk_tier_alerts; no reading
-// changes nothing. Caller holds b.mu.
+// stored its room_data_used_pct: one line when the disk reaches
+// disk_warn_used_pct (off unless set), and (with disk_tier_alerts) when it
+// reaches the pool stop line or the create line (disk_admit_used_pct), plus
+// one clear line when diskTierClearPts under again. No reading changes
+// nothing. Caller holds b.mu.
 func (b *broker) noteDiskTiersLocked(h *hotel) {
-	if !h.cfg.DiskTierAlerts || h.roomDataPct == nil {
+	if h.roomDataPct == nil {
 		return
 	}
 	pct, st := *h.roomDataPct, &h.diskTiers
+	if p := h.cfg.DiskWarnUsedPct; p != nil {
+		line := *p
+		switch {
+		case !st.warned && pct >= line:
+			st.warned = true
+			b.opsAlert(fmt.Sprintf("DISK TIER %s: room disk %.1f%% at or over the warn line %.0f%% (disk_warn_used_pct); %d rooms here keep running",
+				hotelAlertName(h), pct, line, len(h.rooms)))
+		case st.warned && pct < line-diskTierClearPts:
+			st.warned = false
+			b.opsAlert(fmt.Sprintf("DISK TIER %s: room disk %.1f%%, %.0f points under the warn line %.0f%%: disk warn cleared",
+				hotelAlertName(h), pct, diskTierClearPts, line))
+		}
+	}
+	if !h.cfg.DiskTierAlerts {
+		return
+	}
 	if b.pool != nil {
 		line := poolStopLineOf(h.cfg)
 		switch {

@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -1709,4 +1710,548 @@ func TestClaimSlotWaitEndsAtTheCreateDeadline(t *testing.T) {
 		t.Fatal("a free slot lost to a passed deadline")
 	}
 	b.poolClaimEnd(h)
+}
+
+// benchClaimBroker builds an in-memory broker with a mixed 6-hotel fleet:
+// 2 eligible hotels (each holding readyPerEligible ready rooms of a start key)
+// and 4 ineligible hotels (2 const/reserved, 1 without pool_start, 1 disk-stopped).
+func benchClaimBroker(readyPerEligible int) (*broker, *guestState, *poolKey) {
+	now := time.Now()
+	img := nodeImage()
+	k := &poolKey{name: "bench-desk", image: img, start: "image"}
+	pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	binding := strings.Repeat("b", 64)
+	meas := strings.Repeat("ab", 48)
+	amd := map[string]any{"product": "Genoa"}
+	highDisk := 85.0
+
+	makeHotel := func(id, reserved string, poolStart int32, diskPct *float64, ready int) (*hotel, *poolHotel) {
+		h := &hotel{
+			cfg:    hotelConfig{ID: id, Name: id, Sealed: true, ReservedFor: reserved},
+			ok:     true,
+			listOK: true,
+			slots:  100,
+			rooms:  map[string]*room{},
+			warm:   map[string]bool{img: true},
+			adm: admission{
+				attestedAt:  now,
+				checkedAt:   now,
+				measurement: meas,
+				bindingSHA:  binding,
+				amd:         amd,
+				amdBinding:  binding,
+				receiptKey:  pub,
+			},
+			roomDataPct: diskPct,
+		}
+		h.poolStart.Store(poolStart)
+		ph := &poolHotel{
+			rooms:    map[string]*poolRoom{},
+			creating: map[string]int{},
+			started:  map[*room]time.Time{},
+			listed:   true,
+			diskStop: diskPct != nil && *diskPct >= poolDiskFullPct,
+		}
+		for i := 0; i < ready; i++ {
+			hid := fmt.Sprintf("sbx-%d", i+1)
+			h.rooms[hid] = &room{h: h, hid: hid, id: id + "." + hid, guest: poolGuestID, state: stRunning, listedState: "running"}
+			ph.rooms[hid] = &poolRoom{hid: hid, key: k.name, state: poolReady, proven: true, since: now.Add(-time.Duration(ready-i) * time.Second)}
+		}
+		return h, ph
+	}
+
+	b := &broker{
+		cfg: config{SealedMeasurements: []string{meas}},
+		pool: &readyRooms{
+			keys:         []poolKey{*k},
+			journalState: "complete",
+			recentClaims: map[string][]time.Time{},
+			settings: readyRoomsSettings{
+				PerHotel:     map[string]int{k.name: 8},
+				ReserveShare: 0.25,
+			},
+			hotels: map[string]*poolHotel{},
+		},
+	}
+	specs := []struct {
+		id       string
+		reserved string
+		pstart   int32
+		diskPct  *float64
+		ready    int
+	}{
+		{"sea-1", "", 1, nil, readyPerEligible},
+		{"sea-2", "", 1, nil, readyPerEligible},
+		{"nc-sealed", "const", 1, nil, 0},
+		{"chi-sealed", "const", 1, nil, 0},
+		{"old-1", "", 0, nil, 0},
+		{"full-1", "", 1, &highDisk, 0},
+	}
+	hs := &hotelSet{list: make([]*hotel, 0, len(specs)), byID: make(map[string]*hotel, len(specs))}
+	for _, s := range specs {
+		h, ph := makeHotel(s.id, s.reserved, s.pstart, s.diskPct, s.ready)
+		hs.list = append(hs.list, h)
+		hs.byID[s.id] = h
+		b.pool.hotels[s.id] = ph
+	}
+	b.hset.Store(hs)
+	g := &guestState{cfg: guestConfig{ID: "g1"}, limits: guestLimits{ReadyRooms: true}}
+	return b, g, k
+}
+
+func BenchmarkClaimShareAllowsLocked(b *testing.B) {
+	b.Run("above_reserve", func(b *testing.B) {
+		br, g, k := benchClaimBroker(8)
+		now := time.Now()
+		br.mu.Lock()
+		defer br.mu.Unlock()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !br.claimShareAllowsLocked(g, k, now) {
+				b.Fatal("expected claim share to allow")
+			}
+		}
+	})
+	b.Run("at_reserve", func(b *testing.B) {
+		br, g, k := benchClaimBroker(2) // 4 ready total across 2 eligible hotels (target 16, reserve 4)
+		now := time.Now()
+		br.mu.Lock()
+		defer br.mu.Unlock()
+		br.pool.recentClaims[g.cfg.ID+"|"+k.name] = []time.Time{now.Add(-time.Second)}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !br.claimShareAllowsLocked(g, k, now) {
+				b.Fatal("expected claim share to allow")
+			}
+		}
+	})
+}
+
+func BenchmarkTakeReadyRoom(b *testing.B) {
+	br, g, k := benchClaimBroker(8)
+	gk := g.cfg.ID + "|" + k.name
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		take := br.takeReadyRoom(g, k, placement{}, nil, false)
+		if take == nil {
+			b.Fatal("expected ready room")
+		}
+		br.mu.Lock()
+		if ph := br.pool.hotels[take.h.cfg.ID]; ph != nil {
+			if pr := ph.rooms[take.hid]; pr != nil {
+				pr.state, pr.why = poolReady, ""
+			}
+		}
+		br.pool.recentClaims[gk] = br.pool.recentClaims[gk][:0]
+		br.mu.Unlock()
+	}
+}
+
+// newShareTestBroker builds an in-memory broker with hotels configured by specs
+// for claimShareAllowsLocked and takeReadyRoom tests.
+type shareTestHotelSpec struct {
+	id         string
+	reserved   string
+	miner      string
+	drain      bool
+	poolStart  int32
+	warm       bool
+	listed     bool
+	full       bool
+	diskPct    *float64
+	stopPct    *float64
+	diskStop   bool
+	capZero    bool
+	usedSlots  int
+	readyRooms int
+}
+
+func newShareTestBroker(k *poolKey, perHotel int, specs []shareTestHotelSpec) (*broker, *guestState, *guestState) {
+	now := time.Now()
+	pub := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	binding := strings.Repeat("b", 64)
+	meas := strings.Repeat("ab", 48)
+	amd := map[string]any{"product": "Genoa"}
+
+	b := &broker{
+		cfg: config{SealedMeasurements: []string{meas}},
+		pool: &readyRooms{
+			keys:         []poolKey{*k},
+			journalState: "complete",
+			recentClaims: map[string][]time.Time{},
+			settings: readyRoomsSettings{
+				PerHotel:     map[string]int{k.name: perHotel},
+				ReserveShare: 0.25,
+			},
+			hotels: map[string]*poolHotel{},
+		},
+	}
+	hs := &hotelSet{list: make([]*hotel, 0, len(specs)), byID: make(map[string]*hotel, len(specs))}
+	for _, s := range specs {
+		hc := hotelConfig{
+			ID:              s.id,
+			Name:            s.id,
+			Sealed:          true,
+			ReservedFor:     s.reserved,
+			MinerHotkey:     s.miner,
+			Drain:           s.drain,
+			PoolStopUsedPct: s.stopPct,
+		}
+		if s.capZero {
+			hc.ReadyRoomsCap = map[string]int{k.name: 0}
+		}
+		h := &hotel{
+			cfg:         hc,
+			ok:          true,
+			listOK:      true,
+			slots:       100,
+			rooms:       map[string]*room{},
+			warm:        map[string]bool{k.image: s.warm},
+			roomDataPct: s.diskPct,
+			adm: admission{
+				attestedAt:  now,
+				checkedAt:   now,
+				measurement: meas,
+				bindingSHA:  binding,
+				amd:         amd,
+				amdBinding:  binding,
+				receiptKey:  pub,
+			},
+		}
+		h.poolStart.Store(s.poolStart)
+		ph := &poolHotel{
+			rooms:    map[string]*poolRoom{},
+			creating: map[string]int{},
+			started:  map[*room]time.Time{},
+			listed:   s.listed,
+			full:     s.full,
+			diskStop: s.diskStop,
+		}
+		for i := 0; i < s.usedSlots; i++ {
+			cid := fmt.Sprintf("cust-%d", i+1)
+			h.rooms[cid] = &room{h: h, hid: cid, id: s.id + "." + cid, guest: "other", state: stRunning, listedState: "running"}
+		}
+		for i := 0; i < s.readyRooms; i++ {
+			hid := fmt.Sprintf("sbx-%d", i+1)
+			h.rooms[hid] = &room{h: h, hid: hid, id: s.id + "." + hid, guest: poolGuestID, state: stRunning, listedState: "running"}
+			ph.rooms[hid] = &poolRoom{hid: hid, key: k.name, state: poolReady, proven: true, since: now.Add(-time.Duration(s.readyRooms-i) * time.Second)}
+		}
+		hs.list = append(hs.list, h)
+		hs.byID[s.id] = h
+		b.pool.hotels[s.id] = ph
+	}
+	b.hset.Store(hs)
+	g1 := &guestState{cfg: guestConfig{ID: "g1"}, limits: guestLimits{ReadyRooms: true}}
+	g2 := &guestState{cfg: guestConfig{ID: "g2"}, limits: guestLimits{ReadyRooms: true}}
+	return b, g1, g2
+}
+
+// Ineligible hotels (const/reserved, no pool_start, cold image, disk-stopped,
+// guest-disallowed, cap=0, drained, miner, unlisted, <10% free slots, or
+// quarantine-full) must never inflate target in claimShareAllowsLocked.
+func TestClaimShareExcludesIneligibleHotels(t *testing.T) {
+	img := nodeImage()
+	startKey := &poolKey{name: "desk", image: img, start: "image"}
+	highDisk := 85.0
+	hystPct := 72.0
+	stopLine := 75.0
+
+	eligibleA := func(ready int) shareTestHotelSpec {
+		return shareTestHotelSpec{id: "a", poolStart: 1, warm: true, listed: true, readyRooms: ready}
+	}
+	makeIneligible := func(edit func(s *shareTestHotelSpec)) []shareTestHotelSpec {
+		out := make([]shareTestHotelSpec, 0, 5)
+		out = append(out, eligibleA(2)) // 2 of target 4 = 50%, above 25% reserve (1)
+		for i := 1; i <= 4; i++ {
+			s := shareTestHotelSpec{id: fmt.Sprintf("b%d", i), poolStart: 1, warm: true, listed: true}
+			edit(&s)
+			out = append(out, s)
+		}
+		return out
+	}
+
+	cases := []struct {
+		name         string
+		specs        []shareTestHotelSpec
+		editGuest    func(g *guestState)
+		checkBlocked bool // also check g1 is blocked once a drops to 1 ready
+	}{
+		{
+			name:         "const or reserved for another guest",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.reserved = "const" }),
+			checkBlocked: true,
+		},
+		{
+			name:         "reserved for the claiming guest itself",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.reserved = "g1" }),
+			checkBlocked: true,
+		},
+		{
+			name:         "no pool_start for start key",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.poolStart = 0 }),
+			checkBlocked: true,
+		},
+		{
+			name:         "cold image",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.warm = false }),
+			checkBlocked: true,
+		},
+		{
+			name:         "disk stop above default 80 pct",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.diskPct = &highDisk }),
+			checkBlocked: true,
+		},
+		{
+			name: "disk stop hysteresis band",
+			specs: makeIneligible(func(s *shareTestHotelSpec) {
+				s.stopPct = &stopLine
+				s.diskPct = &hystPct
+				s.diskStop = true
+			}),
+			checkBlocked: true,
+		},
+		{
+			name:         "guest hotel allowlist disallows b1..b4",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) {}),
+			editGuest:    func(g *guestState) { g.limits.Hotels = []string{"a"} },
+			checkBlocked: true,
+		},
+		{
+			name:         "ready_rooms_cap zero",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.capZero = true }),
+			checkBlocked: true,
+		},
+		{
+			name:         "drained hotel",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.drain = true }),
+			checkBlocked: true,
+		},
+		{
+			name:         "miner hotel",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.miner = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" }),
+			checkBlocked: true,
+		},
+		{
+			name:         "unlisted hotel",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.listed = false }),
+			checkBlocked: true,
+		},
+		{
+			name:         "under 10 pct free slots",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.usedSlots = 92 }),
+			checkBlocked: true,
+		},
+		{
+			name:         "quarantine full",
+			specs:        makeIneligible(func(s *shareTestHotelSpec) { s.full = true }),
+			checkBlocked: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, g1, g2 := newShareTestBroker(startKey, 4, tc.specs)
+			if tc.editGuest != nil {
+				tc.editGuest(g1)
+				tc.editGuest(g2)
+			}
+			now := time.Now()
+			gk := g1.cfg.ID + "|" + startKey.name
+			// 5 recent claims: would exceed 25% of inflated target 20 (5.0),
+			// and exceeds 25% of true target 4 (1.0).
+			b.mu.Lock()
+			for i := 0; i < 5; i++ {
+				b.pool.recentClaims[gk] = append(b.pool.recentClaims[gk], now.Add(-time.Second))
+			}
+			allowedAbove := b.claimShareAllowsLocked(g1, startKey, now)
+			b.mu.Unlock()
+			if !allowedAbove {
+				t.Fatalf("with 2 ready on eligible hotel a (target 4, reserve 1) and 4 ineligible hotels: claimShareAllowsLocked=false, want true")
+			}
+
+			// Taking a ready room succeeds and drops a from 2 to 1 ready (at the reserve).
+			take := b.takeReadyRoom(g1, startKey, placement{}, nil, false)
+			if take == nil || take.h.cfg.ID != "a" {
+				t.Fatalf("takeReadyRoom above reserve = %+v, want room on hotel a", take)
+			}
+
+			if tc.checkBlocked {
+				// Now a holds 1 ready room (== 25% of target 4): g1 (recent>=1) must go cold, g2 (recent=0) claims.
+				b.mu.Lock()
+				allowedG1 := b.claimShareAllowsLocked(g1, startKey, now)
+				allowedG2 := b.claimShareAllowsLocked(g2, startKey, now)
+				b.mu.Unlock()
+				if allowedG1 {
+					t.Fatalf("at reserve (1 of 4) with >=5 recent claims: g1 allowed, want false")
+				}
+				if !allowedG2 {
+					t.Fatalf("at reserve (1 of 4) with 0 recent claims: g2 denied, want true")
+				}
+				if got := b.takeReadyRoom(g1, startKey, placement{}, nil, false); got != nil {
+					t.Fatalf("takeReadyRoom for g1 at reserve = %+v, want nil (cold)", got)
+				}
+				if got := b.takeReadyRoom(g2, startKey, placement{}, nil, false); got == nil || got.h.cfg.ID != "a" {
+					t.Fatalf("takeReadyRoom for g2 at reserve = %+v, want reserve room on a", got)
+				}
+			}
+		})
+	}
+
+	// Disallowed hotel holding ready rooms must NOT let g1 bypass the reserve on its allowed hotel.
+	t.Run("disallowed hotel ready rooms do not bypass allowed hotel reserve", func(t *testing.T) {
+		specs := []shareTestHotelSpec{
+			{id: "a", poolStart: 1, warm: true, listed: true, readyRooms: 1}, // at reserve (1 of 4)
+			{id: "b", poolStart: 1, warm: true, listed: true, readyRooms: 4}, // disallowed for g1
+		}
+		b, g1, _ := newShareTestBroker(startKey, 4, specs)
+		g1.limits.Hotels = []string{"a"}
+		now := time.Now()
+		b.mu.Lock()
+		b.pool.recentClaims[g1.cfg.ID+"|"+startKey.name] = []time.Time{now.Add(-time.Second)}
+		allowed := b.claimShareAllowsLocked(g1, startKey, now)
+		b.mu.Unlock()
+		if allowed {
+			t.Fatal("g1 allowed at reserve on hotel a because disallowed hotel b held ready rooms")
+		}
+	})
+}
+
+// Multi-hotel sharing with multiple eligible hotels still enforces the 25%
+// reserve over the eligible fleet while ignoring const/reserved hotels.
+func TestClaimShareMultiHotelEnforcesReserve(t *testing.T) {
+	k := &poolKey{name: "desk", image: nodeImage(), start: "image"}
+	specs := []shareTestHotelSpec{
+		{id: "sea-1", poolStart: 1, warm: true, listed: true, readyRooms: 4},
+		{id: "sea-2", poolStart: 1, warm: true, listed: true, readyRooms: 4},
+		{id: "nc-sealed", reserved: "const", poolStart: 1, warm: true, listed: true},
+		{id: "chi-sealed", reserved: "const", poolStart: 1, warm: true, listed: true},
+	}
+	// Eligible target = 4 + 4 = 8; reserve = 25% of 8 = 2.
+	b, g1, g2 := newShareTestBroker(k, 4, specs)
+
+	// g1 claims 6 rooms (ready: 8 -> 2), leaving the 2-room reserve.
+	for i := 1; i <= 6; i++ {
+		if take := b.takeReadyRoom(g1, k, placement{}, nil, false); take == nil {
+			t.Fatalf("g1 claim %d of 6 returned nil, want a ready room", i)
+		}
+	}
+	// At ready == 2 (== reserve of 2), g1 has 6 recent claims -> goes cold.
+	if take := b.takeReadyRoom(g1, k, placement{}, nil, false); take != nil {
+		t.Fatalf("g1 claim 7 at reserve took %+v, want nil (reserve kept)", take)
+	}
+	// g2 has 0 recent claims -> can claim up to reserve (2 rooms).
+	for i := 1; i <= 2; i++ {
+		if take := b.takeReadyRoom(g2, k, placement{}, nil, false); take == nil {
+			t.Fatalf("g2 reserve claim %d of 2 returned nil, want reserve room", i)
+		}
+	}
+	// Pool is now empty.
+	if take := b.takeReadyRoom(g2, k, placement{}, nil, false); take != nil {
+		t.Fatalf("g2 claim after pool empty took %+v, want nil", take)
+	}
+}
+
+// Edge cases: 0 eligible hotels / target == 0.
+func TestClaimShareEdgeCases(t *testing.T) {
+	k := &poolKey{name: "desk", image: nodeImage(), start: "image"}
+	highDisk := 85.0
+
+	t.Run("zero eligible hotels and zero ready rooms", func(t *testing.T) {
+		specs := []shareTestHotelSpec{
+			{id: "nc-sealed", reserved: "const", poolStart: 1, warm: true, listed: true},
+			{id: "old-1", poolStart: 0, warm: true, listed: true},
+		}
+		b, g1, _ := newShareTestBroker(k, 4, specs)
+		b.mu.Lock()
+		allowed := b.claimShareAllowsLocked(g1, k, time.Now())
+		b.mu.Unlock()
+		if allowed {
+			t.Fatal("target=0, ready=0: claimShareAllowsLocked=true, want false")
+		}
+		if take := b.takeReadyRoom(g1, k, placement{}, nil, false); take != nil {
+			t.Fatalf("takeReadyRoom=%+v, want nil", take)
+		}
+	})
+
+	t.Run("zero eligible hotels with per_hotel zero", func(t *testing.T) {
+		specs := []shareTestHotelSpec{
+			{id: "a", poolStart: 1, warm: true, listed: true},
+		}
+		b, g1, _ := newShareTestBroker(k, 0, specs)
+		b.mu.Lock()
+		allowed := b.claimShareAllowsLocked(g1, k, time.Now())
+		b.mu.Unlock()
+		if allowed {
+			t.Fatal("per_hotel=0, ready=0: claimShareAllowsLocked=true, want false")
+		}
+	})
+
+	t.Run("disk-stopped hotel still drains existing ready rooms", func(t *testing.T) {
+		// Hotel a crossed pool_stop_used_pct (target=0) while still holding 2
+		// live ready rooms and still admitting rooms (admissibleFree > 0).
+		specs := []shareTestHotelSpec{
+			{id: "a", poolStart: 1, warm: true, listed: true, diskPct: &highDisk, diskStop: true, readyRooms: 2},
+		}
+		b, g1, _ := newShareTestBroker(k, 4, specs)
+		for i := 1; i <= 2; i++ {
+			if take := b.takeReadyRoom(g1, k, placement{}, nil, false); take == nil || take.h.cfg.ID != "a" {
+				t.Fatalf("drain ready room %d of 2 on disk-stopped hotel: got %+v, want room on a", i, take)
+			}
+		}
+		b.mu.Lock()
+		allowed := b.claimShareAllowsLocked(g1, k, time.Now())
+		b.mu.Unlock()
+		if allowed {
+			t.Fatal("after draining all ready rooms with target=0: claimShareAllowsLocked=true, want false")
+		}
+	})
+}
+
+// End-to-end HTTP claim test: const/reserved hotels in the fleet do not inflate
+// the reserve target on the live claim path.
+func TestShareWithReservedHotelsDoesNotInflateReserve(t *testing.T) {
+	cc := newClaimChain(t, []string{"a", "nc-sealed", "chi-sealed", "res-3", "res-4"}, 0, func(c *config) {
+		c.Guests[1].ReadyRooms = true
+		c.Guests = append(c.Guests, guestConfig{ID: "const", KeySHA256: sha("const-key")})
+		for i := range c.Hotels {
+			if c.Hotels[i].ID != "a" {
+				c.Hotels[i].ReservedFor = "const"
+			}
+		}
+	})
+	cc.target(4)
+	cc.fill("a", 4)
+	// Step the reserved hotels so they sit in b.pool.hotels as in production.
+	for _, id := range []string{"nc-sealed", "chi-sealed", "res-3", "res-4"} {
+		cc.step(id)
+	}
+	// Seed 5 recent claims for g1: with the old bug, target=20 (reserve=5),
+	// so even the very first create with 4/4 ready rooms on hotel a went cold.
+	cc.b.mu.Lock()
+	now := time.Now()
+	for i := 0; i < 5; i++ {
+		cc.b.pool.recentClaims["g1|node-22"] = append(cc.b.pool.recentClaims["g1|node-22"], now.Add(-time.Second))
+	}
+	cc.b.mu.Unlock()
+
+	for i := 1; i <= 3; i++ {
+		if r := cc.create(context.Background(), "key1", fmt.Sprintf("K%d", i), claimCreateBody("a")); r.status != 201 || cc.claimsOn("a") != i {
+			t.Fatalf("claim %d of g1: %d %s, %d claims on a", i, r.status, r.body, cc.claimsOn("a"))
+		}
+	}
+	// 1 ready room left (25% of eligible target 4): g1 goes cold, g2 claims reserve.
+	creates := cc.hotelCreates("a")
+	r := cc.create(context.Background(), "key1", "K4", claimCreateBody("a"))
+	if r.status != 201 || cc.claimsOn("a") != 3 || cc.hotelCreates("a") != creates+1 || cc.counts("a").ready != 1 {
+		t.Fatalf("g1 at reserve: %d %s, %d claims, %d cold creates, %d ready; want cold 201 and 1 reserve kept",
+			r.status, r.body, cc.claimsOn("a"), cc.hotelCreates("a")-creates, cc.counts("a").ready)
+	}
+	r = cc.create(context.Background(), "key2", "K5", claimCreateBody("a"))
+	if r.status != 201 || cc.claimsOn("a") != 4 || cc.hotelCreates("a") != creates+1 {
+		t.Fatalf("g2 at reserve: %d %s, %d claims, %d cold creates; want g2 to claim the reserve room",
+			r.status, r.body, cc.claimsOn("a"), cc.hotelCreates("a")-creates)
+	}
 }

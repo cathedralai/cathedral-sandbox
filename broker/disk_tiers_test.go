@@ -172,6 +172,9 @@ func TestCheckPoolTierConfig(t *testing.T) {
 	}{
 		{hotelConfig{}, true},
 		{hotelConfig{PoolStopUsedPct: tierPct(75), PoolReleaseUsedPct: tierPct(80)}, true},
+		{hotelConfig{DiskWarnUsedPct: tierPct(70)}, true},
+		{hotelConfig{DiskWarnUsedPct: tierPct(0)}, false},
+		{hotelConfig{DiskWarnUsedPct: tierPct(100)}, false},
 		{hotelConfig{PoolReleaseUsedPct: tierPct(80)}, true},
 		{hotelConfig{PoolReleaseUsedPct: tierPct(79)}, false}, // under the default stop line 80
 		{hotelConfig{PoolStopUsedPct: tierPct(85), PoolReleaseUsedPct: tierPct(80)}, false},
@@ -196,7 +199,7 @@ func TestReloadDiskTierFields(t *testing.T) {
 	dir := t.TempDir()
 	c := reloadBase(t, dir)
 	rg := newReloadRig(t, c)
-	c.Hotels[0].PoolStopUsedPct, c.Hotels[0].PoolReleaseUsedPct, c.Hotels[0].DiskTierAlerts = tierPct(70), tierPct(75), true
+	c.Hotels[0].PoolStopUsedPct, c.Hotels[0].PoolReleaseUsedPct, c.Hotels[0].DiskWarnUsedPct, c.Hotels[0].DiskTierAlerts = tierPct(70), tierPct(75), tierPct(70), true
 	st, doc := rg.reload(c, "operator-key")
 	if st != 200 {
 		t.Fatalf("reload: %d %v", st, doc)
@@ -207,8 +210,37 @@ func TestReloadDiskTierFields(t *testing.T) {
 	h := rg.b.hotelByID("h1")
 	rg.b.mu.Lock()
 	defer rg.b.mu.Unlock()
-	if h.cfg.PoolStopUsedPct == nil || *h.cfg.PoolStopUsedPct != 70 || h.cfg.PoolReleaseUsedPct == nil || *h.cfg.PoolReleaseUsedPct != 75 || !h.cfg.DiskTierAlerts {
+	if h.cfg.PoolStopUsedPct == nil || *h.cfg.PoolStopUsedPct != 70 || h.cfg.PoolReleaseUsedPct == nil || *h.cfg.PoolReleaseUsedPct != 75 ||
+		h.cfg.DiskWarnUsedPct == nil || *h.cfg.DiskWarnUsedPct != 70 || !h.cfg.DiskTierAlerts {
 		t.Fatalf("hotel cfg after reload: %+v", h.cfg)
+	}
+}
+
+// disk_warn_used_pct: default nil (off) emits no warn alert; set to 70 emits
+// one OPS-ALERT on crossing >= 70%, none while inside the 5-point band, and
+// one clear line under 65%, independently of disk_tier_alerts.
+func TestDiskWarnUsedPctAlerts(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		pc := newPoolChain(t, []string{"a"}, func(c *config) {
+			if on {
+				c.Hotels[0].DiskWarnUsedPct = tierPct(70)
+			}
+		})
+		pc.up("a")
+		buf := captureLog(t)
+		for _, v := range []float64{60, 69.9, 70.0, 74.5, 68.0, 65.0, 72.0, 64.9, 64.0, 70.5} {
+			pc.setDisk("a", v)
+		}
+		out := buf.String()
+		warned := countLines(out, "at or over the warn line 70% (disk_warn_used_pct)")
+		cleared := countLines(out, "under the warn line 70%: disk warn cleared")
+		wantWarn, wantClear := 0, 0
+		if on {
+			wantWarn, wantClear = 2, 1
+		}
+		if warned != wantWarn || cleared != wantClear {
+			t.Fatalf("on=%v: warned=%d cleared=%d, want %d/%d:\n%s", on, warned, cleared, wantWarn, wantClear, out)
+		}
 	}
 }
 

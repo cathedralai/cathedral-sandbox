@@ -115,25 +115,27 @@ type snapshotStoreLine struct {
 }
 
 type snapshotStoreDoc struct {
-	Version   int                  `json:"version"`
-	On        bool                 `json:"on,omitempty"`
-	RestoreOn bool                 `json:"restore_on,omitempty"`
-	Guests    []string             `json:"guests"`
-	Hotels    []string             `json:"hotels,omitempty"`
-	Snapshots []*snapshotStoreLine `json:"snapshots"`
+	Version          int                  `json:"version"`
+	On               bool                 `json:"on,omitempty"`
+	RestoreOn        bool                 `json:"restore_on,omitempty"`
+	AttestedResealOn bool                 `json:"attested_reseal_on,omitempty"`
+	Guests           []string             `json:"guests"`
+	Hotels           []string             `json:"hotels,omitempty"`
+	Snapshots        []*snapshotStoreLine `json:"snapshots"`
 }
 
 type snapshotStoreState struct {
-	err       error // unreadable snapshot-store.json: fenced, never overwritten
-	on        bool  // copy-on-save switch (default off)
-	restoreOn bool  // cross-hotel restore switch (default off)
-	file      bool
-	guests    []string
-	hotels    []string
-	entries   map[string]*snapshotStoreLine // snapshot_id -> line
-	inFlight  map[string]bool               // snapshot_id currently offloading or deleting
-	queue     chan snapSaveJob
-	wake      chan struct{}
+	err              error // unreadable snapshot-store.json: fenced, never overwritten
+	on               bool  // copy-on-save switch (default off)
+	restoreOn        bool  // cross-hotel restore switch (default off)
+	attestedResealOn bool  // Spec 068 attested X25519 reseal relay switch (default off)
+	file             bool
+	guests           []string
+	hotels           []string
+	entries          map[string]*snapshotStoreLine // snapshot_id -> line
+	inFlight         map[string]bool               // snapshot_id currently offloading or deleting
+	queue            chan snapSaveJob
+	wake             chan struct{}
 
 	// Cross-hotel restore cache & single-flight (snapshot_restore.go).
 	restoreMu sync.Mutex
@@ -247,7 +249,7 @@ func (s *vmStore) loadSnapshotStore() {
 		return
 	}
 	ss.file = true
-	ss.on, ss.restoreOn = doc.On, doc.RestoreOn
+	ss.on, ss.restoreOn, ss.attestedResealOn = doc.On, doc.RestoreOn, doc.AttestedResealOn
 	ss.guests = append([]string{}, doc.Guests...)
 	ss.hotels = append([]string{}, doc.Hotels...)
 	for _, l := range doc.Snapshots {
@@ -260,7 +262,7 @@ func (s *vmStore) loadSnapshotStore() {
 	}
 	st.snapOn.Store(ss.on)
 	st.snapRestoreOn.Store(ss.restoreOn)
-	log.Printf("snapshots: Hippius catalog: %d entries, copy on %v, restore on %v, guests %v", len(ss.entries), ss.on, ss.restoreOn, ss.guests)
+	log.Printf("snapshots: Hippius catalog: %d entries, copy on %v, restore on %v, attested_reseal on %v, guests %v", len(ss.entries), ss.on, ss.restoreOn, ss.attestedResealOn, ss.guests)
 }
 
 func (s *vmStore) snapshotStoreAnyOnLocked() bool {
@@ -284,12 +286,13 @@ func (s *vmStore) saveSnapshotStoreLocked() error {
 	}
 	ss := st.snap
 	doc := snapshotStoreDoc{
-		Version:   1,
-		On:        ss.on,
-		RestoreOn: ss.restoreOn,
-		Guests:    append([]string{}, ss.guests...),
-		Hotels:    append([]string{}, ss.hotels...),
-		Snapshots: make([]*snapshotStoreLine, 0, len(ss.entries)),
+		Version:          1,
+		On:               ss.on,
+		RestoreOn:        ss.restoreOn,
+		AttestedResealOn: ss.attestedResealOn,
+		Guests:           append([]string{}, ss.guests...),
+		Hotels:           append([]string{}, ss.hotels...),
+		Snapshots:        make([]*snapshotStoreLine, 0, len(ss.entries)),
 	}
 	for _, l := range ss.entries {
 		doc.Snapshots = append(doc.Snapshots, l)
@@ -967,7 +970,7 @@ func (b *broker) storageSnapshotsGet(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	ss := s.st.snap
 	if ss == nil {
-		writeJSON(w, 200, map[string]any{"on": false, "restore_on": false, "guests": []string{}, "hotels": []string{}, "snapshots": []any{}})
+		writeJSON(w, 200, map[string]any{"on": false, "restore_on": false, "attested_reseal_on": false, "guests": []string{}, "hotels": []string{}, "snapshots": []any{}})
 		return
 	}
 	out := make([]map[string]any, 0, len(ss.entries))
@@ -991,11 +994,12 @@ func (b *broker) storageSnapshotsGet(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i]["snapshot_id"].(string) < out[j]["snapshot_id"].(string) })
 	resp := map[string]any{
-		"on":         ss.on,
-		"restore_on": ss.restoreOn,
-		"guests":     append([]string{}, ss.guests...),
-		"hotels":     append([]string{}, ss.hotels...),
-		"snapshots":  out,
+		"on":                 ss.on,
+		"restore_on":         ss.restoreOn,
+		"attested_reseal_on": ss.attestedResealOn,
+		"guests":             append([]string{}, ss.guests...),
+		"hotels":             append([]string{}, ss.hotels...),
+		"snapshots":          out,
 	}
 	if ss.err != nil {
 		resp["error"] = ss.err.Error()
@@ -1005,16 +1009,17 @@ func (b *broker) storageSnapshotsGet(w http.ResponseWriter, r *http.Request) {
 
 func (b *broker) storageSnapshotsSwitch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		On        *bool    `json:"on"`
-		RestoreOn *bool    `json:"restore_on"`
-		Guests    []string `json:"guests"`
-		Hotels    []string `json:"hotels"`
+		On               *bool    `json:"on"`
+		RestoreOn        *bool    `json:"restore_on"`
+		AttestedResealOn *bool    `json:"attested_reseal_on"`
+		Guests           []string `json:"guests"`
+		Hotels           []string `json:"hotels"`
 	}
 	if !readVMBody(w, r, &req, false) {
 		return
 	}
-	if req.On == nil && req.RestoreOn == nil && req.Guests == nil && req.Hotels == nil {
-		writeErr(w, 400, "invalid_request", "send at least one of on, restore_on, guests, hotels")
+	if req.On == nil && req.RestoreOn == nil && req.AttestedResealOn == nil && req.Guests == nil && req.Hotels == nil {
+		writeErr(w, 400, "invalid_request", "send at least one of on, restore_on, attested_reseal_on, guests, hotels")
 		return
 	}
 	for _, g := range req.Guests {
@@ -1042,12 +1047,15 @@ func (b *broker) storageSnapshotsSwitch(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 503, "storage_state_not_loaded", snapStoreFile+" did not read at start; fix it and restart the broker")
 		return
 	}
-	prevOn, prevRestore, prevGuests, prevHotels := ss.on, ss.restoreOn, ss.guests, ss.hotels
+	prevOn, prevRestore, prevAttested, prevGuests, prevHotels := ss.on, ss.restoreOn, ss.attestedResealOn, ss.guests, ss.hotels
 	if req.On != nil {
 		ss.on = *req.On
 	}
 	if req.RestoreOn != nil {
 		ss.restoreOn = *req.RestoreOn
+	}
+	if req.AttestedResealOn != nil {
+		ss.attestedResealOn = *req.AttestedResealOn
 	}
 	if req.Guests != nil {
 		g := slices.Clone(req.Guests)
@@ -1060,7 +1068,7 @@ func (b *broker) storageSnapshotsSwitch(w http.ResponseWriter, r *http.Request) 
 		ss.hotels = slices.Compact(h)
 	}
 	if err := s.saveSnapshotStoreLocked(); err != nil {
-		ss.on, ss.restoreOn, ss.guests, ss.hotels = prevOn, prevRestore, prevGuests, prevHotels
+		ss.on, ss.restoreOn, ss.attestedResealOn, ss.guests, ss.hotels = prevOn, prevRestore, prevAttested, prevGuests, prevHotels
 		writeErr(w, 500, "state_not_saved", "the switch could not be recorded")
 		return
 	}
@@ -1073,9 +1081,10 @@ func (b *broker) storageSnapshotsSwitch(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSON(w, 200, map[string]any{
-		"on":         ss.on,
-		"restore_on": ss.restoreOn,
-		"guests":     append([]string{}, ss.guests...),
-		"hotels":     append([]string{}, ss.hotels...),
+		"on":                 ss.on,
+		"restore_on":         ss.restoreOn,
+		"attested_reseal_on": ss.attestedResealOn,
+		"guests":             append([]string{}, ss.guests...),
+		"hotels":             append([]string{}, ss.hotels...),
 	})
 }
