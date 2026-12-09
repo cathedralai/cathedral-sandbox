@@ -538,7 +538,7 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 	for _, k := range p.keys {
 		per[k.name] = p.settings.target(k.name)
 	}
-	totals := map[string]int{}
+	totals := map[string]int{"claiming": 0, "mapped": 0}
 	hotels := map[string]any{}
 	ids := []string{}
 	for _, h := range b.hotelList() {
@@ -563,7 +563,7 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 		if bs.byMemory >= 0 {
 			byMem = bs.byMemory
 		}
-		d := map[string]any{"ready": c.ready, "claiming": 0, "stale": c.stale, "quarantined": c.quarantined,
+		d := map[string]any{"ready": c.ready, "claiming": c.claiming, "stale": c.stale, "quarantined": c.quarantined,
 			"unverified": c.unverified, "creating": c.creating, "mapped": 0, "bound": bs.bound,
 			"bound_by_slots": bs.bySlots, "bound_by_memory": byMem, "slots": h.slots, "free_slots": poolFreeSlots(h),
 			"claims_in_flight": ph.claims, "refill_per_second_now": b.poolRateLocked(h, ph, now),
@@ -599,12 +599,12 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 		}
 		hotels[id] = d
 		totals["ready"] += c.ready
+		totals["claiming"] += c.claiming
 		totals["stale"] += c.stale
 		totals["quarantined"] += c.quarantined
 		totals["unverified"] += c.unverified
 		totals["creating"] += c.creating
 	}
-	totals["claiming"], totals["mapped"] = 0, 0
 	journal := map[string]any{"state": p.journalState, "opens_tried": p.journalTries}
 	if p.journalWhy != "" {
 		journal["why"] = p.journalWhy
