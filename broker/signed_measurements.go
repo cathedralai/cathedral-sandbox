@@ -64,15 +64,17 @@ type signedHotelsRelease struct {
 }
 
 type signedMeasurementsCache struct {
-	mu       sync.Mutex
-	byHotel  map[string][]string
-	byChip   map[string][]string // chip_id -> hotel ids that list it
-	all      []string
-	loadedAt time.Time
-	source   string
-	tryURL   string
-	lastTry  time.Time
-	inflight chan struct{}
+	mu         sync.Mutex
+	byHotel    map[string][]string
+	byChip     map[string][]string // chip_id -> hotel ids that list it
+	all        []string
+	raw        []byte
+	validUntil time.Time
+	loadedAt   time.Time
+	source     string
+	tryURL     string
+	lastTry    time.Time
+	inflight   chan struct{}
 }
 
 var signedMeas = &signedMeasurementsCache{}
@@ -279,10 +281,33 @@ func (c *signedMeasurementsCache) load(raw []byte, source string) error {
 	if len(all) == 0 {
 		return fmt.Errorf("signed measurements list has no 96-hex measurements")
 	}
+	var vu time.Time
+	if doc.ValidUntil != "" {
+		if parsed, err := parsePinTime(doc.ValidUntil); err == nil {
+			vu = parsed
+		}
+	}
 	c.mu.Lock()
-	c.byHotel, c.byChip, c.all, c.loadedAt, c.source = byHotel, byChip, all, time.Now().UTC(), source
+	c.byHotel, c.byChip, c.all = byHotel, byChip, all
+	c.raw = append([]byte(nil), raw...)
+	c.validUntil = vu
+	c.loadedAt, c.source = time.Now().UTC(), source
 	c.mu.Unlock()
 	return nil
+}
+
+// rawApprovedList returns a copy of the verified raw approved-measurements.signed.json
+// bytes for untrusted relay to source hotels during attested snapshot reseal (Spec 068).
+func (c *signedMeasurementsCache) rawApprovedList(now time.Time) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.raw) == 0 {
+		return nil, fmt.Errorf("signed approved measurements list is not loaded")
+	}
+	if !c.validUntil.IsZero() && now.After(c.validUntil) {
+		return nil, fmt.Errorf("signed approved measurements list expired at %s", c.validUntil.UTC().Format(time.RFC3339))
+	}
+	return append([]byte(nil), c.raw...), nil
 }
 
 func (c *signedMeasurementsCache) allow(hotelID, measurement string) (bool, string) {
@@ -345,8 +370,15 @@ func fetchSignedMeasurementsCtx(ctx context.Context, url string) ([]byte, error)
 // Refreshes are coalesced (single-flight) and bounded by signedMeasurementsRefreshEvery
 // (30 s, within AB#382's 1-minute fetch bound) with zero locks held across network I/O.
 func (b *broker) refreshSignedMeasurements(ctx context.Context) {
+	if !b.cfg.SignedMeasurementsAdmission {
+		return
+	}
+	b.refreshSignedMeasurementsURL(ctx)
+}
+
+func (b *broker) refreshSignedMeasurementsURL(ctx context.Context) {
 	url := strings.TrimSpace(b.cfg.SignedMeasurementsURL)
-	if url == "" || !b.cfg.SignedMeasurementsAdmission {
+	if url == "" {
 		return
 	}
 	c := signedMeas
@@ -399,6 +431,15 @@ func (b *broker) refreshSignedMeasurements(ctx context.Context) {
 		log.Printf("signed measurements: verified and loaded %d hotels from %s", nHotels, url)
 		return
 	}
+}
+
+// rawApprovedListForReseal refreshes (if configured) and returns the raw canonical
+// approved-measurements.signed.json bytes for untrusted relay to source TEE /reseal.
+func (b *broker) rawApprovedListForReseal(ctx context.Context, now time.Time) ([]byte, error) {
+	if strings.TrimSpace(b.cfg.SignedMeasurementsURL) != "" {
+		b.refreshSignedMeasurementsURL(ctx)
+	}
+	return signedMeas.rawApprovedList(now)
 }
 
 // measurementAllowed reports whether measurement may admit hotelID. When the

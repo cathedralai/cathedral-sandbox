@@ -18,6 +18,7 @@ Security invariants:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import io
 import os
 import re
@@ -41,6 +42,13 @@ _ALLOW_HTTP_ENV = "ROOM_SNAPSHOT_ALLOW_HTTP"
 _RCLONE_BIN_ENV = "ROOM_SNAPSHOT_RCLONE_BIN"
 _KEK_FILE_ENV = "ROOM_SNAPSHOT_KEK_FILE"
 _CLUSTER_KEK_FILE_ENV = "ROOM_SNAPSHOT_CLUSTER_KEK_FILE"
+_X25519_FILE_ENV = "ROOM_SNAPSHOT_X25519_FILE"
+_BINDING_FILE_ENV = "ROOM_SNAPSHOT_BINDING_FILE"
+_IPC_KEY_FILE_ENV = "ROOM_SNAPSHOT_IPC_KEY_FILE"
+DEFAULT_X25519_FILE = "/run/sealed-snapshot-x25519"
+DEFAULT_BINDING_FILE = "/run/sealed-snapshot-binding"
+DEFAULT_IPC_KEY_FILE = "/run/sealed-snapshot-ipc-key"
+_RESEAL_IPC_DOMAIN = b"reseal-v1\x00"
 _MANIFEST_MAX_BYTES = 1 << 20  # 1 MiB cap on decrypted manifest JSON
 _READ_CHUNK = 1 << 20
 
@@ -200,6 +208,94 @@ def resolve_keks(
         else load_kek_file(e.get(_CLUSTER_KEK_FILE_ENV, "").strip() or None)
     )
     return kek, cluster
+
+
+def load_binding_file(path: str | None) -> str:
+    """Read a 64-lowercase-hex binding_sha256 from a tmpfs runtime file, or empty string."""
+    if not path:
+        return ""
+    p = Path(path)
+    if not p.is_file():
+        return ""
+    try:
+        text = p.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return text if ss.SHA256_RE.fullmatch(text) else ""
+
+
+def resolve_x25519_identity(
+    *,
+    explicit_private: bytes | None = None,
+    explicit_binding: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bytes | None, str]:
+    """Dynamically resolve this boot's X25519 private key and binding_sha256 from /run (or explicit args)."""
+    e = os.environ if env is None else env
+    priv = explicit_private
+    binding = explicit_binding or ""
+    if priv is None and ss.attested_reseal_enabled(e):
+        priv = load_kek_file(e.get(_X25519_FILE_ENV, "").strip() or DEFAULT_X25519_FILE)
+    if not binding and ss.attested_reseal_enabled(e):
+        binding = load_binding_file(e.get(_BINDING_FILE_ENV, "").strip() or DEFAULT_BINDING_FILE)
+    return priv, binding
+
+
+def resolve_ipc_key(
+    *,
+    explicit_ipc_key: bytes | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bytes | None:
+    """Read the 32-byte loopback IPC HMAC key written by room_receipts.py."""
+    if explicit_ipc_key is not None:
+        return explicit_ipc_key if isinstance(explicit_ipc_key, bytes) and len(explicit_ipc_key) == ss.KEY_BYTES else None
+    e = os.environ if env is None else env
+    return load_kek_file(e.get(_IPC_KEY_FILE_ENV, "").strip() or DEFAULT_IPC_KEY_FILE)
+
+
+def compute_reseal_ipc_mac(
+    ipc_key: bytes,
+    *,
+    snapshot_id: str,
+    target_hotel: str,
+    target_binding_sha256: str,
+    target_x25519_public_b64: str,
+) -> str:
+    """Compute loopback HMAC-SHA256 authenticating a TEE-verified reseal target from room_receipts.py."""
+    msg = (
+        _RESEAL_IPC_DOMAIN
+        + snapshot_id.encode("utf-8")
+        + b"\x00"
+        + target_hotel.encode("utf-8")
+        + b"\x00"
+        + target_binding_sha256.encode("utf-8")
+        + b"\x00"
+        + target_x25519_public_b64.encode("utf-8")
+    )
+    return hmac.new(ipc_key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_reseal_ipc_mac(
+    ipc_key: bytes | None,
+    *,
+    snapshot_id: str,
+    target_hotel: str,
+    target_binding_sha256: str,
+    target_x25519_public_b64: str,
+    mac_hex: str | None,
+) -> bool:
+    if not isinstance(ipc_key, bytes) or len(ipc_key) != ss.KEY_BYTES:
+        return False
+    if not isinstance(mac_hex, str) or not ss.SHA256_RE.fullmatch(mac_hex):
+        return False
+    expected = compute_reseal_ipc_mac(
+        ipc_key,
+        snapshot_id=snapshot_id,
+        target_hotel=target_hotel,
+        target_binding_sha256=target_binding_sha256,
+        target_x25519_public_b64=target_x25519_public_b64,
+    )
+    return hmac.compare_digest(expected, mac_hex)
 
 
 def rclone_env(target: S3Target, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
