@@ -743,6 +743,16 @@ func (b *broker) poolCreateRefusalLocked(h *hotel, ph *poolHotel, now time.Time)
 		return "miner hotel"
 	case h.reservedFor() != "":
 		return "reserved for a guest"
+	case isConstHotel(h):
+		return "const hotel"
+	case h.lentFrom() != "":
+		return "lent hotel"
+	case h.pinOnly():
+		return "pin_only hotel"
+	case h.held():
+		return "custom guest hold"
+	case b.hotelAutopilotPausedLocked(h):
+		return "autopilot paused"
 	}
 	if _, ok := b.poolAttestLocked(h, ph, now); !ok {
 		return "no verified attestation with a receipt key"

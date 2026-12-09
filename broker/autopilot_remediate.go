@@ -4,18 +4,20 @@
 //
 // turns the controller on with defaults. Absent: off (alarms may still page).
 // A reload applies it. Running customer rooms are never stopped, drained,
- // deleted, or slot-capped by this loop.
+// deleted, or slot-capped by this loop.
 //
 // What it may do:
 //   - Resume fleet ready-room refill when the capacity floor is low and
- //     refill_per_second was stopped (0), and enough open customer hotels
- //     are not disk-stopped / silent / paused.
+//     refill_per_second stopped (0) without an operator intent flag, after the
+//     2-minute startup grace, and enough open customer hotels are not
+//     disk-stopped / silent / paused.
 //   - Honour per-hotel autopilot_pause (state_dir/autopilot-pause.json):
- //     paused hotels are skipped; held/dedicated/pin_only hotels are
- //     page-only (never auto-touched).
+//     paused hotels are skipped by remediate and refused pool creates;
+//     held/dedicated/pin_only/const hotels are page-only (never auto-touched).
 //
- // What it never does: drain, lower max_slots, delete rooms/snapshots/
- // workspaces, or act on reserved/lent/pin_only/const hotels.
+// What it never does: drain, lower max_slots, delete rooms/snapshots/
+// workspaces, override an operator's deliberate refill_per_second=0, or act on
+// reserved/lent/pin_only/const hotels.
 package main
 
 import (
@@ -36,6 +38,7 @@ const (
 	remediateJournal    = "autopilot-remediate.jsonl"
 	remediateEveryDef   = 30 * time.Second
 	remediateFloorHold  = 60 * time.Second
+	remediateStartGrace = alarmStartGrace // 2 minutes after start before acting
 	remediateRepeatMin  = 15 * time.Minute
 	remediateDefaultRPS = 4.0
 )
@@ -105,8 +108,8 @@ type remediateState struct {
 	savedDuring  float64
 }
 
-// hotelAutopilotPausedLocked reports whether remediate must skip h.
-// Caller holds b.mu.
+// hotelAutopilotPausedLocked reports whether remediate and pool refill must
+// skip h. Caller holds b.mu.
 func (b *broker) hotelAutopilotPausedLocked(h *hotel) bool {
 	if h == nil || b.autopilotPaused == nil {
 		return false
@@ -114,15 +117,15 @@ func (b *broker) hotelAutopilotPausedLocked(h *hotel) bool {
 	return b.autopilotPaused[h.cfg.ID]
 }
 
- // hotelRemediateHeldLocked: paying/held capacity — page only, never auto-act.
+// hotelRemediateHeldLocked: paying/held/const capacity -- page only, never auto-act.
 func (b *broker) hotelRemediateHeldLocked(h *hotel) bool {
 	if h == nil {
 		return true
 	}
-	if h.cfg.ID == "nc-sealed" || h.cfg.ID == "chi-sealed" {
+	if isConstHotel(h) {
 		return true
 	}
-	if h.reservedFor() != "" || h.lentFrom() != "" || h.pinOnly() {
+	if h.reservedFor() != "" || h.lentFrom() != "" || h.pinOnly() || h.held() {
 		return true
 	}
 	return false
@@ -153,49 +156,71 @@ func (b *broker) loadAutopilotPause() {
 	}
 }
 
-func (b *broker) saveAutopilotPauseLocked() {
+func (b *broker) writeAutopilotPauseFile(paused map[string]bool) error {
 	if b.cfg.StateDir == "" {
-		return
+		return nil
 	}
 	out := map[string]bool{}
-	for id, on := range b.autopilotPaused {
+	for id, on := range paused {
 		if on {
 			out[id] = true
 		}
 	}
 	raw, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
 	if err := os.MkdirAll(b.cfg.StateDir, 0o700); err != nil {
-		return
+		return err
 	}
-	if err := writeFileDurable(filepath.Join(b.cfg.StateDir, remediateFile), raw); err != nil {
-		log.Printf("%s not written: %v", remediateFile, err)
-	}
+	return writeFileDurable(filepath.Join(b.cfg.StateDir, remediateFile), raw)
 }
 
-func (b *broker) setAutopilotPause(hotelID string, pause bool) bool {
+// setAutopilotPause writes the pause map durably outside b.mu before applying
+// it in memory. Returns (found, writeErr).
+func (b *broker) setAutopilotPause(hotelID string, pause bool) (bool, error) {
+	b.autopilotPauseSaveMu.Lock()
+	defer b.autopilotPauseSaveMu.Unlock()
+
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	h := b.hotelByID(hotelID)
 	if h == nil {
-		return false
+		b.mu.Unlock()
+		return false, nil
 	}
-	if b.autopilotPaused == nil {
-		b.autopilotPaused = map[string]bool{}
+	next := make(map[string]bool, len(b.autopilotPaused)+1)
+	for id, on := range b.autopilotPaused {
+		if on {
+			next[id] = true
+		}
 	}
 	if pause {
-		b.autopilotPaused[hotelID] = true
+		next[hotelID] = true
 	} else {
-		delete(b.autopilotPaused, hotelID)
+		delete(next, hotelID)
 	}
-	b.saveAutopilotPauseLocked()
-	b.journalRemediateLocked(fmt.Sprintf("pause=%v hotel=%s", pause, hotelID))
-	return true
+	b.mu.Unlock()
+
+	if err := b.writeAutopilotPauseFile(next); err != nil {
+		log.Printf("%s not written: %v", remediateFile, err)
+		return true, err
+	}
+
+	b.mu.Lock()
+	b.autopilotPaused = next
+	b.mu.Unlock()
+
+	b.journalRemediateLockedFile(fmt.Sprintf("pause=%v hotel=%s", pause, hotelID))
+	return true, nil
 }
 
-func (b *broker) journalRemediateLocked(line string) {
+func (b *broker) journalRemediate(line string) {
+	b.autopilotPauseSaveMu.Lock()
+	defer b.autopilotPauseSaveMu.Unlock()
+	b.journalRemediateLockedFile(line)
+}
+
+func (b *broker) journalRemediateLockedFile(line string) {
 	if b.cfg.StateDir == "" {
 		return
 	}
@@ -224,6 +249,18 @@ func (b *broker) remediatePass(st *remediateState, now time.Time) {
 		*st = remediateState{started: st.started, savedRPS: st.savedRPS, savedDuring: st.savedDuring}
 		return
 	}
+	// Startup grace (2 min, matching alarmStartGrace): wait for hotel lists to
+	// settle before evaluating the floor or resuming refill.
+	if !st.started.IsZero() && now.Sub(st.started) < remediateStartGrace {
+		b.mu.Lock()
+		if b.pool != nil && b.pool.settings.RefillPerSecond > 0 {
+			st.savedRPS = b.pool.settings.RefillPerSecond
+			st.savedDuring = b.pool.settings.RefillDuringClaims
+		}
+		b.mu.Unlock()
+		return
+	}
+
 	alarms := b.alarmsCfg()
 	guestIDs := []string{alarmFloorGuestDefault}
 	if alarms != nil && alarms.floorOn() {
@@ -244,14 +281,14 @@ func (b *broker) remediatePass(st *remediateState, now time.Time) {
 	held := !st.floorSince.IsZero() && now.Sub(st.floorSince) >= c.floorHold()
 
 	refillStopped := false
-	var rps, during float64
 	if b.pool != nil {
-		rps = b.pool.settings.RefillPerSecond
-		during = b.pool.settings.RefillDuringClaims
-		refillStopped = rps == 0
+		rps := b.pool.settings.RefillPerSecond
+		during := b.pool.settings.RefillDuringClaims
 		if rps > 0 {
 			st.savedRPS, st.savedDuring = rps, during
 		}
+		// Never override an operator's deliberate refill_per_second=0.
+		refillStopped = rps == 0 && !b.pool.settings.RefillStoppedByOperator
 	}
 
 	openOK := 0
@@ -265,7 +302,7 @@ func (b *broker) remediatePass(st *remediateState, now time.Time) {
 			skipped = append(skipped, h.cfg.ID+":paused")
 			continue
 		}
-		// Fail closed: empty/unknown list proves nothing (hotel checklist §0.2).
+		// Fail closed: empty/unknown list proves nothing (hotel checklist 0.2).
 		// Never treat a silent, unanswered, or never-listed hotel as open capacity.
 		if !h.ok || h.listSilent || h.drain() || h.listAnswered.IsZero() || !h.listOK {
 			continue
@@ -284,34 +321,59 @@ func (b *broker) remediatePass(st *remediateState, now time.Time) {
 		doRefill = false
 	}
 
-	var newRPS, newDuring float64
-	var saveSettings readyRoomsSettings
 	pageOnly := false
-	if doRefill {
-		newRPS = st.savedRPS
-		newDuring = st.savedDuring
-		if newRPS <= 0 {
-			newRPS = remediateDefaultRPS
-			newDuring = 1
-		}
-		s := b.pool.settings
-		s.RefillPerSecond = newRPS
-		s.RefillDuringClaims = newDuring
-		b.pool.settings = s
-		saveSettings = s
-		st.lastRefillAt = now
-		b.journalRemediateLocked(fmt.Sprintf("resume_refill rps=%.2f during=%.2f floor_free=%d slots=%d open_ok=%d",
-			newRPS, newDuring, reading.free, reading.slots, openOK))
-	} else if low && held && refillStopped && openOK == 0 {
+	if !doRefill && c.floorRefillOn() && low && held && refillStopped && openOK == 0 {
 		if st.lastRefillAt.IsZero() || now.Sub(st.lastRefillAt) >= remediateRepeatMin {
 			st.lastRefillAt = now
 			pageOnly = true
 		}
 	}
+	p := b.pool
 	b.mu.Unlock()
 
-	if doRefill {
-		_ = b.saveReadyRoomsSettings(saveSettings)
+	if doRefill && p != nil {
+		newRPS := st.savedRPS
+		newDuring := st.savedDuring
+		if newRPS <= 0 {
+			newRPS = remediateDefaultRPS
+			newDuring = 1
+		}
+		// Take p.saveMu outside b.mu (same lock order as putReadyRooms,
+		// pool_settings.go:399-401), save durably first, and only apply in
+		// memory if the write succeeds.
+		p.saveMu.Lock()
+		b.mu.Lock()
+		if p.settings.RefillPerSecond != 0 || p.settings.RefillStoppedByOperator {
+			b.mu.Unlock()
+			p.saveMu.Unlock()
+			return
+		}
+		saveSettings := p.settings
+		perHotel := make(map[string]int, len(p.settings.PerHotel))
+		for k, v := range p.settings.PerHotel {
+			perHotel[k] = v
+		}
+		saveSettings.PerHotel = perHotel
+		saveSettings.RefillPerSecond = newRPS
+		saveSettings.RefillDuringClaims = newDuring
+		saveSettings.RefillStoppedByOperator = false
+		b.mu.Unlock()
+
+		if err := b.saveReadyRoomsSettings(saveSettings); err != nil {
+			p.saveMu.Unlock()
+			log.Printf("autopilot remediate: ready-rooms settings not written: %v; refill not resumed", err)
+			return
+		}
+
+		b.mu.Lock()
+		p.settings = saveSettings
+		b.setPoolMaxRoomsLocked()
+		st.lastRefillAt = now
+		b.mu.Unlock()
+		p.saveMu.Unlock()
+
+		b.journalRemediate(fmt.Sprintf("resume_refill rps=%.2f during=%.2f floor_free=%d slots=%d open_ok=%d",
+			newRPS, newDuring, reading.free, reading.slots, openOK))
 		b.remediateAlert(fmt.Sprintf(
 			"resumed ready-room refill (%.2f/s) because customer floor stayed low (%d free of %d slots) for %s and %d open hotels can take rooms. Skipped held/paused: [%s]. No room was drained or deleted.",
 			newRPS, reading.free, reading.slots, c.floorHold().Round(time.Second), openOK, strings.Join(skipped, ", ")))

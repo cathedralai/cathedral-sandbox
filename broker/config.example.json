@@ -8,7 +8,5 @@
   "guests": [
     {"id": "GUEST_ID", "key_sha256": "<sha256 hex of the guest API key>", "view_token_sha256": "<sha256 hex of the view token>",
      "max_rooms": 1000, "max_creates_per_minute": 600, "hotels": ["hotel-a", "hotel-b"]}
-  ],
-  "autopilot_alarms": {},
-  "autopilot_remediate": {}
+  ]
 }

@@ -104,6 +104,10 @@ type readyRoomsSettings struct {
 	RefillPerSecond    float64        `json:"refill_per_second"`
 	RefillDuringClaims float64        `json:"refill_during_claims"`
 	ReserveShare       float64        `json:"reserve_share"`
+	// RefillStoppedByOperator records that an operator deliberately set
+	// refill_per_second to 0 via PUT /v1/broker/ready-rooms. Autopilot
+	// remediate must respect this intent and never resume refill.
+	RefillStoppedByOperator bool `json:"refill_stopped_by_operator,omitempty"`
 }
 
 // defaultReadyRoomsSettings: every target 0 (nothing is made); the refill
@@ -493,8 +497,13 @@ func (b *broker) putReadyRooms(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid_ready_rooms", "per_hotel, refill_per_second, refill_during_claims and reserve_share are all required")
 		return
 	}
-	s := readyRoomsSettings{PerHotel: map[string]int{}, RefillPerSecond: *req.RefillPerSecond,
-		RefillDuringClaims: *req.RefillDuringClaims, ReserveShare: *req.ReserveShare}
+	s := readyRoomsSettings{
+		PerHotel:                map[string]int{},
+		RefillPerSecond:         *req.RefillPerSecond,
+		RefillDuringClaims:      *req.RefillDuringClaims,
+		ReserveShare:            *req.ReserveShare,
+		RefillStoppedByOperator: *req.RefillPerSecond == 0,
+	}
 	for k, v := range *req.PerHotel {
 		s.PerHotel[k] = v
 	}

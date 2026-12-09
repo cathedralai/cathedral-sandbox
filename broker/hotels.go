@@ -771,12 +771,21 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 		return
 	}
 	// Pause-only PATCH: no drain/slots/lend path; never touches running rooms.
-	if req.AutopilotPause != nil && req.Drain == nil && req.MaxSlots == nil && req.Labels == nil &&
-		len(req.ReservedFor) == 0 && req.Lend == nil && len(req.DrainNotice) == 0 &&
-		req.AlertChatID == nil && len(req.MemFullPct) == 0 && req.ReservationRef == nil &&
-		req.ExpectGeneration == nil && req.PinOnly == nil && len(req.CustomGuestHold) == 0 {
-		if !b.setAutopilotPause(id, *req.AutopilotPause) {
+	if req.AutopilotPause != nil {
+		if req.Drain != nil || req.MaxSlots != nil || req.Labels != nil ||
+			len(req.ReservedFor) != 0 || req.Lend != nil || len(req.DrainNotice) != 0 ||
+			req.AlertChatID != nil || len(req.MemFullPct) != 0 || req.ReservationRef != nil ||
+			req.ExpectGeneration != nil || req.PinOnly != nil || len(req.CustomGuestHold) != 0 {
+			writeErr(w, 400, "invalid_patch", "autopilot_pause must be sent on its own")
+			return
+		}
+		found, err := b.setAutopilotPause(id, *req.AutopilotPause)
+		if !found {
 			writeErr(w, 404, "hotel_not_found", "no hotel "+id)
+			return
+		}
+		if err != nil {
+			writeErr(w, 500, "state_write_failed", "could not write "+remediateFile+"; nothing changed in memory")
 			return
 		}
 		writeJSON(w, 200, map[string]any{"id": id, "autopilot_pause": *req.AutopilotPause})

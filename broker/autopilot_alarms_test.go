@@ -237,7 +237,7 @@ func TestAlarmsConfigValidation(t *testing.T) {
 		{FloorFreeRooms: 5, FloorGuests: []string{"nope"}}, // unknown guest
 		{SilentPageSeconds: 60},                            // under the 120 s silence rule
 		{SilentAlertSeconds: 60},                           // under the 120 s silence rule
-		{SilentAlertSeconds: 300, SilentPageSeconds: 120}, // page before alert
+		{SilentAlertSeconds: 300, SilentPageSeconds: 120},  // page before alert
 		{SilentPageSeconds: -2},
 		{SilentAlertSeconds: -2},
 		{EverySeconds: 1},
