@@ -241,7 +241,14 @@ def kit_guest_ctl(ctx: "Ctx", action: str, timeout: float = 600) -> None:
     ctl = f"{ctx.sealed}/sealed-guest-ctl.sh"
     if not os.path.isfile(ctl):
         raise Halt("custom_guest_kit_failed", f"restart lock is on but {ctl} is missing")
-    r = run([ctl, ctx.hotel, action], timeout=timeout)
+    kw: dict = {}
+    if os.environ.get("CATHEDRAL_SNP_LOCK_FD") == "9":
+        kw["pass_fds"] = (9,)
+    if ROOT:
+        env = dict(os.environ)
+        env.setdefault("ROOM_DESTDIR", ROOT)
+        kw["env"] = env
+    r = run([ctl, ctx.hotel, action], timeout=timeout, **kw)
     if r.returncode != 0:
         raise Halt("custom_guest_kit_failed",
                    f"sealed-guest-ctl {action}: {(r.stderr or r.stdout).strip()[:200]}")

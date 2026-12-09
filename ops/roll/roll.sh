@@ -907,6 +907,7 @@ snp_lock_take roll lock "$H" - "$MAX" 2>&1 || { echo "RESULT=busy nothing change
 trap snp_lock_release EXIT
 chmod +x "$KIT/sealed/"*.sh
 install -m 0755 "$KIT/sealed/host-net.sh" "$KIT/sealed/launch-guest.sh" "$KIT/sealed/sealed-guest-ctl.sh" -t "$D/"
+install -m 0644 "$KIT/sealed/host-lock.sh" -t "$D/"
 install -m 0644 "$KIT/sealed/guest-constants.sh" -t "$D/" 2>/dev/null || true
 "$KIT/sealed/write-units.sh" "$D/sealed.env"
 # Read back: unit text must name the hotel; RefuseManualStop only when the lock env is present.

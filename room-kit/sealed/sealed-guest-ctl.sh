@@ -6,9 +6,13 @@
 # lock file, check is a no-op success and stop/restart/disable-now use systemctl
 # as before (today's behaviour).
 #
-# Stop / restart / disable-now stop the guest through a transient unit that
+# Stop / restart / disable-now stop an active guest through a transient unit that
 # Conflicts= the hotel unit, so RefuseManualStop=yes on the hotel unit cannot
-# be overridden by a plain systemctl stop/restart.
+# be overridden by a direct manual stop or restart. Restart starts with
+# systemctl start (never systemctl restart, which RefuseManualStop=yes refuses
+# even on an inactive unit), and disable-now disables without --now. If the unit
+# is already inactive, stop/restart/disable-now skip the live-rooms check so
+# rollback and recovery can bring a stopped hotel back up.
 set -euo pipefail
 
 usage() {
@@ -67,6 +71,13 @@ sys.exit(0 if ok else 1)
 conflicts_stop() {
   # Transient unit Conflicts= the hotel unit so RefuseManualStop cannot block us.
   local transient=cathedral-restart-lock-stop-$HOTEL.service
+  # A guest still in start-pre (kvm wait, host-net up) has a start job queued, and a Conflicts= run
+  # against a unit with a queued start is a destructive transaction that systemd refuses. Cancel the
+  # queued job first; RefuseManualStop does not gate cancel.
+  local job
+  for job in $(systemctl list-jobs --no-legend --plain 2>/dev/null | awk -v u="$UNIT" '$2 == u {print $1}'); do
+    systemctl cancel "$job" 2>/dev/null || true
+  done
   systemd-run --unit="$transient" --property="Conflicts=$UNIT" --property="Before=$UNIT" \
     --wait --collect /bin/true >/dev/null
 }
@@ -89,23 +100,49 @@ fi
 snp_lock_take sealed-guest-ctl "$ACTION" "$HOTEL" - - || exit 1
 trap snp_lock_release EXIT
 
-if ! broker_restart_ok; then
-  echo "sealed-guest-ctl: broker restart-check?live=1 refused for $HOTEL (need restart_ok and list_ok)" >&2
-  exit 1
-fi
+require_broker_ok() {
+  if ! broker_restart_ok; then
+    echo "sealed-guest-ctl: broker restart-check?live=1 refused for $HOTEL (need restart_ok and list_ok)" >&2
+    exit 1
+  fi
+}
+
+unit_is_active() {
+  systemctl is-active --quiet "$UNIT"
+}
 
 case "$ACTION" in
-  check) exit 0 ;;
+  check)
+    require_broker_ok
+    exit 0
+    ;;
   stop)
+    # The live-room check only applies to a running guest; a guest that is
+    # activating (auto-restart, kvm wait) holds no rooms but must still be
+    # stopped, so conflicts_stop always runs.
+    if unit_is_active; then
+      require_broker_ok
+    fi
     conflicts_stop
-    systemctl stop "$UNIT" || true
     ;;
   restart)
+    # The live-room check only applies to a running guest; a guest that is
+    # activating (auto-restart, kvm wait) holds no rooms but must still be
+    # stopped, so conflicts_stop always runs.
+    if unit_is_active; then
+      require_broker_ok
+    fi
     conflicts_stop
-    systemctl restart "$UNIT"
+    systemctl start "$UNIT"
     ;;
   disable-now)
+    # The live-room check only applies to a running guest; a guest that is
+    # activating (auto-restart, kvm wait) holds no rooms but must still be
+    # stopped, so conflicts_stop always runs.
+    if unit_is_active; then
+      require_broker_ok
+    fi
     conflicts_stop
-    systemctl disable --now "$UNIT"
+    systemctl disable "$UNIT"
     ;;
 esac

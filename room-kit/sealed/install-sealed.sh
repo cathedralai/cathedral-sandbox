@@ -168,7 +168,7 @@ if [ "${SEALED_ROOM_IMAGE_CACHE:-0}" = 1 ]; then
   "$KIT/sealed/image-cache.sh" install "$ENV_FILE" \
     || log "image cache: install FAILED; the hotel still installs and pulls every image as before (see the lines above)"
 fi
-install -m 0644 "$KIT/sealed/guest-constants.sh" -t "$SEALED_DIR/"
+install -m 0644 "$KIT/sealed/guest-constants.sh" "$KIT/sealed/host-lock.sh" -t "$SEALED_DIR/"
 # A rerun may pass the installed copy itself.
 [ "$ENV_FILE" -ef "$SEALED_DIR/sealed.env" ] || install -m 0600 "$ENV_FILE" "$SEALED_DIR/sealed.env"
 "$KIT/sealed/write-units.sh" "$SEALED_DIR/sealed.env"

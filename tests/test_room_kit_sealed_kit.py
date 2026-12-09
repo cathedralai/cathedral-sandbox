@@ -31,14 +31,14 @@ def test_measurement_mismatch_fails_the_install() -> None:
 
 def test_sealed_install_refuses_a_restart_with_live_rooms() -> None:
     text = (SEALED / "install-sealed.sh").read_text()
-    assert text.index("refuse_sealed_restart_with_rooms\n") < text.index('systemctl restart "$UNIT"')
+    assert text.index("refuse_sealed_restart_with_rooms\n") < text.index("sealed_unit restart")
     assert "SEALED_RESTART_WITH_ROOMS" in text
 
 
 def test_a_measurement_mismatch_stops_the_guest_and_keeps_the_old_image() -> None:
     text = (SEALED / "install-sealed.sh").read_text()
     branch = text[text.index("MEASUREMENT DIFFERS"):]
-    assert 'systemctl disable --now "$UNIT"' in branch and 'ln -sfn "$PREV_IMG"' in branch
+    assert "sealed_unit disable-now" in branch and 'ln -sfn "$PREV_IMG"' in branch
     assert text.index("PREV_IMG=$(readlink") < text.index('"$KIT/sealed/build-guest.sh"')
 
 
@@ -109,3 +109,224 @@ def test_write_units_never_starts_or_restarts_a_guest() -> None:
     text = (SEALED / "write-units.sh").read_text()
     for verb in ("restart", "start", "stop", "enable", "kill"):
         assert f"systemctl {verb}" not in text
+
+
+def _locked_ctl_env(tmp_path: Path, *, active: bool, broker_ok: bool = True) -> tuple[Path, Path, dict[str, str]]:
+    """Stand-alone installed sealed-guest-ctl.sh + host-lock.sh with RefuseManualStop-strict fakes."""
+    import os
+    import shutil
+
+    root = tmp_path / "root"
+    etc = root / "etc" / "cathedral"
+    etc.mkdir(parents=True)
+    key = etc / "guard.key"
+    key.write_text("test-guard-key\n")
+    (etc / "restart-lock-chi-sealed.env").write_text(
+        f"BROKER_URL=http://127.0.0.1:18080\nGUARD_KEY_FILE={key}\n"
+    )
+    installed = root / "srv" / "sealed-hotel-chi-sealed"
+    installed.mkdir(parents=True)
+    ctl = installed / "sealed-guest-ctl.sh"
+    shutil.copy2(SEALED / "sealed-guest-ctl.sh", ctl)
+    ctl.chmod(0o755)
+    shutil.copy2(SEALED / "host-lock.sh", installed / "host-lock.sh")
+    (installed / "host-lock.sh").chmod(0o644)
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "active").write_text("1" if active else "0")
+    log = state / "calls.log"
+    fbin = tmp_path / "bin"
+    fbin.mkdir()
+
+    # Fake systemctl enforcing RefuseManualStop=yes (systemd 259 returns rc 4 on manual stop/restart/disable --now).
+    systemctl = fbin / "systemctl"
+    systemctl.write_text(
+        f"""#!/bin/bash
+set -euo pipefail
+echo "systemctl $*" >> "{log}"
+case "${{1:-}}" in
+  is-active)
+    [ "$(cat "{state}/active")" = 1 ] && exit 0
+    exit 3
+    ;;
+  start)
+    echo 1 > "{state}/active"
+    exit 0
+    ;;
+  disable)
+    if [[ " $* " == *" --now "* ]]; then
+      echo "Failed to disable unit: Operation refused, unit may not be stopped manually." >&2
+      exit 4
+    fi
+    echo 1 > "{state}/disabled"
+    exit 0
+    ;;
+  stop|restart)
+    echo "Failed to ${{1}} unit: Operation refused, unit may not be stopped manually." >&2
+    exit 4
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"""
+    )
+    systemctl.chmod(0o755)
+
+    systemd_run = fbin / "systemd-run"
+    systemd_run.write_text(
+        f"""#!/bin/bash
+set -euo pipefail
+echo "systemd-run $*" >> "{log}"
+echo 0 > "{state}/active"
+exit 0
+"""
+    )
+    systemd_run.chmod(0o755)
+
+    curl = fbin / "curl"
+    body = '{"restart_ok": true, "list_ok": true}\n200' if broker_ok else '{"restart_ok": false, "list_ok": false}\n200'
+    curl.write_text(
+        f"""#!/bin/bash
+set -euo pipefail
+echo "curl $*" >> "{log}"
+printf '%s' '{body}'
+"""
+    )
+    curl.chmod(0o755)
+
+    env = {
+        "PATH": f"{fbin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "ROOM_DESTDIR": str(root),
+        "CATHEDRAL_SNP_LOCK_WAIT": "2",
+    }
+    return ctl, state, env
+
+
+def test_sealed_guest_ctl_locked_restart_and_disable_never_manual_stop(tmp_path: Path) -> None:
+    import subprocess
+
+    ctl, state, env = _locked_ctl_env(tmp_path, active=True, broker_ok=True)
+    log = state / "calls.log"
+
+    # Restart on an active locked hotel stops via Conflicts= and starts via systemctl start (never restart).
+    r = subprocess.run([str(ctl), "chi-sealed", "restart"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text().splitlines()
+    assert any(c.startswith("curl ") for c in calls)
+    assert any(c.startswith("systemd-run ") and "Conflicts=room-sealed-chi-sealed.service" in c for c in calls)
+    assert "systemctl start room-sealed-chi-sealed.service" in calls
+    assert not any(c.startswith("systemctl restart ") or c.startswith("systemctl stop ") for c in calls)
+    assert (state / "active").read_text().strip() == "1"
+
+    # Disable-now on an active locked hotel stops via Conflicts= and disables without --now.
+    log.write_text("")
+    r = subprocess.run([str(ctl), "chi-sealed", "disable-now"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text().splitlines()
+    assert any(c.startswith("systemd-run ") and "Conflicts=room-sealed-chi-sealed.service" in c for c in calls)
+    assert "systemctl disable room-sealed-chi-sealed.service" in calls
+    assert not any("--now" in c for c in calls)
+    assert (state / "active").read_text().strip() == "0"
+    assert (state / "disabled").read_text().strip() == "1"
+
+    # Stop on an active locked hotel uses Conflicts= only (never raw systemctl stop).
+    (state / "active").write_text("1")
+    log.write_text("")
+    r = subprocess.run([str(ctl), "chi-sealed", "stop"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text().splitlines()
+    assert any(c.startswith("systemd-run ") and "Conflicts=room-sealed-chi-sealed.service" in c for c in calls)
+    assert not any(c.startswith("systemctl stop ") for c in calls)
+    assert (state / "active").read_text().strip() == "0"
+
+
+def test_sealed_guest_ctl_inactive_guest_recovers_without_broker_check(tmp_path: Path) -> None:
+    import subprocess
+
+    ctl, state, env = _locked_ctl_env(tmp_path, active=False, broker_ok=False)
+    log = state / "calls.log"
+
+    # Rollback / recovery on an already stopped guest must start it without querying the offline guest's live rooms.
+    r = subprocess.run([str(ctl), "chi-sealed", "restart"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text().splitlines()
+    assert not any(c.startswith("curl ") for c in calls)
+    assert "systemctl start room-sealed-chi-sealed.service" in calls
+    assert (state / "active").read_text().strip() == "1"
+
+    # Stop and disable-now on an inactive unit succeed without querying the broker; the conflicts stop
+    # still runs so a guest that is activating (auto-restart) cannot come back.
+    (state / "active").write_text("0")
+    log.write_text("")
+    r = subprocess.run([str(ctl), "chi-sealed", "stop"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text().splitlines()
+    assert not any(c.startswith("curl ") for c in calls)
+
+    log.write_text("")
+    r = subprocess.run([str(ctl), "chi-sealed", "disable-now"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    calls = log.read_text().splitlines()
+    assert not any(c.startswith("curl ") for c in calls)
+    assert "systemctl disable room-sealed-chi-sealed.service" in calls
+
+
+def test_host_lock_installed_alongside_sealed_guest_ctl() -> None:
+    install = (SEALED / "install-sealed.sh").read_text()
+    assert 'install -m 0755 "$KIT/sealed/host-net.sh" "$KIT/sealed/launch-guest.sh" "$KIT/sealed/sealed-guest-ctl.sh" -t "$SEALED_DIR/"' in install
+    assert 'install -m 0644 "$KIT/sealed/guest-constants.sh" "$KIT/sealed/host-lock.sh" -t "$SEALED_DIR/"' in install
+
+    roll = (SEALED.parents[1] / "ops" / "roll" / "roll.sh").read_text()
+    lock_fn = roll[roll.index("cmd_lock()"):]
+    assert 'install -m 0755 "$KIT/sealed/host-net.sh" "$KIT/sealed/launch-guest.sh" "$KIT/sealed/sealed-guest-ctl.sh" -t "$D/"' in lock_fn
+    assert 'install -m 0644 "$KIT/sealed/host-lock.sh" -t "$D/"' in lock_fn
+
+
+def test_custom_guest_kit_guest_ctl_passes_lock_fd_9(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    _, state, env = _locked_ctl_env(tmp_path, active=True, broker_ok=True)
+    root = tmp_path / "root"
+    cg_host = SEALED.parents[1] / "ops" / "custom-guest" / "custom_guest_host.py"
+    probe = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('cgh', {str(cg_host)!r})\n"
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+        "ctx = mod.Ctx('hold-stop', 'chi-sealed', 'cg-0123456789ab', {}, {})\n"
+        "owner = mod.take_lock(ctx, 'lock', 60)\n"
+        "assert owner is not None\n"
+        "mod.kit_guest_ctl(ctx, 'stop')\n"
+    )
+    run_env = dict(env, CG_ROOT=str(root), CG_LOCK_WAIT="2")
+    run_env.pop("ROOM_DESTDIR", None)  # kit_guest_ctl propagates CG_ROOT -> ROOM_DESTDIR itself
+    r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=run_env)
+    assert r.returncode == 0, f"stdout={r.stdout}\nstderr={r.stderr}"
+    assert (state / "active").read_text().strip() == "0"
+
+
+def test_locked_hotel_refuse_manual_stop_is_a_unit_option(tmp_path: Path) -> None:
+    # RefuseManualStop is a [Unit] option; under [Service] systemd ignores it and a plain stop works.
+    import subprocess
+    env = tmp_path / "sealed.env"
+    env.write_text("SEALED_NAME=nc-sealed-9\nSEALED_DIR=/srv/sealed-hotel-9\n")
+    dest = tmp_path / "root"
+    (dest / "etc/cathedral").mkdir(parents=True)
+    (dest / "etc/cathedral/restart-lock-nc-sealed-9.env").write_text("HOTEL=nc-sealed-9\n")
+    proc = subprocess.run(["bash", str(SEALED / "write-units.sh"), str(env)], capture_output=True, text=True,
+                          env={"ROOM_DESTDIR": str(dest), "PATH": "/usr/bin:/bin"})
+    assert proc.returncode == 0, proc.stderr
+    unit = (dest / "etc/systemd/system/room-sealed-nc-sealed-9.service").read_text()
+    head, service = unit.split("[Service]", 1)
+    assert "RefuseManualStop=yes" in head
+    assert "RefuseManualStop" not in service
+
+
+def test_ctl_stop_cancels_an_activating_guest() -> None:
+    # An activating guest (auto-restart, kvm wait) is not "active" but must still be stopped:
+    # conflicts_stop runs in every state; the live-room check only for a running guest.
+    text = (SEALED / "sealed-guest-ctl.sh").read_text()
+    snippet = "    if unit_is_active; then\n      require_broker_ok\n    fi\n    conflicts_stop\n"
+    assert text.count(snippet) == 3
