@@ -68,26 +68,26 @@ func (h *hotel) memLimitsHeld() int {
 }
 
 // memLimitsFree is the memory h may still give rooms under the limit rule.
-// ok is false when the rule is off. With the rule on and the room list unread
-// or no ram_gib, nothing is free. Caller holds b.mu.
+// ok is false when the rule is off or not readable (the room list has not
+// answered since start, or no ram_gib). Caller holds b.mu.
 func (h *hotel) memLimitsFree() (free float64, ok bool) {
 	reserve := h.cfg.MemLimitReserveGiB
-	if reserve == nil {
+	if reserve == nil || h.roomsUnchecked || h.cfg.RAMGiB <= 0 {
 		return 0, false
-	}
-	if h.roomsUnchecked || h.cfg.RAMGiB <= 0 {
-		return 0, true
 	}
 	return float64(h.cfg.RAMGiB) - *reserve - float64(h.memLimitsHeld()), true
 }
 
 // capByMemLimits is f capped at the rooms of memGiB (0: the hotel default)
-// that h's limit rule still takes; f unchanged when the rule is off. Caller
-// holds b.mu.
+// that h's limit rule still takes; f unchanged when the rule is off. Fails
+// closed (0) when the rule is on and memory cannot be read. Caller holds b.mu.
 func (h *hotel) capByMemLimits(f, memGiB int) int {
+	if h.cfg.MemLimitReserveGiB == nil {
+		return f
+	}
 	free, ok := h.memLimitsFree()
 	if !ok {
-		return f
+		return 0
 	}
 	return min(f, max(int(math.Floor(free/float64(roomMemGiB(memGiB)))), 0))
 }
