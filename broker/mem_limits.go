@@ -33,6 +33,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"time"
 )
 
 const maxMemLimitReserveGiB = 1024 // a larger reserve is a typo, not a guest
@@ -67,18 +68,43 @@ func (h *hotel) memLimitsHeld() int {
 	return n
 }
 
+// memLimitBudgetGiB is the ceiling for sum(limits) under the limit rule:
+// factor × effective RAM − reserve. Effective RAM is the lower of config
+// ram_gib and reported usable (when fresh). Factor is 1 with auto_slots off,
+// else auto_slots.limit_factor (default 2). Caller holds b.mu.
+func (h *hotel) memLimitBudgetGiB(now time.Time) float64 {
+	reserve := 0.0
+	if h.cfg.MemLimitReserveGiB != nil {
+		reserve = *h.cfg.MemLimitReserveGiB
+	}
+	ram := float64(h.cfg.RAMGiB)
+	if rep := reportedCapacityOf(h, now); rep.Fresh && rep.RAMGiB > 0 {
+		usable := rep.RAMGiB - rep.KernelHeldGiB - math.Max(autoSlotsReserveFloorGiB, autoSlotsReservePct*rep.RAMGiB)
+		if usable > 0 && usable < ram {
+			ram = usable
+		} else if h.cfg.RAMGiB <= 0 && usable > 0 {
+			ram = usable
+		}
+	}
+	factor := 1.0
+	if h.cfg.AutoSlots.mode() != autoSlotsModeOff {
+		factor = h.cfg.AutoSlots.factor()
+	}
+	return factor*ram - reserve
+}
+
 // memLimitsFree is the memory h may still give rooms under the limit rule.
 // ok is false when the rule is off. With the rule on and the room list unread
-// or no ram_gib, nothing is free. Caller holds b.mu.
+// or no ram_gib (and no fresh report), nothing is free. Caller holds b.mu.
 func (h *hotel) memLimitsFree() (free float64, ok bool) {
 	reserve := h.cfg.MemLimitReserveGiB
 	if reserve == nil {
 		return 0, false
 	}
-	if h.roomsUnchecked || h.cfg.RAMGiB <= 0 {
+	if h.roomsUnchecked || (h.cfg.RAMGiB <= 0 && !reportedCapacityOf(h, time.Now()).Fresh) {
 		return 0, true
 	}
-	return float64(h.cfg.RAMGiB) - *reserve - float64(h.memLimitsHeld()), true
+	return h.memLimitBudgetGiB(time.Now()) - float64(h.memLimitsHeld()), true
 }
 
 // capByMemLimits is f capped at the rooms of memGiB (0: the hotel default)

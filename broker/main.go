@@ -218,6 +218,10 @@ type hotelConfig struct {
 	// hotel's restart-check (restart_guard.go). Empty: no host key works.
 	// Config file or reload; never an operator or guest key.
 	GuardKeySHA256 string `json:"guard_key_sha256,omitempty"`
+	// AutoSlots: automatic slot ceiling from reported RAM/disk (auto_slots.go).
+	// mode off (default) | shadow | enforce. With shadow/enforce the memory
+	// limit rule uses limit_factor (default 2) over usable RAM. Reloadable.
+	AutoSlots *autoSlotsConfig `json:"auto_slots,omitempty"`
 }
 
 type guestConfig struct {
@@ -549,6 +553,10 @@ type config struct {
 	// understands open_attest and open_skip. Required when open attest is on;
 	// check-config and broker start refuse an empty value.
 	VMReservationOpenAttestReaderRelease string `json:"vm_reservation_open_attest_reader_release,omitempty"`
+	// SettingsStore turns on GET /v1/broker/settings (settings_store.go): file,
+	// running and computed auto-slots / max_slots views. Off by default.
+	// Restart only (the store loads once at start).
+	SettingsStore bool `json:"settings_store,omitempty"`
 }
 
 func (b *broker) maxExec() int {
@@ -710,6 +718,7 @@ type hotel struct {
 	removingDiskGiB int             // usage.removing_disk_gib: disk of killed rooms not yet removed (AB#863, disk.go); 0 from an old hotel
 	resources       json.RawMessage // "resources" of the last good health (hotel_resources.go, AB#1186); nil: none
 	deletes         *hotelDeletes   // open deletes of the last good quota (hotel_resources.go); nil: none yet
+	autoSlots       autoSlotLimit   // last computed auto slot ceiling (auto_slots.go)
 	created         int
 	failed          int
 	rejected        int
@@ -933,6 +942,8 @@ type broker struct {
 	// maxSlots: saved runtime max_slots of config file hotels (max_slots.go),
 	// guarded by b.mu.
 	maxSlots map[string]maxSlotsRecord
+	// settings: optional settings store (settings_store.go).
+	settings *settingsStore
 	// holdPressure / holdGraceUntil: last wait pressure and post-restart grace
 	// (hold_persist.go). Guarded by b.mu for pressure; graceUntil read unlocked.
 	holdPressure      holdPressureRecord
@@ -1114,6 +1125,7 @@ func loadBroker(path string) (*broker, error) {
 	}
 	b.loadConfigDrains()   // PATCHed drains of config file hotels (drains.go, AB#946)
 	b.loadConfigMaxSlots() // PATCHed max_slots of config file hotels (max_slots.go)
+	b.initSettingsStore()  // GET /v1/broker/settings scaffold (settings_store.go)
 	b.loadHoldPressure()   // create/fork wait pressure across restart (hold_persist.go)
 	b.loadListSilent()     // listSilent hotels across restart (list_silence_persist.go)
 	b.loadRefillLists()    // the images to pull back after a reboot (refill.go)
@@ -1321,6 +1333,9 @@ func prepareConfigHotel(c config, hc hotelConfig) (*hotel, error) {
 		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
 	}
 	hc.GuardKeySHA256 = strings.ToLower(strings.TrimSpace(hc.GuardKeySHA256))
+	if err := checkAutoSlotsConfig(hc); err != nil {
+		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
+	}
 	k, err := os.ReadFile(hc.KeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("hotel %s key: %w", hc.ID, err)
@@ -4098,6 +4113,12 @@ func (b *broker) syncHotelHealth(ctx context.Context, h *hotel) bool {
 		b.noteDiskTiersLocked(h)
 		h.imageStore = imageStoreOf(hd)
 		h.resources = resourcesOf(hd.Resources)
+		// Auto slots after resources are stored so the report is this tick's.
+		if lim, applied := h.applyAutoSlotsLocked(slots, now); applied {
+			offered = max(lim.Limit, 0)
+		} else if h.cfg.AutoSlots.mode() != autoSlotsModeOff {
+			_ = lim // shadow/off: computed on h.autoSlots for GET /settings
+		}
 		if hd.SandboxesRunning != nil {
 			h.containers = *hd.SandboxesRunning
 		}
@@ -4636,6 +4657,10 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if p == "/v1/broker/viewer-grants/revoke" {
 		b.handleViewerGrantRevoke(w, r) // operator key only; 503 when disabled (viewer_grants.go)
+		return
+	}
+	if p == "/v1/broker/settings" {
+		b.handleBrokerSettings(w, r) // operator key; settings_store.go
 		return
 	}
 	if id, action, ok := meterRoute(p); ok {
