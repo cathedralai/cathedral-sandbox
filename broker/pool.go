@@ -641,7 +641,15 @@ func (b *broker) poolClaimEnd(h *hotel) {
 	b.mu.Unlock()
 }
 
-type poolCounts struct{ ready, stale, unverified, quarantined, creating, held int }
+// isClaiming reports whether pr is currently taken by an in-flight claim.
+// Claiming rooms stay in poolQuarantined so poolPlan never hands them out or
+// deletes them, and still count in held and the hotel bound, but they are not
+// quarantined rooms and must not trigger quarantine alarms.
+func (pr *poolRoom) isClaiming() bool {
+	return pr.state == poolQuarantined && pr.why == "claiming"
+}
+
+type poolCounts struct{ ready, claiming, stale, unverified, quarantined, creating, held int }
 
 func (p *readyRooms) countsLocked(id string) poolCounts {
 	ph := p.hotel(id)
@@ -655,7 +663,11 @@ func (p *readyRooms) countsLocked(id string) poolCounts {
 		case poolUnverified:
 			c.unverified++
 		case poolQuarantined:
-			c.quarantined++
+			if pr.isClaiming() {
+				c.claiming++
+			} else {
+				c.quarantined++
+			}
 		}
 	}
 	for _, n := range ph.creating {
@@ -1124,9 +1136,12 @@ func (b *broker) poolAlarmLocked(h *hotel, ph *poolHotel, now time.Time) {
 	bound := bs.bound
 	// Quarantine fills the bound when no room of the smallest key fits
 	// beside it: with one 35 MiB key, quarantined >= bound as before.
+	// In-flight claims ("claiming") are excluded from both c.quarantined and
+	// qMiB so a claim in flight never raises a quarantine alarm or marks
+	// ph.full.
 	qMiB := 0.0
 	for _, pr := range ph.rooms {
-		if pr.state == poolQuarantined {
+		if pr.state == poolQuarantined && !pr.isClaiming() {
 			qMiB += float64(b.pool.idleOf(pr.key))
 		}
 	}
