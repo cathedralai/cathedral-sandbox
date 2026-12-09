@@ -51,6 +51,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"time"
 )
 
 const (
@@ -175,6 +176,9 @@ func (b *broker) diskFits(h *hotel, diskGiB int) bool {
 	if diskGiB == noDiskCheck {
 		return true
 	}
+	if b.diskProtectPausedLocked(h, time.Now()) {
+		return false
+	}
 	extra := diskExtra(diskGiB)
 	if limit := h.cfg.DiskAdmitUsedPct; limit != nil {
 		if h.roomDataPct == nil {
@@ -220,6 +224,12 @@ func (b *broker) diskFits(h *hotel, diskGiB int) bool {
 // checks (its 10 GiB pull floor, its 507 answers) still refuse a create
 // they cannot take. Caller holds b.mu.
 func (b *broker) diskFitsPlaced(h *hotel, pl placement) bool {
+	if pl.diskGiB == noDiskCheck {
+		return true
+	}
+	if b.imageStoreFullLatchedLocked(h, time.Now()) {
+		return false
+	}
 	if b.diskFits(h, pl.diskGiB) {
 		return true
 	}
@@ -302,6 +312,10 @@ func diskDoc(h *hotel, d map[string]any) {
 // when h has no room_data_used_pct reading yet, so a reader says unknown, never
 // fine. Caller holds b.mu.
 func (b *broker) diskFullDoc(h *hotel, d map[string]any) {
+	if b.diskProtectPausedLocked(h, time.Now()) {
+		d["disk_full"] = true
+		return
+	}
 	if h.roomDataPct == nil {
 		d["disk_full"] = nil
 		return

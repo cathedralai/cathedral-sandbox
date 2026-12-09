@@ -100,6 +100,7 @@ var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_m
 	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true, "placement_mem_strategy": true,
 	"snapshot_hold":              true, // swapped like placement_mem_strategy (snapshot_hold.go)
 	"create_hold":                true, // swapped like snapshot_hold (create_hold.go)
+	"disk_protect":               true, // swapped like snapshot_hold (disk_protect.go)
 	"autopilot_alarms":           true, // autopilot_alarms: read from fileCfg each pass (autopilot_alarms.go)
 	"strict_signed_measurements": true, "min_tcb": true, "signed_measurements_max_age_seconds": true}
 
@@ -133,6 +134,7 @@ type reloadSummary struct {
 	AutopilotAlarmsChanged    bool     `json:"autopilot_alarms_changed"`
 	SnapshotHoldChanged       bool     `json:"snapshot_hold_changed"`
 	CreateHoldChanged         bool     `json:"create_hold_changed"`
+	DiskProtectChanged        bool     `json:"disk_protect_changed"`
 	// strict_signed_measurements, min_tcb or signed_measurements_max_age_seconds
 	// changed (strict_admission.go).
 	StrictChanged bool `json:"strict_changed"`
@@ -140,7 +142,7 @@ type reloadSummary struct {
 
 func (s reloadSummary) empty() bool {
 	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
-		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.SnapshotHoldChanged && !s.CreateHoldChanged && !s.AutopilotAlarmsChanged && !s.StrictChanged
+		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.SnapshotHoldChanged && !s.CreateHoldChanged && !s.DiskProtectChanged && !s.AutopilotAlarmsChanged && !s.StrictChanged
 }
 
 // reloadErr is a refused reload.
@@ -665,6 +667,25 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		b.createHold.Store(&v)
 		b.signalRoomFreedLocked()
 		sum.CreateHoldChanged = true
+	}
+	// disk_protect (disk_protect.go): swapped like snapshot_hold.
+	if !reflect.DeepEqual(old.DiskProtect, nc.DiskProtect) {
+		v := nc.DiskProtect.resolve()
+		b.diskProtect.Store(&v)
+		if v.stopUsedPct <= 0 && v.minFreeGiB <= 0 {
+			for _, h := range b.hotelList() {
+				h.diskProtect.paused = false
+			}
+		}
+		if v.imageStoreFullRest <= 0 {
+			for _, h := range b.hotelList() {
+				h.diskProtect.imageStoreFullUntil = time.Time{}
+				h.diskProtect.imageStoreFullAt = time.Time{}
+				h.diskProtect.imageStoreAlerted = false
+			}
+		}
+		b.signalRoomFreedLocked()
+		sum.DiskProtectChanged = true
 	}
 	// Strict admission (strict_admission.go): swapped like memStrategy. Every
 	// gated hotel is asked again at once; passes stand until that check.

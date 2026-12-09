@@ -461,6 +461,10 @@ type config struct {
 	// free room (create_hold.go). Absent: default ON (120 s, 64 global, 16 per
 	// guest); wait_seconds 0 turns it off. Reloadable.
 	CreateHold *createHoldConfig `json:"create_hold,omitempty"`
+	// DiskProtect: broker-side disk/image-store self-protection at 80%/75%
+	// and 5-min self-clearing 507 image_store_full latch (disk_protect.go).
+	// Absent: default ON. Reloadable.
+	DiskProtect *diskProtectConfig `json:"disk_protect,omitempty"`
 	// VMPool is the premade VM pool (vm_pool_state.go, vm_pool_keeper.go, AB
 	// 1033, VM GA spec r6 2.1): per entry, the keeper keeps count running pool
 	// VMs of one shape on one host, waiting for a claim. Empty (the default): no
@@ -756,6 +760,11 @@ type hotel struct {
 	// fileReservedFor: this config file hotel's reserved_for in the last
 	// file applied (reservations.go). Guarded by broker.mu.
 	fileReservedFor string
+	// Broker-side disk self-protect readings and latches (disk_protect.go).
+	// Guarded by broker.mu.
+	protectPct  *float64
+	protectFree *int64
+	diskProtect diskProtectState
 }
 
 // unreapedBatch is one create request's leftover rooms on a hotel.
@@ -934,6 +943,10 @@ type broker struct {
 	createLine        []*createTicket
 	createLineByGuest map[string]int
 	roomFreed         chan struct{}
+
+	// diskProtect: disk_protect as a reload set it (nil: the start's b.cfg),
+	// disk_protect.go.
+	diskProtect atomic.Pointer[diskProtect]
 
 	// strictCfg: strict_signed_measurements, min_tcb and
 	// signed_measurements_max_age_seconds as a reload set them (nil: the
@@ -1132,6 +1145,9 @@ func validateTopConfig(c config) error {
 		return err
 	}
 	if err := checkCreateHold(c.CreateHold); err != nil {
+		return err
+	}
+	if err := checkDiskProtect(c.DiskProtect); err != nil {
 		return err
 	}
 	if err := validateVMConfig(c); err != nil {
@@ -2266,6 +2282,9 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				}
 				b.restHotelLocked(h, hotelFailBackoff, g, why)
 				h.restReason = hotelRefusalReason(status, out, err)
+				if err == nil && status == 507 && code == "image_store_full" {
+					b.noteImageStoreFullLocked(h, tDone)
+				}
 			}
 			reasons[h] = hotelRefusalReason(status, out, err)
 			// The hotel may hold a room it did not report: its answer was
@@ -3873,6 +3892,7 @@ type healthDoc struct {
 		ImagesBytes    *int64 `json:"images_bytes"`
 		ImagesCount    *int   `json:"images_count"`
 		DataTotalBytes *int64 `json:"room_data_total_bytes"`
+		DataFreeBytes  *int64 `json:"room_data_free_bytes"`
 	} `json:"live"`
 	// ImageGC: the cleanup rule the hotel runs; absent on an older room kit.
 	ImageGC *imageGCRule `json:"image_gc"`
@@ -4058,6 +4078,8 @@ func (b *broker) syncHotelHealth(ctx context.Context, h *hotel) bool {
 		b.noteDiskTiersLocked(h)
 		h.imageStore = imageStoreOf(hd)
 		h.resources = resourcesOf(hd.Resources)
+		h.protectPct, h.protectFree = healthDiskReadings(hd)
+		b.noteDiskProtectLocked(h, t0, now)
 		if hd.SandboxesRunning != nil {
 			h.containers = *hd.SandboxesRunning
 		}
