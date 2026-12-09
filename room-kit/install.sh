@@ -1,7 +1,7 @@
 #!/bin/bash
 # Room kit installer. Run as root: ./install.sh room.env
 # Steps: assess -> size -> deploy. Idempotent: run it again to apply changes.
-# It never edits the host Docker daemon (/etc/docker/daemon.json) and neve
+# It never edits the host Docker daemon (/etc/docker/daemon.json) and never
 # restarts it. The room runs its own dockerd (default runtime runsc) on its own
 # socket, data root, containerd namespace and bridge.
 set -euo pipefail
@@ -267,7 +267,7 @@ chmod 0755 "$ROOM_OPT/bin/rclone.new" && mv "$ROOM_OPT/bin/rclone.new" "$ROOM_OP
 fi
 chown -R root:root "$ROOM_OPT/bin" "$ROOM_OPT/src" "$ROOM_OPT/gvisor-$GVISOR_RELEASE"
 
-# ---------------------------------------------------------------- 6. service use
+# ---------------------------------------------------------------- 6. service user
 id poolroom >/dev/null 2>&1 || { useradd --system --home-dir /var/lib/pool-room --shell /usr/sbin/nologin poolroom; mark "user:poolroom"; }
 if [ -f /run/sealed-snapshot-kek ]; then
   chgrp poolroom /run/sealed-snapshot-kek && chmod 0440 /run/sealed-snapshot-kek
@@ -769,7 +769,7 @@ https://$ROOM_HOSTNAME:$ROOM_PUBLIC_PORT {
 			flush_interval -1
 			transport http {
 				# Why 4h15m: the broker caps one exec at 14400 s (4 h) and holds the request
-				# open for that long, plus a 120 s margin. A transport read_timeout o
+				# open for that long, plus a 120 s margin. A transport read_timeout or
 				# write_timeout below 14400 + 120 s = 14520 s cuts long held exec requests.
 				# 4h15m = 15300 s covers the cap and the margin. (AB#725)
 				read_timeout 4h15m

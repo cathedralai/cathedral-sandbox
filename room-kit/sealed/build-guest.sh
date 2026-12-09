@@ -67,7 +67,7 @@ fi
 
 # Guest ingress for Preview URLs (AB#422): SEALED_ROOM_GUEST_INGRESS=1 makes the key in the
 # guest. With SEALED_INGRESS_ZONE set the guest also serves HTTPS on SEALED_INGRESS_TLS_PORT
-# with it, opens that port in its firewall and gets a certificate through the broke
+# with it, opens that port in its firewall and gets a certificate through the broker
 # (SEALED_INGRESS_BROKER_URL). All of it is in the measured room.env. Checked before the long build.
 # >>> guest ingress (tests/test_ab422_guest_ingress_serve.py runs this block)
 GUEST_INGRESS=${SEALED_ROOM_GUEST_INGRESS:-0}
@@ -188,7 +188,7 @@ fi
 # Host image cache (docs/REBOOT_PROOF_IMAGE_STORE.md, phase 1): SEALED_ROOM_IMAGE_CACHE=1 names the
 # host's pull-through caches (guest-constants.sh: one host-only address, one port per upstream) in
 # the measured room.env. The hotel API then pulls anonymous images from them by digest only and
-# falls back to the normal pull on any error. 0 or unset writes nothing: room.env stays byte fo
+# falls back to the normal pull on any error. 0 or unset writes nothing: room.env stays byte for
 # byte as before. Checked before the long build.
 # >>> image cache (tests/test_image_cache_kit.py runs this block)
 IMAGE_CACHE=${SEALED_ROOM_IMAGE_CACHE:-0}
@@ -231,7 +231,7 @@ fi
 
 # Synced volumes (AB#789, docs/SEALED_DATA_VOLUME.md): SEALED_ROOM_VOLUMES=1 turns on the
 # guest volume agent. The switch, the registry and gateway origins and the registry keys are
-# in the measured room.env, so a guest only trusts the registry its measurement names. 0 o
+# in the measured room.env, so a guest only trusts the registry its measurement names. 0 or
 # unset writes no volume line, so a hotel that does not set it builds the same room.env bytes
 # as before. Checked before the long build.
 # >>> synced volumes (tests/test_ab789_sealed_room_env_volumes.py runs this block)
@@ -391,7 +391,7 @@ qemu_fw_cfg
 dm-crypt
 xfs
 overlay
-br_netfilte
+br_netfilter
 EOF
 [ "$ALLOW_TUN" != 1 ] || echo tun >> "$R/etc/modules-load.d/sealed.conf"
 if [ "$DISK_INTEGRITY" != off ]; then
@@ -508,7 +508,7 @@ cat > "$R/opt/room-kit/room.env" <<EOF
 ROOM_ID=room-sealed
 ROOM_HOSTNAME=room-sealed.local
 ROOM_ACME_EMAIL=
-ROOM_CUSTOMER=broke
+ROOM_CUSTOMER=broker
 ROOM_REGION=EU
 API_PROFILE=v1
 ROOM_API_KEY_FILE=/run/room-api-key

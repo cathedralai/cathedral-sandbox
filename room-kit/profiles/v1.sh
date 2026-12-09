@@ -17,7 +17,7 @@ profile_exec() {
 profile_env() {
   cat <<EOV
 PYTHONPATH=$ROOM_OPT/src
-CATHEDRAL_SANDBOX_RUNTIME=docke
+CATHEDRAL_SANDBOX_RUNTIME=docker
 CATHEDRAL_SANDBOX_QUOTA=$SIZE_QUOTA
 CATHEDRAL_SANDBOX_REGION=${ROOM_REGION:-}
 CATHEDRAL_ALLOW_PRIVILEGED_DIND=${ROOM_ALLOW_DIND:-0}
@@ -49,7 +49,7 @@ EOV
     echo "CATHEDRAL_WORKSPACE_ROOT=$ROOM_DATA_DIR/workspaces"
     # Byte cap on each workspace data dir (AB#396).
     echo "CATHEDRAL_WORKSPACE_MAX_BYTES=${ROOM_WORKSPACE_MAX_BYTES:-10737418240}"
-    # Sealed data volume (sealed/README.md): let the API say in a workspace answe
+    # Sealed data volume (sealed/README.md): let the API say in a workspace answer
     # whether it survives a restart, from the boot-time status sealed-data.sh wrote.
     if [ -n "${ROOM_WORKSPACES_SOURCE:-}" ]; then
       echo "ROOM_WORKSPACES_SOURCE=$ROOM_WORKSPACES_SOURCE"
