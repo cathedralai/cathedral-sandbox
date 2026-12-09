@@ -1953,9 +1953,11 @@ one from that hotel. The record is replaced as a whole (TTL 60).
 - Autopilot alarms (AB#1183, `autopilot_alarms.go`), off without the block,
   turned on, changed or off by a config reload. `"autopilot_alarms": {}`
   turns both on with the defaults: floor guest `cathedral-customer-sealed`,
-  floor 8 rooms or 20% of slots, held 60 s, silence page at 900 s. Each of
-  `floor_guests`, `floor_free_rooms`, `floor_free_pct`, `floor_hold_seconds`,
-  `silent_page_seconds` overrides one default; -1 turns a rule off.
+  floor 8 rooms or 20% of slots, held 60 s, silence WARN at 120 s and CRIT
+  page at 600 s (hotel-operations checklist). Each of `floor_guests`,
+  `floor_free_rooms`, `floor_free_pct`, `floor_hold_seconds`,
+  `silent_alert_seconds`, `silent_page_seconds` overrides one default; -1
+  turns a rule off.
   - Capacity floor: free rooms (the capacity catalog's `free_rooms`) summed
     over the hotels the floor guests reach (not reserved for another guest,
     not lent away from them, not pin_only), against their slots. Under
@@ -1964,10 +1966,12 @@ one from that hotel. The record is replaced as a whole (TTL 60).
     free/slots; the same hold over the floor: `CAPACITY FLOOR CLEAR`. Slots are
     room places, not RAM. Not read in the first 2 minutes after a start.
   - Silent hotel: a hotel whose room list is silent (out of placement after 3
-    failed lists over 120 s, `list_silence.go`) for `silent_page_seconds`
-    (default 900, -1 off): `[OPS-ALERT] HOTEL LIST SILENT`, once per silence;
-    `HOTEL LIST ANSWERS` when it answers again.
-  - Alarms only: nothing is moved, drained or ended.
+    failed lists over 120 s, `list_silence.go`) for `silent_alert_seconds`
+    (default 120): `[OPS-ALERT] HOTEL LIST SILENT WARN`; at
+    `silent_page_seconds` (default 600, -1 off): `HOTEL LIST SILENT` (CRIT);
+    `HOTEL LIST ANSWERS` when it answers again. Do not auto-restart.
+  - Alarms only: nothing is moved, drained or ended. Remediate skips silent /
+    never-listed hotels (empty list proves nothing).
 
 ## Secrets
 

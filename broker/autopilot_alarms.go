@@ -2,11 +2,12 @@
 //
 //	"autopilot_alarms": {}
 //
-// turns both alarms on with Toby's defaults (7 Dec): floor guest
-// cathedral-customer-sealed, floor 8 rooms or 20% of slots, held 60 s,
-// silence page at 900 s, a check every 30 s. Each field overrides one
-// default: floor_guests, floor_free_rooms (-1: off), floor_free_pct (-1:
-// off), floor_hold_seconds, silent_page_seconds (-1: off), every_seconds.
+// turns both alarms on with defaults: floor guest cathedral-customer-sealed,
+// floor 8 rooms or 20% of slots, held 60 s, silence WARN at 120 s and CRIT
+// page at 600 s (hotel-operations checklist §1.1 / §5), check every 30 s.
+// Each field overrides one default: floor_guests, floor_free_rooms (-1: off),
+// floor_free_pct (-1: off), floor_hold_seconds, silent_alert_seconds (-1: off),
+// silent_page_seconds (-1: off), every_seconds.
 //
 // Absent (the default): no check runs and nothing changes. The block is
 // read from the last applied config file each pass, so a config reload
@@ -29,9 +30,10 @@
 //
 // Silent hotel. A hotel whose room list has not answered for listSilentAfter
 // over listSilentFails lists already takes no new room (list_silence.go).
-// When that silence reaches silent_page_seconds (default 900 s, -1 off) one
-// alarm line goes out, and one more when its list answers again. Running
-// rooms are never touched.
+// At silent_alert_seconds (default 120 s) a WARN fires; at silent_page_seconds
+// (default 600 s) a CRIT page fires. One clear line when the list answers
+// again. Running rooms are never touched. An empty or unanswered list never
+// drives remediation (see autopilot_remediate.go).
 //
 // Every alarm is one [OPS-ALERT] line with the ids, the reason and the
 // numbers, through the broker's alert path (alerts.go): the log, and the
@@ -61,8 +63,11 @@ type autopilotAlarmsConfig struct {
 	// FloorHoldSeconds: how long the floor must be crossed (or clear)
 	// before the line. 0: 60.
 	FloorHoldSeconds int `json:"floor_hold_seconds,omitempty"`
-	// SilentPageSeconds: a list silence this long raises an alarm. 0: 900;
-	// -1: off.
+	// SilentAlertSeconds: list silence this long raises a WARN (checklist 1.1 /
+	// hotel keeper: alert at 2 min). 0: 120; -1: off.
+	SilentAlertSeconds int `json:"silent_alert_seconds,omitempty"`
+	// SilentPageSeconds: list silence this long raises a CRIT page (checklist
+	// section 5: page at 10 min). 0: 600; -1: off.
 	SilentPageSeconds int `json:"silent_page_seconds,omitempty"`
 	// EverySeconds: the check cadence. 0: 30.
 	EverySeconds int `json:"every_seconds,omitempty"`
@@ -74,7 +79,8 @@ const (
 	alarmFloorPctDefault   = 20.0
 	alarmEveryDefault      = 30 * time.Second
 	alarmFloorHoldDefault  = 60 * time.Second
-	alarmSilentPageDefault = 15 * time.Minute
+	alarmSilentAlertDefault = 2 * time.Minute
+	alarmSilentPageDefault  = 10 * time.Minute
 	// alarmRepeatMin: a floor alarm that clears and comes back inside this
 	// sends neither a second raise line nor its clear line.
 	alarmRepeatMin = 15 * time.Minute
@@ -96,8 +102,21 @@ func (c *autopilotAlarmsConfig) validate(guests map[string]bool) error {
 	if c.FloorHoldSeconds < 0 || c.FloorHoldSeconds > 3600 {
 		return errors.New("config: autopilot_alarms.floor_hold_seconds must be 0 (60) to 3600")
 	}
+	if c.SilentAlertSeconds < -1 || (c.SilentAlertSeconds > 0 && c.SilentAlertSeconds < int(listSilentAfter/time.Second)) {
+		return fmt.Errorf("config: autopilot_alarms.silent_alert_seconds must be -1 (off), 0 (120) or at least %d (the list silence rule)", int(listSilentAfter/time.Second))
+	}
 	if c.SilentPageSeconds < -1 || (c.SilentPageSeconds > 0 && c.SilentPageSeconds < int(listSilentAfter/time.Second)) {
-		return fmt.Errorf("config: autopilot_alarms.silent_page_seconds must be -1 (off), 0 (900) or at least %d (the list silence rule)", int(listSilentAfter/time.Second))
+		return fmt.Errorf("config: autopilot_alarms.silent_page_seconds must be -1 (off), 0 (600) or at least %d (the list silence rule)", int(listSilentAfter/time.Second))
+	}
+	alertSec, pageSec := c.SilentAlertSeconds, c.SilentPageSeconds
+	if alertSec == 0 {
+		alertSec = int(alarmSilentAlertDefault / time.Second)
+	}
+	if pageSec == 0 {
+		pageSec = int(alarmSilentPageDefault / time.Second)
+	}
+	if alertSec > 0 && pageSec > 0 && pageSec < alertSec {
+		return errors.New("config: autopilot_alarms.silent_page_seconds must be at least silent_alert_seconds")
 	}
 	if c.EverySeconds < 0 || (c.EverySeconds > 0 && c.EverySeconds < 5) || c.EverySeconds > 600 {
 		return errors.New("config: autopilot_alarms.every_seconds must be 0 (30) or 5 to 600")
@@ -152,7 +171,18 @@ func (c *autopilotAlarmsConfig) floorHold() time.Duration {
 	return alarmFloorHoldDefault
 }
 
-// silentPage is 0 when the silent hotel page is off.
+// silentAlert is 0 when the early silence WARN is off.
+func (c *autopilotAlarmsConfig) silentAlert() time.Duration {
+	switch {
+	case c == nil || c.SilentAlertSeconds < 0:
+		return 0
+	case c.SilentAlertSeconds > 0:
+		return time.Duration(c.SilentAlertSeconds) * time.Second
+	}
+	return alarmSilentAlertDefault
+}
+
+// silentPage is 0 when the silent hotel CRIT page is off.
 func (c *autopilotAlarmsConfig) silentPage() time.Duration {
 	switch {
 	case c == nil || c.SilentPageSeconds < 0:
@@ -185,11 +215,12 @@ type alarmState struct {
 	started time.Time
 	// Floor: low is the alarm state; edgeSince is when the reading last
 	// disagreed with it (zero: it agrees).
-	low        bool
-	raised     bool // the raise line was sent for this episode
-	edgeSince  time.Time
-	lastRaise  time.Time
-	silentPage map[string]bool // hotel id -> page sent for its current silence
+	low         bool
+	raised      bool // the raise line was sent for this episode
+	edgeSince   time.Time
+	lastRaise   time.Time
+	silentAlert map[string]bool // hotel id -> WARN sent for current silence
+	silentPage  map[string]bool // hotel id -> CRIT page sent for current silence
 }
 
 // floorReading is customer space at one moment.
@@ -302,9 +333,12 @@ func (st *alarmState) floorAlarm(c *autopilotAlarmsConfig, r floorReading, now t
 		c.floorText(), held.Round(time.Second), where)
 }
 
-// silentAlarms returns one line per hotel whose list silence reached page,
-// and one per paged hotel whose list answers again. Caller holds b.mu.
-func (b *broker) silentAlarms(st *alarmState, page time.Duration, now time.Time) []string {
+// silentAlarms returns WARN then CRIT lines for list silence, and one clear
+// line when a paged/warned hotel answers again. Caller holds b.mu.
+func (b *broker) silentAlarms(st *alarmState, alert, page time.Duration, now time.Time) []string {
+	if st.silentAlert == nil {
+		st.silentAlert = map[string]bool{}
+	}
 	if st.silentPage == nil {
 		st.silentPage = map[string]bool{}
 	}
@@ -313,19 +347,35 @@ func (b *broker) silentAlarms(st *alarmState, page time.Duration, now time.Time)
 	for _, h := range b.hotelList() {
 		id := h.cfg.ID
 		seen[id] = true
-		silent := h.listSilent && !h.listAnswered.IsZero() && now.Sub(h.listAnswered) >= page
-		switch {
-		case silent && !st.silentPage[id]:
+		age := time.Duration(0)
+		if !h.listAnswered.IsZero() {
+			age = now.Sub(h.listAnswered)
+		}
+		up := "up"
+		if !h.ok {
+			up = "down"
+		}
+		warn := h.listSilent && !h.listAnswered.IsZero() && alert > 0 && age >= alert
+		crit := h.listSilent && !h.listAnswered.IsZero() && page > 0 && age >= page
+		if warn && !st.silentAlert[id] {
+			st.silentAlert[id] = true
+			out = append(out, fmt.Sprintf("HOTEL LIST SILENT WARN: %s room list unanswered for %s (%d failed lists in a row), hotel %s, %d rooms listed; it takes no new room. Alert only — do not restart (snapshots wipe until persistence lands). Running rooms are not touched.",
+				hotelAlertName(h), age.Round(time.Second), h.listFails, up, len(h.rooms)))
+		}
+		if crit && !st.silentPage[id] {
 			st.silentPage[id] = true
-			up := "up"
-			if !h.ok {
-				up = "down"
-			}
-			out = append(out, fmt.Sprintf("HOTEL LIST SILENT: %s room list unanswered for %s (%d failed lists in a row), hotel %s, %d rooms listed; it takes no new room. Running rooms are not touched.",
-				hotelAlertName(h), now.Sub(h.listAnswered).Round(time.Second), h.listFails, up, len(h.rooms)))
-		case !h.listSilent && st.silentPage[id]:
+			out = append(out, fmt.Sprintf("HOTEL LIST SILENT: %s room list unanswered for %s (%d failed lists in a row), hotel %s, %d rooms listed; it takes no new room. Page — still do not auto-restart. Running rooms are not touched.",
+				hotelAlertName(h), age.Round(time.Second), h.listFails, up, len(h.rooms)))
+		}
+		if !h.listSilent && (st.silentAlert[id] || st.silentPage[id]) {
+			delete(st.silentAlert, id)
 			delete(st.silentPage, id)
 			out = append(out, fmt.Sprintf("HOTEL LIST ANSWERS: %s room list answers again; it takes new rooms.", hotelAlertName(h)))
+		}
+	}
+	for id := range st.silentAlert {
+		if !seen[id] {
+			delete(st.silentAlert, id)
 		}
 	}
 	for id := range st.silentPage {
@@ -346,10 +396,11 @@ func (b *broker) alarmLines(st *alarmState, now time.Time) []string {
 	var lines []string
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if page := c.silentPage(); page > 0 {
-		lines = append(lines, b.silentAlarms(st, page, now)...)
+	alert, page := c.silentAlert(), c.silentPage()
+	if alert > 0 || page > 0 {
+		lines = append(lines, b.silentAlarms(st, alert, page, now)...)
 	} else {
-		st.silentPage = nil
+		st.silentAlert, st.silentPage = nil, nil
 	}
 	switch {
 	case !c.floorOn():

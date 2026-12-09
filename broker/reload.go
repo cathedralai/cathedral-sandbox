@@ -102,6 +102,7 @@ var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_m
 	"snapshot_hold":              true, // swapped like placement_mem_strategy (snapshot_hold.go)
 	"create_hold":                true, // swapped like snapshot_hold (create_hold.go)
 	"autopilot_alarms":           true, // autopilot_alarms: read from fileCfg each pass (autopilot_alarms.go)
+	"autopilot_remediate":        true, // autopilot_remediate: read from fileCfg each pass (autopilot_remediate.go)
 	"strict_signed_measurements": true, "min_tcb": true, "signed_measurements_max_age_seconds": true}
 
 // guestLimitFields are the guest fields a reload applies one by one.
@@ -133,6 +134,7 @@ type reloadSummary struct {
 	HotelsGuardKeyChanged     []string `json:"hotels_guard_key_changed"`
 	MemStrategyChanged        bool     `json:"placement_mem_strategy_changed"`
 	AutopilotAlarmsChanged    bool     `json:"autopilot_alarms_changed"`
+	AutopilotRemediateChanged bool     `json:"autopilot_remediate_changed"`
 	SnapshotHoldChanged       bool     `json:"snapshot_hold_changed"`
 	CreateHoldChanged         bool     `json:"create_hold_changed"`
 	// strict_signed_measurements, min_tcb or signed_measurements_max_age_seconds
@@ -142,7 +144,7 @@ type reloadSummary struct {
 
 func (s reloadSummary) empty() bool {
 	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+len(s.HotelsGuardKeyChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
-		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.SnapshotHoldChanged && !s.CreateHoldChanged && !s.AutopilotAlarmsChanged && !s.StrictChanged
+		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.SnapshotHoldChanged && !s.CreateHoldChanged && !s.AutopilotAlarmsChanged && !s.AutopilotRemediateChanged && !s.StrictChanged
 }
 
 // reloadErr is a refused reload.
@@ -747,6 +749,11 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	}{old.AutopilotAlarms}, struct {
 		A *autopilotAlarmsConfig `json:"a"`
 	}{nc.AutopilotAlarms}, nil)) > 0
+	sum.AutopilotRemediateChanged = len(changedFields(struct {
+		A *autopilotRemediateConfig `json:"a"`
+	}{old.AutopilotRemediate}, struct {
+		A *autopilotRemediateConfig `json:"a"`
+	}{nc.AutopilotRemediate}, nil)) > 0
 	b.fileCfg.Store(&nc)
 	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged, sum.HotelsDiskTierChanged, sum.HotelsGuardKeyChanged} {
 		sort.Strings(l)
