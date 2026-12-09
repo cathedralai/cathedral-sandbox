@@ -136,6 +136,35 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// Optional viewer grant tracking (viewer_grants.go): default-off unless
+	// viewer_grants_enabled is true. One handle spans both the hotel handshake
+	// and the live pump so POST /v1/broker/viewer-grants/revoke terminates the
+	// socket immediately with exact socket accounting.
+	var (
+		grantID       string
+		grantCancelMu sync.Mutex
+		grantClosed   bool
+		grantCloseFn  func() = cancel
+	)
+	if b.viewerGrantsEnabled() {
+		grantID = strings.TrimSpace(r.Header.Get(viewerGrantHeaderID))
+		if grantID != "" {
+			leaveGrant, ok := b.viewerGrants.Register(grantID, func() {
+				grantCancelMu.Lock()
+				grantClosed = true
+				fn := grantCloseFn
+				grantCancelMu.Unlock()
+				if fn != nil {
+					fn()
+				}
+			})
+			if !ok {
+				writeErr(w, 403, "viewer_grant_revoked", "this viewer grant has been revoked")
+				return
+			}
+			defer leaveGrant()
+		}
+	}
 	// On a claimed room the handshake is a call a revoke cancels, and the
 	// pump after the 101 one whose sockets it closes, as for a terminal
 	// (claims_revoke.go). Any other room: nothing is registered.
@@ -177,6 +206,10 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 	resp, err := client.Do(req)
 	timer.Stop()
 	if err != nil {
+		if grantID != "" && b.viewerGrants.IsRevoked(grantID) {
+			writeErr(w, 403, "viewer_grant_revoked", "this viewer grant has been revoked")
+			return
+		}
 		if b.revokedNow(bid) { // a revoke cancelled the handshake
 			writeErr(w, 409, "sandbox_deleting", "this sandbox is being deleted")
 			return
@@ -219,6 +252,19 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 	defer leavePump()
 	if !ok {
 		return // revoked during the handshake: both sockets close here
+	}
+	if grantID != "" {
+		grantCancelMu.Lock()
+		alreadyClosed := grantClosed
+		grantCloseFn = func() {
+			cancel()
+			_ = conn.Close()
+			_ = upstream.Close()
+		}
+		grantCancelMu.Unlock()
+		if alreadyClosed {
+			return // viewer grant revoked during handshake: both sockets close here
+		}
 	}
 	maxSession := b.portWSMaxSession
 	if maxSession <= 0 {
