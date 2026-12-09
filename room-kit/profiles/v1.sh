@@ -97,6 +97,12 @@ EOV
     [ -z "${ROOM_HOTEL_NAME:-}" ] || echo "ROOM_HOTEL_NAME=$ROOM_HOTEL_NAME"
     [ -z "${ROOM_SNAPSHOT_S3_HOST:-}" ] || echo "ROOM_SNAPSHOT_S3_HOST=$ROOM_SNAPSHOT_S3_HOST"
     [ -z "${ROOM_SNAPSHOT_CLUSTER_KEK_FILE:-}" ] || echo "ROOM_SNAPSHOT_CLUSTER_KEK_FILE=$ROOM_SNAPSHOT_CLUSTER_KEK_FILE"
+    if [ "${ROOM_SNAPSHOT_ATTESTED_RESEAL:-0}" = 1 ]; then
+      echo "ROOM_SNAPSHOT_ATTESTED_RESEAL=1"
+      echo "ROOM_SNAPSHOT_X25519_FILE=${ROOM_SNAPSHOT_X25519_FILE:-/run/sealed-snapshot-x25519}"
+      echo "ROOM_SNAPSHOT_BINDING_FILE=${ROOM_SNAPSHOT_BINDING_FILE:-/run/sealed-snapshot-binding}"
+      echo "ROOM_SNAPSHOT_IPC_KEY_FILE=${ROOM_SNAPSHOT_IPC_KEY_FILE:-/run/sealed-snapshot-ipc-key}"
+    fi
   fi
   # Room networks: one bridge per ROOM_NETS CIDR, ROOM_NET_SIZE guests each.
   # install.sh resolves unset and auto to this list before the profile runs.
