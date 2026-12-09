@@ -74,11 +74,11 @@ type autopilotAlarmsConfig struct {
 }
 
 const (
-	alarmFloorGuestDefault = "cathedral-customer-sealed"
-	alarmFloorRoomsDefault = 8
-	alarmFloorPctDefault   = 20.0
-	alarmEveryDefault      = 30 * time.Second
-	alarmFloorHoldDefault  = 60 * time.Second
+	alarmFloorGuestDefault  = "cathedral-customer-sealed"
+	alarmFloorRoomsDefault  = 8
+	alarmFloorPctDefault    = 20.0
+	alarmEveryDefault       = 30 * time.Second
+	alarmFloorHoldDefault   = 60 * time.Second
 	alarmSilentAlertDefault = 2 * time.Minute
 	alarmSilentPageDefault  = 10 * time.Minute
 	// alarmRepeatMin: a floor alarm that clears and comes back inside this
@@ -359,12 +359,12 @@ func (b *broker) silentAlarms(st *alarmState, alert, page time.Duration, now tim
 		crit := h.listSilent && !h.listAnswered.IsZero() && page > 0 && age >= page
 		if warn && !st.silentAlert[id] {
 			st.silentAlert[id] = true
-			out = append(out, fmt.Sprintf("HOTEL LIST SILENT WARN: %s room list unanswered for %s (%d failed lists in a row), hotel %s, %d rooms listed; it takes no new room. Alert only — do not restart (snapshots wipe until persistence lands). Running rooms are not touched.",
+			out = append(out, fmt.Sprintf("HOTEL LIST SILENT WARN: %s room list unanswered for %s (%d failed lists in a row), hotel %s, %d rooms listed; it takes no new room. Alert only: do not restart (snapshots wipe until persistence lands). Running rooms are not touched.",
 				hotelAlertName(h), age.Round(time.Second), h.listFails, up, len(h.rooms)))
 		}
 		if crit && !st.silentPage[id] {
 			st.silentPage[id] = true
-			out = append(out, fmt.Sprintf("HOTEL LIST SILENT: %s room list unanswered for %s (%d failed lists in a row), hotel %s, %d rooms listed; it takes no new room. Page — still do not auto-restart. Running rooms are not touched.",
+			out = append(out, fmt.Sprintf("HOTEL LIST SILENT: %s room list unanswered for %s (%d failed lists in a row), hotel %s, %d rooms listed; it takes no new room. Page: still do not auto-restart. Running rooms are not touched.",
 				hotelAlertName(h), age.Round(time.Second), h.listFails, up, len(h.rooms)))
 		}
 		if !h.listSilent && (st.silentAlert[id] || st.silentPage[id]) {
