@@ -119,7 +119,7 @@ Verification executes strictly in this order so untrusted bytes never mutate mem
 ```
 
 - `grant_id`: required non-empty string.
-- `ttl_seconds`: optional non-negative number of seconds to retain the revocation tombstone. Defaults to `7200` (2h, matching `guestPortWSMaxSession`) when omitted or `0`; values above `86400` (24h) return `400 invalid_ttl_seconds` and direct registry calls cap tombstones at 24h.
+- `ttl_seconds`: optional non-negative number of seconds to retain the revocation tombstone. Defaults to `7200` (2h, matching `guestPortWSMaxSession`) when omitted or `0`; non-zero values below `305s` (`max_token_ttl + clock_skew`) are floored to `305s` so no unexpired 5m token can reconnect after revocation; sub-nanosecond positive values or values above `86400` (24h) return `400 invalid_ttl_seconds`, and direct registry calls cap tombstones at 24h.
 - Response (`200 OK`):
 
 ```json
@@ -262,7 +262,7 @@ Why an RFB proxy parser is rejected:
 
 | File | Responsibility |
 |---|---|
-| `broker/viewer_grants.go` | Config loader (`loadViewerGrantKeys`), Ed25519 signer/verifier (`signViewerGrant`, `viewerGrantVerifier`), thread-safe active-socket & tombstone registry (`viewerGrantRegistry`), `viewerGrantState`, and `POST /v1/broker/viewer-grants/revoke` handler. |
-| `broker/main.go` | Default-off config fields (`viewer_grants_enabled`, `viewer_grant_public_keys`), startup/`-check-config`/reload validation via `validateTopConfig`, wiring in `loadBroker`, and operator route registration. |
-| `broker/guest_port_ws.go` | Optional `X-Cathedral-Viewer-Grant-ID` tracking in `proxyGuestPortWS`, gated strictly on `b.viewerGrantsEnabled()`. |
+| `broker/viewer_grants.go` | Config loader (`loadViewerGrantKeys`), strict RFC 6454 origin validator (`isValidViewerOrigin`), Ed25519 signer/verifier (`signViewerGrant`, `viewerGrantVerifier`), thread-safe active-socket & tombstone registry (`viewerGrantRegistry`), `viewerGrantState`, live WS grant resolver (`resolveGuestPortWSGrant`, `isViewerGrantProxyGuest`), and `POST /v1/broker/viewer-grants/revoke` handler. |
+| `broker/main.go` | Default-off config fields (`viewer_grants_enabled`, `viewer_grant_public_keys`, `viewer_grant_proxy_guests`), startup/`-check-config`/reload validation via `validateTopConfig`, wiring in `loadBroker`, and operator route registration. |
+| `broker/guest_port_ws.go` | Live `X-Cathedral-Viewer-Grant-Token` verification and proxy-guest `X-Cathedral-Viewer-Grant-ID` tracking in `proxyGuestPortWS` via `resolveGuestPortWSGrant`, gated strictly on `b.viewerGrantsEnabled()`. |
 | `broker/viewer_grants_test.go` | Unit, integration, live TCP/WS revocation, default-off, and `-race` concurrency tests. |

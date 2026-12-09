@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1021,5 +1023,305 @@ func TestViewerGrantRegistryAndVerifierConcurrencyRace(t *testing.T) {
 		if n := state.registry.ActiveCount(gid); n != 0 {
 			t.Fatalf("leaked %d active handles for %s", n, gid)
 		}
+	}
+}
+
+// portWSDialRawHeaders dials a raw WebSocket HTTP/1.1 request with an explicit
+// ordered slice of header (name, value) pairs, allowing duplicate or empty
+// headers to be sent on the wire verbatim.
+func portWSDialRawHeaders(t *testing.T, srv *httptest.Server, path string, extra [][2]string) *http.Response {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	var sb strings.Builder
+	sb.WriteString("GET " + path + " HTTP/1.1\r\nHost: broker\r\n")
+	sb.WriteString("Authorization: Bearer key1\r\n")
+	sb.WriteString("Upgrade: websocket\r\n")
+	sb.WriteString("Connection: keep-alive, Upgrade\r\n")
+	sb.WriteString("Sec-WebSocket-Key: " + testWSKey + "\r\n")
+	sb.WriteString("Sec-WebSocket-Version: 13\r\n")
+	sb.WriteString("X-Guest-Target: /app\r\n")
+	for _, kv := range extra {
+		sb.WriteString(kv[0] + ": " + kv[1] + "\r\n")
+	}
+	sb.WriteString("\r\n")
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := conn.Write([]byte(sb.String())); err != nil {
+		t.Fatal(err)
+	}
+	rd := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(rd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestViewerGrantMultiHeaderAndEmptyHeaderFailClosed(t *testing.T) {
+	hotel := &portWSHotel{}
+	tc, room, srv := portWSChain(t, hotel)
+	pub, priv := genViewerKey(t)
+	tc.b.viewerGrants = newViewerGrantState(viewerGrantKeySet{"k1": pub}, nil)
+
+	hotelID, hid, ok := strings.Cut(room, ".")
+	if !ok {
+		t.Fatalf("unexpected room id %q", room)
+	}
+	origin := "https://v-multi.cathedralusercontent.com"
+
+	mint := func(jti string) string {
+		now := time.Now()
+		tok, err := signViewerGrant("k1", priv, viewerGrantClaims{
+			V:         "v1",
+			Aud:       viewerGrantAudience,
+			GrantID:   "vg-multi-1",
+			JTI:       jti,
+			SandboxID: room,
+			Hotel:     hotelID,
+			RoomID:    hid,
+			Port:      6080,
+			Mode:      "view",
+			Iat:       now.Unix(),
+			Nbf:       now.Unix(),
+			Exp:       now.Add(60 * time.Second).Unix(),
+			Origin:    origin,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	path := "/v1/sandboxes/" + room + "/ports/6080/ws"
+	cases := []struct {
+		name       string
+		hdrs       [][2]string
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name: "empty first token smuggles real second token",
+			hdrs: [][2]string{
+				{viewerGrantHeaderToken, ""},
+				{viewerGrantHeaderToken, mint("jti-dup-1")},
+				{"Origin", origin},
+			},
+			wantStatus: 401,
+			wantCode:   "viewer_grant_invalid",
+		},
+		{
+			name: "two valid tokens rejected",
+			hdrs: [][2]string{
+				{viewerGrantHeaderToken, mint("jti-dup-2a")},
+				{viewerGrantHeaderToken, mint("jti-dup-2b")},
+				{"Origin", origin},
+			},
+			wantStatus: 401,
+			wantCode:   "viewer_grant_invalid",
+		},
+		{
+			name: "single empty token header fails closed",
+			hdrs: [][2]string{
+				{viewerGrantHeaderToken, "   "},
+				{"Origin", origin},
+			},
+			wantStatus: 401,
+			wantCode:   "viewer_grant_invalid",
+		},
+		{
+			name: "empty first grant id smuggles second grant id",
+			hdrs: [][2]string{
+				{viewerGrantHeaderID, ""},
+				{viewerGrantHeaderID, "vg-smuggled"},
+			},
+			wantStatus: 400,
+			wantCode:   "invalid_grant_id",
+		},
+		{
+			name: "duplicate grant id headers rejected",
+			hdrs: [][2]string{
+				{viewerGrantHeaderID, "vg-a"},
+				{viewerGrantHeaderID, "vg-b"},
+			},
+			wantStatus: 400,
+			wantCode:   "invalid_grant_id",
+		},
+		{
+			name: "single empty grant id header fails closed",
+			hdrs: [][2]string{
+				{viewerGrantHeaderID, "  "},
+			},
+			wantStatus: 400,
+			wantCode:   "invalid_grant_id",
+		},
+		{
+			name: "duplicate Origin with valid first smuggles attacker second",
+			hdrs: [][2]string{
+				{viewerGrantHeaderToken, mint("jti-dup-orig-1")},
+				{"Origin", origin},
+				{"Origin", "https://attacker.example.com"},
+			},
+			wantStatus: 403,
+			wantCode:   "viewer_grant_origin_mismatch",
+		},
+		{
+			name: "missing Origin with signed token fails closed",
+			hdrs: [][2]string{
+				{viewerGrantHeaderToken, mint("jti-no-orig")},
+			},
+			wantStatus: 403,
+			wantCode:   "viewer_grant_origin_mismatch",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := portWSDialRawHeaders(t, srv, path, c.hdrs)
+			if resp.StatusCode != c.wantStatus {
+				t.Fatalf("%s: status %d, want %d", c.name, resp.StatusCode, c.wantStatus)
+			}
+			if code := termErrBody(t, resp)["error"].(map[string]any)["code"]; code != c.wantCode {
+				t.Fatalf("%s: code %v, want %s", c.name, code, c.wantCode)
+			}
+		})
+	}
+
+	hotel.mu.Lock()
+	dials := len(hotel.got)
+	hotel.mu.Unlock()
+	if dials != 0 {
+		t.Fatalf("hotel was dialed %d time(s) on multi/empty header bypass attempts, want 0", dials)
+	}
+}
+
+func TestViewerGrantStrictOriginValidationAndClaimWhitespace(t *testing.T) {
+	validOrigins := []string{
+		"https://v.example.com",
+		"https://v.example.com:8443",
+		"http://127.0.0.1:8080",
+		"https://[::1]:8443",
+	}
+	for _, o := range validOrigins {
+		if !isValidViewerOrigin(o) {
+			t.Fatalf("expected valid origin %q", o)
+		}
+	}
+
+	invalidOrigins := []string{
+		"",
+		"null",
+		"javascript:alert(1)",
+		"https://v.example.com?",
+		"https://v.example.com#",
+		"https://v.example.com/",
+		"https://v.example.com/path",
+		"https://user@v.example.com",
+		"https://:443",
+		"https://v.example.com:",
+		"https://v.example.com:0",
+		"https://v.example.com:99999",
+		"https://v.example.com:abc",
+		"HTTPS://v.example.com",
+		"https://V.Example.Com",
+		"https://v.example.com\\foo",
+		" https://v.example.com",
+		"https://v.example.com ",
+	}
+	for _, o := range invalidOrigins {
+		if isValidViewerOrigin(o) {
+			t.Fatalf("expected invalid origin %q to be rejected", o)
+		}
+	}
+
+	// O3: leading/trailing whitespace in signed claims must be rejected by Verify.
+	now := time.Unix(1_765_276_800, 0)
+	pub, priv := genViewerKey(t)
+	reg := newViewerGrantRegistry(func() time.Time { return now })
+	ver := newViewerGrantVerifier(viewerGrantKeySet{"k1": pub}, reg, func() time.Time { return now })
+
+	wsCases := map[string]func(*viewerGrantClaims){
+		"leading space GrantID":    func(c *viewerGrantClaims) { c.GrantID = " vg-100" },
+		"trailing space GrantID":   func(c *viewerGrantClaims) { c.GrantID = "vg-100 " },
+		"leading space JTI":        func(c *viewerGrantClaims) { c.JTI = " jti-ws" },
+		"trailing space JTI":       func(c *viewerGrantClaims) { c.JTI = "jti-ws\t" },
+		"leading space SandboxID":  func(c *viewerGrantClaims) { c.SandboxID = " b.room-42" },
+		"trailing space Hotel":     func(c *viewerGrantClaims) { c.Hotel = "b " },
+		"leading space RoomID":     func(c *viewerGrantClaims) { c.RoomID = " room-42" },
+		"trailing query in Origin": func(c *viewerGrantClaims) { c.Origin = "https://v.example.com?" },
+		"uppercase scheme Origin":  func(c *viewerGrantClaims) { c.Origin = "HTTPS://v.example.com" },
+	}
+	for name, mutate := range wsCases {
+		t.Run(name, func(t *testing.T) {
+			c := sampleViewerClaims(now)
+			c.JTI = "jti-ws-" + name
+			mutate(&c)
+			tok, err := signViewerGrant("k1", priv, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ver.Verify(tok, sampleViewerFence()); !errors.Is(err, errViewerGrantInvalidClaims) {
+				t.Fatalf("%s: err=%v, want errViewerGrantInvalidClaims", name, err)
+			}
+		})
+	}
+}
+
+func TestViewerGrantRevokeTTLSubNanosecondAndFloor(t *testing.T) {
+	now := time.Unix(1_765_276_800, 0)
+	curNow := now
+	tc := newChain(t)
+	pub, _ := genViewerKey(t)
+	tc.b.viewerGrants = newViewerGrantState(viewerGrantKeySet{"k1": pub}, func() time.Time { return curNow })
+
+	// Sub-nanosecond positive ttl_seconds truncating to 0ns must return 400 invalid_ttl_seconds.
+	code, doc := tc.call(t, "operator-key", "POST", "/v1/broker/viewer-grants/revoke", map[string]any{
+		"grant_id":    "vg-subns",
+		"ttl_seconds": 1e-12,
+	})
+	if code != 400 {
+		t.Fatalf("sub-nanosecond ttl: status %d %v, want 400", code, doc)
+	}
+	if errCode := doc["error"].(map[string]any)["code"]; errCode != "invalid_ttl_seconds" {
+		t.Fatalf("sub-nanosecond ttl code %v, want invalid_ttl_seconds", errCode)
+	}
+	if tc.b.viewerGrants.IsRevoked("vg-subns") {
+		t.Fatal("rejected revoke should not record tombstone")
+	}
+
+	// Short non-zero ttl_seconds (1s) is floored to viewerGrantMinRevokeTTL (305s).
+	code, doc = tc.call(t, "operator-key", "POST", "/v1/broker/viewer-grants/revoke", map[string]any{
+		"grant_id":    "vg-short-ttl",
+		"ttl_seconds": 1,
+	})
+	if code != 200 || doc["revoked"] != true {
+		t.Fatalf("short ttl revoke: status %d %v, want 200", code, doc)
+	}
+	curNow = now.Add(300 * time.Second)
+	if !tc.b.viewerGrants.IsRevoked("vg-short-ttl") {
+		t.Fatal("vg-short-ttl should still be revoked at +300s (floored to 305s)")
+	}
+	curNow = now.Add(viewerGrantMinRevokeTTL + time.Second)
+	if tc.b.viewerGrants.IsRevoked("vg-short-ttl") {
+		t.Fatal("vg-short-ttl should expire after 305s floor")
+	}
+
+	// Omitted ttl_seconds uses the 2h default.
+	curNow = now
+	code, doc = tc.call(t, "operator-key", "POST", "/v1/broker/viewer-grants/revoke", map[string]any{
+		"grant_id": "vg-default-ttl",
+	})
+	if code != 200 || doc["revoked"] != true {
+		t.Fatalf("default ttl revoke: status %d %v, want 200", code, doc)
+	}
+	curNow = now.Add(viewerGrantDefaultRevokeTTL - time.Second)
+	if !tc.b.viewerGrants.IsRevoked("vg-default-ttl") {
+		t.Fatal("vg-default-ttl should remain revoked until 2h default")
+	}
+	curNow = now.Add(viewerGrantDefaultRevokeTTL + time.Second)
+	if tc.b.viewerGrants.IsRevoked("vg-default-ttl") {
+		t.Fatal("vg-default-ttl should expire after 2h default")
 	}
 }

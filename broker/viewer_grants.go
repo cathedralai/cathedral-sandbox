@@ -52,6 +52,7 @@ const (
 	viewerGrantDefaultMaxJTI    = 65536
 	viewerGrantDefaultMaxRevoke = 65536
 	viewerGrantSweepInterval    = time.Minute
+	viewerGrantMinRevokeTTL     = viewerGrantMaxTTL + viewerGrantDefaultSkew // 305s floor covers any unexpired 5m token + skew
 	viewerGrantDefaultRevokeTTL = guestPortWSMaxSession
 	viewerGrantMaxRevokeTTL     = 24 * time.Hour // 86400s hard cap on revocation tombstones
 	viewerGrantRevokeBodyMax    = 16 << 10
@@ -116,9 +117,13 @@ type viewerGrantFence struct {
 	Mode      string
 }
 
-// isValidViewerOrigin reports whether origin is an RFC 6454 HTTP/HTTPS origin
-// ("scheme://host[:port]") with no userinfo, path, query, or fragment.
+// isValidViewerOrigin reports whether origin is a canonical RFC 6454 HTTP/HTTPS
+// origin ("scheme://host[:port]") with lowercase scheme/host, valid port range,
+// and no userinfo, path, query, fragment, backslash, or whitespace.
 func isValidViewerOrigin(origin string) bool {
+	if origin == "" || strings.ContainsAny(origin, "?#\\ \t\r\n") {
+		return false
+	}
 	u, err := url.Parse(origin)
 	if err != nil {
 		return false
@@ -126,7 +131,22 @@ func isValidViewerOrigin(origin string) bool {
 	if u.Scheme != "https" && u.Scheme != "http" {
 		return false
 	}
-	return u.Host != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
+	if u.Host == "" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	if strings.ToLower(u.Host) != u.Host || u.Scheme+"://"+u.Host != origin {
+		return false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if portStr := u.Port(); portStr != "" {
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return false
+		}
+	}
+	return true
 }
 
 // guestPortWSPort parses the numeric TCP port from a ports/<port>/ws tail.
@@ -513,10 +533,11 @@ func (v *viewerGrantVerifier) Verify(token string, fence viewerGrantFence) (view
 		return zero, errViewerGrantInvalidMode
 	}
 
-	if claims.GrantID == "" || len(claims.GrantID) > viewerGrantMaxIDLen ||
-		claims.JTI == "" || len(claims.JTI) > viewerGrantMaxIDLen ||
-		claims.SandboxID == "" || len(claims.SandboxID) > viewerGrantMaxIDLen ||
-		claims.Hotel == "" || claims.RoomID == "" ||
+	if claims.GrantID == "" || len(claims.GrantID) > viewerGrantMaxIDLen || strings.TrimSpace(claims.GrantID) != claims.GrantID ||
+		claims.JTI == "" || len(claims.JTI) > viewerGrantMaxIDLen || strings.TrimSpace(claims.JTI) != claims.JTI ||
+		claims.SandboxID == "" || len(claims.SandboxID) > viewerGrantMaxIDLen || strings.TrimSpace(claims.SandboxID) != claims.SandboxID ||
+		claims.Hotel == "" || strings.TrimSpace(claims.Hotel) != claims.Hotel ||
+		claims.RoomID == "" || strings.TrimSpace(claims.RoomID) != claims.RoomID ||
 		!isValidViewerOrigin(claims.Origin) ||
 		claims.Port < 1 || claims.Port > 65535 ||
 		claims.Iat <= 0 || claims.Exp <= claims.Iat || claims.Nbf < 0 ||
@@ -688,9 +709,35 @@ func viewerGrantHTTPError(err error) (status int, code, msg string) {
 // b.viewerGrantsEnabled() is true. Returns the grant_id to track (empty if no
 // viewer grant header was sent) or an HTTP refusal.
 func (b *broker) resolveGuestPortWSGrant(r *http.Request, guest, hotelID, hid, bid, tail string) (string, *apiErr) {
-	token := strings.TrimSpace(r.Header.Get(viewerGrantHeaderToken))
-	headerGrantID := strings.TrimSpace(r.Header.Get(viewerGrantHeaderID))
-	if token != "" {
+	tokVals := r.Header.Values(viewerGrantHeaderToken)
+	if len(tokVals) > 1 {
+		return "", &apiErr{status: 401, code: "viewer_grant_invalid", msg: "duplicate X-Cathedral-Viewer-Grant-Token headers are forbidden"}
+	}
+	var token string
+	if len(tokVals) == 1 {
+		token = strings.TrimSpace(tokVals[0])
+		if token == "" {
+			return "", &apiErr{status: 401, code: "viewer_grant_invalid", msg: "empty X-Cathedral-Viewer-Grant-Token header"}
+		}
+	}
+
+	idVals := r.Header.Values(viewerGrantHeaderID)
+	if len(idVals) > 1 {
+		return "", &apiErr{status: 400, code: "invalid_grant_id", msg: "duplicate X-Cathedral-Viewer-Grant-ID headers are forbidden"}
+	}
+	var headerGrantID string
+	if len(idVals) == 1 {
+		headerGrantID = strings.TrimSpace(idVals[0])
+		if headerGrantID == "" {
+			return "", &apiErr{status: 400, code: "invalid_grant_id", msg: "empty X-Cathedral-Viewer-Grant-ID header"}
+		}
+	}
+
+	if len(tokVals) == 1 {
+		origVals := r.Header.Values("Origin")
+		if len(origVals) != 1 {
+			return "", &apiErr{status: 403, code: "viewer_grant_origin_mismatch", msg: "exactly one Origin header is required for signed viewer grants"}
+		}
 		port, _ := guestPortWSPort(tail)
 		fence := viewerGrantFence{
 			Audience:  viewerGrantAudience,
@@ -698,7 +745,7 @@ func (b *broker) resolveGuestPortWSGrant(r *http.Request, guest, hotelID, hid, b
 			Hotel:     hotelID,
 			RoomID:    hid,
 			Port:      port,
-			Origin:    strings.TrimSpace(r.Header.Get("Origin")),
+			Origin:    strings.TrimSpace(origVals[0]),
 		}
 		claims, err := b.viewerGrants.Verify(token, fence)
 		if err != nil {
@@ -710,7 +757,7 @@ func (b *broker) resolveGuestPortWSGrant(r *http.Request, guest, hotelID, hid, b
 		}
 		return claims.GrantID, nil
 	}
-	if headerGrantID != "" {
+	if len(idVals) == 1 {
 		if !b.isViewerGrantProxyGuest(guest) {
 			return "", &apiErr{status: 403, code: "viewer_grant_token_required", msg: "X-Cathedral-Viewer-Grant-ID without a signed X-Cathedral-Viewer-Grant-Token is permitted only for authenticated API proxy guests"}
 		}
@@ -766,6 +813,13 @@ func (b *broker) handleViewerGrantRevoke(w http.ResponseWriter, r *http.Request)
 	ttl := viewerGrantDefaultRevokeTTL
 	if req.TTLSeconds > 0 {
 		ttl = time.Duration(req.TTLSeconds * float64(time.Second))
+		if ttl <= 0 {
+			writeErr(w, 400, "invalid_ttl_seconds", "ttl_seconds is too small")
+			return
+		}
+		if ttl < viewerGrantMinRevokeTTL {
+			ttl = viewerGrantMinRevokeTTL
+		}
 	}
 	closed := b.viewerGrants.Revoke(grantID, b.viewerGrants.now().Add(ttl))
 	writeJSON(w, 200, map[string]any{
