@@ -458,7 +458,7 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 	hc.ReservationGeneration, hc.ReservationRef = 0, ""
 	if enroller {
 		if hc.MinerHotkey == "" || !hc.Sealed || (req.Verify != nil && !*req.Verify) ||
-			hc.ReservedFor != "" || hc.PinOnly || hc.Labels != nil || hc.DataConns != 0 || hc.DataConnWaitSeconds != 0 || hc.MemFullPct != nil || hc.PullOutsideSlot ||
+			hc.ReservedFor != "" || hc.PinOnly || hc.Labels != nil || hc.DataConns != 0 || hc.DataConnWaitSeconds != 0 || hc.DataConnShortReserve != 0 || hc.MemFullPct != nil || hc.PullOutsideSlot ||
 			hc.RefillImages != 0 || hc.RefillStopUsedPct != nil || hc.MemQuotaAdmit || hc.MemLimitReserveGiB != nil || hc.DiskDeclaredAdmit ||
 			!strings.HasPrefix(hc.API, "https://") || (hc.Health != "" && !strings.HasPrefix(hc.Health, "https://")) {
 			writeErr(w, 403, "enroller_scope", "miner enrollment requires a verified HTTPS sealed miner hotel without custom labels or reservation")
