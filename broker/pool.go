@@ -711,21 +711,39 @@ func (b *broker) runPool(ctx context.Context) {
 	}
 }
 
+// poolAttestFieldsOKLocked checks the receipt key and AMD binding fields of h
+// assuming the caller has already verified h.ok and b.admitted(h, now).
+// Caller holds b.mu.
+func (b *broker) poolAttestFieldsOKLocked(h *hotel, ph *poolHotel) bool {
+	if b.cfg.ReadyRoomsUnsealedForTests && admissionOff(h) && loopbackURL(h.cfg.API) && loopbackURL(h.cfg.Health) {
+		return ph.level1 != nil
+	}
+	return strictAttestation(h) && !h.adm.attestedAt.IsZero() &&
+		len(h.adm.receiptKey) == ed25519.PublicKeySize && h.adm.bindingSHA != "" &&
+		h.adm.amd != nil && h.adm.amdBinding == h.adm.bindingSHA
+}
+
+// poolAttestOKLocked reports whether h has a verified attestation the pool may
+// use now, without copying its receipt key. Caller holds b.mu.
+func (b *broker) poolAttestOKLocked(h *hotel, ph *poolHotel, now time.Time) bool {
+	if b.cfg.ReadyRoomsUnsealedForTests && admissionOff(h) && loopbackURL(h.cfg.API) && loopbackURL(h.cfg.Health) {
+		return ph.level1 != nil && h.ok
+	}
+	if !strictAttestation(h) || !b.admitted(h, now) || h.adm.attestedAt.IsZero() {
+		return false
+	}
+	return len(h.adm.receiptKey) == ed25519.PublicKeySize && h.adm.bindingSHA != "" && h.adm.amd != nil && h.adm.amdBinding == h.adm.bindingSHA
+}
+
 // poolAttestLocked is what h's pool rooms are proven under now, or false
 // when the hotel has no verified attestation the pool may use. Caller holds
 // b.mu.
 func (b *broker) poolAttestLocked(h *hotel, ph *poolHotel, now time.Time) (poolAttest, bool) {
+	if !b.poolAttestOKLocked(h, ph, now) {
+		return poolAttest{}, false
+	}
 	if b.cfg.ReadyRoomsUnsealedForTests && admissionOff(h) && loopbackURL(h.cfg.API) && loopbackURL(h.cfg.Health) {
-		if ph.level1 == nil || !h.ok {
-			return poolAttest{}, false
-		}
 		return *ph.level1, true
-	}
-	if !strictAttestation(h) || !b.admitted(h, now) || h.adm.attestedAt.IsZero() {
-		return poolAttest{}, false
-	}
-	if len(h.adm.receiptKey) != ed25519.PublicKeySize || h.adm.bindingSHA == "" || h.adm.amd == nil || h.adm.amdBinding != h.adm.bindingSHA {
-		return poolAttest{}, false
 	}
 	return poolAttest{binding: h.adm.bindingSHA, key: append(ed25519.PublicKey(nil), h.adm.receiptKey...), schema: sealedReceiptSchema}, true
 }
@@ -744,7 +762,7 @@ func (b *broker) poolCreateRefusalLocked(h *hotel, ph *poolHotel, now time.Time)
 	case h.reservedFor() != "":
 		return "reserved for a guest"
 	}
-	if _, ok := b.poolAttestLocked(h, ph, now); !ok {
+	if !b.poolAttestOKLocked(h, ph, now) {
 		return "no verified attestation with a receipt key"
 	}
 	if b.admissibleFree(h, now) <= 0 {

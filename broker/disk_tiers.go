@@ -72,23 +72,29 @@ func poolStopLineOf(hc hotelConfig) float64 {
 	return poolDiskFullPct
 }
 
+// poolDiskStoppedNow reports whether h's disk stops ready-room refill now
+// without mutating ph.diskStop. Caller holds b.mu.
+func poolDiskStoppedNow(h *hotel, ph *poolHotel) bool {
+	if h.roomDataPct == nil {
+		return false
+	}
+	pct, line := *h.roomDataPct, poolStopLineOf(h.cfg)
+	if pct >= line {
+		return true
+	}
+	if h.cfg.PoolStopUsedPct == nil || pct < line-diskTierClearPts {
+		return false
+	}
+	return ph.diskStop
+}
+
 // poolDiskStoppedLocked reports whether h's disk stops ready-room refill
 // now. Unset pool_stop_used_pct: at 80 or more, as before. Set: refill stops
 // at the line and starts again only diskTierClearPts under it, so a hotel
 // near the line does not stop and start every health tick. No reading
 // stops nothing. Caller holds b.mu.
 func (b *broker) poolDiskStoppedLocked(h *hotel, ph *poolHotel) bool {
-	if h.roomDataPct == nil {
-		ph.diskStop = false
-		return false
-	}
-	pct, line := *h.roomDataPct, poolStopLineOf(h.cfg)
-	switch {
-	case pct >= line:
-		ph.diskStop = true
-	case h.cfg.PoolStopUsedPct == nil || pct < line-diskTierClearPts:
-		ph.diskStop = false
-	}
+	ph.diskStop = poolDiskStoppedNow(h, ph)
 	return ph.diskStop
 }
 
@@ -96,9 +102,14 @@ func (b *broker) poolDiskStoppedLocked(h *hotel, ph *poolHotel) bool {
 // setting, lowered to h's ready_rooms_cap for the key when it has one.
 // Caller holds b.mu.
 func (b *broker) poolTargetLocked(h *hotel, name string) int {
-	t := b.pool.settings.target(name)
-	if c, ok := h.cfg.ReadyRoomsCap[name]; ok && c < t {
-		return c
+	return poolTargetWithBase(h, name, b.pool.settings.target(name))
+}
+
+func poolTargetWithBase(h *hotel, name string, t int) int {
+	if len(h.cfg.ReadyRoomsCap) > 0 {
+		if c, ok := h.cfg.ReadyRoomsCap[name]; ok && c < t {
+			return c
+		}
 	}
 	return t
 }
