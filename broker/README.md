@@ -132,7 +132,9 @@ rebuild; a hotel without them gives `deleted`, `ttl_expired`,
   5 points under; unset: 80, on again under 80, as before),
   `pool_release_used_pct` (at or over it the pool releases the hotel's idle
   ready rooms, never a claimed or claiming room; at least the stop line;
-  default off), `ready_rooms_cap` (per key, the most ready rooms this hotel
+  default off), `disk_warn_used_pct` (early `[OPS-ALERT] DISK TIER` warning
+  when `room_data_used_pct` reaches this value, e.g. 70, clearing 5 points
+  under; default off), `ready_rooms_cap` (per key, the most ready rooms this hotel
   holds; the lower of it and `per_hotel` applies, and it also caps
   `spillover_stopped_hotels` when enabled via `PUT /v1/broker/ready-rooms`,
   default off, which refills stopped shared hotels' shares on eligible

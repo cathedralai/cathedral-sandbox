@@ -371,3 +371,133 @@ def test_secrets_only_in_headers_or_telegram_url_never_in_bodies(tmp_path):
         assert KEY not in url and RW not in url
         assert KEY not in (body or b"").decode() and RW not in (body or b"").decode()
         assert TG not in (body or b"").decode()
+
+
+# ---- hotel disk check (default OFF, opt-in via OUTSIDE_MONITOR_HOTEL_DISK_ENABLED=1)
+
+BROKER_URL = "https://broker.example"
+BROKER_KEY = "BROKER-OPERATOR-SECRET-999"
+
+
+def hotels_body(*items):
+    return ok(json.dumps({"hotels": list(items)}).encode())
+
+
+def make_disk_env(tmp_path, enabled="1", warn="70", high="80"):
+    env = make_env(tmp_path)
+    p = tmp_path / "broker-key"
+    p.write_text(BROKER_KEY + "\n")
+    env["OUTSIDE_MONITOR_HOTEL_DISK_ENABLED"] = enabled
+    env["OUTSIDE_MONITOR_BROKER_URL"] = BROKER_URL
+    env["OUTSIDE_MONITOR_BROKER_KEY_FILE"] = str(p)
+    if warn is not None:
+        env["OUTSIDE_MONITOR_HOTEL_DISK_WARN_PCT"] = str(warn)
+    if high is not None:
+        env["OUTSIDE_MONITOR_HOTEL_DISK_HIGH_PCT"] = str(high)
+    return env
+
+
+def test_hotel_disk_default_off_makes_no_broker_call(tmp_path):
+    fake, out, code = run_once(tmp_path, healthy_routes(), 1000, make_env(tmp_path))
+    assert code == 0
+    assert "hotel_disk" not in out
+    assert not any(BROKER_URL in c[1] for c in fake.calls)
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert "hotel_disk" not in state["checks"]
+    assert "hotel_disk_hot" not in state
+
+
+def test_hotel_disk_warns_at_70_escalates_at_80_hysteresis_and_clears_under_65(tmp_path):
+    env = make_disk_env(tmp_path)
+
+    # Under 70: GREEN, no alert.
+    routes = healthy_routes({
+        ("GET", BROKER_URL + "/v1/broker/hotels"): hotels_body(
+            {"id": "nc-sealed-2", "up": True, "room_data_used_pct": 69.9},
+            {"id": "nc-sealed-3", "up": True, "room_data_used_pct": 12.4},
+        )
+    })
+    fake, out, code = run_once(tmp_path, routes, 1000, env)
+    assert code == 0 and "hotel_disk green" in out and tg_posts(fake) == []
+
+    # Crossing 70: AMBER immediate Telegram WATCH alert.
+    routes[("GET", BROKER_URL + "/v1/broker/hotels")] = hotels_body(
+        {"id": "nc-sealed-2", "up": True, "room_data_used_pct": 70.0},
+        {"id": "nc-sealed-3", "up": True, "room_data_used_pct": 12.4},
+    )
+    fake, out, code = run_once(tmp_path, routes, 1300, env)
+    assert code == 0 and "hotel_disk amber" in out
+    posts = tg_posts(fake)
+    assert len(posts) == 1
+    text = json.loads(posts[0][3])["text"]
+    assert "WATCH, hotel disk:" in text and "nc-sealed-2 70.0 pct" in text
+
+    # Inside 5-point band (67.0 >= 65.0): stays AMBER (no flip-flop).
+    routes[("GET", BROKER_URL + "/v1/broker/hotels")] = hotels_body(
+        {"id": "nc-sealed-2", "up": True, "room_data_used_pct": 67.0},
+    )
+    fake, out, code = run_once(tmp_path, routes, 1600, env)
+    assert code == 0 and "hotel_disk amber" in out and tg_posts(fake) == []
+
+    # Crossing 80: escalates to RED Telegram alert.
+    routes[("GET", BROKER_URL + "/v1/broker/hotels")] = hotels_body(
+        {"id": "nc-sealed-2", "up": True, "room_data_used_pct": 84.4},
+        {"id": "nc-sealed-4", "up": True, "room_data_used_pct": 84.7},
+    )
+    fake, out, code = run_once(tmp_path, routes, 1900, env)
+    assert code == 0 and "hotel_disk red" in out
+    posts = tg_posts(fake)
+    assert len(posts) == 1
+    text = json.loads(posts[0][3])["text"]
+    assert "RED, hotel disk:" in text and "nc-sealed-4 84.7 pct" in text and "nc-sealed-2 84.4 pct" in text
+
+    # Dropping below 65 (5 pts under 70): clears back to GREEN with recovery post.
+    routes[("GET", BROKER_URL + "/v1/broker/hotels")] = hotels_body(
+        {"id": "nc-sealed-2", "up": True, "room_data_used_pct": 64.9},
+        {"id": "nc-sealed-4", "up": True, "room_data_used_pct": 40.0},
+    )
+    fake, out, code = run_once(tmp_path, routes, 2200, env)
+    assert code == 0 and "hotel_disk green" in out
+    posts = tg_posts(fake)
+    assert len(posts) == 1 and "Back to normal: hotel disk" in json.loads(posts[0][3])["text"]
+
+
+def test_hotel_disk_ignores_reserved_lent_dedicated_miner_and_down_hotels():
+    f = Fake({
+        ("GET", BROKER_URL + "/v1/broker/hotels"): hotels_body(
+            {"id": "nc-sealed", "up": True, "reserved_for": "const", "room_data_used_pct": 95.0},
+            {"id": "chi-sealed", "up": True, "lent_from": "const", "room_data_used_pct": 95.0},
+            {"id": "ded-1", "up": True, "dedicated_to": "cust-1", "room_data_used_pct": 95.0},
+            {"id": "pin-1", "up": True, "pin_only": True, "room_data_used_pct": 95.0},
+            {"id": "miner-1", "up": True, "miner_hotkey": "5Abc", "room_data_used_pct": 95.0},
+            {"id": "down-1", "up": False, "room_data_used_pct": 95.0},
+            {"id": "no-reading", "up": True, "room_data_used_pct": None},
+            {"id": "bool-val", "up": True, "room_data_used_pct": True},
+            {"id": "nc-sealed-3", "up": True, "room_data_used_pct": 12.4},
+        )
+    })
+    res, hot = m.check_hotel_disk(f, BROKER_URL, BROKER_KEY)
+    assert res["state"] == m.GREEN and hot == []
+
+
+def test_hotel_disk_errors_are_amber_and_never_leak_broker_key(tmp_path):
+    assert m.check_hotel_disk(Fake(), "", BROKER_KEY)[0]["state"] == m.AMBER
+    assert m.check_hotel_disk(Fake(), BROKER_URL, None)[0]["state"] == m.AMBER
+    assert m.check_hotel_disk(Fake({("GET", BROKER_URL + "/v1/broker/hotels"): OSError()}),
+                              BROKER_URL, BROKER_KEY)[0]["state"] == m.AMBER
+    assert m.check_hotel_disk(Fake({("GET", BROKER_URL + "/v1/broker/hotels"): (401, {}, b"{}")}),
+                              BROKER_URL, BROKER_KEY)[0]["state"] == m.AMBER
+
+    env = make_disk_env(tmp_path)
+    routes = healthy_routes({
+        ("GET", BROKER_URL + "/v1/broker/hotels"): hotels_body(
+            {"id": "bad-" + BROKER_KEY, "up": True, "room_data_used_pct": 85.0},
+        )
+    })
+    fake, out, code = run_once(tmp_path, routes, 1000, env)
+    assert code == 0
+    state = (tmp_path / "state.json").read_text()
+    messages = " ".join(json.loads(c[3])["text"] for c in tg_posts(fake))
+    assert BROKER_KEY not in out and BROKER_KEY not in state and BROKER_KEY not in messages
+    for _, url, _, body in fake.calls:
+        assert BROKER_KEY not in url and BROKER_KEY not in (body or b"").decode()

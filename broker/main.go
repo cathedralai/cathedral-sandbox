@@ -190,6 +190,10 @@ type hotelConfig struct {
 	// its pool stop line or its disk_admit_used_pct, and again when it is 5
 	// points under (disk_tiers.go). Off by default. A config reload changes it.
 	DiskTierAlerts bool `json:"disk_tier_alerts,omitempty"`
+	// DiskWarnUsedPct: early OPS-ALERT line when this hotel's room_data_used_pct
+	// reaches or exceeds this value (recommended: 70), clearing 5 points under
+	// (disk_tiers.go). Nil: off by default. A config reload changes it.
+	DiskWarnUsedPct *float64 `json:"disk_warn_used_pct,omitempty"`
 	// HippiusAdmitUsedPct: the line for a Hippius fallback room only
 	// (room_storage.go), whose local disk is the base 10 GiB: such a room is
 	// still admitted while room_data_used_pct is under this value, when a

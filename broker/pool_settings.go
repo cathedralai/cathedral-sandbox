@@ -575,6 +575,9 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 		if l := h.cfg.PoolReleaseUsedPct; l != nil {
 			d["pool_release_used_pct"] = *l
 		}
+		if l := h.cfg.DiskWarnUsedPct; l != nil {
+			d["disk_warn_used_pct"] = *l
+		}
 		if c := h.cfg.ReadyRoomsCap; len(c) > 0 {
 			d["ready_rooms_cap"] = c
 		}
