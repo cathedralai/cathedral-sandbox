@@ -47,15 +47,21 @@ func (b *broker) noteConfigDrainLocked(h *hotel) {
 	}
 }
 
-// saveConfigDrainsLocked writes state_dir/hotel-drains.json. Caller holds
-// b.mu and hotelsMutationMu.
-func (b *broker) saveConfigDrainsLocked() error {
-	if b.cfg.StateDir == "" {
-		return errors.New("no state_dir")
-	}
-	out := map[string]drainRecord{}
+// snapshotConfigDrainsLocked copies b.drains so marshalling and
+// writeFileDurable can run outside b.mu. Caller holds b.mu.
+func (b *broker) snapshotConfigDrainsLocked() map[string]drainRecord {
+	out := make(map[string]drainRecord, len(b.drains))
 	for id, r := range b.drains {
 		out[id] = r
+	}
+	return out
+}
+
+// writeConfigDrains writes state_dir/hotel-drains.json durably.
+// Caller holds hotelsMutationMu (or runs at startup) and should not hold b.mu.
+func (b *broker) writeConfigDrains(out map[string]drainRecord) error {
+	if b.cfg.StateDir == "" {
+		return errors.New("no state_dir")
 	}
 	raw, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
@@ -65,6 +71,12 @@ func (b *broker) saveConfigDrainsLocked() error {
 		return err
 	}
 	return writeFileDurable(filepath.Join(b.cfg.StateDir, drainsFile), raw)
+}
+
+// saveConfigDrainsLocked writes state_dir/hotel-drains.json. Caller holds
+// b.mu and hotelsMutationMu.
+func (b *broker) saveConfigDrainsLocked() error {
+	return b.writeConfigDrains(b.snapshotConfigDrainsLocked())
 }
 
 // writeFileDurable replaces name with raw (mode 0600) through a synced temp

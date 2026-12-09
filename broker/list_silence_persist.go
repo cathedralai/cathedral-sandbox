@@ -16,9 +16,9 @@ import (
 
 const listSilentFile = "hotel-list-silent.json"
 
-// noteListSilentLocked records or clears h's silent flag on disk.
-// Caller holds b.mu.
-func (b *broker) noteListSilentLocked(h *hotel) {
+// recordListSilentLocked updates h's silent flag in memory without disk I/O.
+// Caller holds b.mu and calls saveListSilent after releasing b.mu.
+func (b *broker) recordListSilentLocked(h *hotel) {
 	if b.listSilentSaved == nil {
 		b.listSilentSaved = map[string]time.Time{}
 	}
@@ -27,17 +27,22 @@ func (b *broker) noteListSilentLocked(h *hotel) {
 	} else {
 		delete(b.listSilentSaved, h.cfg.ID)
 	}
-	b.saveListSilentLocked()
 }
 
-func (b *broker) saveListSilentLocked() {
+// saveListSilent snapshots b.listSilentSaved under b.mu and writes
+// state_dir/hotel-list-silent.json durably outside b.mu.
+func (b *broker) saveListSilent() {
 	if b.cfg.StateDir == "" {
 		return
 	}
-	out := map[string]string{}
+	b.listSilentSaveMu.Lock()
+	defer b.listSilentSaveMu.Unlock()
+	b.mu.Lock()
+	out := make(map[string]string, len(b.listSilentSaved))
 	for id, at := range b.listSilentSaved {
 		out[id] = at.UTC().Format(time.RFC3339Nano)
 	}
+	b.mu.Unlock()
 	raw, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return

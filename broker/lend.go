@@ -521,18 +521,34 @@ func (b *broker) anchorDrain(ctx context.Context, h *hotel) error {
 		return nil
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	h.cfgMu.Lock()
 	if h.cfg.LentFrom == "" || !h.cfg.Drain || h.cfg.DrainLaunchID != drainLaunchUnknown || h.uncertainStartsLocked() > 0 {
 		h.cfgMu.Unlock()
+		b.mu.Unlock()
 		return nil // changed meanwhile: the anchor stays unknown
 	}
 	h.cfg.DrainLaunchID = id
 	h.cfgMu.Unlock()
-	if err := b.saveLendStateLocked(h); err != nil {
+	var rtSnap []hotelConfig
+	var lendsSnap map[string]lendEntry
+	if h.runtime {
+		rtSnap = b.snapshotRuntimeHotelsLocked()
+	} else {
+		lendsSnap = b.snapshotConfigLendsLocked()
+	}
+	b.mu.Unlock()
+	var err error
+	if h.runtime {
+		err = b.writeRuntimeHotels(rtSnap)
+	} else {
+		err = b.writeConfigLends(lendsSnap)
+	}
+	if err != nil {
+		b.mu.Lock()
 		h.cfgMu.Lock()
 		h.cfg.DrainLaunchID = drainLaunchUnknown
 		h.cfgMu.Unlock()
+		b.mu.Unlock()
 		return err
 	}
 	log.Printf("hotel %s (lent from %s): drained in launch %s; reclaim needs another one", h.cfg.ID, h.lentFrom(), short(id))
@@ -550,20 +566,37 @@ func (b *broker) saveLendStateLocked(h *hotel) error {
 	return b.saveConfigLendsLocked()
 }
 
-// saveLendStateLogged is saveLendStateLocked for the sync loop, which holds
-// no lock and has no caller to answer.
+// saveLendStateLogged snapshots under b.mu and writes lend + reservation state
+// outside b.mu (under hotelsMutationMu) for the sync loop, which holds no lock
+// and has no caller to answer.
 func (b *broker) saveLendStateLogged(h *hotel) {
 	b.hotelsMutationMu.Lock()
 	defer b.hotelsMutationMu.Unlock()
 	b.mu.Lock()
-	err := b.saveLendStateLocked(h)
+	var rtSnap []hotelConfig
+	var lendsSnap map[string]lendEntry
+	if h.runtime {
+		rtSnap = b.snapshotRuntimeHotelsLocked()
+	} else {
+		lendsSnap = b.snapshotConfigLendsLocked()
+	}
 	// The fail-closed check bumped the generation: a config file hotel keeps
 	// it in the reservations file (reservations.go, AB#982).
-	var rerr error
+	var resSnap map[string]reservationRecord
 	if !h.runtime && b.cfg.StateDir != "" && b.noteConfigReservationLocked(h) {
-		rerr = b.saveConfigReservationsLocked()
+		resSnap = b.snapshotConfigReservationsLocked()
 	}
 	b.mu.Unlock()
+	var err error
+	if h.runtime {
+		err = b.writeRuntimeHotels(rtSnap)
+	} else {
+		err = b.writeConfigLends(lendsSnap)
+	}
+	var rerr error
+	if resSnap != nil {
+		rerr = b.writeConfigReservations(resSnap)
+	}
 	if err != nil {
 		log.Printf("LEND STATE NOT SAVED: hotel %s: %v; a restart would lose it", h.cfg.ID, err)
 	}
@@ -572,14 +605,10 @@ func (b *broker) saveLendStateLogged(h *hotel) {
 	}
 }
 
-// saveConfigLendsLocked writes state_dir/hotel-lends.json: the lent hotels
-// from the config file, and the entries of hotels not in the config now.
-// Callers hold b.mu and hotelsMutationMu.
-func (b *broker) saveConfigLendsLocked() error {
-	if b.cfg.StateDir == "" {
-		return errors.New("no state_dir")
-	}
-	out := map[string]lendEntry{}
+// snapshotConfigLendsLocked copies the lent hotels from the config file so
+// marshalling and disk write can run outside b.mu. Caller holds b.mu.
+func (b *broker) snapshotConfigLendsLocked() map[string]lendEntry {
+	out := make(map[string]lendEntry, len(b.lendsOnDisk))
 	for id, e := range b.lendsOnDisk {
 		out[id] = e
 	}
@@ -590,6 +619,15 @@ func (b *broker) saveConfigLendsLocked() error {
 		if l := h.lentFrom(); l != "" {
 			out[h.cfg.ID] = lendEntry{LentFrom: l, LentReportID: h.lentReportID(), DrainLaunchID: h.drainLaunchID()}
 		}
+	}
+	return out
+}
+
+// writeConfigLends writes state_dir/hotel-lends.json. Caller holds
+// hotelsMutationMu and should not hold b.mu.
+func (b *broker) writeConfigLends(out map[string]lendEntry) error {
+	if b.cfg.StateDir == "" {
+		return errors.New("no state_dir")
 	}
 	raw, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
@@ -603,6 +641,13 @@ func (b *broker) saveConfigLendsLocked() error {
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(b.cfg.StateDir, lendsFile))
+}
+
+// saveConfigLendsLocked writes state_dir/hotel-lends.json: the lent hotels
+// from the config file, and the entries of hotels not in the config now.
+// Callers hold b.mu and hotelsMutationMu.
+func (b *broker) saveConfigLendsLocked() error {
+	return b.writeConfigLends(b.snapshotConfigLendsLocked())
 }
 
 // loadConfigLends applies state_dir/hotel-lends.json to the hotels from the

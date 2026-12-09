@@ -118,8 +118,9 @@ func (b *broker) forgetAndLeave(w http.ResponseWriter, h *hotel, id string) {
 		return
 	}
 	b.mu.Lock()
-	err := b.saveRuntimeHotelsLocked()
+	rtSnap := b.snapshotRuntimeHotelsLocked()
 	b.mu.Unlock()
+	err := b.writeRuntimeHotels(rtSnap)
 	if err != nil {
 		log.Printf("hotel %s: forget refused, runtime hotels not saved: %v", id, err)
 		if addErr := b.addHotelRestored(h); addErr != nil {
