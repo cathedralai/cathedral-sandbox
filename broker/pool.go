@@ -900,6 +900,10 @@ func (b *broker) poolCreateRefusalLocked(h *hotel, ph *poolHotel, now time.Time)
 		return "miner hotel"
 	case h.reservedFor() != "":
 		return "reserved for a guest"
+	case h.held():
+		return "custom guest hold"
+	case b.remediateCfg() != nil && b.hotelAutopilotPausedLocked(h):
+		return "autopilot paused"
 	}
 	if !b.poolAttestOKLocked(h, ph, now) {
 		return "no verified attestation with a receipt key"
