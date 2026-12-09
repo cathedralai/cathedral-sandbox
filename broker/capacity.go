@@ -448,10 +448,12 @@ func (b *broker) handleCapacity(w http.ResponseWriter, g *guestState, minerOnly 
 	if guest != nil {
 		doc["guest"] = guest
 	} else {
-		b.mu.Lock()
-		b.remediateDocLocked(doc, out)
-		b.mu.Unlock()
 		if !minerOnly {
+			if b.remediateCfg() != nil {
+				b.mu.Lock()
+				b.remediateDocLocked(doc, out)
+				b.mu.Unlock()
+			}
 			b.addHostBlock(doc, out) // operator view only: guests and the enroller never see hosts
 			b.addStorageBlock(doc)   // Hippius VMs, the switch, the balance (vm_storage_admin.go)
 		}

@@ -104,6 +104,11 @@ type readyRoomsSettings struct {
 	RefillPerSecond    float64        `json:"refill_per_second"`
 	RefillDuringClaims float64        `json:"refill_during_claims"`
 	ReserveShare       float64        `json:"reserve_share"`
+	// RefillResumableByAutopilot is a positive opt-in marker set only when a
+	// non-operator path temporarily stops refill and allows Autopilot to resume
+	// it. Absent/false (including any pre-deploy ready-rooms.json or operator
+	// PUT with refill_per_second=0) means Autopilot keeps hands off.
+	RefillResumableByAutopilot bool `json:"refill_resumable_by_autopilot,omitempty"`
 }
 
 // defaultReadyRoomsSettings: every target 0 (nothing is made); the refill
@@ -493,8 +498,13 @@ func (b *broker) putReadyRooms(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid_ready_rooms", "per_hotel, refill_per_second, refill_during_claims and reserve_share are all required")
 		return
 	}
-	s := readyRoomsSettings{PerHotel: map[string]int{}, RefillPerSecond: *req.RefillPerSecond,
-		RefillDuringClaims: *req.RefillDuringClaims, ReserveShare: *req.ReserveShare}
+	s := readyRoomsSettings{
+		PerHotel:                   map[string]int{},
+		RefillPerSecond:            *req.RefillPerSecond,
+		RefillDuringClaims:         *req.RefillDuringClaims,
+		ReserveShare:               *req.ReserveShare,
+		RefillResumableByAutopilot: false,
+	}
 	for k, v := range *req.PerHotel {
 		s.PerHotel[k] = v
 	}
