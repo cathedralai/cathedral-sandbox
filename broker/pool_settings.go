@@ -100,10 +100,11 @@ const poolIdleMiBMax = 65536
 
 // readyRoomsSettings are the runtime settings of PUT /v1/broker/ready-rooms.
 type readyRoomsSettings struct {
-	PerHotel           map[string]int `json:"per_hotel"`
-	RefillPerSecond    float64        `json:"refill_per_second"`
-	RefillDuringClaims float64        `json:"refill_during_claims"`
-	ReserveShare       float64        `json:"reserve_share"`
+	PerHotel               map[string]int `json:"per_hotel"`
+	RefillPerSecond        float64        `json:"refill_per_second"`
+	RefillDuringClaims     float64        `json:"refill_during_claims"`
+	ReserveShare           float64        `json:"reserve_share"`
+	SpilloverStoppedHotels bool           `json:"spillover_stopped_hotels,omitempty"`
 }
 
 // defaultReadyRoomsSettings: every target 0 (nothing is made); the refill
@@ -477,10 +478,11 @@ func (b *broker) handleReadyRooms(w http.ResponseWriter, r *http.Request) {
 func (b *broker) putReadyRooms(w http.ResponseWriter, r *http.Request) {
 	p := b.pool
 	var req struct {
-		PerHotel           *map[string]int `json:"per_hotel"`
-		RefillPerSecond    *float64        `json:"refill_per_second"`
-		RefillDuringClaims *float64        `json:"refill_during_claims"`
-		ReserveShare       *float64        `json:"reserve_share"`
+		PerHotel               *map[string]int `json:"per_hotel"`
+		RefillPerSecond        *float64        `json:"refill_per_second"`
+		RefillDuringClaims     *float64        `json:"refill_during_claims"`
+		ReserveShare           *float64        `json:"reserve_share"`
+		SpilloverStoppedHotels *bool           `json:"spillover_stopped_hotels"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -494,7 +496,8 @@ func (b *broker) putReadyRooms(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := readyRoomsSettings{PerHotel: map[string]int{}, RefillPerSecond: *req.RefillPerSecond,
-		RefillDuringClaims: *req.RefillDuringClaims, ReserveShare: *req.ReserveShare}
+		RefillDuringClaims: *req.RefillDuringClaims, ReserveShare: *req.ReserveShare,
+		SpilloverStoppedHotels: req.SpilloverStoppedHotels != nil && *req.SpilloverStoppedHotels}
 	for k, v := range *req.PerHotel {
 		s.PerHotel[k] = v
 	}
@@ -606,10 +609,14 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 	if p.journalState == "unavailable" && !p.journalNextTry.IsZero() {
 		journal["next_try"] = p.journalNextTry.UTC().Format(time.RFC3339)
 	}
+	settingsView := map[string]any{"per_hotel": per, "refill_per_second": p.settings.RefillPerSecond,
+		"refill_during_claims": p.settings.RefillDuringClaims, "reserve_share": p.settings.ReserveShare}
+	if p.settings.SpilloverStoppedHotels {
+		settingsView["spillover_stopped_hotels"] = true
+	}
 	return map[string]any{
 		"guest": poolGuestID, "keys": keys,
-		"settings": map[string]any{"per_hotel": per, "refill_per_second": p.settings.RefillPerSecond,
-			"refill_during_claims": p.settings.RefillDuringClaims, "reserve_share": p.settings.ReserveShare},
+		"settings":                         settingsView,
 		"creates_per_second_per_hotel_max": min(p.settings.RefillPerSecond, poolRefillCap), "journal": journal, "hotels": hotels, "totals": totals,
 		"would_claim": p.would.view(),
 	}

@@ -300,6 +300,11 @@ func (b *broker) claimShareTargetLocked(h *hotel, ph *poolHotel, k *poolKey, jou
 	if t <= 0 || float64(poolFreeSlots(h)) < poolMinFreeShare*float64(h.slots) || poolDiskStoppedNow(h, ph) || h.reservedFor() != "" {
 		return 0
 	}
+	if b.pool.settings.SpilloverStoppedHotels && isSharedPoolHotel(h) {
+		if ready := b.pool.readyOfLocked(h, ph, k.name); ready > t {
+			return ready
+		}
+	}
 	return t
 }
 

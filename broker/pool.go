@@ -564,6 +564,9 @@ func (b *broker) poolRateLocked(h *hotel, ph *poolHotel, now time.Time) float64 
 		if t := b.poolTargetLocked(h, k.name); t > 0 && h.warm[k.image] && float64(p.readyOfLocked(h, ph, k.name)) < poolBelowQuarter*float64(t) {
 			return fast
 		}
+		if want, fleetHave, fleetTarget := b.poolSpilloverNeedLocked(h, ph, k, now); want && fleetTarget > 0 && float64(fleetHave) < poolBelowQuarter*float64(fleetTarget) {
+			return fast
+		}
 	}
 	return min(p.settings.RefillDuringClaims, fast)
 }
@@ -960,7 +963,7 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 	}
 	for name, list := range ready {
 		// Oldest first: they retire first anyway.
-		for i := 0; i < len(list)-b.poolTargetLocked(h, name); i++ {
+		for i := 0; i < len(list)-b.poolTrimLimitLocked(h, name, now); i++ {
 			list[i].state, list[i].why = poolStale, "over target"
 		}
 	}
@@ -1026,10 +1029,10 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 			return w // the receipts reads come first, after a restart or a late journal open
 		}
 	}
-	for _, k := range b.poolKeysByNeedLocked(h, ph) {
+	for _, k := range b.poolKeysByNeedLocked(h, ph, now) {
 		// The memory quota per key here too, not only at dispatch: a key too
 		// big for what is left must not hold back a smaller key that fits.
-		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && h.capByMemQuota(1, memGiBOf(k.resources), now) > 0 && poolStartOK(h, k) {
+		if b.poolNeedsLocked(h, ph, k, now) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && h.capByMemQuota(1, memGiBOf(k.resources), now) > 0 && poolStartOK(h, k) {
 			if at.Before(now) {
 				at = now
 			}
@@ -1042,14 +1045,19 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 
 // poolNeedsLocked reports whether h's pool needs one more room of key k
 // now: every pool room the hotel holds and its creates in flight are under
-// the hotel's bound (design 6.1), and the key's ready rooms and creates in
-// flight are under its target. Caller holds b.mu.
-func (b *broker) poolNeedsLocked(h *hotel, ph *poolHotel, k *poolKey) bool {
+// the hotel's bound (design 6.1), and either the key's ready rooms and creates
+// in flight on h are under its own target or spillover_stopped_hotels asks h
+// to cover a stopped shared hotel's share. Caller holds b.mu.
+func (b *broker) poolNeedsLocked(h *hotel, ph *poolHotel, k *poolKey, now time.Time) bool {
 	p := b.pool
 	if !b.poolFitsLocked(h, ph, k.idleMiB) {
 		return false
 	}
-	return ph.creating[k.name]+p.readyOfLocked(h, ph, k.name) < b.poolTargetLocked(h, k.name)
+	if ph.creating[k.name]+p.readyOfLocked(h, ph, k.name) < b.poolTargetLocked(h, k.name) {
+		return true
+	}
+	want, _, _ := b.poolSpilloverNeedLocked(h, ph, k, now)
+	return want
 }
 
 // anyTargetLocked reports whether some key has a target above 0. Caller
@@ -1065,8 +1073,10 @@ func (p *readyRooms) anyTargetLocked() bool {
 
 // poolKeysByNeedLocked is the keys, the one furthest below its target (as a
 // share of it) on h first: a key below a quarter is the one the full rate
-// during claims is for. Caller holds b.mu.
-func (b *broker) poolKeysByNeedLocked(h *hotel, ph *poolHotel) []*poolKey {
+// during claims is for. When spillover_stopped_hotels is on, keys needing
+// spillover on h come after h's own unmet targets, ordered by lowest fleet
+// fill ratio first. Caller holds b.mu.
+func (b *broker) poolKeysByNeedLocked(h *hotel, ph *poolHotel, now time.Time) []*poolKey {
 	p := b.pool
 	out := make([]*poolKey, 0, len(p.keys))
 	share := map[string]float64{}
@@ -1074,7 +1084,14 @@ func (b *broker) poolKeysByNeedLocked(h *hotel, ph *poolHotel) []*poolKey {
 		k := &p.keys[i]
 		out = append(out, k)
 		if t := b.poolTargetLocked(h, k.name); t > 0 {
-			share[k.name] = float64(p.readyOfLocked(h, ph, k.name)+ph.creating[k.name]) / float64(t)
+			have := p.readyOfLocked(h, ph, k.name) + ph.creating[k.name]
+			if have < t {
+				share[k.name] = float64(have) / float64(t)
+			} else if want, fleetHave, fleetTarget := b.poolSpilloverNeedLocked(h, ph, k, now); want && fleetTarget > 0 {
+				share[k.name] = 1.0 + float64(fleetHave)/float64(fleetTarget)
+			} else {
+				share[k.name] = math.Inf(1)
+			}
 		} else {
 			share[k.name] = math.Inf(1)
 		}
@@ -1376,7 +1393,7 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	ph := p.hotel(h.cfg.ID)
 	// Read again at dispatch: the step's reads and deletes ran since the plan.
 	now := time.Now()
-	if why := b.poolCreateRefusalLocked(h, ph, now); why != "" || !b.poolNeedsLocked(h, ph, &k) || !h.warm[k.image] || !b.diskFits(h, k.diskGiB) ||
+	if why := b.poolCreateRefusalLocked(h, ph, now); why != "" || !b.poolNeedsLocked(h, ph, &k, now) || !h.warm[k.image] || !b.diskFits(h, k.diskGiB) ||
 		h.capByMemQuota(1, pl.memGiB, now) == 0 || !poolStartOK(h, &k) {
 		b.mu.Unlock()
 		<-h.sem
