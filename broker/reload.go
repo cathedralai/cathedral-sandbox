@@ -344,7 +344,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		if o, ok := oldHotels[hc.ID]; ok {
 			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "hippius_admit_used_pct": true,
 				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_quota_admit": true, "mem_limit_reserve_gib": true,
-				"pool_stop_used_pct": true, "pool_release_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true,
+				"pool_stop_used_pct": true, "pool_release_used_pct": true, "disk_warn_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true,
 				"disk_declared_admit": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
@@ -575,11 +575,13 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		sum.HotelsRefillChanged = append(sum.HotelsRefillChanged, hc.ID)
 	}
 	// pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap,
-	// disk_tier_alerts (disk_tiers.go): read by the pool and the health
-	// pass under b.mu, which this block holds. The pool's next step follows.
+	// disk_tier_alerts, disk_warn_used_pct (disk_tiers.go): read by the pool
+	// and the health pass under b.mu, which this block holds. The pool's next
+	// step follows.
 	for _, hc := range nc.Hotels {
 		o, ok := oldHotels[hc.ID]
 		if !ok || (diskLineEqual(o.PoolStopUsedPct, hc.PoolStopUsedPct) && diskLineEqual(o.PoolReleaseUsedPct, hc.PoolReleaseUsedPct) &&
+			diskLineEqual(o.DiskWarnUsedPct, hc.DiskWarnUsedPct) &&
 			maps.Equal(o.ReadyRoomsCap, hc.ReadyRoomsCap) && o.DiskTierAlerts == hc.DiskTierAlerts) {
 			continue
 		}
@@ -590,11 +592,16 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		h.cfgMu.Lock()
 		h.cfg.PoolStopUsedPct = copyDiskLine(hc.PoolStopUsedPct)
 		h.cfg.PoolReleaseUsedPct = copyDiskLine(hc.PoolReleaseUsedPct)
+		h.cfg.DiskWarnUsedPct = copyDiskLine(hc.DiskWarnUsedPct)
 		h.cfg.ReadyRoomsCap = maps.Clone(hc.ReadyRoomsCap)
 		h.cfg.DiskTierAlerts = hc.DiskTierAlerts
 		h.cfgMu.Unlock()
 		if !hc.DiskTierAlerts {
-			h.diskTiers = diskTierState{}
+			h.diskTiers.poolStopped = false
+			h.diskTiers.createStopped = false
+		}
+		if hc.DiskWarnUsedPct == nil {
+			h.diskTiers.warned = false
 		}
 		sum.HotelsDiskTierChanged = append(sum.HotelsDiskTierChanged, hc.ID)
 	}

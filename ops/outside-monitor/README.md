@@ -6,6 +6,7 @@ Runs on an ops box outside Railway and outside our hotels. Every 5 minutes it ch
 - `https://api.polaris.computer/health` returns 200
 - a real create of the smallest sandbox, then a poll every 5 s for up to 90 s until it is running (red if it fails or vanishes, amber if still not running), then always a delete
 - the Railway workspace usage limit (red when over the limit, amber when near it, if Railway exposes current usage)
+- optionally (default OFF, enable with `OUTSIDE_MONITOR_HOTEL_DISK_ENABLED=1`), shared-hotel `room_data_used_pct` via `GET /v1/broker/hotels` (amber at `>= 70%`, red at `>= 80%`, clears 5 points under the warn line; skips reserved, lent/Const, dedicated, pin-only, and miner hotels)
 
 It posts to Telegram only when a check changes state, and once an hour while anything stays red.
 Alerts never contain dollar amounts or secrets.
