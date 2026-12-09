@@ -2748,6 +2748,7 @@ class DockerGuestProvider:
         # lock). D7 keeps refusing a plain create from it: a room started from it would keep the image in use.
         self._doomed_image_ids: dict[str, str] = {}
         self._snapshot_meta: dict[str, dict[str, Any]] = {}  # snapshot id -> sizes and image
+        self._snapshot_base_meta: dict[str, tuple[str, int]] = {}  # snapshot id -> (base_image_key, base_image_bytes)
         self._snapshot_owners: dict[str, str] = {}  # snapshot id -> owner_id (AB#650)
         self._built_images: dict[str, str] = {}  # content_hash -> tag
         self._build_locks: dict[str, threading.Lock] = {}  # tag -> lock; one build per tag
@@ -4688,6 +4689,24 @@ class DockerGuestProvider:
     def stat(self, sandbox_id: str, path: str) -> StatResult:
         return self._inner.stat(sandbox_id, _in_work(path))
 
+    def _snapshot_base_info(self, base_image: str) -> tuple[str | None, int]:
+        """Resolve the pinned base image identity and size for snapshot cap accounting.
+
+        If *base_image* is itself a snapshot image whose parent snapshot is still known,
+        inherit the parent's root base key and size so snapshot chains deduplicate to
+        their shared base image rather than double-counting.
+        """
+        if base_image.startswith("cathedral-snap-") and base_image.endswith(":latest"):
+            parent_sid = base_image[len("cathedral-snap-") : -len(":latest")]
+            with self._inner._lock:  # noqa: SLF001
+                parent_base = self._snapshot_base_meta.get(parent_sid)
+            if parent_base is not None and parent_base[0] and parent_base[1] > 0:
+                return parent_base
+        img_id = self._image_id_of(base_image)
+        key = img_id or base_image
+        size = self._client.image_size(base_image)
+        return (key if key else None), max(0, size)
+
     def snapshot(
         self,
         sandbox_id: str,
@@ -4709,7 +4728,18 @@ class DockerGuestProvider:
                 "snapshot_overlay_unsupported", 422,
                 "this room runs with a runsc overlay, which keeps root file system writes out of a snapshot",
             )
-        done, capture = self._inner.begin_snapshot(sandbox_id, ttl_seconds=ttl_seconds, name=name, labels=labels)
+        base_image_key: str | None = None
+        base_image_bytes = 0
+        if guest is not None and self._inner.count_base_bytes:
+            base_image_key, base_image_bytes = self._snapshot_base_info(guest.image)
+        done, capture = self._inner.begin_snapshot(
+            sandbox_id,
+            ttl_seconds=ttl_seconds,
+            name=name,
+            labels=labels,
+            base_image_key=base_image_key,
+            base_image_bytes=base_image_bytes,
+        )
         if capture is None:
             return done  # type: ignore[return-value]  # a repeat from the same room: the stored record
         snap_id = capture.snapshot_id
@@ -4773,6 +4803,10 @@ class DockerGuestProvider:
             granted = (image_id, snap_owner)
             meta = {**self._snapshot_sizes(snap_id, image_name, guest.image, size), "committed_image_id": image_id,
                     "work_archive_sha256": sha}
+            if base_image_key is None and self._inner.count_base_bytes:
+                base_image_key, base_image_bytes = self._snapshot_base_info(guest.image)
+            if base_image_key is not None and base_image_bytes <= 0:
+                base_image_bytes = max(0, int(meta.get("image_size_bytes", 0)) - int(meta.get("layer_size_bytes", 0)))
             extra = {k: v for k, v in meta.items() if k not in ("size_bytes", "work_archive_bytes", "work_archive_sha256")}
 
             def publish() -> None:
@@ -4782,17 +4816,20 @@ class DockerGuestProvider:
                 self._snapshot_images[snap_id] = image_name
                 self._snapshot_owners[snap_id] = snap_owner
                 self._snapshot_meta[snap_id] = meta
+                if base_image_key is not None and base_image_bytes > 0:
+                    self._snapshot_base_meta[snap_id] = (base_image_key, base_image_bytes)
                 self._persist_snapshot_entry_locked(snap_id)
 
             return self._inner.finish_snapshot(
                 capture, size_bytes=meta["size_bytes"], work_archive_bytes=size, work_archive_sha256=sha, extra=extra,
-                publish=publish,
+                publish=publish, base_image_key=base_image_key, base_image_bytes=base_image_bytes,
             )
         except BaseException:
             with self._inner._lock:  # noqa: SLF001
                 self._snapshot_images.pop(snap_id, None)
                 self._snapshot_owners.pop(snap_id, None)
                 self._snapshot_meta.pop(snap_id, None)
+                self._snapshot_base_meta.pop(snap_id, None)
             if granted is not None:
                 try:
                     self._image_owners.drop_owner(*granted)
@@ -5032,6 +5069,7 @@ class DockerGuestProvider:
         with self._inner._lock:  # noqa: SLF001
             self._doom_image_locked(snap_id)
         self._snapshot_meta.pop(snap_id, None)
+        self._snapshot_base_meta.pop(snap_id, None)
         self._snapshot_owners.pop(snap_id, None)
         self._snapshot_offload.pop(snap_id, None)
         image = self._snapshot_images.pop(snap_id, None)
@@ -5458,7 +5496,16 @@ class DockerGuestProvider:
 
         # Pre-flight quota and TTL check BEFORE downloading work/image archives or running docker load.
         size_bytes = int(manifest["size_bytes"])
-        self._inner.begin_import(snap_id, size_bytes=size_bytes, ttl_seconds=ttl_seconds)
+        work_plain_bytes = int(work_spec["plain_bytes"])
+        est_layer_bytes = max(0, size_bytes - work_plain_bytes)
+        est_base_bytes = max(0, int(image_spec["plain_bytes"]) - est_layer_bytes) if self._inner.count_base_bytes else 0
+        self._inner.begin_import(
+            snap_id,
+            size_bytes=size_bytes,
+            ttl_seconds=ttl_seconds,
+            base_image_key=committed_image_id if est_base_bytes > 0 else None,
+            base_image_bytes=est_base_bytes,
+        )
 
         work_tmp = self._inner._base / f".import-{snap_id}-{uuid.uuid4().hex[:8]}.tar.gz"  # noqa: SLF001
         img_tmp = self._inner._base / f".import-{snap_id}-{uuid.uuid4().hex[:8]}.image.tar"  # noqa: SLF001
@@ -5516,10 +5563,12 @@ class DockerGuestProvider:
             work_bytes = int(work_spec["plain_bytes"])
             image_size = self._client.image_size(image_name)
             layer_size = max(0, size_bytes - work_bytes)
+            effective_image_size = image_size or image_spec["plain_bytes"]
+            import_base_bytes = max(0, effective_image_size - layer_size)
             meta = {
                 "size_bytes": size_bytes,
                 "layer_size_bytes": layer_size,
-                "image_size_bytes": image_size or image_spec["plain_bytes"],
+                "image_size_bytes": effective_image_size,
                 "work_archive_bytes": work_bytes,
                 "image": image_name,
                 "committed_image_id": committed_image_id,
@@ -5533,6 +5582,8 @@ class DockerGuestProvider:
                 self._snapshot_images[snap_id] = image_name
                 self._snapshot_owners[snap_id] = effective_owner
                 self._snapshot_meta[snap_id] = meta
+                if import_base_bytes > 0 and self._inner.count_base_bytes:
+                    self._snapshot_base_meta[snap_id] = (committed_image_id, import_base_bytes)
                 if local_k1_wrap is not None:
                     self._snapshot_offload[snap_id] = {
                         "hotel": target_hotel,
@@ -5557,6 +5608,8 @@ class DockerGuestProvider:
                 source_sandbox_id=source_sandbox_id,
                 extra=extra,
                 publish=publish,
+                base_image_key=committed_image_id if import_base_bytes > 0 else None,
+                base_image_bytes=import_base_bytes,
             )
         except so.SnapshotOffloadError as exc:
             if granted is not None:
@@ -6235,6 +6288,7 @@ class DockerGuestProvider:
                 if sid not in self._inner._snapshots:  # noqa: SLF001
                     self._snapshot_images.pop(sid, None)
                     self._snapshot_meta.pop(sid, None)
+                    self._snapshot_base_meta.pop(sid, None)
                     self._snapshot_owners.pop(sid, None)
                     self._snapshot_offload.pop(sid, None)
                     if self._snapshot_store is not None:
@@ -6315,6 +6369,10 @@ class DockerGuestProvider:
             "size_bytes": meta.get("size_bytes", rec.size_bytes),
             "disk_cap_bytes": cap.get("disk_cap_bytes", rec.size_bytes),
         }
+        base_info = self._snapshot_base_meta.get(snap_id)
+        if base_info is not None and base_info[0] and base_info[1] > 0:
+            entry["base_image_key"] = base_info[0]
+            entry["base_image_bytes"] = base_info[1]
         offload = self._snapshot_offload.get(snap_id)
         if offload:
             entry["offload"] = offload
@@ -6460,6 +6518,13 @@ class DockerGuestProvider:
                 name=name,
                 labels=labels,
             )
+            base_image_key = entry.get("base_image_key") if isinstance(entry.get("base_image_key"), str) and entry.get("base_image_key") else f"snap:{snap_id}"
+            raw_base_bytes = entry.get("base_image_bytes")
+            base_image_bytes = (
+                int(raw_base_bytes)
+                if isinstance(raw_base_bytes, int) and not isinstance(raw_base_bytes, bool) and raw_base_bytes > 0
+                else max(0, image_size_bytes - layer_size_bytes)
+            )
             meta = {
                 "size_bytes": size_bytes,
                 "layer_size_bytes": layer_size_bytes,
@@ -6489,11 +6554,15 @@ class DockerGuestProvider:
                 source_sandbox_id=source_sandbox_id,
                 result=result,
                 disk_cap_bytes=disk_cap_bytes,
+                base_image_key=base_image_key if base_image_bytes > 0 else None,
+                base_image_bytes=base_image_bytes,
             )
             with self._inner._lock:  # noqa: SLF001
                 self._snapshot_images[snap_id] = image_name
                 self._snapshot_owners[snap_id] = snap_owner
                 self._snapshot_meta[snap_id] = meta
+                if base_image_bytes > 0:
+                    self._snapshot_base_meta[snap_id] = (base_image_key, base_image_bytes)
                 offload = entry.get("offload")
                 if isinstance(offload, dict) and offload:
                     self._snapshot_offload[snap_id] = dict(offload)
