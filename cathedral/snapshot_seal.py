@@ -370,7 +370,10 @@ def seal_dek_x25519(
         raise SnapshotSealError("bad_binding")
     recipient = _decode_x25519_pub(recipient_public_b64)
     eph = X25519PrivateKey.generate()
-    shared = eph.exchange(recipient)
+    try:
+        shared = eph.exchange(recipient)
+    except ValueError:
+        raise SnapshotSealError("bad_target_key") from None
     if shared == bytes(KEY_BYTES):
         raise SnapshotSealError("bad_target_key")
     eph_pub_b64 = base64.b64encode(eph.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")

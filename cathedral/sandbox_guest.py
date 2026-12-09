@@ -5292,12 +5292,43 @@ class DockerGuestProvider:
         target_binding = payload.get("target_binding_sha256") or ""
         if not isinstance(target_binding, str) or (target_binding and not ss.SHA256_RE.fullmatch(target_binding)):
             raise SandboxOpError("invalid_reseal_request", 400, "invalid target_binding_sha256")
-        if payload.get("target_x25519_public_b64") is not None:
-            raise SandboxOpError(
-                "snapshot_reseal_x25519_unverified",
-                422,
-                "caller-supplied target_x25519_public_b64 is refused until target attestation verification is wired",
-            )
+        target_measurement = payload.get("target_measurement") or ""
+        if not isinstance(target_measurement, str):
+            raise SandboxOpError("invalid_reseal_request", 400, "invalid target_measurement")
+
+        raw_x25519_pub = payload.get("target_x25519_public_b64")
+        raw_attestation = payload.get("target_attestation")
+        verified_target: Any = None
+        if raw_attestation is not None or raw_x25519_pub is not None:
+            if not so.attested_reseal_enabled():
+                raise SandboxOpError(
+                    "snapshot_reseal_x25519_unverified",
+                    422,
+                    "caller-supplied target_x25519_public_b64 is refused until target attestation verification is wired",
+                )
+            if raw_attestation is None:
+                raise SandboxOpError(
+                    "snapshot_reseal_x25519_unverified",
+                    422,
+                    "caller-supplied target_x25519_public_b64 requires a verified target_attestation bundle",
+                )
+            try:
+                verified_target = so.verify_target_attestation(
+                    raw_attestation,
+                    expected_target_hotel=target_hotel,
+                    expected_binding_sha256=target_binding,
+                    expected_measurement=target_measurement,
+                )
+            except so.SnapshotOffloadError as exc:
+                raise SandboxOpError(exc.code, exc.http_status, exc.message, retry_after=exc.retry_after) from None
+            if raw_x25519_pub is not None and (
+                not isinstance(raw_x25519_pub, str) or raw_x25519_pub != verified_target.x25519_public_b64
+            ):
+                raise SandboxOpError(
+                    "snapshot_reseal_x25519_unverified",
+                    422,
+                    "target_x25519_public_b64 does not match verified target_attestation",
+                )
 
         kek, cluster_kek = so.resolve_keks(
             explicit_kek=self._snapshot_kek,
@@ -5319,7 +5350,16 @@ class DockerGuestProvider:
             raise SandboxOpError("snapshot_wrap_unopenable", 500, "failed to open local snapshot DEK wrap") from None
 
         try:
-            if target_hotel == source_hotel:
+            if verified_target is not None:
+                new_wrap = ss.seal_dek_x25519(
+                    dek,
+                    verified_target.x25519_public_b64,
+                    source_hotel=source_hotel,
+                    target_hotel=target_hotel,
+                    snapshot_id=snap_id,
+                    target_binding_sha256=verified_target.binding_sha256,
+                )
+            elif target_hotel == source_hotel:
                 new_wrap = ss.wrap_dek(dek, kek, hotel=target_hotel, snapshot_id=snap_id)
             elif cluster_kek is not None:
                 new_wrap = ss.wrap_dek(dek, cluster_kek, hotel=target_hotel, snapshot_id=snap_id)

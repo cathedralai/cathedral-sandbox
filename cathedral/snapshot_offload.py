@@ -17,17 +17,25 @@ Security invariants:
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import io
+import json
 import os
 import re
 import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
 from urllib.parse import urlparse
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
 from cathedral import snapshot_seal as ss
 
@@ -41,6 +49,29 @@ _ALLOW_HTTP_ENV = "ROOM_SNAPSHOT_ALLOW_HTTP"
 _RCLONE_BIN_ENV = "ROOM_SNAPSHOT_RCLONE_BIN"
 _KEK_FILE_ENV = "ROOM_SNAPSHOT_KEK_FILE"
 _CLUSTER_KEK_FILE_ENV = "ROOM_SNAPSHOT_CLUSTER_KEK_FILE"
+ATTESTED_RESEAL_ENABLED_ENV = "ROOM_SNAPSHOT_ATTESTED_RESEAL_ENABLED"
+ATTESTATION_TRUST_KEYS_ENV = "ROOM_SNAPSHOT_ATTESTATION_TRUST_KEYS"
+ATTESTATION_TRUST_KEYS_FILE_ENV = "ROOM_SNAPSHOT_ATTESTATION_TRUST_KEYS_FILE"
+APPROVED_MEASUREMENTS_ENV = "ROOM_SNAPSHOT_APPROVED_MEASUREMENTS"
+APPROVED_MEASUREMENTS_FILE_ENV = "ROOM_SNAPSHOT_APPROVED_MEASUREMENTS_FILE"
+TARGET_ATTESTATION_SCHEMA = "cathedral.snapshot.target-attestation/v1"
+TARGET_ATTESTATION_MAX_CLOCK_SKEW_SECONDS = 60
+TARGET_ATTESTATION_MAX_TTL_SECONDS = 24 * 3600
+_ATTESTATION_CONFIG_MAX_BYTES = 64 * 1024
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_MEASUREMENT_RE = re.compile(r"^(?:[0-9a-f]{96}|[0-9a-f]{64}|tdx-image-sha256:[0-9a-f]{64})$")
+_TARGET_ATTESTATION_STATEMENT_FIELDS = frozenset({
+    "schema",
+    "key_id",
+    "target_hotel",
+    "binding_sha256",
+    "measurement",
+    "x25519_public_b64",
+    "issued_at",
+    "expires_at",
+})
+_TARGET_ATTESTATION_FIELDS = _TARGET_ATTESTATION_STATEMENT_FIELDS | frozenset({"signature_b64"})
+_X25519_PROBE_SCALAR = X25519PrivateKey.from_private_bytes(b"\x09" + b"\x00" * 31)
 _MANIFEST_MAX_BYTES = 1 << 20  # 1 MiB cap on decrypted manifest JSON
 _READ_CHUNK = 1 << 20
 
@@ -625,3 +656,518 @@ def fetch_and_parse_manifest(
     except ss.SnapshotSealError as exc:
         raise SnapshotOffloadError("snapshot_corrupt", 409, f"manifest verification failed ({exc.code})") from None
     return doc, raw
+
+
+# ------------------------------------------------------------------ attested target X25519 reseal (Phase 5)
+
+
+@dataclass(frozen=True)
+class VerifiedTargetAttestation:
+    """Verified target-hotel binding bundle returned by `verify_target_attestation`."""
+
+    key_id: str
+    target_hotel: str
+    binding_sha256: str
+    measurement: str
+    x25519_public_b64: str
+    issued_at: datetime
+    expires_at: datetime
+
+
+def attested_reseal_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """True only when ROOM_SNAPSHOT_ATTESTED_RESEAL_ENABLED=1. Default off."""
+    e = os.environ if env is None else env
+    return e.get(ATTESTED_RESEAL_ENABLED_ENV, "0").strip() == "1"
+
+
+def _read_config_source(
+    *,
+    env: Mapping[str, str],
+    value_env: str,
+    file_env: str,
+    label: str,
+) -> str:
+    file_spec = env.get(file_env, "").strip()
+    inline_spec = env.get(value_env, "").strip()
+    path_str: str | None = None
+    if file_spec:
+        path_str = file_spec
+    elif inline_spec:
+        if inline_spec.startswith("@"):
+            path_str = inline_spec[1:].strip()
+        elif inline_spec.startswith(("/", "./", "../")):
+            path_str = inline_spec
+        else:
+            return inline_spec
+    else:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_unconfigured",
+            503,
+            f"{label} is not configured on this hotel",
+            retry_after=30,
+        )
+
+    if not path_str:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_config_invalid",
+            503,
+            f"{label} file path is empty",
+            retry_after=30,
+        )
+    p = Path(path_str)
+    try:
+        if not p.is_file():
+            raise SnapshotOffloadError(
+                "snapshot_attestation_unconfigured",
+                503,
+                f"{label} file is not available on this hotel",
+                retry_after=30,
+            )
+        raw = p.read_bytes()
+    except OSError:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_unconfigured",
+            503,
+            f"failed to read {label} file",
+            retry_after=30,
+        ) from None
+    if len(raw) > _ATTESTATION_CONFIG_MAX_BYTES:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_config_invalid",
+            503,
+            f"{label} file exceeds size limit",
+            retry_after=30,
+        )
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_config_invalid",
+            503,
+            f"{label} file is not valid UTF-8",
+            retry_after=30,
+        ) from None
+    if not text:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_unconfigured",
+            503,
+            f"{label} is empty",
+            retry_after=30,
+        )
+    return text
+
+
+def _decode_ed25519_public_bytes(raw_key: Any) -> bytes:
+    if not isinstance(raw_key, str):
+        raise SnapshotOffloadError(
+            "snapshot_attestation_config_invalid",
+            503,
+            "attestation trust key must be a hex or base64 string",
+            retry_after=30,
+        )
+    text = raw_key.strip()
+    decoded: bytes | None = None
+    if len(text) == 64 and re.fullmatch(r"[0-9a-fA-F]{64}", text):
+        decoded = bytes.fromhex(text)
+    else:
+        try:
+            cand = base64.b64decode(text, validate=True)
+            if len(cand) == 32:
+                decoded = cand
+        except ValueError:
+            decoded = None
+    if decoded is None or len(decoded) != 32:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_config_invalid",
+            503,
+            "attestation trust key must be a 32-byte Ed25519 public key",
+            retry_after=30,
+        )
+    try:
+        Ed25519PublicKey.from_public_bytes(decoded)
+    except ValueError:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_config_invalid",
+            503,
+            "attestation trust key is not a valid Ed25519 public key",
+            retry_after=30,
+        ) from None
+    return decoded
+
+
+def load_attestation_trust_keys(env: Mapping[str, str] | None = None) -> dict[str, bytes]:
+    """Load trusted Ed25519 authority public keys from env or file. Fail closed if missing or malformed."""
+    e = os.environ if env is None else env
+    text = _read_config_source(
+        env=e,
+        value_env=ATTESTATION_TRUST_KEYS_ENV,
+        file_env=ATTESTATION_TRUST_KEYS_FILE_ENV,
+        label="attestation trust keys",
+    )
+
+    entries: list[tuple[str, Any]] = []
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            raise SnapshotOffloadError(
+                "snapshot_attestation_config_invalid",
+                503,
+                "attestation trust keys JSON is malformed",
+                retry_after=30,
+            ) from None
+        if not isinstance(parsed, dict) or not parsed:
+            raise SnapshotOffloadError(
+                "snapshot_attestation_config_invalid",
+                503,
+                "attestation trust keys JSON must be a non-empty object",
+                retry_after=30,
+            )
+        raw_map = parsed.get("keys") if isinstance(parsed.get("keys"), dict) and set(parsed) <= {"schema", "keys"} else parsed
+        if not isinstance(raw_map, dict) or not raw_map:
+            raise SnapshotOffloadError(
+                "snapshot_attestation_config_invalid",
+                503,
+                "attestation trust keys map must be non-empty",
+                retry_after=30,
+            )
+        for key_id, item in raw_map.items():
+            if isinstance(item, dict):
+                raw_val = item.get("public_key_hex") or item.get("public_key_b64") or item.get("public_key")
+                entries.append((key_id, raw_val))
+            else:
+                entries.append((key_id, item))
+    else:
+        tokens = [t.strip() for t in re.split(r"[\s,]+", text) if t.strip()]
+        if not tokens:
+            raise SnapshotOffloadError(
+                "snapshot_attestation_unconfigured",
+                503,
+                "attestation trust keys list is empty",
+                retry_after=30,
+            )
+        for token in tokens:
+            if ":" in token:
+                key_id, _, raw_val = token.partition(":")
+            elif "=" in token:
+                key_id, _, raw_val = token.partition("=")
+            else:
+                raise SnapshotOffloadError(
+                    "snapshot_attestation_config_invalid",
+                    503,
+                    "attestation trust key entries must use key_id:key format",
+                    retry_after=30,
+                )
+            entries.append((key_id.strip(), raw_val.strip()))
+
+    keys: dict[str, bytes] = {}
+    for key_id, raw_val in entries:
+        if not isinstance(key_id, str) or not _KEY_ID_RE.fullmatch(key_id):
+            raise SnapshotOffloadError(
+                "snapshot_attestation_config_invalid",
+                503,
+                "attestation trust key_id is malformed",
+                retry_after=30,
+            )
+        if key_id in keys:
+            raise SnapshotOffloadError(
+                "snapshot_attestation_config_invalid",
+                503,
+                f"duplicate attestation trust key_id {key_id}",
+                retry_after=30,
+            )
+        keys[key_id] = _decode_ed25519_public_bytes(raw_val)
+
+    if not keys:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_unconfigured",
+            503,
+            "no attestation trust keys configured",
+            retry_after=30,
+        )
+    return keys
+
+
+def load_approved_measurements(env: Mapping[str, str] | None = None) -> frozenset[str]:
+    """Load approved target-hotel measurement allowlist from env or file. Fail closed if missing or malformed."""
+    e = os.environ if env is None else env
+    text = _read_config_source(
+        env=e,
+        value_env=APPROVED_MEASUREMENTS_ENV,
+        file_env=APPROVED_MEASUREMENTS_FILE_ENV,
+        label="approved measurements",
+    )
+
+    items: list[Any]
+    if text.startswith("[") or text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            raise SnapshotOffloadError(
+                "snapshot_attestation_config_invalid",
+                503,
+                "approved measurements JSON is malformed",
+                retry_after=30,
+            ) from None
+        if isinstance(parsed, list):
+            items = parsed
+        elif isinstance(parsed, dict) and isinstance(parsed.get("measurements"), list) and set(parsed) <= {"schema", "measurements"}:
+            items = parsed["measurements"]
+        else:
+            raise SnapshotOffloadError(
+                "snapshot_attestation_config_invalid",
+                503,
+                "approved measurements JSON must be a list of measurement strings",
+                retry_after=30,
+            )
+    else:
+        items = [t.strip() for t in re.split(r"[\s,]+", text) if t.strip()]
+
+    if not items:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_unconfigured",
+            503,
+            "approved measurements allowlist is empty",
+            retry_after=30,
+        )
+
+    approved: set[str] = set()
+    for item in items:
+        if not isinstance(item, str) or not _MEASUREMENT_RE.fullmatch(item):
+            raise SnapshotOffloadError(
+                "snapshot_attestation_config_invalid",
+                503,
+                "approved measurement entry is malformed",
+                retry_after=30,
+            )
+        approved.add(item)
+    return frozenset(approved)
+
+
+def _parse_iso_utc(value: Any, field: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, f"missing or invalid {field}")
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, f"invalid ISO-8601 timestamp for {field}") from None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, f"{field} must include timezone")
+    return dt.astimezone(timezone.utc)
+
+
+def _validate_x25519_public_b64(value: Any) -> str:
+    if not isinstance(value, str) or not value:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "missing or invalid x25519_public_b64")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except ValueError:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "x25519_public_b64 is not valid base64") from None
+    if len(raw) != ss.KEY_BYTES or base64.b64encode(raw).decode("ascii") != value:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "x25519_public_b64 must be canonical base64 of 32 bytes")
+    try:
+        pub = X25519PublicKey.from_public_bytes(raw)
+        shared = _X25519_PROBE_SCALAR.exchange(pub)
+    except ValueError:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "x25519_public_b64 is not a valid contributory X25519 key") from None
+    if shared == bytes(ss.KEY_BYTES):
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "x25519_public_b64 is a low-order X25519 key")
+    return value
+
+
+def _format_iso_utc(value: str | datetime) -> str:
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("timestamp must be timezone-aware")
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return value
+
+
+def sign_target_attestation(
+    *,
+    private_key: Ed25519PrivateKey | bytes,
+    key_id: str,
+    target_hotel: str,
+    binding_sha256: str,
+    measurement: str,
+    x25519_public_b64: str,
+    issued_at: str | datetime,
+    expires_at: str | datetime,
+) -> dict[str, str]:
+    """Build and Ed25519-sign a canonical target-hotel attestation bundle."""
+    signer = Ed25519PrivateKey.from_private_bytes(private_key) if isinstance(private_key, bytes) else private_key
+    statement = {
+        "schema": TARGET_ATTESTATION_SCHEMA,
+        "key_id": key_id,
+        "target_hotel": target_hotel,
+        "binding_sha256": binding_sha256,
+        "measurement": measurement,
+        "x25519_public_b64": x25519_public_b64,
+        "issued_at": _format_iso_utc(issued_at),
+        "expires_at": _format_iso_utc(expires_at),
+    }
+    sig = signer.sign(ss.canonical(statement))
+    return {
+        **statement,
+        "signature_b64": base64.b64encode(sig).decode("ascii"),
+    }
+
+
+def verify_target_attestation(
+    bundle: Any,
+    *,
+    expected_target_hotel: str,
+    expected_binding_sha256: str = "",
+    expected_measurement: str = "",
+    env: Mapping[str, str] | None = None,
+    trust_keys: Mapping[str, bytes] | None = None,
+    approved_measurements: frozenset[str] | set[str] | None = None,
+    now: datetime | None = None,
+    max_clock_skew_seconds: int = TARGET_ATTESTATION_MAX_CLOCK_SKEW_SECONDS,
+    max_ttl_seconds: int = TARGET_ATTESTATION_MAX_TTL_SECONDS,
+) -> VerifiedTargetAttestation:
+    """Verify a signed target-hotel attestation bundle for cross-hotel X25519 DEK reseal.
+
+    Fails closed when ROOM_SNAPSHOT_ATTESTED_RESEAL_ENABLED is not "1", when trust roots
+    or approved measurements are missing/malformed, or on any field, signature, freshness,
+    hotel/binding, measurement, or X25519 key validation failure.
+    """
+    e = os.environ if env is None else env
+    if not attested_reseal_enabled(e):
+        raise SnapshotOffloadError(
+            "snapshot_reseal_x25519_unverified",
+            422,
+            "attested target x25519 reseal is disabled on this hotel",
+        )
+
+    resolved_keys = dict(trust_keys) if trust_keys is not None else load_attestation_trust_keys(e)
+    if not resolved_keys:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_unconfigured",
+            503,
+            "no attestation trust keys configured",
+            retry_after=30,
+        )
+    resolved_measurements = (
+        frozenset(approved_measurements) if approved_measurements is not None else load_approved_measurements(e)
+    )
+    if not resolved_measurements:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_unconfigured",
+            503,
+            "approved measurements allowlist is empty",
+            retry_after=30,
+        )
+
+    if not isinstance(bundle, Mapping):
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "target_attestation must be a JSON object")
+    if set(bundle) != _TARGET_ATTESTATION_FIELDS:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_invalid",
+            422,
+            "target_attestation has missing or unexpected fields",
+        )
+
+    schema = bundle["schema"]
+    if schema != TARGET_ATTESTATION_SCHEMA:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "unsupported target_attestation schema")
+
+    key_id = bundle["key_id"]
+    if not isinstance(key_id, str) or not _KEY_ID_RE.fullmatch(key_id):
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "invalid target_attestation key_id")
+
+    target_hotel = bundle["target_hotel"]
+    if not isinstance(target_hotel, str) or not ss.HOTEL_RE.fullmatch(target_hotel):
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "invalid target_attestation target_hotel")
+
+    binding_sha256 = bundle["binding_sha256"]
+    if not isinstance(binding_sha256, str) or not ss.SHA256_RE.fullmatch(binding_sha256):
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "invalid target_attestation binding_sha256")
+
+    measurement = bundle["measurement"]
+    if not isinstance(measurement, str) or not _MEASUREMENT_RE.fullmatch(measurement):
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "invalid target_attestation measurement")
+
+    x25519_pub = _validate_x25519_public_b64(bundle["x25519_public_b64"])
+    issued_dt = _parse_iso_utc(bundle["issued_at"], "issued_at")
+    expires_dt = _parse_iso_utc(bundle["expires_at"], "expires_at")
+    if not issued_dt < expires_dt:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "target_attestation expires_at must be after issued_at")
+    if expires_dt - issued_dt > timedelta(seconds=max_ttl_seconds):
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "target_attestation validity window exceeds maximum")
+
+    sig_b64 = bundle["signature_b64"]
+    if not isinstance(sig_b64, str) or not sig_b64:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "missing target_attestation signature_b64")
+    try:
+        sig_bytes = base64.b64decode(sig_b64, validate=True)
+    except ValueError:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "invalid base64 in target_attestation signature_b64") from None
+    if len(sig_bytes) != 64:
+        raise SnapshotOffloadError("snapshot_attestation_invalid", 422, "target_attestation signature must be 64 bytes")
+
+    trust_pub_bytes = resolved_keys.get(key_id)
+    if trust_pub_bytes is None:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_untrusted_key",
+            422,
+            f"untrusted attestation authority key {key_id}",
+        )
+
+    statement = {k: bundle[k] for k in _TARGET_ATTESTATION_STATEMENT_FIELDS}
+    try:
+        Ed25519PublicKey.from_public_bytes(trust_pub_bytes).verify(sig_bytes, ss.canonical(statement))
+    except (InvalidSignature, ValueError):
+        raise SnapshotOffloadError(
+            "snapshot_attestation_bad_signature",
+            422,
+            "target_attestation signature verification failed",
+        ) from None
+
+    current_time = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+    if current_time >= expires_dt:
+        raise SnapshotOffloadError("snapshot_attestation_expired", 422, "target_attestation has expired")
+    if issued_dt > current_time + timedelta(seconds=max_clock_skew_seconds):
+        raise SnapshotOffloadError(
+            "snapshot_attestation_not_yet_valid",
+            422,
+            "target_attestation issued_at is in the future",
+        )
+
+    if target_hotel != expected_target_hotel:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_hotel_mismatch",
+            422,
+            "target_attestation target_hotel does not match request",
+        )
+    if expected_binding_sha256 and not hmac.compare_digest(binding_sha256, expected_binding_sha256):
+        raise SnapshotOffloadError(
+            "snapshot_attestation_binding_mismatch",
+            422,
+            "target_attestation binding_sha256 does not match request",
+        )
+    if expected_measurement and not hmac.compare_digest(measurement, expected_measurement):
+        raise SnapshotOffloadError(
+            "snapshot_attestation_measurement_mismatch",
+            422,
+            "target_attestation measurement does not match request",
+        )
+    if measurement not in resolved_measurements:
+        raise SnapshotOffloadError(
+            "snapshot_attestation_measurement_unapproved",
+            422,
+            "target_attestation measurement is not approved",
+        )
+
+    return VerifiedTargetAttestation(
+        key_id=key_id,
+        target_hotel=target_hotel,
+        binding_sha256=binding_sha256,
+        measurement=measurement,
+        x25519_public_b64=x25519_pub,
+        issued_at=issued_dt,
+        expires_at=expires_dt,
+    )
