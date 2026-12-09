@@ -1,0 +1,124 @@
+package main
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+func toStringSlice(v any) []string {
+	arr, _ := v.([]any)
+	out := make([]string, 0, len(arr))
+	for _, x := range arr {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func TestSnapshotListIncludesAnsweredHotelsAndEpochs(t *testing.T) {
+	tc := newChain(t)
+	id := snapshotOnB(t, tc, "keep")
+
+	// Seed per-hotel restart epochs (apiStartedAt + bindingSHA) and fail hotel a's snapshot list.
+	tc.b.mu.Lock()
+	hb := tc.b.hotelByID("b")
+	hb.apiStartedAt = "2026-12-09T04:00:00+00:00"
+	hb.adm.bindingSHA = strings.Repeat("b", 64)
+	hc := tc.b.hotelByID("c")
+	hc.apiStartedAt = "2026-12-09T04:05:00+00:00"
+	hc.adm.bindingSHA = strings.Repeat("c", 64)
+	tc.b.mu.Unlock()
+
+	tc.hotels["a"].mu.Lock()
+	tc.hotels["a"].snapListFail = true
+	tc.hotels["a"].mu.Unlock()
+
+	status, doc := tc.call(t, "key1", "GET", "/v1/snapshots", nil)
+	if status != 200 {
+		t.Fatalf("GET /v1/snapshots: %d %v", status, doc)
+	}
+	answered := toStringSlice(doc["answered_hotels"])
+	if !slices.Equal(answered, []string{"b", "c"}) {
+		t.Fatalf("answered_hotels = %v, want [b c]", answered)
+	}
+	errs, _ := doc["hotel_errors"].(map[string]any)
+	if errs["a"] != "unavailable" || errs["b"] != nil || errs["c"] != nil {
+		t.Fatalf("hotel_errors = %v", errs)
+	}
+	epochs, _ := doc["hotel_epochs"].(map[string]any)
+	if epochs["a"] != nil {
+		t.Fatalf("failed hotel a should not appear in hotel_epochs: %v", epochs)
+	}
+	epB, _ := epochs["b"].(map[string]any)
+	if epB["api_started_at"] != "2026-12-09T04:00:00+00:00" || epB["binding_sha256"] != strings.Repeat("b", 64) {
+		t.Fatalf("hotel b epoch = %v", epB)
+	}
+	epC, _ := epochs["c"].(map[string]any)
+	if epC["api_started_at"] != "2026-12-09T04:05:00+00:00" || epC["binding_sha256"] != strings.Repeat("c", 64) {
+		t.Fatalf("hotel c epoch = %v", epC)
+	}
+	snaps, _ := doc["snapshots"].([]any)
+	if len(snaps) != 1 || snaps[0].(map[string]any)["snapshot_id"] != id {
+		t.Fatalf("snapshots = %v", snaps)
+	}
+	restorable := toStringSlice(doc["restorable_snapshot_ids"])
+	if len(restorable) != 0 {
+		t.Fatalf("expected empty restorable_snapshot_ids when store off, got %v", restorable)
+	}
+
+	// GET /v1/broker/hotels also exposes api_started_at and binding_sha256 for guest fallback.
+	status, hdoc := tc.call(t, "key1", "GET", "/v1/broker/hotels", nil)
+	if status != 200 {
+		t.Fatalf("GET /v1/broker/hotels: %d %v", status, hdoc)
+	}
+	var seenB bool
+	for _, raw := range hdoc["hotels"].([]any) {
+		row := raw.(map[string]any)
+		if row["id"] == "b" {
+			seenB = true
+			if row["api_started_at"] != "2026-12-09T04:00:00+00:00" || row["binding_sha256"] != strings.Repeat("b", 64) {
+				t.Fatalf("handleHotels row b = %v", row)
+			}
+		}
+	}
+	if !seenB {
+		t.Fatalf("hotel b missing from /v1/broker/hotels")
+	}
+}
+
+func TestSnapshotListIncludesRestorableSnapshotIDs(t *testing.T) {
+	st := newSnapStoreTest(t, true, true, "g1")
+	room := st.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"c"}})
+	_, sDoc := st.call(t, "key1", "POST", "/v1/sandboxes/"+room+"/snapshot", map[string]any{"name": "shared-inv"})
+	snapID := sDoc["result"].(map[string]any)["snapshot_id"].(string)
+	st.waitCatalogState(t, snapID, snapStateStored)
+
+	// Simulate source hotel losing its local snapshot copy (e.g. reboot):
+	// restorable_snapshot_ids still reports the Hippius-backed snapshot for g1, not g2.
+	st.hotels["c"].mu.Lock()
+	st.hotels["c"].snaps = map[string]map[string]any{}
+	st.hotels["c"].mu.Unlock()
+
+	status, doc := st.call(t, "key1", "GET", "/v1/snapshots", nil)
+	if status != 200 {
+		t.Fatalf("GET /v1/snapshots g1: %d %v", status, doc)
+	}
+	if len(doc["snapshots"].([]any)) != 0 {
+		t.Fatalf("expected 0 local snapshots after wipe, got %v", doc["snapshots"])
+	}
+	restorable := toStringSlice(doc["restorable_snapshot_ids"])
+	if !slices.Equal(restorable, []string{snapID}) {
+		t.Fatalf("restorable_snapshot_ids for g1 = %v, want [%s]", restorable, snapID)
+	}
+
+	// Another guest (g2) must never see g1's restorable snapshot.
+	status, doc2 := st.call(t, "key2", "GET", "/v1/snapshots", nil)
+	if status != 200 {
+		t.Fatalf("GET /v1/snapshots g2: %d %v", status, doc2)
+	}
+	if rest2 := toStringSlice(doc2["restorable_snapshot_ids"]); len(rest2) != 0 {
+		t.Fatalf("restorable_snapshot_ids for g2 = %v, want empty", rest2)
+	}
+}

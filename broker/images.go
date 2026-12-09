@@ -680,6 +680,12 @@ func (b *broker) handleHotels(w http.ResponseWriter, g *guestState) {
 			labels = map[string]string{}
 		}
 		row := map[string]any{"id": h.cfg.ID, "name": h.cfg.Name, "labels": labels, "up": h.ok, "drain": h.drain(), "list_silent": h.listSilent, "free_rooms": free, "down_since": downSince(h)}
+		if h.apiStartedAt != "" {
+			row["api_started_at"] = h.apiStartedAt
+		}
+		if h.adm.bindingSHA != "" {
+			row["binding_sha256"] = h.adm.bindingSHA
+		}
 		addHotelState(row, h, now) // retry_after.go
 		if h.pinOnly() {
 			row["pin_only"] = true // listed for its owner; takes only marked dedicated creates (pin_only.go)
@@ -933,6 +939,8 @@ func writeRaw(w http.ResponseWriter, status int, body []byte) {
 func (b *broker) handleSnapshotList(w http.ResponseWriter, r *http.Request, g *guestState) {
 	all := []map[string]any{}
 	errs := map[string]string{}
+	answered := []string{}
+	var answeredHotels []*hotel
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, h := range b.hotelList() {
@@ -949,6 +957,8 @@ func (b *broker) handleSnapshotList(w http.ResponseWriter, r *http.Request, g *g
 				errs[h.cfg.ID] = "unavailable"
 				return
 			}
+			answered = append(answered, h.cfg.ID)
+			answeredHotels = append(answeredHotels, h)
 			for _, s := range list {
 				guestSnapshot(g, h, s)
 				all = append(all, s)
@@ -957,7 +967,31 @@ func (b *broker) handleSnapshotList(w http.ResponseWriter, r *http.Request, g *g
 	}
 	wg.Wait()
 	sort.Slice(all, func(i, j int) bool { return fmt.Sprint(all[i]["snapshot_id"]) < fmt.Sprint(all[j]["snapshot_id"]) })
-	writeJSON(w, 200, map[string]any{"snapshots": all, "count": len(all), "hotel_errors": errs})
+	sort.Strings(answered)
+	epochs := map[string]map[string]string{}
+	if len(answeredHotels) > 0 {
+		b.mu.Lock()
+		for _, h := range answeredHotels {
+			ep := map[string]string{}
+			if h.apiStartedAt != "" {
+				ep["api_started_at"] = h.apiStartedAt
+			}
+			if h.adm.bindingSHA != "" {
+				ep["binding_sha256"] = h.adm.bindingSHA
+			}
+			epochs[h.cfg.ID] = ep
+		}
+		b.mu.Unlock()
+	}
+	restorable := b.snapshotStoreRestorableIDs(g.cfg.ID)
+	writeJSON(w, 200, map[string]any{
+		"snapshots":               all,
+		"count":                   len(all),
+		"hotel_errors":            errs,
+		"answered_hotels":         answered,
+		"restorable_snapshot_ids": restorable,
+		"hotel_epochs":            epochs,
+	})
 }
 
 // DELETE /v1/snapshots/<id> and POST /v1/snapshots/<id>/push.

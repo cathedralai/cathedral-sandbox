@@ -147,6 +147,47 @@ func (b *broker) snapshotStoreResolveRef(guestID, ref string) (*hotel, string, b
 	return h, match.HotelSnapID, true
 }
 
+// snapshotStoreRestorableIDs returns the sorted broker snapshot IDs
+// ("<source_hotel>.<hotel_snap_id>") for which guestID has a verified,
+// unexpired "stored" shared copy when restore_on is active and storage is
+// healthy. Fast path when off: single atomic bool check.
+func (b *broker) snapshotStoreRestorableIDs(guestID string) []string {
+	s := b.vms
+	if s == nil || s.st == nil || !s.st.snapRestoreOn.Load() || guestID == "" {
+		return []string{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.st
+	ss := st.snap
+	if !s.storageLiveLocked() || ss == nil || ss.err != nil || !ss.restoreOn || !slices.Contains(ss.guests, guestID) {
+		return []string{}
+	}
+	ok, _ := s.storageHealthLocked()
+	if !ok {
+		return []string{}
+	}
+	now := s.now().Unix()
+	out := make([]string, 0, len(ss.entries))
+	for _, e := range ss.entries {
+		if e == nil || e.Guest != guestID || e.State != snapStateStored {
+			continue
+		}
+		if e.ExpiresAt > 0 && now >= e.ExpiresAt {
+			continue
+		}
+		sid := e.SnapshotID
+		if sid == "" && e.SourceHotel != "" && e.HotelSnapID != "" {
+			sid = e.SourceHotel + "." + e.HotelSnapID
+		}
+		if sid != "" {
+			out = append(out, sid)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // snapshotStoreDedupeHits resolves multiple hotel hits for a bare snapshot name
 // or id when every hit is a known replica of the same catalog snapshot (same
 // hotel snapshot id across source_hotel and imported_hotels). Genuine name

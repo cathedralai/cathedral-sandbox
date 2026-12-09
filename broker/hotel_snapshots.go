@@ -16,17 +16,15 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"sort"
 	"sync"
 )
 
-func (b *broker) handleHotelSnapshots(w http.ResponseWriter, r *http.Request, id string) {
-	h := b.hotelByID(id)
-	if h == nil {
-		writeErr(w, 404, "hotel_not_found", "no hotel "+id)
-		return
-	}
+// hotelAllSnapshots asks h for every configured guest's snapshots, outside b.mu.
+// unanswered lists guests for which the hotel did not answer 200 OK.
+func (b *broker) hotelAllSnapshots(ctx context.Context, h *hotel) ([]map[string]any, []string) {
 	b.mu.Lock()
 	guests := make([]*guestState, 0, len(b.guests))
 	for _, g := range b.guests {
@@ -46,7 +44,7 @@ func (b *broker) handleHotelSnapshots(w http.ResponseWriter, r *http.Request, id
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			list, err := b.hotelSnapshots(r.Context(), g, h)
+			list, err := b.hotelSnapshots(ctx, g, h)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -75,6 +73,16 @@ func (b *broker) handleHotelSnapshots(w http.ResponseWriter, r *http.Request, id
 		return a < c
 	})
 	sort.Strings(unanswered)
+	return snaps, unanswered
+}
+
+func (b *broker) handleHotelSnapshots(w http.ResponseWriter, r *http.Request, id string) {
+	h := b.hotelByID(id)
+	if h == nil {
+		writeErr(w, 404, "hotel_not_found", "no hotel "+id)
+		return
+	}
+	snaps, unanswered := b.hotelAllSnapshots(r.Context(), h)
 	writeJSON(w, 200, map[string]any{"hotel": id, "count": len(snaps), "count_known": len(unanswered) == 0,
 		"snapshots": snaps, "unanswered_guests": unanswered})
 }
