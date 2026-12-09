@@ -65,7 +65,7 @@ OnUnitActiveSec=1min
 [Install]
 WantedBy=timers.target
 UNITEOF
-# RefuseManualStop on a locked hotel so plain systemctl stop/restart cannot
+# RefuseManualStop on a locked hotel so a direct manual stop or restart cannot
 # bypass sealed-guest-ctl.sh. Never on an Escape slot (SEALED_ESCAPE_SLOT=1).
 # ROOM_DESTDIR prefixes /etc in installer behaviour tests.
 REFUSE_MANUAL=""

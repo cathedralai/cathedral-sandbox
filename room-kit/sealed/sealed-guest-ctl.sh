@@ -6,9 +6,13 @@
 # lock file, check is a no-op success and stop/restart/disable-now use systemctl
 # as before (today's behaviour).
 #
-# Stop / restart / disable-now stop the guest through a transient unit that
+# Stop / restart / disable-now stop an active guest through a transient unit that
 # Conflicts= the hotel unit, so RefuseManualStop=yes on the hotel unit cannot
-# be overridden by a plain systemctl stop/restart.
+# be overridden by a direct manual stop or restart. Restart starts with
+# systemctl start (never systemctl restart, which RefuseManualStop=yes refuses
+# even on an inactive unit), and disable-now disables without --now. If the unit
+# is already inactive, stop/restart/disable-now skip the live-rooms check so
+# rollback and recovery can bring a stopped hotel back up.
 set -euo pipefail
 
 usage() {
@@ -89,23 +93,40 @@ fi
 snp_lock_take sealed-guest-ctl "$ACTION" "$HOTEL" - - || exit 1
 trap snp_lock_release EXIT
 
-if ! broker_restart_ok; then
-  echo "sealed-guest-ctl: broker restart-check?live=1 refused for $HOTEL (need restart_ok and list_ok)" >&2
-  exit 1
-fi
+require_broker_ok() {
+  if ! broker_restart_ok; then
+    echo "sealed-guest-ctl: broker restart-check?live=1 refused for $HOTEL (need restart_ok and list_ok)" >&2
+    exit 1
+  fi
+}
+
+unit_is_active() {
+  systemctl is-active --quiet "$UNIT"
+}
 
 case "$ACTION" in
-  check) exit 0 ;;
+  check)
+    require_broker_ok
+    exit 0
+    ;;
   stop)
-    conflicts_stop
-    systemctl stop "$UNIT" || true
+    if unit_is_active; then
+      require_broker_ok
+      conflicts_stop
+    fi
     ;;
   restart)
-    conflicts_stop
-    systemctl restart "$UNIT"
+    if unit_is_active; then
+      require_broker_ok
+      conflicts_stop
+    fi
+    systemctl start "$UNIT"
     ;;
   disable-now)
-    conflicts_stop
-    systemctl disable --now "$UNIT"
+    if unit_is_active; then
+      require_broker_ok
+      conflicts_stop
+    fi
+    systemctl disable "$UNIT"
     ;;
 esac
