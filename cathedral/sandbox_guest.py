@@ -5292,9 +5292,15 @@ class DockerGuestProvider:
         target_binding = payload.get("target_binding_sha256") or ""
         if not isinstance(target_binding, str) or (target_binding and not ss.SHA256_RE.fullmatch(target_binding)):
             raise SandboxOpError("invalid_reseal_request", 400, "invalid target_binding_sha256")
-        target_measurement = payload.get("target_measurement") or ""
-        if not isinstance(target_measurement, str):
+        raw_target_measurement = payload.get("target_measurement")
+        if raw_target_measurement is None:
+            target_measurement = ""
+        elif not isinstance(raw_target_measurement, str) or (
+            raw_target_measurement and not so.MEASUREMENT_RE.fullmatch(raw_target_measurement)
+        ):
             raise SandboxOpError("invalid_reseal_request", 400, "invalid target_measurement")
+        else:
+            target_measurement = raw_target_measurement
 
         raw_x25519_pub = payload.get("target_x25519_public_b64")
         raw_attestation = payload.get("target_attestation")

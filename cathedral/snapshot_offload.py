@@ -59,7 +59,8 @@ TARGET_ATTESTATION_MAX_CLOCK_SKEW_SECONDS = 60
 TARGET_ATTESTATION_MAX_TTL_SECONDS = 24 * 3600
 _ATTESTATION_CONFIG_MAX_BYTES = 64 * 1024
 _KEY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-_MEASUREMENT_RE = re.compile(r"^(?:[0-9a-f]{96}|[0-9a-f]{64}|tdx-image-sha256:[0-9a-f]{64})$")
+MEASUREMENT_RE = re.compile(r"^(?:[0-9a-f]{96}|[0-9a-f]{64}|tdx-image-sha256:[0-9a-f]{64})$")
+_MEASUREMENT_RE = MEASUREMENT_RE
 _TARGET_ATTESTATION_STATEMENT_FIELDS = frozenset({
     "schema",
     "key_id",
@@ -1143,13 +1144,17 @@ def verify_target_attestation(
             422,
             "target_attestation target_hotel does not match request",
         )
-    if expected_binding_sha256 and not hmac.compare_digest(binding_sha256, expected_binding_sha256):
+    if expected_binding_sha256 and not hmac.compare_digest(
+        binding_sha256.encode("utf-8"), expected_binding_sha256.encode("utf-8")
+    ):
         raise SnapshotOffloadError(
             "snapshot_attestation_binding_mismatch",
             422,
             "target_attestation binding_sha256 does not match request",
         )
-    if expected_measurement and not hmac.compare_digest(measurement, expected_measurement):
+    if expected_measurement and not hmac.compare_digest(
+        measurement.encode("utf-8"), expected_measurement.encode("utf-8")
+    ):
         raise SnapshotOffloadError(
             "snapshot_attestation_measurement_mismatch",
             422,

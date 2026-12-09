@@ -827,3 +827,61 @@ def test_chromium_absolute_singleton_symlink_flagged_on_fork(tmp_path: Path, mon
         assert (exc.value.code, exc.value.http_status) == ("unsafe_tar", 400)
     finally:
         provider.close()
+
+
+def test_non_ascii_and_malformed_target_measurement_returns_400_not_type_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-ASCII or malformed target_measurement raises 400 invalid_reseal_request (never TypeError / 500),
+    and direct verify_target_attestation calls with non-ASCII expected fields raise 422 cleanly.
+    """
+    auth_priv, auth_pub_hex, _ = _ed25519_pair()
+    _configure_attested_reseal_env(
+        monkeypatch,
+        trust_keys={"auth-1": auth_pub_hex},
+        approved_measurements=[APPROVED_MEASUREMENT],
+        enabled=True,
+    )
+    provider, _, sid = _setup_offloaded_source(tmp_path, monkeypatch, hotel_id="hotel-a")
+    try:
+        _, target_pub = ss.generate_x25519_keypair()
+        binding = "a" * 64
+        bundle = _valid_bundle(
+            authority_priv=auth_priv,
+            target_hotel="hotel-b",
+            binding_sha256=binding,
+            x25519_public_b64=target_pub,
+        )
+
+        for bad_meas in ("caf\u00e9", "\u00e9" * 96, "not-valid-hex", "A1" * 48, 123, False):
+            with pytest.raises(SandboxOpError) as exc:
+                provider.reseal_snapshot(
+                    sid,
+                    {
+                        "target_hotel": "hotel-b",
+                        "target_binding_sha256": binding,
+                        "target_measurement": bad_meas,
+                        "target_attestation": bundle,
+                    },
+                )
+            assert (exc.value.code, exc.value.http_status) == ("invalid_reseal_request", 400)
+
+        # Direct verify_target_attestation calls with non-ASCII expected values fail closed with 422, not TypeError.
+        with pytest.raises(so.SnapshotOffloadError) as exc_m:
+            so.verify_target_attestation(
+                bundle,
+                expected_target_hotel="hotel-b",
+                expected_binding_sha256=binding,
+                expected_measurement="caf\u00e9",
+            )
+        assert (exc_m.value.code, exc_m.value.http_status) == ("snapshot_attestation_measurement_mismatch", 422)
+
+        with pytest.raises(so.SnapshotOffloadError) as exc_b:
+            so.verify_target_attestation(
+                bundle,
+                expected_target_hotel="hotel-b",
+                expected_binding_sha256="caf\u00e9",
+            )
+        assert (exc_b.value.code, exc_b.value.http_status) == ("snapshot_attestation_binding_mismatch", 422)
+    finally:
+        provider.close()
