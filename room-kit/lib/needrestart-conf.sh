@@ -13,13 +13,26 @@ NEEDRESTART_CONF_NAME=zz-cathedral-no-autorestart.conf
 NEEDRESTART_CONF_BODY="# Written by the room kit. List what needs a restart; restart nothing (2 Dec 2026: 46 rooms ended).
 \$nrconf{restart} = 'l';"
 
+# Also pin unattended-upgrades: Automatic-Reboot must stay false so apt cannot
+# reboot a hotel host under live rooms (restart lock plan).
+UNATTENDED_UPGRADE_CONF_NAME=zz-cathedral-no-autoreboot.conf
+UNATTENDED_UPGRADE_CONF_BODY="// Written by the room kit. Never reboot after unattended-upgrades.
+Unattended-Upgrade::Automatic-Reboot \"false\";"
+
 write_needrestart_conf() {
   local root=${1-${ROOM_DESTDIR:-}}
   local dir=$root/etc/needrestart/conf.d
   local file=$dir/$NEEDRESTART_CONF_NAME
-  if [ -f "$file" ] && [ "$(cat "$file")" = "$NEEDRESTART_CONF_BODY" ]; then return 0; fi
-  mkdir -p "$dir" || return 1
-  # Written beside the target and moved in, so needrestart never reads half a file.
-  printf '%s\n' "$NEEDRESTART_CONF_BODY" > "$file.part" && chmod 0644 "$file.part" && mv -f "$file.part" "$file" || return 1
-  echo "needrestart: wrote $file"
+  if [ -f "$file" ] && [ "$(cat "$file")" = "$NEEDRESTART_CONF_BODY" ]; then :; else
+    mkdir -p "$dir" || return 1
+    # Written beside the target and moved in, so needrestart never reads half a file.
+    printf '%s\n' "$NEEDRESTART_CONF_BODY" > "$file.part" && chmod 0644 "$file.part" && mv -f "$file.part" "$file" || return 1
+    echo "needrestart: wrote $file"
+  fi
+  local udir=$root/etc/apt/apt.conf.d
+  local ufile=$udir/$UNATTENDED_UPGRADE_CONF_NAME
+  if [ -f "$ufile" ] && [ "$(cat "$ufile")" = "$UNATTENDED_UPGRADE_CONF_BODY" ]; then return 0; fi
+  mkdir -p "$udir" || return 1
+  printf '%s\n' "$UNATTENDED_UPGRADE_CONF_BODY" > "$ufile.part" && chmod 0644 "$ufile.part" && mv -f "$ufile.part" "$ufile" || return 1
+  echo "unattended-upgrades: wrote $ufile"
 }
