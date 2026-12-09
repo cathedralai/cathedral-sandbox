@@ -42,7 +42,7 @@ import (
 // Bounds of the billing deadline ([D], design 8.5); vars for tests.
 var (
 	claimDeadlineSlack   = 60 * time.Second // billing goes on this long past the deadline's earlier bound
-	claimLifetimeTimeout = 30 * time.Second // a claimed room's lifetime call, and so the longest a turn is held for it
+	claimLifetimeTimeout = 50 * time.Second // a claimed room's lifetime call, and so the longest a turn is held for it
 	claimGrantedWait     = 5 * time.Second  // the granted record's wait, as a revoked's
 )
 
