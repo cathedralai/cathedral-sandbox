@@ -345,7 +345,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "hippius_admit_used_pct": true,
 				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_quota_admit": true, "mem_limit_reserve_gib": true,
 				"pool_stop_used_pct": true, "pool_release_used_pct": true, "disk_warn_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true,
-				"disk_declared_admit": true}) {
+				"disk_declared_admit": true, "auto_slots": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
 		}
@@ -618,6 +618,21 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		}
 		h.cfgMu.Lock()
 		h.cfg.MemQuotaAdmit = hc.MemQuotaAdmit
+		h.cfgMu.Unlock()
+		sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
+	}
+	// auto_slots: mode/factor for shadow or enforce (auto_slots.go).
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || reflect.DeepEqual(o.AutoSlots, hc.AutoSlots) {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.AutoSlots = hc.AutoSlots
 		h.cfgMu.Unlock()
 		sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
 	}
