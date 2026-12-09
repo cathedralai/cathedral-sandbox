@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from cathedral.signer import (
+    MAX_LOCAL_MESSAGE_BYTES,
     MAX_MESSAGE_BYTES,
     AwsKmsSigner,
     LocalFileSigner,
@@ -142,6 +143,36 @@ def test_local_signer_message_limit(local_key) -> None:
     key.public_key().verify(signer.sign(b"x" * MAX_MESSAGE_BYTES), b"x" * MAX_MESSAGE_BYTES)
     with pytest.raises(SignerError, match="4096"):
         signer.sign(b"x" * (MAX_MESSAGE_BYTES + 1))
+
+
+def test_local_signer_opt_in_message_limit(local_key) -> None:
+    key, pem, passphrase = local_key
+    signer = LocalFileSigner("k", pem, passphrase, max_message_bytes=MAX_LOCAL_MESSAGE_BYTES)
+    for size in (5000, MAX_LOCAL_MESSAGE_BYTES):
+        payload = b"x" * size
+        key.public_key().verify(signer.sign(payload), payload)
+    with pytest.raises(SignerError, match=str(MAX_LOCAL_MESSAGE_BYTES)):
+        signer.sign(b"x" * (MAX_LOCAL_MESSAGE_BYTES + 1))
+
+
+@pytest.mark.parametrize("bad_limit", [0, -1, True, False, MAX_LOCAL_MESSAGE_BYTES + 1, "4096", None, 4096.0])
+def test_local_signer_refuses_invalid_max_message_bytes(tmp_path: Path, local_key, bad_limit) -> None:
+    _, pem, passphrase = local_key
+    with pytest.raises(SignerError, match="max_message_bytes"):
+        LocalFileSigner("k", pem, passphrase, max_message_bytes=bad_limit)
+    config = _config(
+        tmp_path,
+        {
+            "sealed_hotels": {
+                "backend": "local_file",
+                "key_id": "sealed-hotels-test-1",
+                "path": str(pem),
+                "passphrase_path": str(passphrase),
+            }
+        },
+    )
+    with pytest.raises(SignerError, match="max_message_bytes"):
+        signer_from_config(config, "sealed_hotels", local_max_message_bytes=bad_limit)
 
 
 def test_local_signer_error_never_contains_key_material(local_key) -> None:
@@ -350,6 +381,51 @@ def test_signer_from_config_aws_kms(tmp_path: Path) -> None:
             pinned_public_key=_raw(Ed25519PrivateKey.generate()),
             kms_client_factory=lambda _: fake,
         )
+
+
+def test_signer_from_config_local_max_message_bytes_only_applies_to_local_file(
+    tmp_path: Path, local_key
+) -> None:
+    local_priv, pem, passphrase = local_key
+    kms_priv = Ed25519PrivateKey.generate()
+    fake = FakeKms(kms_priv)
+    config = _config(
+        tmp_path,
+        {
+            "local_purpose": {
+                "backend": "local_file",
+                "key_id": "sealed-hotels-local-1",
+                "path": str(pem),
+                "passphrase_path": str(passphrase),
+            },
+            "kms_purpose": {
+                "backend": "aws_kms",
+                "key_id": "sealed-hotels-kms-1",
+                "key_arn": ARN,
+                "region": "us-east-1",
+                "public_key_hex": _raw(kms_priv).hex(),
+            },
+        },
+    )
+    local_signer = signer_from_config(
+        config, "local_purpose", local_max_message_bytes=MAX_LOCAL_MESSAGE_BYTES
+    )
+    assert isinstance(local_signer, LocalFileSigner)
+    payload = b"y" * 5000
+    local_priv.public_key().verify(local_signer.sign(payload), payload)
+    with pytest.raises(SignerError, match=str(MAX_LOCAL_MESSAGE_BYTES)):
+        local_signer.sign(b"y" * (MAX_LOCAL_MESSAGE_BYTES + 1))
+
+    kms_signer = signer_from_config(
+        config,
+        "kms_purpose",
+        kms_client_factory=lambda _: fake,
+        local_max_message_bytes=MAX_LOCAL_MESSAGE_BYTES,
+    )
+    assert isinstance(kms_signer, AwsKmsSigner)
+    with pytest.raises(SignerError, match="4096"):
+        kms_signer.sign(b"y" * (MAX_MESSAGE_BYTES + 1))
+    assert fake.calls == []
 
 
 @pytest.mark.parametrize(

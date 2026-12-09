@@ -231,6 +231,47 @@ def systemctl(*args: str, timeout: float = 300) -> None:
         raise Halt("custom_guest_kit_failed", f"systemctl {' '.join(args)}: {r.stderr.strip()[:200]}")
 
 
+def kit_restart_locked(ctx: "Ctx") -> bool:
+    """True when /etc/cathedral/restart-lock-<hotel>.env is present (sealed-guest-ctl)."""
+    return os.path.isfile(p(f"/etc/cathedral/restart-lock-{ctx.hotel}.env"))
+
+
+def kit_guest_ctl(ctx: "Ctx", action: str, timeout: float = 600) -> None:
+    """stop / restart / disable-now through sealed-guest-ctl on a locked hotel."""
+    ctl = f"{ctx.sealed}/sealed-guest-ctl.sh"
+    if not os.path.isfile(ctl):
+        raise Halt("custom_guest_kit_failed", f"restart lock is on but {ctl} is missing")
+    kw: dict = {}
+    if os.environ.get("CATHEDRAL_SNP_LOCK_FD") == "9":
+        kw["pass_fds"] = (9,)
+    if ROOT:
+        env = dict(os.environ)
+        env.setdefault("ROOM_DESTDIR", ROOT)
+        kw["env"] = env
+    r = run([ctl, ctx.hotel, action], timeout=timeout, **kw)
+    if r.returncode != 0:
+        raise Halt("custom_guest_kit_failed",
+                   f"sealed-guest-ctl {action}: {(r.stderr or r.stdout).strip()[:200]}")
+
+
+def kit_systemctl(ctx: "Ctx", *args: str, timeout: float = 300) -> None:
+    """systemctl for the kit unit; on a locked hotel routes stop/restart/disable-now via ctl."""
+    if kit_restart_locked(ctx) and args:
+        if args[0] == "stop" and len(args) == 2 and args[1] == ctx.kit_unit:
+            kit_guest_ctl(ctx, "stop", timeout=timeout)
+            return
+        if args[0] == "restart" and len(args) == 2 and args[1] == ctx.kit_unit:
+            kit_guest_ctl(ctx, "restart", timeout=timeout)
+            return
+        if args[:2] == ("disable", "--now") and len(args) == 3 and args[2] == ctx.kit_unit:
+            kit_guest_ctl(ctx, "disable-now", timeout=timeout)
+            return
+        if kit_restart_locked(ctx) and args[0] in ("stop", "restart", "disable"):
+            raise Halt("custom_guest_kit_failed",
+                       f"locked hotel refuses raw systemctl {' '.join(args)}; use sealed-guest-ctl")
+    systemctl(*args, timeout=timeout)
+
+
 def unit_files(pattern: str) -> list[str]:
     names = set()
     for d in ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system", "/run/systemd/system"):
@@ -1206,7 +1247,7 @@ def ph_hold_stop(ctx: Ctx) -> dict:
             and marker_doc(ctx).get("state") == "held",
             lambda: write_marker(ctx, {"launch_id": ctx.launch, "state": "held"}))
         sub(ctx, "kit_stop_intent", lambda: ctx.last("kit_stop") is not None, lambda: ctx.log("kit_stop", state="intent"))
-        sub(ctx, "kit_stop", lambda: kit_absent(ctx), lambda: systemctl("stop", ctx.kit_unit, timeout=600))
+        sub(ctx, "kit_stop", lambda: kit_absent(ctx), lambda: kit_systemctl(ctx, "stop", ctx.kit_unit, timeout=600))
         att = ctx.last("kit_attestation_before")
         return {"ok": True, "next": "b", "kit_attestation_before": att["attestation"]}
     if part != "b":
@@ -1597,7 +1638,10 @@ def ph_return_kit(ctx: Ctx) -> dict:
                 measurement=b.get("measurement"), host_data=b.get("host_data"),
                 active_enter=int(enter[1:]) if enter.startswith("@") and enter[1:].isdigit() else None)
         if b.get("measurement") != expected or b.get("host_data") != want_hd:
-            run(["systemctl", "disable", "--now", ctx.kit_unit], timeout=300)
+            if kit_restart_locked(ctx):
+                kit_guest_ctl(ctx, "disable-now", timeout=300)
+            else:
+                run(["systemctl", "disable", "--now", ctx.kit_unit], timeout=300)
             raise Halt("custom_guest_return_measurement_differs",
                        f"kit measurement {b.get('measurement')} host_data {b.get('host_data')}")
 

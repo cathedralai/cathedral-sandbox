@@ -26,7 +26,8 @@
 //     pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap and
 //     disk_tier_alerts of a config file hotel (disk_tiers.go);
 //     disk_declared_admit of a config file hotel (disk.go) and the top-level
-//     placement_mem_strategy (placement_bestfit.go), AB#1185.
+//     placement_mem_strategy (placement_bestfit.go), AB#1185;
+//     guard_key_sha256 of a config file hotel (restart_guard.go).
 //
 // A guest or hotel removed from the file, and every other field, needs a
 // restart: they have start-time state (allowances, the usage meter, the pool,
@@ -130,6 +131,7 @@ type reloadSummary struct {
 	// AB#1185: hotels whose disk_declared_admit changed, and whether
 	// placement_mem_strategy did.
 	HotelsDiskDeclaredChanged []string `json:"hotels_disk_declared_admit_changed"`
+	HotelsGuardKeyChanged     []string `json:"hotels_guard_key_changed"`
 	MemStrategyChanged        bool     `json:"placement_mem_strategy_changed"`
 	AutopilotAlarmsChanged    bool     `json:"autopilot_alarms_changed"`
 	AutopilotRemediateChanged bool     `json:"autopilot_remediate_changed"`
@@ -141,7 +143,7 @@ type reloadSummary struct {
 }
 
 func (s reloadSummary) empty() bool {
-	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
+	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+len(s.HotelsGuardKeyChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
 		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.SnapshotHoldChanged && !s.CreateHoldChanged && !s.AutopilotAlarmsChanged && !s.AutopilotRemediateChanged && !s.StrictChanged
 }
 
@@ -300,7 +302,8 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	// Lists are [] when empty, never null: readers index them.
 	sum := reloadSummary{GuestsAdded: []string{}, GuestKeysChanged: []string{}, GuestLimitsChanged: []string{},
 		HotelsAdded: []string{}, HotelsDrainChanged: []string{}, HotelsDiskLineChanged: []string{}, HotelsPullChanged: []string{},
-		HotelsRefillChanged: []string{}, HotelsMemQuotaChanged: []string{}, HotelsDiskTierChanged: []string{}, HotelsDiskDeclaredChanged: []string{}}
+		HotelsRefillChanged: []string{}, HotelsMemQuotaChanged: []string{}, HotelsDiskTierChanged: []string{}, HotelsDiskDeclaredChanged: []string{},
+		HotelsGuardKeyChanged: []string{}}
 	if raw, err := hex.DecodeString(wantSHA); err != nil || len(raw) != sha256.Size {
 		return sum, &reloadErr{400, "invalid_sha256", "sha256 must be the hex SHA-256 of the config file"}
 	}
@@ -347,7 +350,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "hippius_admit_used_pct": true,
 				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_quota_admit": true, "mem_limit_reserve_gib": true,
 				"pool_stop_used_pct": true, "pool_release_used_pct": true, "disk_warn_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true,
-				"disk_declared_admit": true}) {
+				"disk_declared_admit": true, "guard_key_sha256": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
 		}
@@ -655,6 +658,22 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		h.cfgMu.Unlock()
 		sum.HotelsDiskDeclaredChanged = append(sum.HotelsDiskDeclaredChanged, hc.ID)
 	}
+	// guard_key_sha256: host restart-check key (restart_guard.go). Read under
+	// h.cfgMu by isHotelGuardKey; empty disables the host key.
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || strings.EqualFold(strings.TrimSpace(o.GuardKeySHA256), strings.TrimSpace(hc.GuardKeySHA256)) {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.GuardKeySHA256 = strings.ToLower(strings.TrimSpace(hc.GuardKeySHA256))
+		h.cfgMu.Unlock()
+		sum.HotelsGuardKeyChanged = append(sum.HotelsGuardKeyChanged, hc.ID)
+	}
 	// placement_mem_strategy (AB#1185): swapped, never written into b.cfg,
 	// which other readers copy without b.mu (like adml).
 	if old.PlacementMemStrategy != nc.PlacementMemStrategy {
@@ -736,7 +755,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		A *autopilotRemediateConfig `json:"a"`
 	}{nc.AutopilotRemediate}, nil)) > 0
 	b.fileCfg.Store(&nc)
-	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged, sum.HotelsDiskTierChanged} {
+	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged, sum.HotelsDiskTierChanged, sum.HotelsGuardKeyChanged} {
 		sort.Strings(l)
 	}
 	if sum.empty() {

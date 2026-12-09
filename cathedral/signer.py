@@ -20,9 +20,12 @@ change in each caller. Config shape (one entry per purpose):
       }
     }
 
-Both backends refuse a message over MAX_MESSAGE_BYTES, the AWS KMS ``Sign``
-limit for ``MessageType=RAW``, so a document that would fail after the move to
-KMS fails now. No backend ever logs or returns private key bytes.
+Both backends default to refusing a message over MAX_MESSAGE_BYTES, the AWS KMS
+``Sign`` limit for ``MessageType=RAW``, so a document that would fail after the
+move to KMS fails now. ``LocalFileSigner`` accepts an explicit opt-in limit up
+to ``MAX_LOCAL_MESSAGE_BYTES`` for interim local signing; ``AwsKmsSigner``
+always enforces ``MAX_MESSAGE_BYTES``. No backend ever logs or returns private
+key bytes.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 MAX_MESSAGE_BYTES = 4096
+MAX_LOCAL_MESSAGE_BYTES = 64 * 1024
 PUBLIC_KEY_BYTES = 32
 SIGNATURE_BYTES = 64
 BACKENDS = frozenset({"local_file", "aws_kms"})
@@ -72,13 +76,25 @@ class Signer(Protocol):
         ...
 
 
-def _check_message(message: bytes) -> bytes:
+def _check_local_limit(limit: object) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LOCAL_MESSAGE_BYTES:
+        raise SignerError(
+            f"max_message_bytes must be an integer between 1 and {MAX_LOCAL_MESSAGE_BYTES}"
+        )
+    return limit
+
+
+def _check_message(message: bytes, *, limit: int = MAX_MESSAGE_BYTES) -> bytes:
     if not isinstance(message, (bytes, bytearray)):
         raise SignerError("message must be bytes")
-    if len(message) > MAX_MESSAGE_BYTES:
+    if len(message) > limit:
+        if limit == MAX_MESSAGE_BYTES:
+            raise SignerError(
+                f"message is {len(message)} bytes; the signing limit is {limit}"
+                " (AWS KMS Sign RAW); a larger document needs a reviewed new format version"
+            )
         raise SignerError(
-            f"message is {len(message)} bytes; the signing limit is {MAX_MESSAGE_BYTES}"
-            " (AWS KMS Sign RAW); a larger document needs a reviewed new format version"
+            f"message is {len(message)} bytes; the local signing limit is {limit} bytes"
         )
     return bytes(message)
 
@@ -130,8 +146,16 @@ class LocalFileSigner:
     guards copies of the PEM alone; root on the host can still sign.
     """
 
-    def __init__(self, key_id: str, path: str | os.PathLike[str], passphrase_path: str | os.PathLike[str]) -> None:
+    def __init__(
+        self,
+        key_id: str,
+        path: str | os.PathLike[str],
+        passphrase_path: str | os.PathLike[str],
+        *,
+        max_message_bytes: int = MAX_MESSAGE_BYTES,
+    ) -> None:
         self._key_id = _check_key_id(key_id)
+        self._max_message_bytes = _check_local_limit(max_message_bytes)
         pem = _read_private_file(Path(path), "private key")
         try:
             serialization.load_pem_private_key(pem, password=None)
@@ -163,7 +187,7 @@ class LocalFileSigner:
         return self._public
 
     def sign(self, message: bytes) -> bytes:
-        return self._key.sign(_check_message(message))
+        return self._key.sign(_check_message(message, limit=self._max_message_bytes))
 
     def __repr__(self) -> str:
         return f"LocalFileSigner(key_id={self._key_id!r})"
@@ -278,6 +302,7 @@ def signer_from_config(
     *,
     pinned_public_key: bytes | None = None,
     kms_client_factory: Callable[[str], Any] | None = None,
+    local_max_message_bytes: int = MAX_MESSAGE_BYTES,
 ) -> Signer:
     """Build the signer configured for ``purpose``. Unknown purpose or backend refuses.
 
@@ -285,9 +310,14 @@ def signer_from_config(
     ``pinned_public_key`` here or ``public_key_hex`` in its config entry (both
     given must agree). When given for a ``local_file`` entry the local key must
     equal it.
+
+    ``local_max_message_bytes`` raises the signing limit only for the
+    ``local_file`` backend (up to ``MAX_LOCAL_MESSAGE_BYTES``); ``aws_kms``
+    always enforces ``MAX_MESSAGE_BYTES``.
     """
     if not isinstance(purpose, str) or not purpose:
         raise SignerError("purpose must be a non-empty string")
+    local_limit = _check_local_limit(local_max_message_bytes)
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -334,7 +364,12 @@ def signer_from_config(
             raise SignerError(f"{name} for purpose {purpose!r} must be a non-empty string")
     signer: Signer
     if backend == "local_file":
-        signer = LocalFileSigner(entry["key_id"], entry["path"], entry["passphrase_path"])
+        signer = LocalFileSigner(
+            entry["key_id"],
+            entry["path"],
+            entry["passphrase_path"],
+            max_message_bytes=local_limit,
+        )
         if pinned_public_key is not None and signer.public_key_raw() != bytes(pinned_public_key):
             raise SignerError("the local key does not equal the pinned public key")
     else:
@@ -352,6 +387,7 @@ __all__ = [
     "AwsKmsSigner",
     "BACKENDS",
     "LocalFileSigner",
+    "MAX_LOCAL_MESSAGE_BYTES",
     "MAX_MESSAGE_BYTES",
     "Signer",
     "SignerError",

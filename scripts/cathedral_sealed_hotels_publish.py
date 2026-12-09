@@ -44,15 +44,17 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from cathedral.sealed_hotels import (  # noqa: E402
+    MAX_ENVELOPE_BYTES,
     SealedHotelsError,
     build_unsigned,
+    canonical_signed_bytes,
     check_successor,
     parse_pins,
     sign_envelope,
     strict_json,
     verify_envelope,
 )
-from cathedral.signer import SignerError, signer_from_config  # noqa: E402
+from cathedral.signer import MAX_MESSAGE_BYTES, SignerError, signer_from_config  # noqa: E402
 
 STATE_SCHEMA = "cathedral_sealed_hotels_publisher_state_v1"
 _STATE_KEYS = frozenset({"schema", "last_release", "last_digest", "last_generated_at", "key_id"})
@@ -177,7 +179,11 @@ def main(argv: list[str] | None = None) -> int:
             _fail(f"release {release} is not above the recorded release {last_release}")
 
         try:
-            signer = signer_from_config(args.signer_config, args.purpose)
+            signer = signer_from_config(
+                args.signer_config,
+                args.purpose,
+                local_max_message_bytes=MAX_ENVELOPE_BYTES,
+            )
         except SignerError as exc:
             _fail(f"signer: {exc}")
         pin = pins.get(signer.key_id)
@@ -196,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
                 key_id=signer.key_id,
                 hotels=hotels,  # type: ignore[arg-type]
             )
+            unsigned_bytes = len(canonical_signed_bytes(unsigned))
             envelope = sign_envelope(unsigned, signer)
             verified = verify_envelope(envelope, pins, now=now)
             previous = (last_release, str(state["last_digest"])) if state else None
@@ -224,6 +231,13 @@ def main(argv: list[str] | None = None) -> int:
         _write_new(immutable_path, envelope)
     finally:
         os.close(lock)
+    if unsigned_bytes > MAX_MESSAGE_BYTES:
+        print(
+            f"warning: unsigned payload is {unsigned_bytes} bytes "
+            f"(>{MAX_MESSAGE_BYTES} AWS KMS RAW limit); signed with local_file (v1); "
+            "AWS KMS cutover requires cathedral_sealed_hotels_v2",
+            file=sys.stderr,
+        )
     print(
         json.dumps(
             {

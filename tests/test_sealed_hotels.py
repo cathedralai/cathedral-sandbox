@@ -22,12 +22,22 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from cathedral.sealed_hotels import (
+    MAX_ENVELOPE_BYTES,
     SealedHotelsError,
+    build_unsigned,
     canonical_json,
     canonical_signed_bytes,
     check_successor,
     parse_pins,
+    sign_envelope,
     verify_envelope,
+)
+from cathedral.signer import (
+    MAX_MESSAGE_BYTES,
+    AwsKmsSigner,
+    LocalFileSigner,
+    SignerError,
+    signer_from_config,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -418,6 +428,7 @@ def test_publisher_signs_and_keeps_durable_state(publisher_env) -> None:
     assert first_refused.returncode != 0 and "--init-state" in first_refused.stderr
     first = _run([*base, "--init-state", "--release", "1"])
     assert first.returncode == 0, first.stderr
+    assert "warning:" not in first.stderr
     summary = json.loads(first.stdout)
     assert summary["release"] == 1
     envelope = (out / "release-1.json").read_bytes()
@@ -453,6 +464,16 @@ def test_publisher_refuses_corrupt_state_and_state_in_repo(publisher_env) -> Non
     assert not (ROOT / "publisher-state.json").exists()
 
 
+def _hotels_of_count(count: int) -> dict[str, dict[str, object]]:
+    return {
+        f"hotel-{i:03d}": {
+            "chip_id": f"{(i % 250) + 1:02x}" * 64,
+            "measurements": [f"{(i % 250) + 1:02x}" * 48, "ff" * 48],
+        }
+        for i in range(count)
+    }
+
+
 def test_publisher_refuses_bad_inventory_and_oversized_release(publisher_env) -> None:
     base, inventory = publisher_env["base"], publisher_env["inventory"]
     bad = copy.deepcopy(golden.HOTELS)
@@ -461,14 +482,155 @@ def test_publisher_refuses_bad_inventory_and_oversized_release(publisher_env) ->
     refused = _run([*base, "--init-state", "--release", "1"])
     assert refused.returncode != 0 and "all zero" in refused.stderr
     assert not publisher_env["state"].exists()
-    many = {
-        f"hotel-{i:02d}": {"chip_id": f"{i + 1:02x}" * 64, "measurements": [f"{i + 1:02x}" * 48, "ab" * 48]}
-        for i in range(12)
-    }
-    inventory.write_text(json.dumps({"hotels": many}))
+    # 177 hotels with 2 measurements keeps inventory.json <= 64 KiB (compact) while
+    # pushing the signed envelope past the 64 KiB MAX_ENVELOPE_BYTES ceiling.
+    oversized = _hotels_of_count(177)
+    raw_inventory = json.dumps({"hotels": oversized}, separators=(",", ":"))
+    assert len(raw_inventory.encode("ascii")) <= MAX_ENVELOPE_BYTES
+    inventory.write_text(raw_inventory)
     too_big = _run([*base, "--init-state", "--release", "1"])
-    assert too_big.returncode != 0 and "4096" in too_big.stderr
+    assert too_big.returncode != 0 and str(MAX_ENVELOPE_BYTES) in too_big.stderr
     assert not publisher_env["state"].exists()
+
+
+def test_publisher_signs_15_hotels_over_4096_with_local_file_and_warns(publisher_env) -> None:
+    base, out, inventory, pins_path = (
+        publisher_env["base"],
+        publisher_env["out"],
+        publisher_env["inventory"],
+        publisher_env["pins"],
+    )
+    hotels = _hotels_of_count(15)
+    inventory.write_text(json.dumps({"hotels": hotels}))
+    published = _run([*base, "--init-state", "--release", "1"])
+    assert published.returncode == 0, published.stderr
+    summary = json.loads(published.stdout)
+    assert summary["release"] == 1
+    envelope = (out / "release-1.json").read_bytes()
+    unsigned_len = len(canonical_signed_bytes(json.loads(envelope)))
+    assert MAX_MESSAGE_BYTES < unsigned_len < len(envelope) <= MAX_ENVELOPE_BYTES
+    expected_warning = (
+        f"warning: unsigned payload is {unsigned_len} bytes "
+        f"(>{MAX_MESSAGE_BYTES} AWS KMS RAW limit); signed with local_file (v1); "
+        "AWS KMS cutover requires cathedral_sealed_hotels_v2"
+    )
+    assert expected_warning in published.stderr
+    assert expected_warning not in published.stdout
+
+    now = datetime.now(UTC)
+    pins_raw = pins_path.read_bytes()
+    release = verify_envelope(envelope, parse_pins(pins_raw), now=now)
+    assert release.release == 1 and len(release.hotels) == 15
+    standalone_result = standalone.verify(envelope, standalone.load_pins(json.loads(pins_raw)), now)
+    assert standalone_result["release"] == 1 and standalone_result["digest"] == release.digest
+    cli = subprocess.run(
+        [sys.executable, "-I", str(STANDALONE), str(out / "release-1.json"), "--pins", str(pins_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert cli.returncode == 0 and cli.stdout.startswith("PASS release 1"), cli.stdout + cli.stderr
+
+
+def test_15_hotel_release_still_refuses_under_aws_kms(tmp_path: Path) -> None:
+    key = Ed25519PrivateKey.generate()
+    public_raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    calls: list[str] = []
+
+    class FakeKms:
+        def get_public_key(self, **kwargs):
+            calls.append("get_public_key")
+            return {
+                "KeySpec": "ECC_NIST_EDWARDS25519",
+                "KeyUsage": "SIGN_VERIFY",
+                "PublicKey": bytes.fromhex("302a300506032b6570032100") + public_raw,
+            }
+
+        def sign(self, **kwargs):
+            calls.append("sign")
+            return {"Signature": key.sign(kwargs["Message"])}
+
+    config = _write_private(
+        tmp_path / "signers.json",
+        json.dumps(
+            {
+                "sealed_hotels": {
+                    "backend": "aws_kms",
+                    "key_id": "sealed-hotels-kms-1",
+                    "key_arn": "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000",
+                    "region": "us-east-1",
+                    "public_key_hex": public_raw.hex(),
+                }
+            }
+        ).encode(),
+    )
+    signer = signer_from_config(
+        config,
+        "sealed_hotels",
+        kms_client_factory=lambda _: FakeKms(),
+        local_max_message_bytes=MAX_ENVELOPE_BYTES,
+    )
+    assert isinstance(signer, AwsKmsSigner)
+    now = datetime(2026, 11, 17, 18, 0, 0, tzinfo=UTC)
+    unsigned = build_unsigned(
+        release=1,
+        generated_at=now,
+        valid_from=now,
+        valid_until=now + timedelta(hours=24),
+        key_id="sealed-hotels-kms-1",
+        hotels=_hotels_of_count(15),
+    )
+    assert len(canonical_signed_bytes(unsigned)) > MAX_MESSAGE_BYTES
+    with pytest.raises(SignerError, match="4096"):
+        sign_envelope(unsigned, signer)
+    assert calls == []
+
+
+def test_sign_envelope_refuses_when_final_envelope_exceeds_max_bytes(tmp_path: Path) -> None:
+    key = Ed25519PrivateKey.generate()
+    passphrase = b"throwaway"
+    pem = _write_private(
+        tmp_path / "k.pem",
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(passphrase),
+        ),
+    )
+    pass_path = _write_private(tmp_path / "k.pass", passphrase)
+    signer = LocalFileSigner("sealed-hotels-test-1", pem, pass_path, max_message_bytes=MAX_ENVELOPE_BYTES)
+    now = datetime(2026, 11, 17, 18, 0, 0, tzinfo=UTC)
+    hotels = _hotels_of_count(175)
+    base_unsigned = build_unsigned(
+        release=1,
+        generated_at=now,
+        valid_from=now,
+        valid_until=now + timedelta(hours=24),
+        key_id=signer.key_id,
+        hotels=hotels,
+    )
+    # Pad hotel IDs just enough that unsigned bytes still fit <= 64 KiB, while
+    # appending the 142-byte signature object pushes the envelope past 64 KiB.
+    pad_needed = MAX_ENVELOPE_BYTES - len(canonical_signed_bytes(base_unsigned)) - 60
+    assert pad_needed > 0
+    for idx in range((pad_needed // 100) + 1):
+        old_id = f"hotel-{idx:03d}"
+        add = min(100, pad_needed)
+        hotels[old_id + "-" + ("a" * (add - 1))] = hotels.pop(old_id)
+        pad_needed -= add
+        if pad_needed <= 0:
+            break
+    unsigned = build_unsigned(
+        release=1,
+        generated_at=now,
+        valid_from=now,
+        valid_until=now + timedelta(hours=24),
+        key_id=signer.key_id,
+        hotels=hotels,
+    )
+    signed_input_len = len(canonical_signed_bytes(unsigned))
+    assert MAX_ENVELOPE_BYTES - 140 < signed_input_len <= MAX_ENVELOPE_BYTES
+    with pytest.raises(SealedHotelsError, match=str(MAX_ENVELOPE_BYTES)):
+        sign_envelope(unsigned, signer)
 
 
 def test_non_ascii_digits_in_times_refuse() -> None:
