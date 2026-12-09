@@ -553,9 +553,10 @@ type config struct {
 	// understands open_attest and open_skip. Required when open attest is on;
 	// check-config and broker start refuse an empty value.
 	VMReservationOpenAttestReaderRelease string `json:"vm_reservation_open_attest_reader_release,omitempty"`
-	// SettingsStore turns on GET /v1/broker/settings (settings_store.go): file,
-	// running and computed auto-slots / max_slots views. Off by default.
-	// Restart only (the store loads once at start).
+	// SettingsStore turns on GET+PATCH /v1/broker/settings (settings_store.go):
+	// file/stored/running/computed auto-slots views, and durable PATCH of
+	// auto_slots + mem_limit_reserve_gib into state_dir/settings.json. Off by default.
+	// Restart only for the switch itself; PATCH rows reload with the broker.
 	SettingsStore bool `json:"settings_store,omitempty"`
 }
 

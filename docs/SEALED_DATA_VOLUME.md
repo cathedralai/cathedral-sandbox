@@ -202,9 +202,13 @@ longer drop or strand data without the operator saying so.
 Decision: Option A (guest→guest on the same chip). Option B (key outside the
 guest) rejected. Build starts switched off (`SEALED_DATA_HANDOVER=0`); first
 handover-capable roll carries no files; dead machine still loses the disk.
-Details: `docs/decisions/2026-12-09-auto-slots-and-key-handover.md`. Scaffold:
-`cathedral/data_successor.py` → `POST /room/data/successor` answers
-`501 handover_off` until the flag is on.
+Details: `docs/decisions/2026-12-09-auto-slots-and-key-handover.md`.
+Code: `room-kit/sealed/data_handover.py` + `cathedral/data_successor.py` +
+mailbox helpers in `room-kit/sealed/data_handover_mailbox.py`.
+`POST /room/data/successor` answers `501 handover_off` until the flag is on;
+when on, M1 verifies the approval/offer and seals the LUKS volume key to M2
+(steps 3–4). Host rekey guest + `luksAddKey` soak (steps 1–2, 5–6) stay ops/
+canary behind the same switch.
 
 LUKS2 holds up to 32 key slots, so one volume can carry a slot for the old
 build and one for the next. Only a guest of the next build on this chip can

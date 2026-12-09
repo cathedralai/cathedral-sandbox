@@ -22,7 +22,12 @@ Other Doc 3 knobs locked with the plan defaults:
 - Kernel-held: `kernel_held_free_bytes`, else `cma_total_bytes`  
 - Modes: `off` (default) → `shadow` on nc-sealed-3 → `enforce` after 24h quiet  
 
-Code: `broker/auto_slots.go`, `broker/settings_store.go`, factor applied in `mem_limits.go`.
+Code: `broker/auto_slots.go`, `broker/settings_store.go` (GET + durable PATCH), factor applied in `mem_limits.go`.
+
+Durable store: with `settings_store: true`, `PATCH /v1/broker/settings` writes
+`state_dir/settings.json` rows (`value`, `source=patch`, `who`, `when`) for
+`auto_slots.mode` / `limit_factor` and `mem_limit_reserve_gib`, and reapplies them
+after a broker restart. Drains/lends/reservations keep their own files.
 
 ## Doc 4 — Key handover so files survive a hotel update
 
@@ -38,4 +43,9 @@ Code: `broker/auto_slots.go`, `broker/settings_store.go`, factor applied in `mem
 
 Rejected: Option B (wrapping key outside the guest) — breaks confidentiality promise.
 
-Scaffold: `cathedral/data_successor.py` + `POST /room/data/successor` answers `501 handover_off` until the env flag is on. Full rekey guest + LUKS slot work follows behind that switch.
+One story (not two PRs): `room-kit/sealed/data_handover.py` (verify + seal helpers) +
+`cathedral/data_successor.py` (route agent) + `room-kit/sealed/data_handover_mailbox.py`
+(host mailbox offer/wrap). Off → `501 handover_off`. On → M1 verifies approval +
+offer and returns a sealed LUKS-key envelope (protocol steps 3–4). Still behind the
+switch for canary: short rekey guest launch (steps 1–2) and M2 `luksAddKey` + soak
+remove M1 slot (steps 5–6).
