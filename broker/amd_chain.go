@@ -54,11 +54,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -235,4 +240,64 @@ func lastLine(s string) string {
 		s = s[:200]
 	}
 	return s
+}
+
+// loadKDSCertChainFromCache reads {vcek, ask, ark} base64 DER certificates from
+// the broker's AMD KDS cache directory for a given base64 SEV-SNP report.
+// Used as an offline fallback when a target hotel's POST /room/attest returns
+// cert_chain: null (no host auxblob).
+func loadKDSCertChainFromCache(kdsCacheDir, reportB64 string) (map[string]string, error) {
+	if strings.TrimSpace(kdsCacheDir) == "" {
+		return nil, errors.New("amd_verifier.kds_cache is not configured")
+	}
+	report, err := base64.StdEncoding.DecodeString(reportB64)
+	if err != nil || len(report) < snpReportMinLen {
+		return nil, errors.New("malformed target SNP report for KDS cache lookup")
+	}
+	version := binary.LittleEndian.Uint32(report[0:4])
+	if version < 3 {
+		return nil, fmt.Errorf("SNP report version %d has no CPUID fields for KDS lookup", version)
+	}
+	fam, mod := report[0x188], report[0x189]
+	var prod string
+	switch {
+	case fam == 0x19 && mod >= 0x10:
+		prod = "Genoa"
+	case fam == 0x19:
+		prod = "Milan"
+	case fam == 0x1A && mod <= 0x11:
+		prod = "Turin"
+	default:
+		return nil, fmt.Errorf("unsupported CPUID family 0x%02x model 0x%02x", fam, mod)
+	}
+	chainPEM, err := os.ReadFile(filepath.Join(kdsCacheDir, prod+"-cert_chain.pem"))
+	if err != nil {
+		return nil, fmt.Errorf("read KDS cert_chain for %s: %w", prod, err)
+	}
+	var ders [][]byte
+	rest := chainPEM
+	for {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		if blk.Type == "CERTIFICATE" {
+			ders = append(ders, blk.Bytes)
+		}
+	}
+	if len(ders) != 2 {
+		return nil, fmt.Errorf("KDS cert_chain for %s has %d certs, want 2 (ASK, ARK)", prod, len(ders))
+	}
+	chipHex := hex.EncodeToString(report[0x1A0:0x1E0])
+	tcbHex := hex.EncodeToString(report[0x180:0x188])
+	vcekDER, err := os.ReadFile(filepath.Join(kdsCacheDir, fmt.Sprintf("vcek-%s-%s.der", chipHex[:16], tcbHex)))
+	if err != nil {
+		return nil, fmt.Errorf("read KDS VCEK for chip %s: %w", chipHex[:16], err)
+	}
+	return map[string]string{
+		"vcek": base64.StdEncoding.EncodeToString(vcekDER),
+		"ask":  base64.StdEncoding.EncodeToString(ders[0]),
+		"ark":  base64.StdEncoding.EncodeToString(ders[1]),
+	}, nil
 }

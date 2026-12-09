@@ -58,22 +58,23 @@ type fakeHotel struct {
 	failBuild     bool
 	createDelay   time.Duration
 	healthFail    bool
-	healthRuntime string           // "runtime" in the /room/health answer; empty: omitted
-	guestPortWS   *int             // "guest_port_ws" in the /room/health answer; nil: omitted (guest_port_ws_test.go)
-	healthLive    map[string]any   // "live" in the /room/health answer; nil: omitted (disk_test.go)
-	answerDelay   time.Duration    // wait between starting a room and answering its create (disk_test.go)
-	listFail      bool             // answer every room list 503 (disk_test.go)
-	snapListFail  bool             // answer GET /v1/snapshots 500, like a hotel API that is down (AB#866)
-	rooms         []map[string]any // id + labels, for the room list
-	listExtra     map[string]any   // top-level fields added to the room list answer (ended_test.go)
-	networks      []map[string]any // bodies of PUT /v1/sandboxes/{id}/network
-	receipts      []byte           // body of GET /room/receipts
-	attestIn      [][]byte         // bodies of POST /room/attest
-	attestAuth    []string         // Authorization of POST /room/attest
-	attestGuest   []string         // X-Cathedral-Guest of POST /room/attest
-	roomDeletes   []string         // room ids of DELETE /v1/sandboxes/{id}
-	bulkDeletes   [][]string       // label filters of DELETE /v1/sandboxes
-	bulkClaimBusy int              // positive: refuse this many bulk deletes; negative: always refuse
+	healthRuntime string            // "runtime" in the /room/health answer; empty: omitted
+	guestPortWS   *int              // "guest_port_ws" in the /room/health answer; nil: omitted (guest_port_ws_test.go)
+	healthLive    map[string]any    // "live" in the /room/health answer; nil: omitted (disk_test.go)
+	answerDelay   time.Duration     // wait between starting a room and answering its create (disk_test.go)
+	listFail      bool              // answer every room list 503 (disk_test.go)
+	snapListFail  bool              // answer GET /v1/snapshots 500, like a hotel API that is down (AB#866)
+	rooms         []map[string]any  // id + labels, for the room list
+	listExtra     map[string]any    // top-level fields added to the room list answer (ended_test.go)
+	networks      []map[string]any  // bodies of PUT /v1/sandboxes/{id}/network
+	receipts      []byte            // body of GET /room/receipts
+	attestIn      [][]byte          // bodies of POST /room/attest
+	attestAuth    []string          // Authorization of POST /room/attest
+	attestGuest   []string          // X-Cathedral-Guest of POST /room/attest
+	attestChain   map[string]string // optional cert_chain returned by POST /room/attest
+	roomDeletes   []string          // room ids of DELETE /v1/sandboxes/{id}
+	bulkDeletes   [][]string        // label filters of DELETE /v1/sandboxes
+	bulkClaimBusy int               // positive: refuse this many bulk deletes; negative: always refuse
 	// getStatus overrides GET /v1/sandboxes/{id} when set (e.g. 409 while deleting).
 	getStatus map[string]int
 	// attestation is the body of GET /room/attestation (admission_test.go); nil: 404.
@@ -345,6 +346,16 @@ func (f *fakeHotel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if bytes.Contains(body, []byte("slow-down")) {
 			w.Header().Set("Retry-After", "17")
 			writeJSON(w, 429, map[string]string{"error": "attest_rate_limit"})
+			return
+		}
+		if f.attestChain != nil {
+			writeJSON(w, 200, map[string]any{
+				"report_b64":     "UkVQT1JU",
+				"cert_chain":     f.attestChain,
+				"binding_sha256": "bb",
+				"measurement":    "aa",
+				"generated_at":   1761400000,
+			})
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
