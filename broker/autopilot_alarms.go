@@ -74,11 +74,11 @@ type autopilotAlarmsConfig struct {
 }
 
 const (
-	alarmFloorGuestDefault = "cathedral-customer-sealed"
-	alarmFloorRoomsDefault = 8
-	alarmFloorPctDefault   = 20.0
-	alarmEveryDefault      = 30 * time.Second
-	alarmFloorHoldDefault  = 60 * time.Second
+	alarmFloorGuestDefault  = "cathedral-customer-sealed"
+	alarmFloorRoomsDefault  = 8
+	alarmFloorPctDefault    = 20.0
+	alarmEveryDefault       = 30 * time.Second
+	alarmFloorHoldDefault   = 60 * time.Second
 	alarmSilentAlertDefault = 2 * time.Minute
 	alarmSilentPageDefault  = 10 * time.Minute
 	// alarmRepeatMin: a floor alarm that clears and comes back inside this

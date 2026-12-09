@@ -4,18 +4,18 @@
 //
 // turns the controller on with defaults. Absent: off (alarms may still page).
 // A reload applies it. Running customer rooms are never stopped, drained,
- // deleted, or slot-capped by this loop.
+// deleted, or slot-capped by this loop.
 //
 // What it may do:
 //   - Resume fleet ready-room refill when the capacity floor is low and
- //     refill_per_second was stopped (0), and enough open customer hotels
- //     are not disk-stopped / silent / paused.
+//     refill_per_second was stopped (0), and enough open customer hotels
+//     are not disk-stopped / silent / paused.
 //   - Honour per-hotel autopilot_pause (state_dir/autopilot-pause.json):
- //     paused hotels are skipped; held/dedicated/pin_only hotels are
- //     page-only (never auto-touched).
+//     paused hotels are skipped; held/dedicated/pin_only hotels are
+//     page-only (never auto-touched).
 //
- // What it never does: drain, lower max_slots, delete rooms/snapshots/
- // workspaces, or act on reserved/lent/pin_only/const hotels.
+// What it never does: drain, lower max_slots, delete rooms/snapshots/
+// workspaces, or act on reserved/lent/pin_only/const hotels.
 package main
 
 import (
@@ -114,7 +114,7 @@ func (b *broker) hotelAutopilotPausedLocked(h *hotel) bool {
 	return b.autopilotPaused[h.cfg.ID]
 }
 
- // hotelRemediateHeldLocked: paying/held capacity — page only, never auto-act.
+// hotelRemediateHeldLocked: paying/held capacity — page only, never auto-act.
 func (b *broker) hotelRemediateHeldLocked(h *hotel) bool {
 	if h == nil {
 		return true
