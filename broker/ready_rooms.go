@@ -239,29 +239,30 @@ func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried ma
 	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.claimShareAllowsLocked(g, k, now) {
-		return nil
-	}
 	var best *hotel
 	most := 0
-	mb := b.minerBudgetNow() // the miner caps, read once as the cold placer does
+	target, readyTotal := 0, 0
+	journalOK := b.pool.journalOK()
+	perHotel := b.pool.settings.target(k.name)
 	for _, h := range b.hotelList() {
 		ph := b.pool.hotels[h.cfg.ID]
-		if tried[h] || ph == nil || now.Before(ph.busyUntil) || !pl.allows(h) || !g.allowsHotel(h) || b.admissibleFreeIn(h, now, mb) <= 0 {
+		if ph == nil || h.cfg.MinerHotkey != "" || !g.allowsHotel(h) {
 			continue
 		}
-		if internet && now.Before(ph.internetBrake) {
-			continue
-		}
-		if _, ok := b.poolAttestLocked(h, ph, now); !ok {
+		if b.admissibleFreeIn(h, now, nil) <= 0 || !b.poolAttestFieldsOKLocked(h, ph) {
 			continue
 		}
 		ready := b.pool.readyOfLocked(h, ph, k.name)
-		if n := ready - ph.claims - len(ph.claimQueue); ready > 0 && (best == nil || n > most) {
+		readyTotal += ready
+		target += b.claimShareTargetLocked(h, ph, k, journalOK, perHotel)
+		if ready <= 0 || tried[h] || now.Before(ph.busyUntil) || !pl.allows(h) || (internet && now.Before(ph.internetBrake)) {
+			continue
+		}
+		if n := ready - ph.claims - len(ph.claimQueue); best == nil || n > most {
 			best, most = h, n
 		}
 	}
-	if best == nil {
+	if best == nil || !b.claimShareCountsAllowLocked(g, k, now, target, readyTotal) {
 		return nil
 	}
 	ph := b.pool.hotels[best.cfg.ID]
@@ -284,21 +285,56 @@ func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried ma
 	return &claimTake{h: best, hid: pick.hid, att: pick.att, pooledFrom: pick.receipt1, rc1: pick.rc1}
 }
 
+// claimShareTargetLocked is the target hotel h contributes for key k to the
+// reserve share, or 0 when h is not eligible to supply ready rooms for k.
+// Matches poolCreateRefusalLocked plus per-key supply checks (poolStartOK,
+// warm image, quarantine bound, target > 0) without allocating or mutating
+// ph.diskStop. Caller holds b.mu and has already verified ph != nil,
+// h.cfg.MinerHotkey == "", g.allowsHotel(h), poolAttestOKLocked(h, ph, now),
+// and admissibleFreeIn(h, now, nil) > 0.
+func (b *broker) claimShareTargetLocked(h *hotel, ph *poolHotel, k *poolKey, journalOK bool, perHotel int) int {
+	if perHotel <= 0 || !journalOK || !ph.listed || ph.full || !poolStartOK(h, k) || !h.warm[k.image] {
+		return 0
+	}
+	t := poolTargetWithBase(h, k.name, perHotel)
+	if t <= 0 || float64(poolFreeSlots(h)) < poolMinFreeShare*float64(h.slots) || poolDiskStoppedNow(h, ph) || h.reservedFor() != "" {
+		return 0
+	}
+	return t
+}
+
 // claimShareAllowsLocked is the share (design 6.2): above the reserve every
 // guest claims; at or below it, only a guest whose own claims of k in the
-// last claimShareWindow are under the reserve share of the target. Caller
-// holds b.mu.
+// last claimShareWindow are under the reserve share of the target.
+//
+// target sums poolTargetLocked only over hotels eligible to supply ready rooms
+// of key k to guest g; ready sums live ready rooms of k over hotels g can
+// currently claim from. Caller holds b.mu.
 func (b *broker) claimShareAllowsLocked(g *guestState, k *poolKey, now time.Time) bool {
 	target, ready := 0, 0
+	journalOK := b.pool.journalOK()
+	perHotel := b.pool.settings.target(k.name)
 	for _, h := range b.hotelList() {
-		if ph := b.pool.hotels[h.cfg.ID]; ph != nil {
-			target += b.poolTargetLocked(h, k.name)
-			ready += b.pool.readyOfLocked(h, ph, k.name)
+		ph := b.pool.hotels[h.cfg.ID]
+		if ph == nil || h.cfg.MinerHotkey != "" || !g.allowsHotel(h) {
+			continue
 		}
+		if b.admissibleFreeIn(h, now, nil) <= 0 || !b.poolAttestFieldsOKLocked(h, ph) {
+			continue
+		}
+		ready += b.pool.readyOfLocked(h, ph, k.name)
+		target += b.claimShareTargetLocked(h, ph, k, journalOK, perHotel)
 	}
+	return b.claimShareCountsAllowLocked(g, k, now, target, ready)
+}
+
+func (b *broker) claimShareCountsAllowLocked(g *guestState, k *poolKey, now time.Time, target, ready int) bool {
 	share := b.pool.settings.ReserveShare
 	if float64(ready) > share*float64(target) {
 		return true
+	}
+	if target == 0 {
+		return false
 	}
 	return float64(len(b.recentClaimsLocked(g.cfg.ID+"|"+k.name, now))) < share*float64(target)
 }
@@ -779,7 +815,7 @@ func (b *broker) claimHotelStillFits(h *hotel) bool {
 	if ph == nil {
 		return false
 	}
-	if _, ok := b.poolAttestLocked(h, ph, now); !ok {
+	if !b.poolAttestOKLocked(h, ph, now) {
 		return false
 	}
 	return b.admissibleFreeIn(h, now, b.minerBudgetNow()) > 0
