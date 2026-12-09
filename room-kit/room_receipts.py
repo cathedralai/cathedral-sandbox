@@ -2102,588 +2102,6 @@ def chain_window() -> int:
     return window
 
 
-# ---------------------------------------------------------------- attested cross-hotel snapshot reseal (Spec 068 / AB#897)
-
-SNAPSHOT_RESEAL_SCHEMA = "cathedral.snapshot.dek-wrap-x25519/v1"
-SNAPSHOT_RESEAL_FRESH_DOMAIN = "cathedral.snapshot.reseal-fresh/v1"
-SNAPSHOT_RESEAL_CHALLENGE_TTL = 60.0
-SNAPSHOT_RESEAL_CHALLENGE_MAX = 256
-SNAPSHOT_RESEAL_MAX_BYTES = 128 * 1024
-SNAPSHOT_RESEAL_CHALLENGE_MAX_BYTES = 8 * 1024
-SNAPSHOT_RESEAL_IPC_DOMAIN = b"reseal-v1\x00"
-SNAPSHOT_RESEAL_HDR_X25519 = "X-Room-Verified-Target-X25519"
-SNAPSHOT_RESEAL_HDR_BINDING = "X-Room-Verified-Target-Binding"
-SNAPSHOT_RESEAL_HDR_MAC = "X-Room-Verified-Target-MAC"
-SNAPSHOT_RESEAL_X25519_FILE = "/run/sealed-snapshot-x25519"
-SNAPSHOT_RESEAL_BINDING_FILE = "/run/sealed-snapshot-binding"
-SNAPSHOT_RESEAL_IPC_KEY_FILE = "/run/sealed-snapshot-ipc-key"
-SNAPSHOT_RESEAL_HOTEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-SNAPSHOT_RESEAL_CHALLENGE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-SNAPSHOT_RESEAL_ATTESTED_KEYS = frozenset({
-    "challenge_id",
-    "target_hotel",
-    "target_attestation",
-    "target_fresh_report_b64",
-    "target_cert_chain",
-    "approved_list_b64",
-})
-# Pinned AMD ARK SHA-256 (DER) per product, matching broker/amd_chain.go.
-PINNED_AMD_ARK_SHA256 = (
-    "69d063b45344d26a2e94e1f4210de49ef555308287d4c174445c95639a540bcd",  # Milan
-    "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1",  # Genoa
-    "1f084161a44bb6d93778a904877d4819cafa5d05ef4193b2ded9dd9c73dd3f6a",  # Turin
-)
-
-
-def snapshot_offload_wanted() -> bool:
-    """ROOM_SNAPSHOT_OFFLOAD=1. Unset or any other value: off."""
-    return os.environ.get("ROOM_SNAPSHOT_OFFLOAD", "0").strip() == "1"
-
-
-def snapshot_attested_reseal_wanted() -> bool:
-    """ROOM_SNAPSHOT_OFFLOAD=1 and ROOM_SNAPSHOT_ATTESTED_RESEAL=1 (default off)."""
-    return snapshot_offload_wanted() and os.environ.get("ROOM_SNAPSHOT_ATTESTED_RESEAL", "0").strip() == "1"
-
-
-def snapshot_reseal_report_data(
-    source_hotel: str,
-    target_hotel: str,
-    snapshot_id: str,
-    target_binding_sha256: str,
-    nonce: bytes,
-) -> bytes:
-    """Expected 64-byte REPORT_DATA for a target hotel's fresh SNP reseal liveness report."""
-    prefix = (
-        f"{SNAPSHOT_RESEAL_FRESH_DOMAIN}\x00"
-        f"{source_hotel}\x00"
-        f"{target_hotel}\x00"
-        f"{snapshot_id}\x00"
-    ).encode("utf-8")
-    return hashlib.sha512(prefix + bytes.fromhex(target_binding_sha256) + nonce).digest()
-
-
-def _usable_x25519_public(pub_b64: str) -> bool:
-    """True iff *pub_b64* is canonical base64 of a valid non-low-order 32-byte X25519 public key."""
-    if not isinstance(pub_b64, str) or not pub_b64:
-        return False
-    try:
-        raw = base64.b64decode(pub_b64, validate=True)
-        if len(raw) != 32 or base64.b64encode(raw).decode("ascii") != pub_b64:
-            return False
-        pub = X25519PublicKey.from_public_bytes(raw)
-        shared = X25519PrivateKey.generate().exchange(pub)
-        return len(shared) == 32 and shared != bytes(32)
-    except ValueError:
-        return False
-
-
-def _write_atomic_runtime_file(path: str, data: bytes, *, mode: int = 0o440, group_name: str = "poolroom") -> None:
-    """Atomically write a tmpfs runtime key/binding file (mode 0440 root:poolroom when running as root)."""
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".reseal-", dir=parent)
-    try:
-        try:
-            with os.fdopen(fd, "wb") as f:
-                fd = -1
-                f.write(data)
-                f.flush()
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        try:
-            import grp
-
-            gid = grp.getgrnam(group_name).gr_gid
-            os.chown(tmp_path, -1, gid)
-        except (ImportError, KeyError, PermissionError, OSError):
-            pass
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-
-
-class SnapshotResealRefused(Exception):
-    """Structured fail-closed refusal for attested snapshot reseal. Never carries secret bytes."""
-
-    def __init__(self, status: int, code: str, message: str, *, retry_after: int | None = None):
-        super().__init__(message)
-        self.status = status
-        self.code = code
-        self.message = message
-        self.retry_after = retry_after
-
-
-class SnapshotResealKey:
-    """Per-boot X25519 snapshot reseal keypair + loopback IPC HMAC key inside the sealed TEE."""
-
-    def __init__(self):
-        self._private = X25519PrivateKey.generate()
-        self.private_raw = self._private.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-        self.public_raw = self._private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-        self.public_b64 = b64(self.public_raw)
-        self.ipc_key = os.urandom(32)
-
-    def binding_fields(self) -> dict:
-        return {
-            "snapshot_reseal": {
-                "algorithm": SNAPSHOT_RESEAL_SCHEMA,
-                "x25519_public_b64": self.public_b64,
-            }
-        }
-
-    def write_runtime_files(
-        self,
-        binding_sha256: str,
-        *,
-        x25519_path: str | None = None,
-        binding_path: str | None = None,
-        ipc_key_path: str | None = None,
-    ) -> None:
-        env = os.environ
-        xp = x25519_path or env.get("ROOM_SNAPSHOT_X25519_FILE", "").strip() or SNAPSHOT_RESEAL_X25519_FILE
-        bp = binding_path or env.get("ROOM_SNAPSHOT_BINDING_FILE", "").strip() or SNAPSHOT_RESEAL_BINDING_FILE
-        ip = ipc_key_path or env.get("ROOM_SNAPSHOT_IPC_KEY_FILE", "").strip() or SNAPSHOT_RESEAL_IPC_KEY_FILE
-        _write_atomic_runtime_file(xp, self.private_raw)
-        _write_atomic_runtime_file(bp, binding_sha256.encode("ascii"))
-        _write_atomic_runtime_file(ip, self.ipc_key)
-
-    def ipc_headers(
-        self,
-        *,
-        snapshot_id: str,
-        target_hotel: str,
-        target_binding_sha256: str,
-        target_x25519_public_b64: str,
-    ) -> dict[str, str]:
-        msg = (
-            SNAPSHOT_RESEAL_IPC_DOMAIN
-            + snapshot_id.encode("utf-8")
-            + b"\x00"
-            + target_hotel.encode("utf-8")
-            + b"\x00"
-            + target_binding_sha256.encode("utf-8")
-            + b"\x00"
-            + target_x25519_public_b64.encode("utf-8")
-        )
-        mac = hmac.new(self.ipc_key, msg, hashlib.sha256).hexdigest()
-        return {
-            SNAPSHOT_RESEAL_HDR_X25519: target_x25519_public_b64,
-            SNAPSHOT_RESEAL_HDR_BINDING: target_binding_sha256,
-            SNAPSHOT_RESEAL_HDR_MAC: mac,
-        }
-
-
-class ResealChallengeStore:
-    """Single-use, bounded, monotonic-TTL challenge store for attested snapshot reseal."""
-
-    def __init__(
-        self,
-        *,
-        ttl: float = SNAPSHOT_RESEAL_CHALLENGE_TTL,
-        max_entries: int = SNAPSHOT_RESEAL_CHALLENGE_MAX,
-        clock=None,
-    ):
-        self.ttl = ttl
-        self.max_entries = max_entries
-        self._clock = clock or time.monotonic
-        self._lock = threading.Lock()
-        self._entries: dict[str, tuple[str, str, str, bytes, float]] = {}
-
-    def _evict_expired(self, now: float) -> None:
-        expired = [cid for cid, entry in self._entries.items() if now > entry[4]]
-        for cid in expired:
-            del self._entries[cid]
-
-    def issue(self, *, snapshot_id: str, guest: str, target_hotel: str) -> dict | None:
-        now = self._clock()
-        with self._lock:
-            self._evict_expired(now)
-            if len(self._entries) >= self.max_entries:
-                return None
-            cid = secrets.token_hex(16)
-            nonce = os.urandom(32)
-            self._entries[cid] = (snapshot_id, guest, target_hotel, nonce, now + self.ttl)
-            return {
-                "challenge_id": cid,
-                "nonce_hex": nonce.hex(),
-                "domain": SNAPSHOT_RESEAL_FRESH_DOMAIN,
-                "expires_in_seconds": int(self.ttl),
-            }
-
-    def consume(self, challenge_id: str, *, snapshot_id: str, guest: str, target_hotel: str) -> bytes | None:
-        now = self._clock()
-        with self._lock:
-            entry = self._entries.pop(challenge_id, None)
-        if entry is None:
-            return None
-        e_sid, e_guest, e_target, nonce, expires_mono = entry
-        if now > expires_mono:
-            return None
-        if e_sid != snapshot_id or e_guest != guest or e_target != target_hotel:
-            return None
-        return nonce
-
-
-class SnapshotResealVerifier:
-    """In-TEE verifier for Spec 068 attested cross-hotel snapshot reseal (never trusts the broker)."""
-
-    def __init__(
-        self,
-        ledger: "Ledger",
-        *,
-        ark_sha256: tuple[str, ...] | list[str] | None = None,
-        pins: dict | None = None,
-        min_tcb: dict[str, dict[str, int]] | None = None,
-        clock=None,
-        now_fn=None,
-    ):
-        self.ledger = ledger
-        self.challenges = ResealChallengeStore(clock=clock)
-        self.ark_sha256 = tuple(ark_sha256) if ark_sha256 is not None else PINNED_AMD_ARK_SHA256
-        self._explicit_pins = pins
-        self._now_fn = now_fn or (lambda: datetime.datetime.now(datetime.UTC).replace(microsecond=0))
-        self._watermark_lock = threading.Lock()
-        self._prev_release: int | None = None
-        self._prev_digest: str | None = None
-        self.config_error: str | None = None
-        self.min_tcb: dict[str, dict[str, int]] | None = min_tcb
-        if self.min_tcb is None:
-            raw_tcb = (os.environ.get("ROOM_SNAPSHOT_MIN_TCB") or "").strip()
-            if raw_tcb:
-                try:
-                    vr = _kit_module("verify_receipts")
-                    specs = [part.strip() for part in re.split(r"[;\s]+", raw_tcb) if part.strip()]
-                    self.min_tcb = vr.parse_min_tcb(specs)
-                except Exception as exc:  # noqa: BLE001 fail closed on invalid measured TCB floor
-                    self.config_error = f"invalid ROOM_SNAPSHOT_MIN_TCB: {exc}"
-
-    def _pins(self, vsh) -> dict:
-        if self._explicit_pins is not None:
-            return self._explicit_pins
-        return vsh.load_pins({"schema": vsh.PINS_SCHEMA, "keys": vsh.PINNED_KEYS})
-
-    def issue_challenge(self, *, snapshot_id: str, guest: str, target_hotel: str) -> dict:
-        if not self.ledger.sealed or self.ledger.snapshot_reseal is None:
-            raise SnapshotResealRefused(503, "snapshot_reseal_not_sealed", "source hotel is not sealed")
-        if self.config_error is not None:
-            raise SnapshotResealRefused(503, "snapshot_reseal_config_invalid", self.config_error)
-        if not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
-            raise SnapshotResealRefused(400, "invalid_reseal_request", "invalid snapshot_id")
-        if not isinstance(target_hotel, str) or not SNAPSHOT_RESEAL_HOTEL_RE.fullmatch(target_hotel):
-            raise SnapshotResealRefused(400, "invalid_reseal_request", "invalid target_hotel")
-        ch = self.challenges.issue(snapshot_id=snapshot_id, guest=guest, target_hotel=target_hotel)
-        if ch is None:
-            raise SnapshotResealRefused(
-                429,
-                "snapshot_reseal_challenge_busy",
-                "too many active reseal challenges; retry shortly",
-                retry_after=5,
-            )
-        return ch
-
-    def verify_target(self, *, snapshot_id: str, guest: str, doc: dict) -> tuple[str, str, str, int]:
-        """Verify all target proofs offline in RAM. Returns (target_hotel, target_binding_sha256, pub_b64, release)."""
-        if not self.ledger.sealed or self.ledger.snapshot_reseal is None:
-            raise SnapshotResealRefused(503, "snapshot_reseal_not_sealed", "source hotel is not sealed")
-        if self.config_error is not None:
-            raise SnapshotResealRefused(503, "snapshot_reseal_config_invalid", self.config_error)
-        if not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
-            raise SnapshotResealRefused(400, "invalid_reseal_request", "invalid snapshot_id")
-        if not isinstance(doc, dict):
-            raise SnapshotResealRefused(400, "invalid_reseal_request", "request body must be a JSON object")
-        if "target_x25519_public_b64" in doc:
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_x25519_unverified",
-                "caller-supplied target_x25519_public_b64 is refused",
-            )
-        if set(doc) != SNAPSHOT_RESEAL_ATTESTED_KEYS:
-            raise SnapshotResealRefused(400, "invalid_reseal_request", "missing or unknown reseal fields")
-
-        challenge_id = doc["challenge_id"]
-        target_hotel = doc["target_hotel"]
-        target_attestation = doc["target_attestation"]
-        target_fresh_report_b64 = doc["target_fresh_report_b64"]
-        target_cert_chain = doc["target_cert_chain"]
-        approved_list_b64 = doc["approved_list_b64"]
-
-        if (
-            not isinstance(challenge_id, str)
-            or not SNAPSHOT_RESEAL_CHALLENGE_ID_RE.fullmatch(challenge_id)
-            or not isinstance(target_hotel, str)
-            or not SNAPSHOT_RESEAL_HOTEL_RE.fullmatch(target_hotel)
-            or not isinstance(target_attestation, dict)
-            or not isinstance(target_fresh_report_b64, str)
-            or not target_fresh_report_b64
-            or not isinstance(target_cert_chain, dict)
-            or not isinstance(approved_list_b64, str)
-            or not approved_list_b64
-        ):
-            raise SnapshotResealRefused(400, "invalid_reseal_request", "malformed reseal request fields")
-
-        # 2. Atomic single-use challenge consume (deletes on pass or fail).
-        nonce = self.challenges.consume(
-            challenge_id,
-            snapshot_id=snapshot_id,
-            guest=guest,
-            target_hotel=target_hotel,
-        )
-        if nonce is None:
-            raise SnapshotResealRefused(
-                409,
-                "snapshot_reseal_challenge_invalid",
-                "reseal challenge is unknown, expired, already used, or mismatched",
-            )
-
-        try:
-            vr = _kit_module("verify_receipts")
-            vsh = _kit_module("verify_sealed_hotels")
-        except ImportError as exc:
-            raise SnapshotResealRefused(503, "snapshot_reseal_verifier_missing", str(exc)) from None
-
-        now = self._now_fn()
-
-        # 3. Signed approved measurements list verification + monotonic anti-rollback.
-        try:
-            approved_raw = base64.b64decode(approved_list_b64, validate=True)
-            if len(approved_raw) > vsh.MAX_BYTES:
-                raise vsh.Refused("approved list exceeds maximum size")
-            listed = vsh.verify(approved_raw, self._pins(vsh), now)
-        except (ValueError, vsh.Refused) as exc:
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_approved_list_invalid",
-                f"signed approved list refused: {exc}",
-            ) from None
-
-        with self._watermark_lock:
-            try:
-                vsh.check_previous(listed, self._prev_release, self._prev_digest)
-            except vsh.Refused as exc:
-                raise SnapshotResealRefused(
-                    422,
-                    "snapshot_reseal_approved_list_invalid",
-                    f"signed approved list rollback/equivocation refused: {exc}",
-                ) from None
-            if self._prev_release is None or listed["release"] > self._prev_release:
-                self._prev_release = listed["release"]
-                self._prev_digest = listed["digest"]
-
-        entry = listed["hotels"].get(target_hotel)
-        if entry is None:
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_unapproved_target",
-                f"target hotel {target_hotel} is not on the signed approved list",
-            )
-
-        # 4. Target boot attestation verification.
-        try:
-            vr.check_attestation_shape(target_attestation)
-        except vr.Fail as exc:
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_attestation_invalid",
-                f"target attestation malformed: {exc}",
-            ) from None
-        if vr.is_hotel_level(target_attestation):
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_attestation_invalid",
-                "unsealed level-1 target hotel is refused",
-            )
-        binding = target_attestation["binding"]
-        bsha = sha(canonical(binding))
-        if bsha != target_attestation["binding_sha256"] or binding.get("hotel") != target_hotel:
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_attestation_invalid",
-                "target binding hash or hotel mismatch",
-            )
-        try:
-            boot_report = base64.b64decode(target_attestation["report_b64"], validate=True)
-            boot_rep = vr.parse_report(boot_report)
-        except (ValueError, vr.Fail) as exc:
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_attestation_invalid",
-                f"target boot SNP report invalid: {exc}",
-            ) from None
-        if (
-            boot_rep["report_data"] != bytes.fromhex(bsha) + bytes(32)
-            or boot_rep["measurement"] != binding["measurement"]
-            or boot_rep["chip_id"].hex() != binding["chip_id"]
-            or boot_rep["reported_tcb"].hex() != binding["reported_tcb"]
-            or boot_rep["host_data"] != binding["host_data"]
-            or hex(boot_rep["policy"]) != binding["policy"]
-        ):
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_attestation_invalid",
-                "target boot report fields do not match binding",
-            )
-
-        try:
-            vr.check_vmpl_and_version(boot_report, boot_rep, "target boot report")
-        except vr.Fail as exc:
-            raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", str(exc)) from None
-        policy_prob = vr.sealed_policy_problem(boot_rep["policy"], binding.get("kernel_cmdline") or "")
-        if policy_prob is not None:
-            raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", policy_prob)
-
-        if boot_rep["chip_id"].hex() != entry["chip_id"] or boot_rep["measurement"] not in entry["measurements"]:
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_unapproved_target",
-                f"target hotel {target_hotel} chip_id or measurement is not approved",
-            )
-
-        # Tenancy isolation: dedicated stays dedicated with same owner; shared stays shared.
-        src_tenancy = self.ledger.binding.get("tenancy") or "shared"
-        dst_tenancy = binding.get("tenancy") or "shared"
-        if src_tenancy == "dedicated":
-            src_owner = self.ledger.binding.get("owner_ed25519_b64") or ""
-            dst_owner = binding.get("owner_ed25519_b64") or ""
-            if dst_tenancy != "dedicated" or not src_owner or src_owner != dst_owner:
-                raise SnapshotResealRefused(
-                    422,
-                    "snapshot_reseal_tenancy_mismatch",
-                    "dedicated snapshot cannot reseal across tenants or to a shared hotel",
-                )
-        elif dst_tenancy != "shared":
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_tenancy_mismatch",
-                "shared snapshot cannot reseal to a non-shared hotel",
-            )
-
-        # Offline AMD chain verification (pinned ARKs, cert dates, issuer chain, VCEK/ASK/ARK, ECDSA P-384).
-        if not all(isinstance(target_cert_chain.get(k), str) and target_cert_chain.get(k) for k in ("vcek", "ask", "ark")):
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_amd_chain_invalid",
-                "target AMD certificate chain must provide vcek, ask and ark",
-            )
-        try:
-            vcek, ask, ark = vr.load_bundle_certs(target_cert_chain)
-            for cert_name, cert in (("ARK", ark), ("ASK", ask), ("VCEK", vcek)):
-                nb = getattr(cert, "not_valid_before_utc", None)
-                if nb is None:
-                    nb = cert.not_valid_before.replace(tzinfo=datetime.UTC)
-                na = getattr(cert, "not_valid_after_utc", None)
-                if na is None:
-                    na = cert.not_valid_after.replace(tzinfo=datetime.UTC)
-                if not (nb <= now < na):
-                    raise vr.Fail(f"{cert_name} certificate is not currently valid")
-            if ark.issuer != ark.subject or ask.issuer != ark.subject or vcek.issuer != ask.subject:
-                raise vr.Fail("AMD certificate issuer names do not form ARK -> ASK -> VCEK")
-            boot_prod = vr.product(boot_rep, None)
-            vr.verify_amd(
-                boot_report,
-                boot_rep,
-                boot_prod,
-                "",
-                list(self.ark_sha256),
-                certs=target_cert_chain,
-                require_vmpl0=True,
-            )
-        except vr.Fail as exc:
-            raise SnapshotResealRefused(422, "snapshot_reseal_amd_chain_invalid", str(exc)) from None
-
-        if self.min_tcb:
-            try:
-                vr.check_tcb_floor(boot_report, boot_rep, self.min_tcb)
-            except vr.Fail as exc:
-                raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", str(exc)) from None
-
-        # 5. Target fresh SNP report verification (live nonce + same launch REPORT_ID).
-        try:
-            fresh_report = base64.b64decode(target_fresh_report_b64, validate=True)
-            fresh_rep = vr.parse_report(fresh_report)
-        except (ValueError, vr.Fail) as exc:
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_freshness_invalid",
-                f"target fresh SNP report invalid: {exc}",
-            ) from None
-
-        expected_rd = snapshot_reseal_report_data(self.ledger.hotel, target_hotel, snapshot_id, bsha, nonce)
-        if fresh_rep["report_data"] != expected_rd:
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_freshness_invalid",
-                "target fresh report REPORT_DATA does not match challenge",
-            )
-        try:
-            vr.check_vmpl_and_version(fresh_report, fresh_rep, "target fresh report")
-        except vr.Fail as exc:
-            raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", str(exc)) from None
-        fresh_policy_prob = vr.sealed_policy_problem(fresh_rep["policy"], "")
-        if fresh_policy_prob is not None:
-            raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", fresh_policy_prob)
-
-        boot_report_id = boot_report[0x140:0x160]
-        fresh_report_id = fresh_report[0x140:0x160]
-        if boot_report_id == bytes(32) or fresh_report_id != boot_report_id:
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_freshness_invalid",
-                "target fresh report REPORT_ID is zero or does not match boot report",
-            )
-        if (
-            fresh_rep["measurement"] != boot_rep["measurement"]
-            or fresh_rep["chip_id"] != boot_rep["chip_id"]
-            or fresh_rep["policy"] != boot_rep["policy"]
-            or fresh_report[0x1F0:0x1F8] != boot_report[0x1F0:0x1F8]
-            or fresh_rep["host_data"] != boot_rep["host_data"]
-        ):
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_freshness_invalid",
-                "target fresh report launch fields differ from boot report",
-            )
-
-        try:
-            fresh_prod = vr.product(fresh_rep, None)
-            vr.verify_amd(
-                fresh_report,
-                fresh_rep,
-                fresh_prod,
-                "",
-                list(self.ark_sha256),
-                certs=target_cert_chain,
-                require_vmpl0=True,
-            )
-        except vr.Fail as exc:
-            raise SnapshotResealRefused(422, "snapshot_reseal_amd_chain_invalid", str(exc)) from None
-
-        if self.min_tcb:
-            try:
-                vr.check_tcb_floor(fresh_report, fresh_rep, self.min_tcb)
-            except vr.Fail as exc:
-                raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", str(exc)) from None
-
-        # 6. X25519 public key validation from target's attested binding.
-        sr = binding.get("snapshot_reseal")
-        if (
-            not isinstance(sr, dict)
-            or sr.get("algorithm") != SNAPSHOT_RESEAL_SCHEMA
-            or not _usable_x25519_public(sr.get("x25519_public_b64"))
-        ):
-            raise SnapshotResealRefused(
-                422,
-                "snapshot_reseal_attestation_invalid",
-                "target binding does not carry a valid snapshot_reseal X25519 public key",
-            )
-        return target_hotel, bsha, sr["x25519_public_b64"], int(listed["release"])
-
-
 class ChainFileMismatch(RuntimeError):
     """A receipt read back from the chain file is not the line the index says was written there."""
 
@@ -2851,7 +2269,7 @@ class Ledger:
     def __init__(self, hotel: str, store: str, miner: MinerHotel | None = None,
                  secrets: SealedSecrets | None = None, sealed_exec: SealedExec | None = None,
                  ingress: GuestIngress | None = None,
-                 snapshot_reseal: SnapshotResealKey | None = None):
+                 snapshot_reseal: "SnapshotResealKey | None" = None):
         self.miner = miner
         # Like the secrets key, the ingress key means something only under an SNP report.
         self.ingress = ingress
@@ -2860,7 +2278,7 @@ class Ledger:
         self.sealed_exec = sealed_exec
         # Attested snapshot reseal key (Spec 068 / AB#897): sealed only; level 1 drops it below.
         self.snapshot_reseal = snapshot_reseal
-        self.reseal_verifier: SnapshotResealVerifier | None = None
+        self.reseal_verifier: "SnapshotResealVerifier | None" = None
         # The env overlay (AB#414) opens with the secrets key: on with sealed secrets, off without.
         self.sealed_env = SealedEnv() if secrets is not None else None
         # In-room report call (AB#1001): set by main() on a sealed dedicated hotel, else None.
@@ -4839,6 +4257,589 @@ SNAPSHOT_IMPORT_UNSIGNED_BODY = (
     b'{"error":{"code":"snapshot_import_unsigned","message":"the imported snapshot did not carry a verifiable '
     b'source snapshot receipt and binding, so no snapshot_import receipt was signed"}}'
 )
+
+
+# ---------------------------------------------------------------- attested cross-hotel snapshot reseal (Spec 068 / AB#897)
+
+SNAPSHOT_RESEAL_SCHEMA = "cathedral.snapshot.dek-wrap-x25519/v1"
+SNAPSHOT_RESEAL_FRESH_DOMAIN = "cathedral.snapshot.reseal-fresh/v1"
+SNAPSHOT_RESEAL_CHALLENGE_TTL = 60.0
+SNAPSHOT_RESEAL_CHALLENGE_MAX = 256
+SNAPSHOT_RESEAL_MAX_BYTES = 128 * 1024
+SNAPSHOT_RESEAL_CHALLENGE_MAX_BYTES = 8 * 1024
+SNAPSHOT_RESEAL_IPC_DOMAIN = b"reseal-v1\x00"
+SNAPSHOT_RESEAL_HDR_X25519 = "X-Room-Verified-Target-X25519"
+SNAPSHOT_RESEAL_HDR_BINDING = "X-Room-Verified-Target-Binding"
+SNAPSHOT_RESEAL_HDR_MAC = "X-Room-Verified-Target-MAC"
+SNAPSHOT_RESEAL_X25519_FILE = "/run/sealed-snapshot-x25519"
+SNAPSHOT_RESEAL_BINDING_FILE = "/run/sealed-snapshot-binding"
+SNAPSHOT_RESEAL_IPC_KEY_FILE = "/run/sealed-snapshot-ipc-key"
+SNAPSHOT_RESEAL_HOTEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+SNAPSHOT_RESEAL_CHALLENGE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+SNAPSHOT_RESEAL_ATTESTED_KEYS = frozenset({
+    "challenge_id",
+    "target_hotel",
+    "target_attestation",
+    "target_fresh_report_b64",
+    "target_cert_chain",
+    "approved_list_b64",
+})
+# Pinned AMD ARK SHA-256 (DER) per product, matching broker/amd_chain.go.
+PINNED_AMD_ARK_SHA256 = (
+    "69d063b45344d26a2e94e1f4210de49ef555308287d4c174445c95639a540bcd",  # Milan
+    "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1",  # Genoa
+    "1f084161a44bb6d93778a904877d4819cafa5d05ef4193b2ded9dd9c73dd3f6a",  # Turin
+)
+
+
+def snapshot_offload_wanted() -> bool:
+    """ROOM_SNAPSHOT_OFFLOAD=1. Unset or any other value: off."""
+    return os.environ.get("ROOM_SNAPSHOT_OFFLOAD", "0").strip() == "1"
+
+
+def snapshot_attested_reseal_wanted() -> bool:
+    """ROOM_SNAPSHOT_OFFLOAD=1 and ROOM_SNAPSHOT_ATTESTED_RESEAL=1 (default off)."""
+    return snapshot_offload_wanted() and os.environ.get("ROOM_SNAPSHOT_ATTESTED_RESEAL", "0").strip() == "1"
+
+
+def snapshot_reseal_report_data(
+    source_hotel: str,
+    target_hotel: str,
+    snapshot_id: str,
+    target_binding_sha256: str,
+    nonce: bytes,
+) -> bytes:
+    """Expected 64-byte REPORT_DATA for a target hotel's fresh SNP reseal liveness report."""
+    prefix = (
+        f"{SNAPSHOT_RESEAL_FRESH_DOMAIN}\x00"
+        f"{source_hotel}\x00"
+        f"{target_hotel}\x00"
+        f"{snapshot_id}\x00"
+    ).encode("utf-8")
+    return hashlib.sha512(prefix + bytes.fromhex(target_binding_sha256) + nonce).digest()
+
+
+def _usable_x25519_public(pub_b64: str) -> bool:
+    """True iff *pub_b64* is canonical base64 of a valid non-low-order 32-byte X25519 public key."""
+    if not isinstance(pub_b64, str) or not pub_b64:
+        return False
+    try:
+        raw = base64.b64decode(pub_b64, validate=True)
+        if len(raw) != 32 or base64.b64encode(raw).decode("ascii") != pub_b64:
+            return False
+        pub = X25519PublicKey.from_public_bytes(raw)
+        shared = X25519PrivateKey.generate().exchange(pub)
+        return len(shared) == 32 and shared != bytes(32)
+    except ValueError:
+        return False
+
+
+def _write_atomic_runtime_file(path: str, data: bytes, *, mode: int = 0o440, group_name: str = "poolroom") -> None:
+    """Atomically write a tmpfs runtime key/binding file (mode 0440 root:poolroom when running as root)."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".reseal-", dir=parent)
+    try:
+        try:
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(data)
+                f.flush()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        try:
+            import grp
+
+            gid = grp.getgrnam(group_name).gr_gid
+            os.chown(tmp_path, -1, gid)
+        except (ImportError, KeyError, PermissionError, OSError):
+            pass
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+class SnapshotResealRefused(Exception):
+    """Structured fail-closed refusal for attested snapshot reseal. Never carries secret bytes."""
+
+    def __init__(self, status: int, code: str, message: str, *, retry_after: int | None = None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.retry_after = retry_after
+
+
+class SnapshotResealKey:
+    """Per-boot X25519 snapshot reseal keypair + loopback IPC HMAC key inside the sealed TEE."""
+
+    def __init__(self):
+        self._private = X25519PrivateKey.generate()
+        self.private_raw = self._private.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+        self.public_raw = self._private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.public_b64 = b64(self.public_raw)
+        self.ipc_key = os.urandom(32)
+
+    def binding_fields(self) -> dict:
+        return {
+            "snapshot_reseal": {
+                "algorithm": SNAPSHOT_RESEAL_SCHEMA,
+                "x25519_public_b64": self.public_b64,
+            }
+        }
+
+    def write_runtime_files(
+        self,
+        binding_sha256: str,
+        *,
+        x25519_path: str | None = None,
+        binding_path: str | None = None,
+        ipc_key_path: str | None = None,
+    ) -> None:
+        env = os.environ
+        xp = x25519_path or env.get("ROOM_SNAPSHOT_X25519_FILE", "").strip() or SNAPSHOT_RESEAL_X25519_FILE
+        bp = binding_path or env.get("ROOM_SNAPSHOT_BINDING_FILE", "").strip() or SNAPSHOT_RESEAL_BINDING_FILE
+        ip = ipc_key_path or env.get("ROOM_SNAPSHOT_IPC_KEY_FILE", "").strip() or SNAPSHOT_RESEAL_IPC_KEY_FILE
+        _write_atomic_runtime_file(xp, self.private_raw)
+        _write_atomic_runtime_file(bp, binding_sha256.encode("ascii"))
+        _write_atomic_runtime_file(ip, self.ipc_key)
+
+    def ipc_headers(
+        self,
+        *,
+        snapshot_id: str,
+        target_hotel: str,
+        target_binding_sha256: str,
+        target_x25519_public_b64: str,
+    ) -> dict[str, str]:
+        msg = (
+            SNAPSHOT_RESEAL_IPC_DOMAIN
+            + snapshot_id.encode("utf-8")
+            + b"\x00"
+            + target_hotel.encode("utf-8")
+            + b"\x00"
+            + target_binding_sha256.encode("utf-8")
+            + b"\x00"
+            + target_x25519_public_b64.encode("utf-8")
+        )
+        mac = hmac.new(self.ipc_key, msg, hashlib.sha256).hexdigest()
+        return {
+            SNAPSHOT_RESEAL_HDR_X25519: target_x25519_public_b64,
+            SNAPSHOT_RESEAL_HDR_BINDING: target_binding_sha256,
+            SNAPSHOT_RESEAL_HDR_MAC: mac,
+        }
+
+
+class ResealChallengeStore:
+    """Single-use, bounded, monotonic-TTL challenge store for attested snapshot reseal."""
+
+    def __init__(
+        self,
+        *,
+        ttl: float = SNAPSHOT_RESEAL_CHALLENGE_TTL,
+        max_entries: int = SNAPSHOT_RESEAL_CHALLENGE_MAX,
+        clock=None,
+    ):
+        self.ttl = ttl
+        self.max_entries = max_entries
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[str, str, str, bytes, float]] = {}
+
+    def _evict_expired(self, now: float) -> None:
+        expired = [cid for cid, entry in self._entries.items() if now > entry[4]]
+        for cid in expired:
+            del self._entries[cid]
+
+    def issue(self, *, snapshot_id: str, guest: str, target_hotel: str) -> dict | None:
+        now = self._clock()
+        with self._lock:
+            self._evict_expired(now)
+            if len(self._entries) >= self.max_entries:
+                return None
+            cid = secrets.token_hex(16)
+            nonce = os.urandom(32)
+            self._entries[cid] = (snapshot_id, guest, target_hotel, nonce, now + self.ttl)
+            return {
+                "challenge_id": cid,
+                "nonce_hex": nonce.hex(),
+                "domain": SNAPSHOT_RESEAL_FRESH_DOMAIN,
+                "expires_in_seconds": int(self.ttl),
+            }
+
+    def consume(self, challenge_id: str, *, snapshot_id: str, guest: str, target_hotel: str) -> bytes | None:
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.pop(challenge_id, None)
+        if entry is None:
+            return None
+        e_sid, e_guest, e_target, nonce, expires_mono = entry
+        if now > expires_mono:
+            return None
+        if e_sid != snapshot_id or e_guest != guest or e_target != target_hotel:
+            return None
+        return nonce
+
+
+class SnapshotResealVerifier:
+    """In-TEE verifier for Spec 068 attested cross-hotel snapshot reseal (never trusts the broker)."""
+
+    def __init__(
+        self,
+        ledger: "Ledger",
+        *,
+        ark_sha256: tuple[str, ...] | list[str] | None = None,
+        pins: dict | None = None,
+        min_tcb: dict[str, dict[str, int]] | None = None,
+        clock=None,
+        now_fn=None,
+    ):
+        self.ledger = ledger
+        self.challenges = ResealChallengeStore(clock=clock)
+        self.ark_sha256 = tuple(ark_sha256) if ark_sha256 is not None else PINNED_AMD_ARK_SHA256
+        self._explicit_pins = pins
+        self._now_fn = now_fn or (lambda: datetime.datetime.now(datetime.UTC).replace(microsecond=0))
+        self._watermark_lock = threading.Lock()
+        self._prev_release: int | None = None
+        self._prev_digest: str | None = None
+        self.config_error: str | None = None
+        self.min_tcb: dict[str, dict[str, int]] | None = min_tcb
+        if self.min_tcb is None:
+            raw_tcb = (os.environ.get("ROOM_SNAPSHOT_MIN_TCB") or "").strip()
+            if raw_tcb:
+                try:
+                    vr = _kit_module("verify_receipts")
+                    specs = [part.strip() for part in re.split(r"[;\s]+", raw_tcb) if part.strip()]
+                    self.min_tcb = vr.parse_min_tcb(specs)
+                except Exception as exc:  # noqa: BLE001 fail closed on invalid measured TCB floor
+                    self.config_error = f"invalid ROOM_SNAPSHOT_MIN_TCB: {exc}"
+
+    def _pins(self, vsh) -> dict:
+        if self._explicit_pins is not None:
+            return self._explicit_pins
+        return vsh.load_pins({"schema": vsh.PINS_SCHEMA, "keys": vsh.PINNED_KEYS})
+
+    def issue_challenge(self, *, snapshot_id: str, guest: str, target_hotel: str) -> dict:
+        if not self.ledger.sealed or self.ledger.snapshot_reseal is None:
+            raise SnapshotResealRefused(503, "snapshot_reseal_not_sealed", "source hotel is not sealed")
+        if self.config_error is not None:
+            raise SnapshotResealRefused(503, "snapshot_reseal_config_invalid", self.config_error)
+        if not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+            raise SnapshotResealRefused(400, "invalid_reseal_request", "invalid snapshot_id")
+        if not isinstance(target_hotel, str) or not SNAPSHOT_RESEAL_HOTEL_RE.fullmatch(target_hotel):
+            raise SnapshotResealRefused(400, "invalid_reseal_request", "invalid target_hotel")
+        ch = self.challenges.issue(snapshot_id=snapshot_id, guest=guest, target_hotel=target_hotel)
+        if ch is None:
+            raise SnapshotResealRefused(
+                429,
+                "snapshot_reseal_challenge_busy",
+                "too many active reseal challenges; retry shortly",
+                retry_after=5,
+            )
+        return ch
+
+    def verify_target(self, *, snapshot_id: str, guest: str, doc: dict) -> tuple[str, str, str, int]:
+        """Verify all target proofs offline in RAM. Returns (target_hotel, target_binding_sha256, pub_b64, release)."""
+        if not self.ledger.sealed or self.ledger.snapshot_reseal is None:
+            raise SnapshotResealRefused(503, "snapshot_reseal_not_sealed", "source hotel is not sealed")
+        if self.config_error is not None:
+            raise SnapshotResealRefused(503, "snapshot_reseal_config_invalid", self.config_error)
+        if not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+            raise SnapshotResealRefused(400, "invalid_reseal_request", "invalid snapshot_id")
+        if not isinstance(doc, dict):
+            raise SnapshotResealRefused(400, "invalid_reseal_request", "request body must be a JSON object")
+        if "target_x25519_public_b64" in doc:
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_x25519_unverified",
+                "caller-supplied target_x25519_public_b64 is refused",
+            )
+        if set(doc) != SNAPSHOT_RESEAL_ATTESTED_KEYS:
+            raise SnapshotResealRefused(400, "invalid_reseal_request", "missing or unknown reseal fields")
+
+        challenge_id = doc["challenge_id"]
+        target_hotel = doc["target_hotel"]
+        target_attestation = doc["target_attestation"]
+        target_fresh_report_b64 = doc["target_fresh_report_b64"]
+        target_cert_chain = doc["target_cert_chain"]
+        approved_list_b64 = doc["approved_list_b64"]
+
+        if (
+            not isinstance(challenge_id, str)
+            or not SNAPSHOT_RESEAL_CHALLENGE_ID_RE.fullmatch(challenge_id)
+            or not isinstance(target_hotel, str)
+            or not SNAPSHOT_RESEAL_HOTEL_RE.fullmatch(target_hotel)
+            or not isinstance(target_attestation, dict)
+            or not isinstance(target_fresh_report_b64, str)
+            or not target_fresh_report_b64
+            or not isinstance(target_cert_chain, dict)
+            or not isinstance(approved_list_b64, str)
+            or not approved_list_b64
+        ):
+            raise SnapshotResealRefused(400, "invalid_reseal_request", "malformed reseal request fields")
+
+        # 2. Atomic single-use challenge consume (deletes on pass or fail).
+        nonce = self.challenges.consume(
+            challenge_id,
+            snapshot_id=snapshot_id,
+            guest=guest,
+            target_hotel=target_hotel,
+        )
+        if nonce is None:
+            raise SnapshotResealRefused(
+                409,
+                "snapshot_reseal_challenge_invalid",
+                "reseal challenge is unknown, expired, already used, or mismatched",
+            )
+
+        try:
+            vr = _kit_module("verify_receipts")
+            vsh = _kit_module("verify_sealed_hotels")
+        except ImportError as exc:
+            raise SnapshotResealRefused(503, "snapshot_reseal_verifier_missing", str(exc)) from None
+
+        now = self._now_fn()
+
+        # 3. Signed approved measurements list verification + monotonic anti-rollback.
+        try:
+            approved_raw = base64.b64decode(approved_list_b64, validate=True)
+            if len(approved_raw) > vsh.MAX_BYTES:
+                raise vsh.Refused("approved list exceeds maximum size")
+            listed = vsh.verify(approved_raw, self._pins(vsh), now)
+        except (ValueError, vsh.Refused) as exc:
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_approved_list_invalid",
+                f"signed approved list refused: {exc}",
+            ) from None
+
+        with self._watermark_lock:
+            try:
+                vsh.check_previous(listed, self._prev_release, self._prev_digest)
+            except vsh.Refused as exc:
+                raise SnapshotResealRefused(
+                    422,
+                    "snapshot_reseal_approved_list_invalid",
+                    f"signed approved list rollback/equivocation refused: {exc}",
+                ) from None
+            if self._prev_release is None or listed["release"] > self._prev_release:
+                self._prev_release = listed["release"]
+                self._prev_digest = listed["digest"]
+
+        entry = listed["hotels"].get(target_hotel)
+        if entry is None:
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_unapproved_target",
+                f"target hotel {target_hotel} is not on the signed approved list",
+            )
+
+        # 4. Target boot attestation verification.
+        try:
+            vr.check_attestation_shape(target_attestation)
+        except vr.Fail as exc:
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_attestation_invalid",
+                f"target attestation malformed: {exc}",
+            ) from None
+        if vr.is_hotel_level(target_attestation):
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_attestation_invalid",
+                "unsealed level-1 target hotel is refused",
+            )
+        binding = target_attestation["binding"]
+        bsha = sha(canonical(binding))
+        if bsha != target_attestation["binding_sha256"] or binding.get("hotel") != target_hotel:
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_attestation_invalid",
+                "target binding hash or hotel mismatch",
+            )
+        try:
+            boot_report = base64.b64decode(target_attestation["report_b64"], validate=True)
+            boot_rep = vr.parse_report(boot_report)
+        except (ValueError, vr.Fail) as exc:
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_attestation_invalid",
+                f"target boot SNP report invalid: {exc}",
+            ) from None
+        if (
+            boot_rep["report_data"] != bytes.fromhex(bsha) + bytes(32)
+            or boot_rep["measurement"] != binding["measurement"]
+            or boot_rep["chip_id"].hex() != binding["chip_id"]
+            or boot_rep["reported_tcb"].hex() != binding["reported_tcb"]
+            or boot_rep["host_data"] != binding["host_data"]
+            or hex(boot_rep["policy"]) != binding["policy"]
+        ):
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_attestation_invalid",
+                "target boot report fields do not match binding",
+            )
+
+        try:
+            vr.check_vmpl_and_version(boot_report, boot_rep, "target boot report")
+        except vr.Fail as exc:
+            raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", str(exc)) from None
+        policy_prob = vr.sealed_policy_problem(boot_rep["policy"], binding.get("kernel_cmdline") or "")
+        if policy_prob is not None:
+            raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", policy_prob)
+
+        if boot_rep["chip_id"].hex() != entry["chip_id"] or boot_rep["measurement"] not in entry["measurements"]:
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_unapproved_target",
+                f"target hotel {target_hotel} chip_id or measurement is not approved",
+            )
+
+        # Tenancy isolation: dedicated stays dedicated with same owner; shared stays shared.
+        src_tenancy = self.ledger.binding.get("tenancy") or "shared"
+        dst_tenancy = binding.get("tenancy") or "shared"
+        if src_tenancy == "dedicated":
+            src_owner = self.ledger.binding.get("owner_ed25519_b64") or ""
+            dst_owner = binding.get("owner_ed25519_b64") or ""
+            if dst_tenancy != "dedicated" or not src_owner or src_owner != dst_owner:
+                raise SnapshotResealRefused(
+                    422,
+                    "snapshot_reseal_tenancy_mismatch",
+                    "dedicated snapshot cannot reseal across tenants or to a shared hotel",
+                )
+        elif dst_tenancy != "shared":
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_tenancy_mismatch",
+                "shared snapshot cannot reseal to a non-shared hotel",
+            )
+
+        # Offline AMD chain verification (pinned ARKs, cert dates, issuer chain, VCEK/ASK/ARK, ECDSA P-384).
+        if not all(isinstance(target_cert_chain.get(k), str) and target_cert_chain.get(k) for k in ("vcek", "ask", "ark")):
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_amd_chain_invalid",
+                "target AMD certificate chain must provide vcek, ask and ark",
+            )
+        try:
+            vcek, ask, ark = vr.load_bundle_certs(target_cert_chain)
+            for cert_name, cert in (("ARK", ark), ("ASK", ask), ("VCEK", vcek)):
+                nb = getattr(cert, "not_valid_before_utc", None)
+                if nb is None:
+                    nb = cert.not_valid_before.replace(tzinfo=datetime.UTC)
+                na = getattr(cert, "not_valid_after_utc", None)
+                if na is None:
+                    na = cert.not_valid_after.replace(tzinfo=datetime.UTC)
+                if not (nb <= now < na):
+                    raise vr.Fail(f"{cert_name} certificate is not currently valid")
+            if ark.issuer != ark.subject or ask.issuer != ark.subject or vcek.issuer != ask.subject:
+                raise vr.Fail("AMD certificate issuer names do not form ARK -> ASK -> VCEK")
+            boot_prod = vr.product(boot_rep, None)
+            vr.verify_amd(
+                boot_report,
+                boot_rep,
+                boot_prod,
+                "",
+                list(self.ark_sha256),
+                certs=target_cert_chain,
+                require_vmpl0=True,
+            )
+        except vr.Fail as exc:
+            raise SnapshotResealRefused(422, "snapshot_reseal_amd_chain_invalid", str(exc)) from None
+
+        if self.min_tcb:
+            try:
+                vr.check_tcb_floor(boot_report, boot_rep, self.min_tcb)
+            except vr.Fail as exc:
+                raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", str(exc)) from None
+
+        # 5. Target fresh SNP report verification (live nonce + same launch REPORT_ID).
+        try:
+            fresh_report = base64.b64decode(target_fresh_report_b64, validate=True)
+            fresh_rep = vr.parse_report(fresh_report)
+        except (ValueError, vr.Fail) as exc:
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_freshness_invalid",
+                f"target fresh SNP report invalid: {exc}",
+            ) from None
+
+        expected_rd = snapshot_reseal_report_data(self.ledger.hotel, target_hotel, snapshot_id, bsha, nonce)
+        if fresh_rep["report_data"] != expected_rd:
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_freshness_invalid",
+                "target fresh report REPORT_DATA does not match challenge",
+            )
+        try:
+            vr.check_vmpl_and_version(fresh_report, fresh_rep, "target fresh report")
+        except vr.Fail as exc:
+            raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", str(exc)) from None
+        fresh_policy_prob = vr.sealed_policy_problem(fresh_rep["policy"], "")
+        if fresh_policy_prob is not None:
+            raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", fresh_policy_prob)
+
+        boot_report_id = boot_report[0x140:0x160]
+        fresh_report_id = fresh_report[0x140:0x160]
+        if boot_report_id == bytes(32) or fresh_report_id != boot_report_id:
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_freshness_invalid",
+                "target fresh report REPORT_ID is zero or does not match boot report",
+            )
+        if (
+            fresh_rep["measurement"] != boot_rep["measurement"]
+            or fresh_rep["chip_id"] != boot_rep["chip_id"]
+            or fresh_rep["policy"] != boot_rep["policy"]
+            or fresh_report[0x1F0:0x1F8] != boot_report[0x1F0:0x1F8]
+            or fresh_rep["host_data"] != boot_rep["host_data"]
+        ):
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_freshness_invalid",
+                "target fresh report launch fields differ from boot report",
+            )
+
+        try:
+            fresh_prod = vr.product(fresh_rep, None)
+            vr.verify_amd(
+                fresh_report,
+                fresh_rep,
+                fresh_prod,
+                "",
+                list(self.ark_sha256),
+                certs=target_cert_chain,
+                require_vmpl0=True,
+            )
+        except vr.Fail as exc:
+            raise SnapshotResealRefused(422, "snapshot_reseal_amd_chain_invalid", str(exc)) from None
+
+        if self.min_tcb:
+            try:
+                vr.check_tcb_floor(fresh_report, fresh_rep, self.min_tcb)
+            except vr.Fail as exc:
+                raise SnapshotResealRefused(422, "snapshot_reseal_policy_refused", str(exc)) from None
+
+        # 6. X25519 public key validation from target's attested binding.
+        sr = binding.get("snapshot_reseal")
+        if (
+            not isinstance(sr, dict)
+            or sr.get("algorithm") != SNAPSHOT_RESEAL_SCHEMA
+            or not _usable_x25519_public(sr.get("x25519_public_b64"))
+        ):
+            raise SnapshotResealRefused(
+                422,
+                "snapshot_reseal_attestation_invalid",
+                "target binding does not carry a valid snapshot_reseal X25519 public key",
+            )
+        return target_hotel, bsha, sr["x25519_public_b64"], int(listed["release"])
+
 
 
 def snapshot_delete_id(path: str) -> str | None:
