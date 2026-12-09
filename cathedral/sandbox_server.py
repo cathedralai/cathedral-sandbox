@@ -799,6 +799,15 @@ class SandboxApplication:
         if reseal is None:
             return Response.error(501, "reseal_not_supported", "this runtime cannot reseal a snapshot")
         owner = self._owner(headers, api_key) if getattr(self.provider, "takes_owner", False) else None
+        lower_hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+        ver_x25519 = lower_hdrs.get("x-room-verified-target-x25519")
+        ver_binding = lower_hdrs.get("x-room-verified-target-binding")
+        ver_mac = lower_hdrs.get("x-room-verified-target-mac")
+        if ver_x25519 is not None or ver_binding is not None or ver_mac is not None:
+            return Response.json(
+                200,
+                reseal(id, payload, owner=owner, verified_target=(ver_x25519, ver_binding, ver_mac)),
+            )
         return Response.json(200, reseal(id, payload, owner=owner))
 
     def import_snapshot(self, *, headers, body, api_key, **_):

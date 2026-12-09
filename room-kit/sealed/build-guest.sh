@@ -145,6 +145,25 @@ if [ "$SNAPSHOT_OFFLOAD" = 1 ] && [ -n "$SNAPSHOT_S3_HOST" ]; then
     echo "SEALED_ROOM_SNAPSHOT_S3_HOST must be a lower-case host[:port]" >&2; exit 1
   fi
 fi
+# Attested cross-hotel snapshot reseal (Spec 068 / AB#897): default 0 (off) writes nothing,
+# keeping room.env byte for byte. Requires SEALED_ROOM_SNAPSHOT_OFFLOAD=1.
+# >>> attested snapshot reseal (tests/test_ab897_attested_reseal.py runs this block)
+SNAPSHOT_ATTESTED_RESEAL=${SEALED_ROOM_SNAPSHOT_ATTESTED_RESEAL:-0}
+case "$SNAPSHOT_ATTESTED_RESEAL" in
+  0|1) ;;
+  *) echo "SEALED_ROOM_SNAPSHOT_ATTESTED_RESEAL must be 0 or 1" >&2; exit 1 ;;
+esac
+if [ "$SNAPSHOT_ATTESTED_RESEAL" = 1 ] && [ "$SNAPSHOT_OFFLOAD" != 1 ]; then
+  echo "SEALED_ROOM_SNAPSHOT_ATTESTED_RESEAL=1 requires SEALED_ROOM_SNAPSHOT_OFFLOAD=1" >&2; exit 1
+fi
+SNAPSHOT_MIN_TCB=${SEALED_ROOM_SNAPSHOT_MIN_TCB:-}
+if [ "$SNAPSHOT_ATTESTED_RESEAL" = 1 ] && [ -n "$SNAPSHOT_MIN_TCB" ]; then
+  _tcb_re='^[A-Za-z0-9:,=;_-]+([[:space:]]+[A-Za-z0-9:,=;_-]+)*$'
+  if ! [[ "$SNAPSHOT_MIN_TCB" =~ $_tcb_re ]]; then
+    echo "SEALED_ROOM_SNAPSHOT_MIN_TCB contains invalid characters" >&2; exit 1
+  fi
+fi
+# <<< attested snapshot reseal
 
 # Docker Hub mirrors for the guest's dockerd (daemon.json registry-mirrors, AB#854). Part of
 # the measured room.env. Unset keeps mirror.gcr.io, so a hotel that does not set it builds the
@@ -583,6 +602,12 @@ fi
 # Snapshot persistence on per-boot scratch (Spec 070 v2 PR B): appended only when on,
 # so an off build writes room.env byte for byte.
 [ "$SNAPSHOTS_PERSIST" != 1 ] || echo "ROOM_SNAPSHOTS_PERSIST=1" >> "$R/opt/room-kit/room.env"
+# Attested cross-hotel snapshot reseal (Spec 068 / AB#897): appended only when on,
+# so an off build writes room.env byte for byte.
+if [ "${SNAPSHOT_ATTESTED_RESEAL:-0}" = 1 ]; then
+  echo "ROOM_SNAPSHOT_ATTESTED_RESEAL=1" >> "$R/opt/room-kit/room.env"
+  [ -z "${SNAPSHOT_MIN_TCB:-}" ] || echo "ROOM_SNAPSHOT_MIN_TCB=\"$SNAPSHOT_MIN_TCB\"" >> "$R/opt/room-kit/room.env"
+fi
 
 if [ -n "$VOLUME_ENV" ]; then
   { echo "# Synced volumes (AB#789): install.sh fetches the pinned restic and the receipts front runs the"
