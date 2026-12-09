@@ -28,6 +28,7 @@ import base64
 import concurrent.futures
 import contextlib
 import hashlib
+import hmac
 import errno
 import io
 import os
@@ -592,6 +593,7 @@ class InMemorySandboxProvider:
         enforce_disk: bool = False,
         runtime_label: str = "memory",
         disk_background: bool | None = None,
+        snapshot_dir: Path | None = None,
     ) -> None:
         self._lock = threading.RLock()
         # AB#1204: never block a list or GET on a disk walk. Default: today's
@@ -612,6 +614,9 @@ class InMemorySandboxProvider:
         # Returns bytes, or None when it has no number for that room.
         self.disk_used_probe: Callable[[str], int | None] | None = None
         self._base = Path(tempfile.mkdtemp(prefix="cathedral-sandbox-"))
+        self._snapshot_dir: Path | None = Path(snapshot_dir) if snapshot_dir is not None else None
+        if self._snapshot_dir is not None:
+            self._snapshot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._sandboxes: dict[str, _Sandbox] = {}
         self._snapshots: dict[str, tuple[Path, SnapshotRecord]] = {}  # id -> (tar path, record)
         self._snapshot_owner: dict[str, str | None] = {}  # id -> the key that made it
@@ -1723,7 +1728,7 @@ class InMemorySandboxProvider:
                 )
             snap_id = "snap_" + uuid.uuid4().hex[:12]
             capture = SnapshotCapture(
-                snapshot_id=snap_id, sandbox_id=sandbox_id, path=self._base / f"{snap_id}.tar.gz", work=sandbox.root / "work",
+                snapshot_id=snap_id, sandbox_id=sandbox_id, path=self._snapshot_tar_path(snap_id), work=sandbox.root / "work",
                 ttl_seconds=ttl_seconds, name=name or None, labels=dict(labels or {}), api_key=sandbox.api_key,
                 name_key=name_key, max_bytes=min(each, left), store_limited=left < each, disk_cap=each, was_frozen=sandbox.state == "frozen",
                 env_names=tuple(sorted(sandbox.env)),
@@ -1761,6 +1766,11 @@ class InMemorySandboxProvider:
                 capture.work, capture.path, max_bytes=capture.max_bytes,
                 deadline=time.monotonic() + self._snapshot_tar_timeout,
             )
+            if self._snapshot_dir is not None:
+                try:
+                    os.chmod(capture.path, 0o600)
+                except OSError:
+                    pass
             size = capture.path.stat().st_size
         except SandboxOpError as exc:
             raise too_large if exc.code == "snapshot_too_large" else exc
@@ -1971,7 +1981,7 @@ class InMemorySandboxProvider:
             raise SandboxContractError(
                 "invalid_ttl", f"snapshot ttl_seconds must be between 1 and {api.SNAPSHOT_TTL_MAX_SECONDS}"
             )
-        dest_path = self._base / f"{snapshot_id}.tar.gz"
+        dest_path = self._snapshot_tar_path(snapshot_id)
         with self._lock:
             self._sweep_snapshots_locked()
             if snapshot_id in self._snapshots:
@@ -2007,7 +2017,27 @@ class InMemorySandboxProvider:
                 **dict(extra or {}),
             }
             disk_cap = max(size_bytes, api.DISK_GIB_MAX << 30)
-            os.replace(temp_tar_path, dest_path)
+            try:
+                os.replace(temp_tar_path, dest_path)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                staging = dest_path.with_name(f".{dest_path.name}.{os.getpid()}.tmp")
+                try:
+                    shutil.copyfile(temp_tar_path, staging)
+                    try:
+                        os.chmod(staging, 0o600)
+                    except OSError:
+                        pass
+                    os.replace(staging, dest_path)
+                finally:
+                    staging.unlink(missing_ok=True)
+                temp_tar_path.unlink(missing_ok=True)
+            if self._snapshot_dir is not None:
+                try:
+                    os.chmod(dest_path, 0o600)
+                except OSError:
+                    pass
             self._snapshots[snapshot_id] = (dest_path, record)
             self._snapshot_owner[snapshot_id] = api_key
             self._snapshot_capture[snapshot_id] = {
@@ -2026,6 +2056,48 @@ class InMemorySandboxProvider:
                 dest_path.unlink(missing_ok=True)
                 raise
             return dict(result)
+
+    def _snapshot_tar_path(self, snapshot_id: str) -> Path:
+        if self._snapshot_dir is not None:
+            self._snapshot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            return self._snapshot_dir / f"{snapshot_id}.tar.gz"
+        return self._base / f"{snapshot_id}.tar.gz"
+
+    def resolve_api_key_by_sha256(self, digest: str) -> str | None:
+        """Resolve a SHA-256 hex digest to a configured API key, or None (fail-closed)."""
+        if not isinstance(digest, str) or len(digest) != 64:
+            return None
+        with self._lock:
+            keys = list(self._keys.keys())
+        for key in keys:
+            if hmac.compare_digest(hashlib.sha256(key.encode("utf-8")).hexdigest(), digest):
+                return key
+        return None
+
+    def restore_snapshot_record(
+        self,
+        *,
+        snapshot_id: str,
+        tar_path: Path,
+        record: SnapshotRecord,
+        api_key: str,
+        source_sandbox_id: str,
+        result: Mapping[str, Any],
+        disk_cap_bytes: int,
+    ) -> None:
+        """Restore a persisted snapshot record at startup (fail-closed on owner key)."""
+        if not isinstance(api_key, str) or not api_key:
+            raise ValueError("cannot restore snapshot without a non-empty api_key")
+        with self._lock:
+            if api_key not in self._keys:
+                raise ValueError("cannot restore snapshot for an unconfigured api_key")
+            self._snapshots[snapshot_id] = (Path(tar_path), record)
+            self._snapshot_owner[snapshot_id] = api_key
+            self._snapshot_capture[snapshot_id] = {
+                "source_sandbox_id": source_sandbox_id,
+                "result": dict(result),
+                "disk_cap_bytes": int(disk_cap_bytes),
+            }
 
     def _unpack_snapshot(
         self, tar_path: Path, root: Path, expected_sha256: str | None, expected_bytes: int | None = None,
@@ -3551,6 +3623,7 @@ def provider_from_environment(
     base_url: str | None = None,
     enforce_disk: bool = True,
     runtime_label: str = "memory",
+    snapshot_dir: Path | None = None,
 ) -> InMemorySandboxProvider:
     """Build a strict provider from the Cathedral operator environment.
 
@@ -3583,6 +3656,7 @@ def provider_from_environment(
         require_known_keys=True,
         enforce_disk=enforce_disk,
         runtime_label=runtime_label,
+        snapshot_dir=snapshot_dir,
     )
 
 

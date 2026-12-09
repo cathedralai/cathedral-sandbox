@@ -3502,6 +3502,11 @@ class Ledger:
             held = self.snapshots.get(snapshot_id)
             return dict(held) if held is not None else None
 
+    def forkable_snapshot_ids(self) -> set[str]:
+        """Snapshot ids this boot signed and has not deleted (exact set admit_fork accepts)."""
+        with self.lock:
+            return set(self.snapshots) - self.deleted_snapshots
+
     def snapshots_sold_out(self) -> bool:
         """Whether the deleted-id record is full, so a new snapshot is refused before it is sent."""
         with self.lock:
@@ -5671,6 +5676,21 @@ class Handler(BaseHTTPRequestHandler):
                     retire_room(ledger, deleted["id"], self.server.exec_results)
             ctype = next((v for k, v in headers if k.lower() == "content-type"), "application/json")
             passthrough = {k: v for k, v in headers if k.lower() not in HOP and k.lower() != "content-type"}
+            if self.command == "GET" and path == "/v1/snapshots" and self.authorized() and status == 200:
+                # Spec 070 v2 Finding 5 invariant: never list a snapshot admit_fork would refuse.
+                try:
+                    doc = json.loads(out)
+                    if isinstance(doc, dict) and isinstance(doc.get("snapshots"), list):
+                        allowed = ledger.forkable_snapshot_ids()
+                        doc["snapshots"] = [
+                            item
+                            for item in doc["snapshots"]
+                            if isinstance(item, dict) and item.get("snapshot_id") in allowed
+                        ]
+                        out = json.dumps(doc).encode()
+                        passthrough = {k: v for k, v in passthrough.items() if k.lower() != "content-length"}
+                except (ValueError, RecursionError):
+                    pass
             if track is not None:
                 self.server.exec_results.finish(*track, status, {**passthrough, **extra}, out, ctype)
                 kept = True

@@ -132,6 +132,13 @@ case "$SNAPSHOT_OFFLOAD" in
   0|1) ;;
   *) echo "SEALED_ROOM_SNAPSHOT_OFFLOAD must be 0 or 1" >&2; exit 1 ;;
 esac
+# Snapshot persistence on per-boot scratch (Spec 070 v2 PR B): default 0 (off) writes nothing,
+# keeping room.env byte for byte. Delete switch 14 days after last sealed hotel rolls or by 2027-02-28.
+SNAPSHOTS_PERSIST=${SEALED_ROOM_SNAPSHOTS_PERSIST:-0}
+case "$SNAPSHOTS_PERSIST" in
+  0|1) ;;
+  *) echo "SEALED_ROOM_SNAPSHOTS_PERSIST must be 0 or 1" >&2; exit 1 ;;
+esac
 SNAPSHOT_S3_HOST=${SEALED_ROOM_SNAPSHOT_S3_HOST:-}
 if [ "$SNAPSHOT_OFFLOAD" = 1 ] && [ -n "$SNAPSHOT_S3_HOST" ]; then
   if ! [[ "$SNAPSHOT_S3_HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[1-9][0-9]{0,4})?$ ]]; then
@@ -573,6 +580,9 @@ if [ "$SNAPSHOT_OFFLOAD" = 1 ]; then
   echo "ROOM_SNAPSHOT_OFFLOAD=1" >> "$R/opt/room-kit/room.env"
   [ -z "$SNAPSHOT_S3_HOST" ] || echo "ROOM_SNAPSHOT_S3_HOST=$SNAPSHOT_S3_HOST" >> "$R/opt/room-kit/room.env"
 fi
+# Snapshot persistence on per-boot scratch (Spec 070 v2 PR B): appended only when on,
+# so an off build writes room.env byte for byte.
+[ "$SNAPSHOTS_PERSIST" != 1 ] || echo "ROOM_SNAPSHOTS_PERSIST=1" >> "$R/opt/room-kit/room.env"
 
 if [ -n "$VOLUME_ENV" ]; then
   { echo "# Synced volumes (AB#789): install.sh fetches the pinned restic and the receipts front runs the"
