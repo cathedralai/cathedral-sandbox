@@ -136,10 +136,16 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// Optional viewer grant tracking (viewer_grants.go): default-off unless
-	// viewer_grants_enabled is true. One handle spans both the hotel handshake
-	// and the live pump so POST /v1/broker/viewer-grants/revoke terminates the
-	// socket immediately with exact socket accounting.
+	// Optional viewer grant verification and tracking (viewer_grants.go):
+	// strictly default-off unless viewer_grants_enabled is true.
+	// - When X-Cathedral-Viewer-Grant-Token is present, Verify() enforces the
+	//   Ed25519 signature, aud, mode, max TTL, placement/sandbox/origin fence,
+	//   single-use jti replay cache, and revocation tombstones before dialing.
+	// - Bare X-Cathedral-Viewer-Grant-ID is accepted only from authenticated
+	//   API proxy guests (isViewerGrantProxyGuest).
+	// One handle spans both the hotel handshake and the live pump so
+	// POST /v1/broker/viewer-grants/revoke terminates the socket immediately
+	// with exact socket accounting.
 	var (
 		grantID       string
 		grantCancelMu sync.Mutex
@@ -147,7 +153,12 @@ func (b *broker) proxyGuestPortWS(w http.ResponseWriter, r *http.Request, h *hot
 		grantCloseFn  func() = cancel
 	)
 	if b.viewerGrantsEnabled() {
-		grantID = strings.TrimSpace(r.Header.Get(viewerGrantHeaderID))
+		resolvedID, refusal := b.resolveGuestPortWSGrant(r, guest, h.cfg.ID, hid, bid, tail)
+		if refusal != nil {
+			writeErr(w, refusal.status, refusal.code, refusal.msg)
+			return
+		}
+		grantID = resolvedID
 		if grantID != "" {
 			leaveGrant, ok := b.viewerGrants.Register(grantID, func() {
 				grantCancelMu.Lock()

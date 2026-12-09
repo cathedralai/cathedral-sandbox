@@ -12,11 +12,12 @@ package main
 //	token = b64url(header) "." b64url(payload) "." b64url(ed25519_sig)
 //
 //	header  = {"kid": <key-id>, "alg": "EdDSA"}
-//	payload = {"v": "v1", "grant_id": ..., "jti": ..., "sandbox_id": ...,
+//	payload = {"v": "v1", "aud": "cathedral-broker-viewer",
+//	           "grant_id": ..., "jti": ..., "sandbox_id": ...,
 //	           "hotel": ..., "room_id": ..., "port": ...,
 //	           "mode": "view" | "control",
 //	           "iat": <unix>, "nbf": <unix, optional>, "exp": <unix>,
-//	           "origin": ...}
+//	           "origin": "https://<viewer-host>"}
 
 import (
 	"crypto/ed25519"
@@ -28,6 +29,9 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,17 +40,20 @@ import (
 const (
 	viewerGrantVersion          = "v1"
 	viewerGrantAlg              = "EdDSA"
+	viewerGrantAudience         = "cathedral-broker-viewer"
 	viewerGrantModeView         = "view"
 	viewerGrantModeControl      = "control"
 	viewerGrantHeaderID         = "X-Cathedral-Viewer-Grant-ID"
+	viewerGrantHeaderToken      = "X-Cathedral-Viewer-Grant-Token"
 	viewerGrantMaxTokenLen      = 8192
 	viewerGrantMaxIDLen         = 256
 	viewerGrantDefaultSkew      = 5 * time.Second
+	viewerGrantMaxTTL           = 5 * time.Minute // 300s hard cap prevents replay-cache pinning DoS
 	viewerGrantDefaultMaxJTI    = 65536
 	viewerGrantDefaultMaxRevoke = 65536
 	viewerGrantSweepInterval    = time.Minute
 	viewerGrantDefaultRevokeTTL = guestPortWSMaxSession
-	viewerGrantMaxRevokeTTL     = 24 * time.Hour
+	viewerGrantMaxRevokeTTL     = 24 * time.Hour // 86400s hard cap on revocation tombstones
 	viewerGrantRevokeBodyMax    = 16 << 10
 )
 
@@ -56,10 +63,12 @@ var (
 	errViewerGrantUnknownKey      = errors.New("viewer grant unknown kid")
 	errViewerGrantBadSig          = errors.New("viewer grant invalid signature")
 	errViewerGrantUnsupportedVer  = errors.New("viewer grant unsupported version")
+	errViewerGrantInvalidAudience = errors.New("viewer grant invalid audience")
 	errViewerGrantInvalidClaims   = errors.New("viewer grant invalid claims")
 	errViewerGrantInvalidMode     = errors.New("viewer grant invalid mode")
 	errViewerGrantExpired         = errors.New("viewer grant expired")
 	errViewerGrantNotYetValid     = errors.New("viewer grant not yet valid")
+	errViewerGrantTTLTooLong      = errors.New("viewer grant ttl exceeds maximum")
 	errViewerGrantFenceMismatch   = errors.New("viewer grant placement fence mismatch")
 	errViewerGrantOriginMismatch  = errors.New("viewer grant origin mismatch")
 	errViewerGrantRevoked         = errors.New("viewer grant revoked")
@@ -78,6 +87,7 @@ type viewerGrantHeader struct {
 // viewerGrantClaims is the signed v1 stream-grant payload.
 type viewerGrantClaims struct {
 	V         string `json:"v"`
+	Aud       string `json:"aud"`
 	GrantID   string `json:"grant_id"`
 	JTI       string `json:"jti"`
 	SandboxID string `json:"sandbox_id"`
@@ -91,15 +101,45 @@ type viewerGrantClaims struct {
 	Origin    string `json:"origin"`
 }
 
-// viewerGrantFence names the exact placement target a verified stream grant
-// must match. Hotel, RoomID, and Port are required; SandboxID and Origin are
-// checked when non-empty.
+// viewerGrantFence names the exact session and placement target a verified
+// stream grant must match. SandboxID, Hotel, RoomID, Port, and Origin are all
+// mandatory (empty values fail closed). Audience defaults to
+// viewerGrantAudience ("cathedral-broker-viewer") when omitted; Mode is
+// optionally pinned when non-empty.
 type viewerGrantFence struct {
+	Audience  string
 	SandboxID string
 	Hotel     string
 	RoomID    string
 	Port      int
 	Origin    string
+	Mode      string
+}
+
+// isValidViewerOrigin reports whether origin is an RFC 6454 HTTP/HTTPS origin
+// ("scheme://host[:port]") with no userinfo, path, query, or fragment.
+func isValidViewerOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return false
+	}
+	return u.Host != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
+}
+
+// guestPortWSPort parses the numeric TCP port from a ports/<port>/ws tail.
+func guestPortWSPort(tail string) (int, bool) {
+	parts := strings.Split(tail, "/")
+	if len(parts) != 3 || parts[0] != "ports" || parts[2] != "ws" {
+		return 0, false
+	}
+	p, err := strconv.Atoi(parts[1])
+	if err != nil || p < 1 || p > 65535 {
+		return 0, false
+	}
+	return p, true
 }
 
 // parseViewerGrantPublicKey decodes a 32-byte Ed25519 public key encoded as
@@ -128,9 +168,22 @@ func parseViewerGrantPublicKey(raw string) (ed25519.PublicKey, error) {
 	return nil, errors.New("must be a 32-byte Ed25519 public key in hex or base64")
 }
 
-// loadViewerGrantKeys validates viewer_grants_enabled and
-// viewer_grant_public_keys. When both are unset, returns (nil, nil).
+// loadViewerGrantKeys validates viewer_grants_enabled,
+// viewer_grant_public_keys, and viewer_grant_proxy_guests. When unset, returns
+// (nil, nil).
 func loadViewerGrantKeys(c config) (viewerGrantKeySet, error) {
+	guestIDs := make(map[string]bool, len(c.Guests))
+	for _, gc := range c.Guests {
+		guestIDs[gc.ID] = true
+	}
+	for _, id := range c.ViewerGrantProxyGuests {
+		if strings.TrimSpace(id) == "" || id != strings.TrimSpace(id) {
+			return nil, fmt.Errorf("config: viewer_grant_proxy_guests has invalid guest id %q", id)
+		}
+		if len(guestIDs) > 0 && !guestIDs[id] {
+			return nil, fmt.Errorf("config: viewer_grant_proxy_guests entry %q is not a configured guest", id)
+		}
+	}
 	if !c.ViewerGrantsEnabled && len(c.ViewerGrantPublicKeys) == 0 {
 		return nil, nil
 	}
@@ -267,15 +320,23 @@ func (r *viewerGrantRegistry) Register(grantID string, cancel func()) (unregiste
 	}, true
 }
 
-// Revoke records a revocation tombstone for grantID until expiresAt and
-// immediately invokes every registered cancel callback for that grantID.
-// Returns the number of active sockets closed.
+// Revoke records a revocation tombstone for grantID (capped at
+// viewerGrantMaxRevokeTTL) and immediately invokes every registered cancel
+// callback for that grantID. Returns the number of active sockets closed.
 func (r *viewerGrantRegistry) Revoke(grantID string, expiresAt time.Time) int {
 	if r == nil || grantID == "" {
 		return 0
 	}
 	r.mu.Lock()
 	now := r.now()
+	maxExp := now.Add(viewerGrantMaxRevokeTTL)
+	if expiresAt.After(maxExp) {
+		expiresAt = maxExp
+	}
+	maxRevoked := r.maxRevoked
+	if maxRevoked <= 0 {
+		maxRevoked = viewerGrantDefaultMaxRevoke
+	}
 	if !r.lastSweep.IsZero() && now.Sub(r.lastSweep) >= viewerGrantSweepInterval {
 		r.sweepRevokedLocked(now)
 	}
@@ -285,10 +346,10 @@ func (r *viewerGrantRegistry) Revoke(grantID string, expiresAt time.Time) int {
 				r.revoked[grantID] = expiresAt
 			}
 		} else {
-			if len(r.revoked) >= r.maxRevoked {
+			if len(r.revoked) >= maxRevoked {
 				r.sweepRevokedLocked(now)
 			}
-			if len(r.revoked) >= r.maxRevoked {
+			if len(r.revoked) >= maxRevoked {
 				// Never fail a fresh revocation open: evict the soonest-to-expire tombstone.
 				var victim string
 				var earliest time.Time
@@ -333,12 +394,15 @@ func (r *viewerGrantRegistry) ActiveCount(grantID string) int {
 }
 
 // viewerGrantVerifier verifies Ed25519-signed stream grants against a rotating
-// keyset, clock skew bound, placement fence, revocation registry, and bounded
-// single-use JTI replay cache.
+// keyset, hard max-TTL and clock skew bounds, strict audience/mode/placement/
+// sandbox/origin fences, revocation registry, and bounded single-use JTI replay
+// cache.
 type viewerGrantVerifier struct {
 	keys      viewerGrantKeySet
 	registry  *viewerGrantRegistry
+	audience  string
 	clockSkew time.Duration
+	maxTTL    time.Duration
 	now       func() time.Time
 
 	jtiMu     sync.Mutex
@@ -358,7 +422,9 @@ func newViewerGrantVerifier(keys viewerGrantKeySet, registry *viewerGrantRegistr
 	return &viewerGrantVerifier{
 		keys:      cloned,
 		registry:  registry,
+		audience:  viewerGrantAudience,
 		clockSkew: viewerGrantDefaultSkew,
+		maxTTL:    viewerGrantMaxTTL,
 		now:       now,
 		seenJTI:   map[string]time.Time{},
 		maxJTI:    viewerGrantDefaultMaxJTI,
@@ -374,8 +440,9 @@ func (v *viewerGrantVerifier) sweepJTILocked(now time.Time) {
 	v.lastSweep = now
 }
 
-// Verify verifies token against the configured keyset, time bounds, placement
-// fence, revocation tombstones, and single-use JTI replay cache.
+// Verify verifies token against the configured keyset, audience, mode, hard
+// max-TTL and clock skew bounds, strict placement/sandbox/origin fence,
+// revocation tombstones, and bounded single-use JTI replay cache.
 func (v *viewerGrantVerifier) Verify(token string, fence viewerGrantFence) (viewerGrantClaims, error) {
 	var zero viewerGrantClaims
 	if v == nil || token == "" || len(token) > viewerGrantMaxTokenLen {
@@ -427,13 +494,30 @@ func (v *viewerGrantVerifier) Verify(token string, fence viewerGrantFence) (view
 	if claims.V != viewerGrantVersion {
 		return zero, errViewerGrantUnsupportedVer
 	}
+
+	wantAud := fence.Audience
+	if wantAud == "" {
+		wantAud = v.audience
+	}
+	if wantAud == "" {
+		wantAud = viewerGrantAudience
+	}
+	if claims.Aud == "" || claims.Aud != wantAud {
+		return zero, errViewerGrantInvalidAudience
+	}
+
 	if claims.Mode != viewerGrantModeView && claims.Mode != viewerGrantModeControl {
 		return zero, errViewerGrantInvalidMode
 	}
+	if fence.Mode != "" && claims.Mode != fence.Mode {
+		return zero, errViewerGrantInvalidMode
+	}
+
 	if claims.GrantID == "" || len(claims.GrantID) > viewerGrantMaxIDLen ||
 		claims.JTI == "" || len(claims.JTI) > viewerGrantMaxIDLen ||
 		claims.SandboxID == "" || len(claims.SandboxID) > viewerGrantMaxIDLen ||
-		claims.Hotel == "" || claims.RoomID == "" || claims.Origin == "" ||
+		claims.Hotel == "" || claims.RoomID == "" ||
+		!isValidViewerOrigin(claims.Origin) ||
 		claims.Port < 1 || claims.Port > 65535 ||
 		claims.Iat <= 0 || claims.Exp <= claims.Iat || claims.Nbf < 0 ||
 		(claims.Nbf > 0 && claims.Exp <= claims.Nbf) {
@@ -445,28 +529,37 @@ func (v *viewerGrantVerifier) Verify(token string, fence viewerGrantFence) (view
 	if skew < 0 {
 		skew = 0
 	}
+	maxTTL := v.maxTTL
+	if maxTTL <= 0 {
+		maxTTL = viewerGrantMaxTTL
+	}
+	iatAt := time.Unix(claims.Iat, 0)
 	expAt := time.Unix(claims.Exp, 0)
+	// Hard max lifetime bound prevents pinning JTI replay-cache entries past maxTTL.
+	if expAt.Sub(iatAt) > maxTTL {
+		return zero, errViewerGrantTTLTooLong
+	}
 	if !now.Before(expAt.Add(skew)) {
 		return zero, errViewerGrantExpired
 	}
-	if now.Add(skew).Before(time.Unix(claims.Iat, 0)) {
+	if expAt.Sub(now) > maxTTL+skew {
+		return zero, errViewerGrantTTLTooLong
+	}
+	if now.Add(skew).Before(iatAt) {
 		return zero, errViewerGrantNotYetValid
 	}
 	if claims.Nbf > 0 && now.Add(skew).Before(time.Unix(claims.Nbf, 0)) {
 		return zero, errViewerGrantNotYetValid
 	}
 
-	// Enforce exact hotel + room_id + port placement fence (and optional sandbox_id / origin).
-	if fence.Hotel == "" || fence.RoomID == "" || fence.Port < 1 || fence.Port > 65535 {
+	// Strictly enforce placement, sandbox_id, and origin fences (never silently skipped).
+	if fence.Hotel == "" || fence.RoomID == "" || fence.SandboxID == "" || fence.Port < 1 || fence.Port > 65535 {
 		return zero, errViewerGrantFenceMismatch
 	}
-	if claims.Hotel != fence.Hotel || claims.RoomID != fence.RoomID || claims.Port != fence.Port {
+	if claims.Hotel != fence.Hotel || claims.RoomID != fence.RoomID || claims.Port != fence.Port || claims.SandboxID != fence.SandboxID {
 		return zero, errViewerGrantFenceMismatch
 	}
-	if fence.SandboxID != "" && claims.SandboxID != fence.SandboxID {
-		return zero, errViewerGrantFenceMismatch
-	}
-	if fence.Origin != "" && claims.Origin != fence.Origin {
+	if fence.Origin == "" || !isValidViewerOrigin(fence.Origin) || claims.Origin != fence.Origin {
 		return zero, errViewerGrantOriginMismatch
 	}
 
@@ -476,6 +569,10 @@ func (v *viewerGrantVerifier) Verify(token string, fence viewerGrantFence) (view
 	}
 
 	// Single-use JTI replay defense with bounded cache and expiry sweep.
+	maxJTI := v.maxJTI
+	if maxJTI <= 0 {
+		maxJTI = viewerGrantDefaultMaxJTI
+	}
 	v.jtiMu.Lock()
 	if !v.lastSweep.IsZero() && now.Sub(v.lastSweep) >= viewerGrantSweepInterval {
 		v.sweepJTILocked(now)
@@ -487,9 +584,9 @@ func (v *viewerGrantVerifier) Verify(token string, fence viewerGrantFence) (view
 		}
 		delete(v.seenJTI, claims.JTI)
 	}
-	if len(v.seenJTI) >= v.maxJTI {
+	if len(v.seenJTI) >= maxJTI {
 		v.sweepJTILocked(now)
-		if len(v.seenJTI) >= v.maxJTI {
+		if len(v.seenJTI) >= maxJTI {
 			v.jtiMu.Unlock()
 			return zero, errViewerGrantReplayCacheFull
 		}
@@ -540,6 +637,91 @@ func (b *broker) viewerGrantsEnabled() bool {
 	return b.viewerGrants != nil
 }
 
+// isViewerGrantProxyGuest reports whether guest is an authenticated API proxy
+// guest permitted to supply bare X-Cathedral-Viewer-Grant-ID without a signed
+// X-Cathedral-Viewer-Grant-Token. Self-serve and dedicated runtime guests are
+// never trusted for unsigned grant IDs. When viewer_grant_proxy_guests is
+// configured, only guests explicitly listed there are trusted.
+func (b *broker) isViewerGrantProxyGuest(guest string) bool {
+	g := b.guestByID(guest)
+	if g == nil || g.selfServe || g.dedicated {
+		return false
+	}
+	if len(b.cfg.ViewerGrantProxyGuests) > 0 {
+		return slices.Contains(b.cfg.ViewerGrantProxyGuests, guest)
+	}
+	return true
+}
+
+// viewerGrantHTTPError maps a stream-grant verification failure to an HTTP
+// status code, machine error code, and message.
+func viewerGrantHTTPError(err error) (status int, code, msg string) {
+	switch {
+	case errors.Is(err, errViewerGrantRevoked):
+		return 403, "viewer_grant_revoked", "this viewer grant has been revoked"
+	case errors.Is(err, errViewerGrantFenceMismatch):
+		return 403, "viewer_grant_fence_mismatch", "viewer grant does not match this sandbox, hotel, room, or port"
+	case errors.Is(err, errViewerGrantOriginMismatch):
+		return 403, "viewer_grant_origin_mismatch", "viewer grant does not match request Origin"
+	case errors.Is(err, errViewerGrantInvalidMode):
+		return 403, "viewer_grant_invalid_mode", "viewer grant mode is invalid"
+	case errors.Is(err, errViewerGrantReplayed):
+		return 401, "viewer_grant_replayed", "viewer grant token has already been used"
+	case errors.Is(err, errViewerGrantExpired):
+		return 401, "viewer_grant_expired", "viewer grant token has expired"
+	case errors.Is(err, errViewerGrantNotYetValid):
+		return 401, "viewer_grant_not_yet_valid", "viewer grant token is not yet valid"
+	case errors.Is(err, errViewerGrantTTLTooLong):
+		return 401, "viewer_grant_ttl_too_long", "viewer grant token lifetime exceeds maximum allowed"
+	case errors.Is(err, errViewerGrantInvalidAudience):
+		return 401, "viewer_grant_invalid_audience", "viewer grant token audience is invalid"
+	case errors.Is(err, errViewerGrantReplayCacheFull):
+		return 503, "viewer_grant_replay_cache_full", "viewer grant replay cache is temporarily full"
+	default:
+		return 401, "viewer_grant_invalid", "invalid viewer grant token"
+	}
+}
+
+// resolveGuestPortWSGrant verifies X-Cathedral-Viewer-Grant-Token (when
+// supplied) or enforces proxy-guest authorization for bare
+// X-Cathedral-Viewer-Grant-ID on proxyGuestPortWS. Only called when
+// b.viewerGrantsEnabled() is true. Returns the grant_id to track (empty if no
+// viewer grant header was sent) or an HTTP refusal.
+func (b *broker) resolveGuestPortWSGrant(r *http.Request, guest, hotelID, hid, bid, tail string) (string, *apiErr) {
+	token := strings.TrimSpace(r.Header.Get(viewerGrantHeaderToken))
+	headerGrantID := strings.TrimSpace(r.Header.Get(viewerGrantHeaderID))
+	if token != "" {
+		port, _ := guestPortWSPort(tail)
+		fence := viewerGrantFence{
+			Audience:  viewerGrantAudience,
+			SandboxID: bid,
+			Hotel:     hotelID,
+			RoomID:    hid,
+			Port:      port,
+			Origin:    strings.TrimSpace(r.Header.Get("Origin")),
+		}
+		claims, err := b.viewerGrants.Verify(token, fence)
+		if err != nil {
+			status, code, msg := viewerGrantHTTPError(err)
+			return "", &apiErr{status: status, code: code, msg: msg}
+		}
+		if headerGrantID != "" && headerGrantID != claims.GrantID {
+			return "", &apiErr{status: 403, code: "viewer_grant_mismatch", msg: "X-Cathedral-Viewer-Grant-ID does not match signed token grant_id"}
+		}
+		return claims.GrantID, nil
+	}
+	if headerGrantID != "" {
+		if !b.isViewerGrantProxyGuest(guest) {
+			return "", &apiErr{status: 403, code: "viewer_grant_token_required", msg: "X-Cathedral-Viewer-Grant-ID without a signed X-Cathedral-Viewer-Grant-Token is permitted only for authenticated API proxy guests"}
+		}
+		if len(headerGrantID) > viewerGrantMaxIDLen {
+			return "", &apiErr{status: 400, code: "invalid_grant_id", msg: "X-Cathedral-Viewer-Grant-ID exceeds maximum length"}
+		}
+		return headerGrantID, nil
+	}
+	return "", nil
+}
+
 // handleViewerGrantRevoke serves POST /v1/broker/viewer-grants/revoke.
 // Operator key only; returns 503 viewer_grants_disabled when viewer grants are
 // off (the default).
@@ -577,17 +759,13 @@ func (b *broker) handleViewerGrantRevoke(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "invalid_grant_id", "grant_id must be a non-empty string")
 		return
 	}
-	if req.TTLSeconds < 0 || math.IsNaN(req.TTLSeconds) || math.IsInf(req.TTLSeconds, 0) {
-		writeErr(w, 400, "invalid_ttl_seconds", "ttl_seconds must be non-negative")
+	if req.TTLSeconds < 0 || req.TTLSeconds > viewerGrantMaxRevokeTTL.Seconds() || math.IsNaN(req.TTLSeconds) || math.IsInf(req.TTLSeconds, 0) {
+		writeErr(w, 400, "invalid_ttl_seconds", fmt.Sprintf("ttl_seconds must be between 0 and %d", int(viewerGrantMaxRevokeTTL.Seconds())))
 		return
 	}
 	ttl := viewerGrantDefaultRevokeTTL
 	if req.TTLSeconds > 0 {
-		if req.TTLSeconds >= viewerGrantMaxRevokeTTL.Seconds() {
-			ttl = viewerGrantMaxRevokeTTL
-		} else {
-			ttl = time.Duration(req.TTLSeconds * float64(time.Second))
-		}
+		ttl = time.Duration(req.TTLSeconds * float64(time.Second))
 	}
 	closed := b.viewerGrants.Revoke(grantID, b.viewerGrants.now().Add(ttl))
 	writeJSON(w, 200, map[string]any{

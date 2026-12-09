@@ -47,9 +47,10 @@ token = b64url(header_json) "." b64url(payload_json) "." b64url(ed25519_sig)
 ```json
 {
   "v": "v1",
+  "aud": "cathedral-broker-viewer",
   "grant_id": "vg_01J...",
   "jti": "jti_01J...",
-  "sandbox_id": "sbx_01J...",
+  "sandbox_id": "c46.room-1234",
   "hotel": "c46",
   "room_id": "room-1234",
   "port": 6080,
@@ -64,17 +65,18 @@ token = b64url(header_json) "." b64url(payload_json) "." b64url(ed25519_sig)
 | Field | Type | Constraints |
 |---|---|---|
 | `v` | string | Must equal `"v1"`. |
+| `aud` | string | Must equal `"cathedral-broker-viewer"`. Prevents cross-service token confusion. |
 | `grant_id` | string | Stable identifier for the viewer session grant. Used as the live revocation key across reconnects or parallel streams under the same grant. Non-empty, <= 256 chars. |
 | `jti` | string | Unique per-handshake token ID. Consumed once in the broker replay cache until `exp + clock_skew`. Non-empty, <= 256 chars. |
-| `sandbox_id` | string | Control-plane sandbox ID bound to the grant. Non-empty. |
+| `sandbox_id` | string | Exact broker-facing sandbox ID bound to the grant (always enforced, never skipped). Non-empty. |
 | `hotel` | string | Exact broker hotel ID where the room resides. Placement fence. |
 | `room_id` | string | Exact hotel-local room ID (not a wildcard or alias). Placement fence. |
 | `port` | int | Exact guest localhost TCP port (`1..65535`). Placement fence and `mode` port binding. |
 | `mode` | string | Must be `"view"` or `"control"`. Any other value fails closed. |
 | `iat` | int64 | Unix seconds issued-at. Must be `> 0` and `<= now + clock_skew`. |
 | `nbf` | int64 (optional) | Unix seconds not-before. When non-zero, must satisfy `now + clock_skew >= nbf` and `exp > nbf`. |
-| `exp` | int64 | Unix seconds expiry. Must satisfy `exp > iat` and `now < exp + clock_skew`. Recommended handshake TTL: 30s to 60s. |
-| `origin` | string | Exact viewer origin (`scheme://host[:port]`) allowed to open this WebSocket. Non-empty. |
+| `exp` | int64 | Unix seconds expiry. Must satisfy `exp > iat`, `exp - iat <= 300s` (hard max TTL bound preventing replay-cache pinning DoS), `exp - now <= 300s + clock_skew`, and `now < exp + clock_skew`. Recommended handshake TTL: 30s to 60s. |
+| `origin` | string | Exact RFC 6454 viewer origin (`http://` or `https://`, host[:port] only, no path/query/userinfo) allowed to open this WebSocket (always enforced, never skipped). |
 
 ### 2.4 Verification Order and Replay Defense
 
@@ -84,9 +86,9 @@ Verification executes strictly in this order so untrusted bytes never mutate mem
 2. Decode header, verify `alg == "EdDSA"` and non-empty `kid`.
 3. Look up `ed25519.PublicKey` by `kid` in `viewer_grant_public_keys`.
 4. Decode signature (must be 64 bytes) and call `ed25519.Verify(pub, signingInput, sig)`. No claim is parsed or trusted before signature verification succeeds.
-5. Decode payload JSON and validate `v == "v1"`, required strings, `1 <= port <= 65535`, `mode in {"view", "control"}`, and timestamp ordering (`iat > 0`, `exp > iat`, `nbf == 0 || exp > nbf`).
-6. Validate time window against `now` with `clock_skew = 5s` bound (`now + skew >= iat`, `now + skew >= nbf` if set, `now < exp + skew`).
-7. Enforce exact placement fence: `claims.Hotel == expected.Hotel`, `claims.RoomID == expected.RoomID`, `claims.Port == expected.Port`, plus exact `sandbox_id` and `origin` match when supplied by the route.
+5. Decode payload JSON and validate `v == "v1"`, `aud == "cathedral-broker-viewer"`, required strings, strict RFC 6454 `origin`, `1 <= port <= 65535`, `mode in {"view", "control"}`, and timestamp ordering (`iat > 0`, `exp > iat`, `nbf == 0 || exp > nbf`).
+6. Validate hard max lifetime (`exp - iat <= 300s` and `exp - now <= 300s + clock_skew`) and time window against `now` with `clock_skew = 5s` bound (`now + skew >= iat`, `now + skew >= nbf` if set, `now < exp + skew`).
+7. Strictly enforce placement, sandbox, and origin fences (empty fence values fail closed): `claims.Hotel == expected.Hotel`, `claims.RoomID == expected.RoomID`, `claims.Port == expected.Port`, `claims.SandboxID == expected.SandboxID`, and `claims.Origin == expected.Origin`.
 8. Check `grant_id` against the in-memory revocation tombstone set. If revoked and tombstone is live, reject (`viewer_grant_revoked`).
 9. Check and insert `jti` into the bounded single-use replay cache (capacity 65,536 entries, expired entries swept on pressure and periodically). If `jti` already exists and has not expired, reject (`viewer_grant_replayed`). If the cache remains full after sweeping expired entries, fail closed (`viewer_grant_replay_cache_full`).
 
@@ -117,7 +119,7 @@ Verification executes strictly in this order so untrusted bytes never mutate mem
 ```
 
 - `grant_id`: required non-empty string.
-- `ttl_seconds`: optional non-negative number of seconds to retain the revocation tombstone. Defaults to `7200` (2h, matching `guestPortWSMaxSession`) when omitted or `0`; capped at `86400` (24h).
+- `ttl_seconds`: optional non-negative number of seconds to retain the revocation tombstone. Defaults to `7200` (2h, matching `guestPortWSMaxSession`) when omitted or `0`; values above `86400` (24h) return `400 invalid_ttl_seconds` and direct registry calls cap tombstones at 24h.
 - Response (`200 OK`):
 
 ```json
@@ -137,7 +139,11 @@ Verification executes strictly in this order so untrusted bytes never mutate mem
 Lifecycle invariants:
 
 1. `Register(grantID, cancel)` atomically checks `revoked[grantID]`. If a live tombstone exists, registration is refused immediately and no hotel dial occurs (`403 viewer_grant_revoked`).
-2. In `proxyGuestPortWS` (only when `viewer_grants_enabled` is true and `X-Cathedral-Viewer-Grant-ID` is present), one registry handle spans both the hotel handshake and the post-101 `pumpWebSocketWatched` loop. The cancel target atomically transitions from handshake context cancellation to closing both the client `net.Conn` and upstream hotel `io.ReadWriteCloser`.
+2. In `proxyGuestPortWS` (only when `viewer_grants_enabled` is true):
+   - When `X-Cathedral-Viewer-Grant-Token` is supplied, the broker runs `b.viewerGrants.Verify(token, fence)` against `(bid, h.cfg.ID, hid, port, Origin)` and fails closed (`401`/`403`/`503`) on invalid, expired, over-TTL, wrong-audience, wrong-origin, fence-mismatched, revoked, or replayed tokens before dialing the hotel, then registers the socket under `claims.GrantID`.
+   - Bare `X-Cathedral-Viewer-Grant-ID` (without a signed token) is trusted only from authenticated API proxy guests (never self-serve or dedicated runtime guests, and further restricted to `viewer_grant_proxy_guests` when configured); other guests receive `403 viewer_grant_token_required`.
+   - Neither `X-Cathedral-Viewer-Grant-Token` nor `X-Cathedral-Viewer-Grant-ID` is forwarded to the hotel.
+   - One registry handle spans both the hotel handshake and the post-101 `pumpWebSocketWatched` loop. The cancel target atomically transitions from handshake context cancellation to closing both the client `net.Conn` and upstream hotel `io.ReadWriteCloser`.
 3. `Revoke(grantID, expiresAt)` records the tombstone, detaches every active cancel handle for `grantID`, releases the registry mutex, invokes all cancel functions, and returns the exact count of closed sockets (`closed_sockets`).
 4. Because one handle covers handshake through pump, there is no double-counting and no race window between 101 upgrade and pump startup where a revocation can be missed.
 5. Room deletion (`registerRoomCall` and `portSocketRoomLive` 5s ticker) and `guestPortWSMaxSession` (2h hard session cap) remain active as independent backstops.

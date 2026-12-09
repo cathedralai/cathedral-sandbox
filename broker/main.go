@@ -315,6 +315,12 @@ type config struct {
 	// key rotation by holding multiple kids. Required when
 	// viewer_grants_enabled is true. A change needs a restart.
 	ViewerGrantPublicKeys map[string]string `json:"viewer_grant_public_keys,omitempty"`
+	// ViewerGrantProxyGuests optionally narrows which authenticated configured
+	// guests (e.g. the Polaris API proxy guest) may supply bare
+	// X-Cathedral-Viewer-Grant-ID without a signed X-Cathedral-Viewer-Grant-Token
+	// (viewer_grants.go). Empty: any authenticated non-self-serve, non-dedicated
+	// configured guest. A change needs a restart.
+	ViewerGrantProxyGuests []string `json:"viewer_grant_proxy_guests,omitempty"`
 	// MinerHotkeyCaps is the operator-approved maximum number of joined hotels
 	// per miner hotkey. Miner joins without an entry are refused.
 	MinerHotkeyCaps map[string]int `json:"miner_hotkey_caps,omitempty"`

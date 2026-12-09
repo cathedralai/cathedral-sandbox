@@ -31,9 +31,10 @@ func genViewerKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 func sampleViewerClaims(now time.Time) viewerGrantClaims {
 	return viewerGrantClaims{
 		V:         "v1",
+		Aud:       viewerGrantAudience,
 		GrantID:   "vg-100",
 		JTI:       "jti-100",
-		SandboxID: "sbx-100",
+		SandboxID: "b.room-42",
 		Hotel:     "b",
 		RoomID:    "room-42",
 		Port:      6080,
@@ -47,7 +48,8 @@ func sampleViewerClaims(now time.Time) viewerGrantClaims {
 
 func sampleViewerFence() viewerGrantFence {
 	return viewerGrantFence{
-		SandboxID: "sbx-100",
+		Audience:  viewerGrantAudience,
+		SandboxID: "b.room-42",
 		Hotel:     "b",
 		RoomID:    "room-42",
 		Port:      6080,
@@ -79,6 +81,8 @@ func TestViewerGrantConfigDefaultOffAndKeyFormats(t *testing.T) {
 			"k-url": base64.RawURLEncoding.EncodeToString(pub2),
 			"k-hex": hex.EncodeToString(pub3),
 		},
+		Guests:                 []guestConfig{{ID: "api-proxy"}},
+		ViewerGrantProxyGuests: []string{"api-proxy"},
 	}
 	keys, err = loadViewerGrantKeys(cfg)
 	if err != nil {
@@ -86,6 +90,13 @@ func TestViewerGrantConfigDefaultOffAndKeyFormats(t *testing.T) {
 	}
 	if len(keys) != 3 || !keys["k-std"].Equal(pub1) || !keys["k-url"].Equal(pub2) || !keys["k-hex"].Equal(pub3) {
 		t.Fatalf("decoded keys did not match input keys")
+	}
+
+	// Unknown guest in viewer_grant_proxy_guests fails closed.
+	badProxy := cfg
+	badProxy.ViewerGrantProxyGuests = []string{"unknown-guest"}
+	if _, err := loadViewerGrantKeys(badProxy); err == nil {
+		t.Fatal("expected error for unknown viewer_grant_proxy_guests entry")
 	}
 
 	// Invalid public key and empty kid fail closed even when viewer_grants_enabled is false.
@@ -172,9 +183,10 @@ func TestViewerGrantDefaultOffRouteAndSocketUntouched(t *testing.T) {
 		t.Fatalf("GET status %d, want 405", code)
 	}
 
-	// Existing guest_port_ws works identically even if X-Cathedral-Viewer-Grant-ID is sent.
+	// Existing guest_port_ws works identically even if grant headers are sent while disabled.
 	conn, rd, resp := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/6080/ws", map[string]string{
-		viewerGrantHeaderID: "vg-ignored",
+		viewerGrantHeaderID:    "vg-ignored",
+		viewerGrantHeaderToken: "not-a-valid-token",
 	}, "hi")
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("status %d, want 101", resp.StatusCode)
@@ -230,6 +242,17 @@ func TestViewerGrantVerifyValidRotationAndModes(t *testing.T) {
 		t.Fatalf("mode %q, want control", got2.Mode)
 	}
 
+	// Explicit mode pin on fence rejects mismatched mode.
+	cMode := sampleViewerClaims(now)
+	cMode.Mode = "control"
+	cMode.JTI = "jti-mode-pin"
+	tokMode, _ := signViewerGrant("k2", priv2, cMode)
+	viewOnlyFence := sampleViewerFence()
+	viewOnlyFence.Mode = "view"
+	if _, err := ver.Verify(tokMode, viewOnlyFence); !errors.Is(err, errViewerGrantInvalidMode) {
+		t.Fatalf("mode pin mismatch err=%v, want errViewerGrantInvalidMode", err)
+	}
+
 	// Unknown kid rejected.
 	c3 := sampleViewerClaims(now)
 	c3.JTI = "jti-unknown"
@@ -247,7 +270,7 @@ func TestViewerGrantVerifyValidRotationAndModes(t *testing.T) {
 	}
 }
 
-func TestViewerGrantVerifyRejectionsAndSkew(t *testing.T) {
+func TestViewerGrantVerifyRejectionsMaxTTLAndStrictFences(t *testing.T) {
 	now := time.Unix(1_765_276_800, 0)
 	curNow := now
 	pub, priv := genViewerKey(t)
@@ -264,6 +287,52 @@ func TestViewerGrantVerifyRejectionsAndSkew(t *testing.T) {
 			t.Fatal(err)
 		}
 		return tok
+	}
+
+	// Hard max-TTL bound (300s): rejects long-lived tokens that could pin JTI replay entries.
+	tokTooLong := sign(func(c *viewerGrantClaims) {
+		c.JTI = "jti-ttl-301"
+		c.Exp = now.Add(viewerGrantMaxTTL + time.Second).Unix()
+	})
+	if _, err := ver.Verify(tokTooLong, sampleViewerFence()); !errors.Is(err, errViewerGrantTTLTooLong) {
+		t.Fatalf("exp-iat 301s err=%v, want errViewerGrantTTLTooLong", err)
+	}
+	tokYears := sign(func(c *viewerGrantClaims) {
+		c.JTI = "jti-ttl-years"
+		c.Exp = now.Add(365 * 24 * time.Hour).Unix()
+	})
+	if _, err := ver.Verify(tokYears, sampleViewerFence()); !errors.Is(err, errViewerGrantTTLTooLong) {
+		t.Fatalf("1y ttl err=%v, want errViewerGrantTTLTooLong", err)
+	}
+	// Exact 300s boundary is allowed.
+	tokMaxOK := sign(func(c *viewerGrantClaims) {
+		c.JTI = "jti-ttl-300"
+		c.Exp = now.Add(viewerGrantMaxTTL).Unix()
+	})
+	if _, err := ver.Verify(tokMaxOK, sampleViewerFence()); err != nil {
+		t.Fatalf("exact maxTTL 300s failed: %v", err)
+	}
+
+	// Strict audience enforcement: missing or wrong aud fails closed.
+	for _, badAud := range []string{"", "other-service", "cathedral-api"} {
+		tok := sign(func(c *viewerGrantClaims) {
+			c.JTI = "jti-aud-" + badAud
+			c.Aud = badAud
+		})
+		if _, err := ver.Verify(tok, sampleViewerFence()); !errors.Is(err, errViewerGrantInvalidAudience) {
+			t.Fatalf("aud %q err=%v, want errViewerGrantInvalidAudience", badAud, err)
+		}
+	}
+
+	// Strict origin format validation in claims.
+	for _, badOrigin := range []string{"", "null", "javascript:alert(1)", "https://v.cathedralusercontent.com/path", "https://user@v.cathedralusercontent.com"} {
+		tok := sign(func(c *viewerGrantClaims) {
+			c.JTI = "jti-origin-" + badOrigin
+			c.Origin = badOrigin
+		})
+		if _, err := ver.Verify(tok, sampleViewerFence()); !errors.Is(err, errViewerGrantInvalidClaims) {
+			t.Fatalf("bad claim origin %q err=%v, want errViewerGrantInvalidClaims", badOrigin, err)
+		}
 	}
 
 	// Expired beyond clock skew (5s) rejected.
@@ -306,29 +375,37 @@ func TestViewerGrantVerifyRejectionsAndSkew(t *testing.T) {
 		t.Fatalf("within nbf skew failed: %v", err)
 	}
 
-	// Placement fence checks: hotel, room_id, port, sandbox_id, origin.
+	// Strict placement, sandbox_id, and origin fence checks (empty values MUST fail closed).
 	fenceCases := map[string]struct {
 		fence viewerGrantFence
 		want  error
 	}{
 		"wrong hotel": {
-			fence: viewerGrantFence{SandboxID: "sbx-100", Hotel: "other-hotel", RoomID: "room-42", Port: 6080},
+			fence: viewerGrantFence{SandboxID: "b.room-42", Hotel: "other-hotel", RoomID: "room-42", Port: 6080, Origin: "https://v-sbx100.cathedralusercontent.com"},
 			want:  errViewerGrantFenceMismatch,
 		},
 		"wrong room_id": {
-			fence: viewerGrantFence{SandboxID: "sbx-100", Hotel: "b", RoomID: "room-999", Port: 6080},
+			fence: viewerGrantFence{SandboxID: "b.room-42", Hotel: "b", RoomID: "room-999", Port: 6080, Origin: "https://v-sbx100.cathedralusercontent.com"},
 			want:  errViewerGrantFenceMismatch,
 		},
 		"wrong port": {
-			fence: viewerGrantFence{SandboxID: "sbx-100", Hotel: "b", RoomID: "room-42", Port: 6081},
+			fence: viewerGrantFence{SandboxID: "b.room-42", Hotel: "b", RoomID: "room-42", Port: 6081, Origin: "https://v-sbx100.cathedralusercontent.com"},
 			want:  errViewerGrantFenceMismatch,
 		},
 		"wrong sandbox_id": {
-			fence: viewerGrantFence{SandboxID: "sbx-other", Hotel: "b", RoomID: "room-42", Port: 6080},
+			fence: viewerGrantFence{SandboxID: "b.room-other", Hotel: "b", RoomID: "room-42", Port: 6080, Origin: "https://v-sbx100.cathedralusercontent.com"},
+			want:  errViewerGrantFenceMismatch,
+		},
+		"empty sandbox_id fails closed": {
+			fence: viewerGrantFence{SandboxID: "", Hotel: "b", RoomID: "room-42", Port: 6080, Origin: "https://v-sbx100.cathedralusercontent.com"},
 			want:  errViewerGrantFenceMismatch,
 		},
 		"wrong origin": {
-			fence: viewerGrantFence{SandboxID: "sbx-100", Hotel: "b", RoomID: "room-42", Port: 6080, Origin: "https://evil.example.com"},
+			fence: viewerGrantFence{SandboxID: "b.room-42", Hotel: "b", RoomID: "room-42", Port: 6080, Origin: "https://evil.example.com"},
+			want:  errViewerGrantOriginMismatch,
+		},
+		"empty origin fails closed": {
+			fence: viewerGrantFence{SandboxID: "b.room-42", Hotel: "b", RoomID: "room-42", Port: 6080, Origin: ""},
 			want:  errViewerGrantOriginMismatch,
 		},
 	}
@@ -450,6 +527,23 @@ func TestViewerGrantVerifyRejectionsAndSkew(t *testing.T) {
 	if _, err := ver.Verify(tokRev, sampleViewerFence()); err != nil {
 		t.Fatalf("after tombstone expiry failed (jti should not have been burned while revoked): %v", err)
 	}
+
+	// Registry enforces hard max tombstone TTL (24h) and max-entry cap.
+	smallReg := newViewerGrantRegistry(func() time.Time { return curNow })
+	smallReg.maxRevoked = 2
+	smallReg.Revoke("vg-cap-1", curNow.Add(10*time.Second))
+	smallReg.Revoke("vg-cap-2", curNow.Add(365*24*time.Hour)) // clamped to 24h
+	smallReg.Revoke("vg-cap-3", curNow.Add(60*time.Second))   // evicts soonest-to-expire (vg-cap-1)
+	if smallReg.IsRevoked("vg-cap-1") {
+		t.Fatal("soonest-to-expire tombstone vg-cap-1 should have been evicted at cap")
+	}
+	if !smallReg.IsRevoked("vg-cap-2") || !smallReg.IsRevoked("vg-cap-3") {
+		t.Fatal("newer tombstones should remain revoked")
+	}
+	curNow = curNow.Add(viewerGrantMaxRevokeTTL + time.Second)
+	if smallReg.IsRevoked("vg-cap-2") {
+		t.Fatal("vg-cap-2 should have expired at 24h max tombstone cap")
+	}
 }
 
 func TestViewerGrantLiveSocketRevocationAndRejectsSubsequent(t *testing.T) {
@@ -567,16 +661,231 @@ func TestViewerGrantLiveSocketRevocationAndRejectsSubsequent(t *testing.T) {
 		t.Fatalf("repeat revoke: status=%d body=%v", code, doc)
 	}
 
-	// Bad revoke payloads return 400.
+	// Bad revoke payloads (including ttl_seconds > 86400) return 400.
 	for name, body := range map[string]any{
 		"empty grant_id": map[string]any{"grant_id": "   "},
 		"negative ttl":   map[string]any{"grant_id": "vg-x", "ttl_seconds": -5},
+		"excessive ttl":  map[string]any{"grant_id": "vg-x", "ttl_seconds": 86401},
 		"unknown field":  map[string]any{"grant_id": "vg-x", "extra": true},
 	} {
 		code, _ := tc.call(t, "operator-key", "POST", "/v1/broker/viewer-grants/revoke", body)
 		if code != 400 {
 			t.Fatalf("%s: status %d, want 400", name, code)
 		}
+	}
+}
+
+func TestViewerGrantLiveWSSignedTokenVerificationAndProxyRestriction(t *testing.T) {
+	hotel := &portWSHotel{}
+	tc, room, srv := portWSChain(t, hotel)
+	pub, priv := genViewerKey(t)
+	tc.b.viewerGrants = newViewerGrantState(viewerGrantKeySet{"k1": pub}, nil)
+
+	// Extract hotelID ("b") and hotel-local roomID from bid ("b.<hid>").
+	hotelID, hid, ok := strings.Cut(room, ".")
+	if !ok {
+		t.Fatalf("unexpected room id %q", room)
+	}
+	origin := "https://v-live.cathedralusercontent.com"
+
+	mint := func(mutate func(*viewerGrantClaims)) string {
+		now := time.Now()
+		c := viewerGrantClaims{
+			V:         "v1",
+			Aud:       viewerGrantAudience,
+			GrantID:   "vg-tok-1",
+			JTI:       fmt.Sprintf("jti-%d", time.Now().UnixNano()),
+			SandboxID: room,
+			Hotel:     hotelID,
+			RoomID:    hid,
+			Port:      6080,
+			Mode:      "control",
+			Iat:       now.Unix(),
+			Nbf:       now.Unix(),
+			Exp:       now.Add(60 * time.Second).Unix(),
+			Origin:    origin,
+		}
+		if mutate != nil {
+			mutate(&c)
+		}
+		tok, err := signViewerGrant("k1", priv, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	// 1. Valid signed X-Cathedral-Viewer-Grant-Token upgrades cleanly, never leaks token to hotel, and revokes live.
+	validTok := mint(func(c *viewerGrantClaims) { c.JTI = "jti-live-ok" })
+	conn, rd, resp := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/6080/ws", map[string]string{
+		"Origin":               origin,
+		viewerGrantHeaderToken: validTok,
+	}, "live")
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("valid token status %d %v, want 101", resp.StatusCode, termErrBody(t, resp))
+	}
+	if got := termReadN(t, rd, 4); got != "live" {
+		t.Fatalf("echo %q, want live", got)
+	}
+	hotel.mu.Lock()
+	if v := hotel.got[0].Get(viewerGrantHeaderToken); v != "" {
+		hotel.mu.Unlock()
+		t.Fatalf("hotel leaked %s=%q", viewerGrantHeaderToken, v)
+	}
+	dialsAfterValid := len(hotel.got)
+	hotel.mu.Unlock()
+
+	// 2. Replaying the same signed token fails closed with 401 viewer_grant_replayed before dialing hotel.
+	_, _, respReplay := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/6080/ws", map[string]string{
+		"Origin":               origin,
+		viewerGrantHeaderToken: validTok,
+	}, "")
+	if respReplay.StatusCode != 401 {
+		t.Fatalf("replay status %d, want 401", respReplay.StatusCode)
+	}
+	if code := termErrBody(t, respReplay)["error"].(map[string]any)["code"]; code != "viewer_grant_replayed" {
+		t.Fatalf("replay code %v, want viewer_grant_replayed", code)
+	}
+
+	// 3. Invalid token, over-TTL token, wrong Origin, wrong port, wrong aud, and mismatched Grant-ID header all fail closed without dialing hotel.
+	badCases := []struct {
+		name       string
+		path       string
+		hdr        map[string]string
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "malformed token",
+			path:       "/v1/sandboxes/" + room + "/ports/6080/ws",
+			hdr:        map[string]string{"Origin": origin, viewerGrantHeaderToken: "bad.tok.sig"},
+			wantStatus: 401,
+			wantCode:   "viewer_grant_invalid",
+		},
+		{
+			name: "over-TTL token",
+			path: "/v1/sandboxes/" + room + "/ports/6080/ws",
+			hdr: map[string]string{
+				"Origin": origin,
+				viewerGrantHeaderToken: mint(func(c *viewerGrantClaims) {
+					c.JTI = "jti-live-ttl"
+					c.Exp = time.Now().Add(10 * time.Minute).Unix()
+				}),
+			},
+			wantStatus: 401,
+			wantCode:   "viewer_grant_ttl_too_long",
+		},
+		{
+			name: "wrong audience",
+			path: "/v1/sandboxes/" + room + "/ports/6080/ws",
+			hdr: map[string]string{
+				"Origin": origin,
+				viewerGrantHeaderToken: mint(func(c *viewerGrantClaims) {
+					c.JTI = "jti-live-aud"
+					c.Aud = "wrong-aud"
+				}),
+			},
+			wantStatus: 401,
+			wantCode:   "viewer_grant_invalid_audience",
+		},
+		{
+			name: "wrong origin header",
+			path: "/v1/sandboxes/" + room + "/ports/6080/ws",
+			hdr: map[string]string{
+				"Origin":               "https://attacker.example.com",
+				viewerGrantHeaderToken: mint(func(c *viewerGrantClaims) { c.JTI = "jti-live-origin" }),
+			},
+			wantStatus: 403,
+			wantCode:   "viewer_grant_origin_mismatch",
+		},
+		{
+			name: "wrong port fence",
+			path: "/v1/sandboxes/" + room + "/ports/6081/ws",
+			hdr: map[string]string{
+				"Origin":               origin,
+				viewerGrantHeaderToken: mint(func(c *viewerGrantClaims) { c.JTI = "jti-live-port" }),
+			},
+			wantStatus: 403,
+			wantCode:   "viewer_grant_fence_mismatch",
+		},
+		{
+			name: "mismatched grant id header",
+			path: "/v1/sandboxes/" + room + "/ports/6080/ws",
+			hdr: map[string]string{
+				"Origin":               origin,
+				viewerGrantHeaderID:    "vg-different",
+				viewerGrantHeaderToken: mint(func(c *viewerGrantClaims) { c.JTI = "jti-live-id-mismatch" }),
+			},
+			wantStatus: 403,
+			wantCode:   "viewer_grant_mismatch",
+		},
+	}
+	for _, bc := range badCases {
+		t.Run(bc.name, func(t *testing.T) {
+			_, _, r := portWSDial(t, srv, bc.path, bc.hdr, "")
+			if r.StatusCode != bc.wantStatus {
+				t.Fatalf("%s: status %d, want %d", bc.name, r.StatusCode, bc.wantStatus)
+			}
+			if code := termErrBody(t, r)["error"].(map[string]any)["code"]; code != bc.wantCode {
+				t.Fatalf("%s: code %v, want %s", bc.name, code, bc.wantCode)
+			}
+		})
+	}
+
+	hotel.mu.Lock()
+	if len(hotel.got) != dialsAfterValid {
+		hotel.mu.Unlock()
+		t.Fatalf("rejected token handshakes dialed hotel %d extra time(s)", len(hotel.got)-dialsAfterValid)
+	}
+	hotel.mu.Unlock()
+
+	// 4. Revoking the grant closes the token-authenticated live socket immediately, and fresh tokens for that grant fail closed with 403 viewer_grant_revoked.
+	code, doc := tc.call(t, "operator-key", "POST", "/v1/broker/viewer-grants/revoke", map[string]any{
+		"grant_id":    "vg-tok-1",
+		"ttl_seconds": 300,
+	})
+	if code != 200 || doc["closed_sockets"] != float64(1) {
+		t.Fatalf("revoke signed socket: status=%d doc=%v", code, doc)
+	}
+	expectPortWSClosed(t, conn, rd, 2*time.Second)
+
+	freshTokRevokedGrant := mint(func(c *viewerGrantClaims) { c.JTI = "jti-after-revoke" })
+	_, _, respRev := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/6080/ws", map[string]string{
+		"Origin":               origin,
+		viewerGrantHeaderToken: freshTokRevokedGrant,
+	}, "")
+	if respRev.StatusCode != 403 {
+		t.Fatalf("revoked grant token status %d, want 403", respRev.StatusCode)
+	}
+	if errCode := termErrBody(t, respRev)["error"].(map[string]any)["code"]; errCode != "viewer_grant_revoked" {
+		t.Fatalf("revoked grant token code %v, want viewer_grant_revoked", errCode)
+	}
+
+	// 5. Bare X-Cathedral-Viewer-Grant-ID is refused for non-proxy guests (when ViewerGrantProxyGuests restricts it or guest is selfServe), while signed token still works.
+	tc.b.cfg.ViewerGrantProxyGuests = []string{"other-api-proxy"}
+	_, _, respNoTok := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/6080/ws", map[string]string{
+		viewerGrantHeaderID: "vg-untrusted",
+	}, "")
+	if respNoTok.StatusCode != 403 {
+		t.Fatalf("non-proxy bare grant id status %d, want 403", respNoTok.StatusCode)
+	}
+	if errCode := termErrBody(t, respNoTok)["error"].(map[string]any)["code"]; errCode != "viewer_grant_token_required" {
+		t.Fatalf("non-proxy bare grant id code %v, want viewer_grant_token_required", errCode)
+	}
+	// Signed token from the same guest is still accepted.
+	tokNonProxy := mint(func(c *viewerGrantClaims) {
+		c.GrantID = "vg-tok-2"
+		c.JTI = "jti-non-proxy-signed"
+	})
+	_, rd2, resp2 := portWSDial(t, srv, "/v1/sandboxes/"+room+"/ports/6080/ws", map[string]string{
+		"Origin":               origin,
+		viewerGrantHeaderToken: tokNonProxy,
+	}, "ok")
+	if resp2.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("non-proxy signed token status %d %v, want 101", resp2.StatusCode, termErrBody(t, resp2))
+	}
+	if got := termReadN(t, rd2, 2); got != "ok" {
+		t.Fatalf("echo %q, want ok", got)
 	}
 }
 
