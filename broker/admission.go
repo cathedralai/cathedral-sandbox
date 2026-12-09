@@ -118,6 +118,9 @@ type admission struct {
 	// strictWarn is what strict admission would have refused this pass for
 	// in "warn" mode (strict_admission.go); "" when nothing.
 	strictWarn string
+	// rawAttestation is the raw GET /room/attestation JSON served by this boot
+	// (cached per boot for untrusted relay in Spec 068 attested snapshot reseal).
+	rawAttestation json.RawMessage
 	// running is true while a syncAdmission check for this hotel is in flight
 	// (single flight per hotel, matching freshProof.running).
 	running bool
@@ -320,6 +323,7 @@ func (b *broker) checkAttestation(ctx context.Context, h *hotel) (admission, err
 	if err != nil {
 		return res, err
 	}
+	res.rawAttestation = append(json.RawMessage(nil), raw...)
 	// Dedicated customer Q3: optional membership in the published signed sealed-hotels list.
 	if b.cfg.SignedMeasurementsAdmission {
 		b.refreshSignedMeasurements(ctx)
