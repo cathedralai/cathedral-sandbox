@@ -253,23 +253,23 @@ def test_sealed_guest_ctl_inactive_guest_recovers_without_broker_check(tmp_path:
     assert r.returncode == 0, r.stderr
     calls = log.read_text().splitlines()
     assert not any(c.startswith("curl ") for c in calls)
-    assert not any(c.startswith("systemd-run ") for c in calls)
     assert "systemctl start room-sealed-chi-sealed.service" in calls
     assert (state / "active").read_text().strip() == "1"
 
-    # Stop and disable-now on an already inactive unit succeed without querying the broker or stopping again.
+    # Stop and disable-now on an inactive unit succeed without querying the broker; the conflicts stop
+    # still runs so a guest that is activating (auto-restart) cannot come back.
     (state / "active").write_text("0")
     log.write_text("")
     r = subprocess.run([str(ctl), "chi-sealed", "stop"], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
     calls = log.read_text().splitlines()
-    assert not any(c.startswith("curl ") or c.startswith("systemd-run ") for c in calls)
+    assert not any(c.startswith("curl ") for c in calls)
 
     log.write_text("")
     r = subprocess.run([str(ctl), "chi-sealed", "disable-now"], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
     calls = log.read_text().splitlines()
-    assert not any(c.startswith("curl ") or c.startswith("systemd-run ") for c in calls)
+    assert not any(c.startswith("curl ") for c in calls)
     assert "systemctl disable room-sealed-chi-sealed.service" in calls
 
 
@@ -305,3 +305,28 @@ def test_custom_guest_kit_guest_ctl_passes_lock_fd_9(tmp_path: Path) -> None:
     r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=run_env)
     assert r.returncode == 0, f"stdout={r.stdout}\nstderr={r.stderr}"
     assert (state / "active").read_text().strip() == "0"
+
+
+def test_locked_hotel_refuse_manual_stop_is_a_unit_option(tmp_path: Path) -> None:
+    # RefuseManualStop is a [Unit] option; under [Service] systemd ignores it and a plain stop works.
+    import subprocess
+    env = tmp_path / "sealed.env"
+    env.write_text("SEALED_NAME=nc-sealed-9\nSEALED_DIR=/srv/sealed-hotel-9\n")
+    dest = tmp_path / "root"
+    (dest / "etc/cathedral").mkdir(parents=True)
+    (dest / "etc/cathedral/restart-lock-nc-sealed-9.env").write_text("HOTEL=nc-sealed-9\n")
+    proc = subprocess.run(["bash", str(SEALED / "write-units.sh"), str(env)], capture_output=True, text=True,
+                          env={"ROOM_DESTDIR": str(dest), "PATH": "/usr/bin:/bin"})
+    assert proc.returncode == 0, proc.stderr
+    unit = (dest / "etc/systemd/system/room-sealed-nc-sealed-9.service").read_text()
+    head, service = unit.split("[Service]", 1)
+    assert "RefuseManualStop=yes" in head
+    assert "RefuseManualStop" not in service
+
+
+def test_ctl_stop_cancels_an_activating_guest() -> None:
+    # An activating guest (auto-restart, kvm wait) is not "active" but must still be stopped:
+    # conflicts_stop runs in every state; the live-room check only for a running guest.
+    text = (SEALED / "sealed-guest-ctl.sh").read_text()
+    snippet = "    if unit_is_active; then\n      require_broker_ok\n    fi\n    conflicts_stop\n"
+    assert text.count(snippet) == 3

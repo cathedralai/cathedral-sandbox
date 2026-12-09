@@ -65,7 +65,7 @@ OnUnitActiveSec=1min
 [Install]
 WantedBy=timers.target
 UNITEOF
-# RefuseManualStop on a locked hotel so a direct manual stop or restart cannot
+# RefuseManualStop (a [Unit] option) on a locked hotel so a direct manual stop or restart cannot
 # bypass sealed-guest-ctl.sh. Never on an Escape slot (SEALED_ESCAPE_SLOT=1).
 # ROOM_DESTDIR prefixes /etc in installer behaviour tests.
 REFUSE_MANUAL=""
@@ -80,7 +80,7 @@ Wants=network-online.target
 # At most 5 starts in 15 min, then the unit stays failed for a person to look at.
 StartLimitIntervalSec=900
 StartLimitBurst=5
-[Service]
+${REFUSE_MANUAL}[Service]
 Type=simple
 # Custom guest hold guard (spec r9 5.10): no start while the hold marker says held; none without it.
 ExecStartPre=/bin/sh -c '[ ! -e $SEALED_DIR/custom-guest.hold ] || grep -q "[{,] *.state. *: *.kit_start." $SEALED_DIR/custom-guest.hold'
@@ -96,7 +96,7 @@ TimeoutStartSec=180
 Restart=on-failure
 RestartSec=15
 LimitMEMLOCK=infinity
-${REFUSE_MANUAL}[Install]
+[Install]
 WantedBy=multi-user.target
 UNITEOF
 if [ -z "${ROOM_DESTDIR:-}" ]; then

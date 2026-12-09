@@ -110,23 +110,32 @@ case "$ACTION" in
     exit 0
     ;;
   stop)
+    # The live-room check only applies to a running guest; a guest that is
+    # activating (auto-restart, kvm wait) holds no rooms but must still be
+    # stopped, so conflicts_stop always runs.
     if unit_is_active; then
       require_broker_ok
-      conflicts_stop
     fi
+    conflicts_stop
     ;;
   restart)
+    # The live-room check only applies to a running guest; a guest that is
+    # activating (auto-restart, kvm wait) holds no rooms but must still be
+    # stopped, so conflicts_stop always runs.
     if unit_is_active; then
       require_broker_ok
-      conflicts_stop
     fi
+    conflicts_stop
     systemctl start "$UNIT"
     ;;
   disable-now)
+    # The live-room check only applies to a running guest; a guest that is
+    # activating (auto-restart, kvm wait) holds no rooms but must still be
+    # stopped, so conflicts_stop always runs.
     if unit_is_active; then
       require_broker_ok
-      conflicts_stop
     fi
+    conflicts_stop
     systemctl disable "$UNIT"
     ;;
 esac
