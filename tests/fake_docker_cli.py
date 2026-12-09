@@ -99,10 +99,14 @@ def main(argv):
             flt = argv[argv.index("--filter") + 1]
             if flt.startswith("reference="):
                 pattern = flt[len("reference="):]
+        fmt = argv[argv.index("--format") + 1] if "--format" in argv else ""
         with Locked() as st:
             for ref in st["images"]:
                 if pattern is None or fnmatch.fnmatch(ref, pattern) or fnmatch.fnmatch(ref.split(":")[0], pattern):
-                    print(ref)
+                    if "{{.ID}}" in fmt:
+                        print(f"{ref} {image_id_for(ref, b)}")
+                    else:
+                        print(ref)
         return 0
 
     if cmd == "image" and argv[1] == "inspect":
