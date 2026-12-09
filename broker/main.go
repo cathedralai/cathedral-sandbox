@@ -394,6 +394,9 @@ type config struct {
 	// AutopilotAlarms: capacity floor and silent hotel alarms
 	// (autopilot_alarms.go, AB#1183). Absent: off. A reload applies it.
 	AutopilotAlarms *autopilotAlarmsConfig `json:"autopilot_alarms,omitempty"`
+	// AutopilotRemediate: safe closed-loop refill resume + per-hotel pause
+	// (autopilot_remediate.go). Absent: off. Never drains or deletes rooms.
+	AutopilotRemediate *autopilotRemediateConfig `json:"autopilot_remediate,omitempty"`
 	// UsageMeterEverySeconds: a running room gets a usage reading this
 	// often while hotel lists show it (usage_meter.go). 0: 60. The meter
 	// needs state_dir; without one it is off.
@@ -916,6 +919,9 @@ type broker struct {
 	// listSilentSaved: hotels that were listSilent across restart (list_silence_persist.go).
 	listSilentSaved  map[string]time.Time
 	listSilentSaveMu sync.Mutex // serialises hotel-list-silent.json writes outside b.mu
+	// autopilotPaused: hotels where set-and-forget remediate must not act
+	// (autopilot_remediate.go). Guarded by b.mu.
+	autopilotPaused map[string]bool
 
 	reservations map[string]reservationRecord
 
@@ -1083,6 +1089,7 @@ func loadBroker(path string) (*broker, error) {
 	b.loadConfigMaxSlots() // PATCHed max_slots of config file hotels (max_slots.go)
 	b.loadHoldPressure()   // create/fork wait pressure across restart (hold_persist.go)
 	b.loadListSilent()     // listSilent hotels across restart (list_silence_persist.go)
+	b.loadAutopilotPause() // per-hotel remediate pause (autopilot_remediate.go)
 	b.loadRefillLists()    // the images to pull back after a reboot (refill.go)
 	// PATCHed reservations of config file hotels (reservations.go, AB#982),
 	// before the lend state below, which wins over reserved_for.
@@ -1142,6 +1149,9 @@ func validateTopConfig(c config) error {
 		guestIDs[gc.ID] = true
 	}
 	if err := c.AutopilotAlarms.validate(guestIDs); err != nil {
+		return err
+	}
+	if err := c.AutopilotRemediate.validate(guestIDs); err != nil {
 		return err
 	}
 	if err := validateFreshMeasurements(c); err != nil {
@@ -4857,7 +4867,8 @@ func main() {
 		close(saved)
 	}()
 	go b.alerts.run(ctx)
-	go b.runAlarms(ctx) // autopilot alarms; idle without the config block (autopilot_alarms.go)
+	go b.runAlarms(ctx)    // autopilot alarms; idle without the config block (autopilot_alarms.go)
+	go b.runRemediate(ctx) // safe closed-loop refill; idle without autopilot_remediate
 	go b.usageMeter.run(ctx)
 	for _, h := range b.hotelList() {
 		b.startSync(ctx, h)

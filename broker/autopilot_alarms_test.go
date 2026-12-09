@@ -169,26 +169,28 @@ func TestAlarmFloorThroughThePassWithStartGrace(t *testing.T) {
 	}
 }
 
-func TestAlarmSilentHotelPagesAt15MinutesOnceAndClears(t *testing.T) {
+func TestAlarmSilentHotelWarnsAt2MinutesPagesAt10AndClears(t *testing.T) {
 	tc := alarmChain(t)
-	// The silence page with its default, 900 s; no floor in this test.
+	// Defaults: WARN at 2 min, CRIT page at 10 min; no floor in this test.
 	setAlarms(tc, &autopilotAlarmsConfig{FloorFreeRooms: -1, FloorFreePct: -1})
 	st := &alarmState{started: time.Now()}
 	silence(t, tc, "b") // out of placement: the existing rule (list_silence.go)
 	if n := admissibleOn(tc, "b"); n != 0 {
 		t.Fatalf("silent b offers %d rooms", n)
 	}
-	if l := tc.b.alarmLines(st, time.Now()); len(l) != 0 {
-		t.Fatalf("a page after 2 min of silence: %v", l)
-	}
-	ageListAnswer(tc, "b", 14*time.Minute)
-	if l := tc.b.alarmLines(st, time.Now()); len(l) != 0 {
-		t.Fatalf("a page after 14 min of silence: %v", l)
-	}
-	ageListAnswer(tc, "b", 15*time.Minute+time.Second)
+	// silence() ages listAnswered just past listSilentAfter (~2 min): WARN fires.
 	l := tc.b.alarmLines(st, time.Now())
-	if len(l) != 1 || !strings.HasPrefix(l[0], "HOTEL LIST SILENT: hotel b") || !strings.Contains(l[0], "15m") || !strings.Contains(l[0], "failed lists") {
-		t.Fatalf("page at 15 min: %v", l)
+	if len(l) != 1 || !strings.HasPrefix(l[0], "HOTEL LIST SILENT WARN: hotel b") || !strings.Contains(l[0], "failed lists") {
+		t.Fatalf("warn at 2 min: %v", l)
+	}
+	ageListAnswer(tc, "b", 9*time.Minute)
+	if l := tc.b.alarmLines(st, time.Now()); len(l) != 0 {
+		t.Fatalf("a CRIT page after 9 min of silence: %v", l)
+	}
+	ageListAnswer(tc, "b", 10*time.Minute+time.Second)
+	l = tc.b.alarmLines(st, time.Now())
+	if len(l) != 1 || !strings.HasPrefix(l[0], "HOTEL LIST SILENT: hotel b") || !strings.Contains(l[0], "10m") || !strings.Contains(l[0], "failed lists") {
+		t.Fatalf("page at 10 min: %v", l)
 	}
 	if l := tc.b.alarmLines(st, time.Now().Add(time.Minute)); len(l) != 0 {
 		t.Fatalf("a second page in the same silence: %v", l)
@@ -218,9 +220,9 @@ func TestAlarmsOffByDefaultAndSilentPageOff(t *testing.T) {
 	if l := tc.b.alarmLines(st, time.Now()); len(l) != 0 {
 		t.Fatalf("alarm lines with no config block: %v", l)
 	}
-	setAlarms(tc, &autopilotAlarmsConfig{SilentPageSeconds: -1, FloorFreeRooms: -1, FloorFreePct: -1})
+	setAlarms(tc, &autopilotAlarmsConfig{SilentAlertSeconds: -1, SilentPageSeconds: -1, FloorFreeRooms: -1, FloorFreePct: -1})
 	if l := tc.b.alarmLines(st, time.Now()); len(l) != 0 {
-		t.Fatalf("silent_page_seconds -1 paged: %v", l)
+		t.Fatalf("silent alert/page -1 still fired: %v", l)
 	}
 }
 
@@ -234,7 +236,10 @@ func TestAlarmsConfigValidation(t *testing.T) {
 		{FloorFreeRooms: 5}, // the same
 		{FloorFreeRooms: 5, FloorGuests: []string{"nope"}}, // unknown guest
 		{SilentPageSeconds: 60},                            // under the 120 s silence rule
+		{SilentAlertSeconds: 60},                           // under the 120 s silence rule
+		{SilentAlertSeconds: 300, SilentPageSeconds: 120}, // page before alert
 		{SilentPageSeconds: -2},
+		{SilentAlertSeconds: -2},
 		{EverySeconds: 1},
 		{FloorHoldSeconds: 7200},
 	}
@@ -245,7 +250,7 @@ func TestAlarmsConfigValidation(t *testing.T) {
 	}
 	good := []autopilotAlarmsConfig{{FloorFreeRooms: -1, FloorFreePct: -1}, {FloorGuests: []string{"g1"}, SilentPageSeconds: -1},
 		{FloorFreeRooms: -1, FloorFreePct: -1, FloorGuests: []string{"nope"}}, // no floor: the guest list is not read
-		{FloorGuests: []string{"g1"}, SilentPageSeconds: 900, EverySeconds: 30},
+		{FloorGuests: []string{"g1"}, SilentAlertSeconds: 120, SilentPageSeconds: 600, EverySeconds: 30},
 		{FloorGuests: []string{"g1"}, FloorFreeRooms: 8, FloorFreePct: 20, FloorHoldSeconds: 60}}
 	for _, c := range good {
 		if err := c.validate(guests); err != nil {
@@ -283,8 +288,8 @@ func TestReloadTurnsAlarmsOnAndOff(t *testing.T) {
 	}
 }
 
-// Toby's defaults (7 Dec): an empty block is the customer guest, 8 rooms or
-// 20% of slots, and the 15 minute silence page.
+// Defaults: empty block = customer guest, 8 rooms or 20% of slots, silence
+// WARN at 2 min and CRIT page at 10 min (hotel-operations checklist).
 func TestAlarmDefaults(t *testing.T) {
 	c := &autopilotAlarmsConfig{}
 	if g := c.floorGuests(); len(g) != 1 || g[0] != "cathedral-customer-sealed" {
@@ -293,8 +298,8 @@ func TestAlarmDefaults(t *testing.T) {
 	if c.floorRooms() != 8 || c.floorPct() != 20 || !c.floorOn() {
 		t.Fatalf("default floor: %d rooms, %v%%, on %v", c.floorRooms(), c.floorPct(), c.floorOn())
 	}
-	if c.silentPage() != 15*time.Minute || c.floorHold() != time.Minute || c.every() != 30*time.Second {
-		t.Fatalf("default page %s, hold %s, every %s", c.silentPage(), c.floorHold(), c.every())
+	if c.silentAlert() != 2*time.Minute || c.silentPage() != 10*time.Minute || c.floorHold() != time.Minute || c.every() != 30*time.Second {
+		t.Fatalf("default alert %s, page %s, hold %s, every %s", c.silentAlert(), c.silentPage(), c.floorHold(), c.every())
 	}
 	if err := c.validate(map[string]bool{"cathedral-customer-sealed": true}); err != nil {
 		t.Fatalf("empty block with the customer guest refused: %v", err)

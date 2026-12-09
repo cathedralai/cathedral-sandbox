@@ -5,7 +5,7 @@
 //
 //	GET    /v1/broker/hotels/<id>   the hotel document with its admission state
 //	POST   /v1/broker/hotels        {id, name, api, health, key, concurrency, labels, threads, ram_gib, sealed, max_slots, reserved_for, miner_hotkey, require_attestation, commitment}
-//	PATCH  /v1/broker/hotels/<id>   {drain, drain_notice, labels, reserved_for, reservation_ref, expect_generation, max_slots, lend}  (reserved_for null: back to the pool; lend and reclaim: lend.go; drain_notice: drain_notice.go; max_slots on config hotels: hotel-max-slots.json)
+//	PATCH  /v1/broker/hotels/<id>   {drain, drain_notice, labels, reserved_for, reservation_ref, expect_generation, max_slots, lend, autopilot_pause}  (reserved_for null: back to the pool; lend and reclaim: lend.go; drain_notice: drain_notice.go; max_slots on config hotels: hotel-max-slots.json; autopilot_pause: autopilot_remediate.go)
 //	                                (reservation_ref: only with reserved_for; expect_generation: 409 reservation_conflict unless it is the hotel's reservation_generation; reservations.go)
 
 //	DELETE /v1/broker/hotels/<id>   (only a hotel with no rooms; drain it first)
@@ -756,6 +756,9 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 		// custom_guest_hold.go (AB#1008): set and cleared by the API's fence
 		// route only. Operator only.
 		CustomGuestHold json.RawMessage `json:"custom_guest_hold"`
+		// autopilot_pause (autopilot_remediate.go): freeze set-and-forget
+		// remediation on this hotel. Operator only. Does not drain or touch rooms.
+		AutopilotPause *bool `json:"autopilot_pause"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if json.Unmarshal(raw, &req) != nil {
@@ -763,8 +766,20 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 		return
 	}
 	if enroller && (req.Drain == nil || !*req.Drain || req.MaxSlots != nil || req.Labels != nil || len(req.ReservedFor) != 0 || req.Lend != nil || req.AlertChatID != nil || len(req.MemFullPct) != 0 ||
-		req.ReservationRef != nil || req.ExpectGeneration != nil || req.PinOnly != nil || len(req.CustomGuestHold) != 0) {
+		req.ReservationRef != nil || req.ExpectGeneration != nil || req.PinOnly != nil || len(req.CustomGuestHold) != 0 || req.AutopilotPause != nil) {
 		writeErr(w, 403, "enroller_scope", "miner enrollment may only set drain=true, with or without a drain_notice")
+		return
+	}
+	// Pause-only PATCH: no drain/slots/lend path; never touches running rooms.
+	if req.AutopilotPause != nil && req.Drain == nil && req.MaxSlots == nil && req.Labels == nil &&
+		len(req.ReservedFor) == 0 && req.Lend == nil && len(req.DrainNotice) == 0 &&
+		req.AlertChatID == nil && len(req.MemFullPct) == 0 && req.ReservationRef == nil &&
+		req.ExpectGeneration == nil && req.PinOnly == nil && len(req.CustomGuestHold) == 0 {
+		if !b.setAutopilotPause(id, *req.AutopilotPause) {
+			writeErr(w, 404, "hotel_not_found", "no hotel "+id)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": id, "autopilot_pause": *req.AutopilotPause})
 		return
 	}
 	hr, herr := parseHoldRequest(req.CustomGuestHold)
