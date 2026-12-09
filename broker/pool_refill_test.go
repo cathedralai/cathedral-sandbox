@@ -216,6 +216,22 @@ func TestPoolRespectsSlotDiskAndMemoryBounds(t *testing.T) {
 		if n := len(pc.hotels["a"].creates()); n != 96 {
 			t.Fatalf("%d creates, want 96", n)
 		}
+		if v["pool_slot_share"] != 0.20 || v["pool_mem_share"] != 0.05 {
+			t.Fatalf("default shares in view: %v", v)
+		}
+	})
+	t.Run("480 slots with 0.30 share", func(t *testing.T) {
+		share := 0.30
+		pc := newPoolChain(t, []string{"a"}, func(c *config) { c.Hotels[0].PoolSlotShare = &share })
+		pc.hotels["a"].set(func(f *fakePoolHotel) { f.slots = 480 })
+		pc.up("a")
+		pc.target(200)
+		fillTo(pc, 200)
+		v := view(pc)
+		// 0.30 * 480 = 144
+		if c := pc.counts("a"); c.ready != 144 || v["bound"] != float64(144) || v["pool_slot_share"] != 0.30 {
+			t.Fatalf("0.30 share: %+v view %v; want 144 ready", c, v)
+		}
 	})
 	t.Run("1000 slots", func(t *testing.T) {
 		pc := newPoolChain(t, []string{"a"}, nil)

@@ -581,6 +581,11 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 		if c := h.cfg.ReadyRoomsCap; len(c) > 0 {
 			d["ready_rooms_cap"] = c
 		}
+		d["pool_slot_share"] = poolSlotShareOf(h)
+		d["pool_mem_share"] = poolMemShareOf(h)
+		if l := h.cfg.PoolKeepFreeMemGiB; l != nil {
+			d["pool_keep_free_mem_gib"] = *l
+		}
 		if off := b.poolStartOffKeysLocked(h); len(off) > 0 {
 			d["no_pool_start_keys"] = off // start keys get no pool create on a hotel without pool_start
 		}

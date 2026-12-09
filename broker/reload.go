@@ -23,8 +23,9 @@
 //     pull_outside_slot of a config file hotel (create_pull.go);
 //     refill_images and refill_stop_used_pct of a config file hotel
 //     (refill.go); mem_quota_admit of a config file hotel (quota_mem.go);
-//     pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap and
-//     disk_tier_alerts of a config file hotel (disk_tiers.go);
+//     pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap,
+//     pool_slot_share, pool_mem_share, pool_keep_free_mem_gib and
+//     disk_tier_alerts of a config file hotel (disk_tiers.go / pool.go);
 //     disk_declared_admit of a config file hotel (disk.go) and the top-level
 //     placement_mem_strategy (placement_bestfit.go), AB#1185;
 //     guard_key_sha256 of a config file hotel (restart_guard.go).
@@ -348,6 +349,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "hippius_admit_used_pct": true,
 				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_quota_admit": true, "mem_limit_reserve_gib": true,
 				"pool_stop_used_pct": true, "pool_release_used_pct": true, "disk_warn_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true,
+				"pool_slot_share": true, "pool_mem_share": true, "pool_keep_free_mem_gib": true,
 				"disk_declared_admit": true, "guard_key_sha256": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
@@ -578,14 +580,16 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		sum.HotelsRefillChanged = append(sum.HotelsRefillChanged, hc.ID)
 	}
 	// pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap,
-	// disk_tier_alerts, disk_warn_used_pct (disk_tiers.go): read by the pool
-	// and the health pass under b.mu, which this block holds. The pool's next
-	// step follows.
+	// disk_tier_alerts, disk_warn_used_pct (disk_tiers.go), plus pool_slot_share,
+	// pool_mem_share, pool_keep_free_mem_gib (pool.go): read by the pool under
+	// b.mu, which this block holds. The pool's next step follows.
 	for _, hc := range nc.Hotels {
 		o, ok := oldHotels[hc.ID]
 		if !ok || (diskLineEqual(o.PoolStopUsedPct, hc.PoolStopUsedPct) && diskLineEqual(o.PoolReleaseUsedPct, hc.PoolReleaseUsedPct) &&
 			diskLineEqual(o.DiskWarnUsedPct, hc.DiskWarnUsedPct) &&
-			maps.Equal(o.ReadyRoomsCap, hc.ReadyRoomsCap) && o.DiskTierAlerts == hc.DiskTierAlerts) {
+			maps.Equal(o.ReadyRoomsCap, hc.ReadyRoomsCap) && o.DiskTierAlerts == hc.DiskTierAlerts &&
+			diskLineEqual(o.PoolSlotShare, hc.PoolSlotShare) && diskLineEqual(o.PoolMemShare, hc.PoolMemShare) &&
+			diskLineEqual(o.PoolKeepFreeMemGiB, hc.PoolKeepFreeMemGiB)) {
 			continue
 		}
 		h := b.hotelByID(hc.ID)
@@ -598,6 +602,9 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		h.cfg.DiskWarnUsedPct = copyDiskLine(hc.DiskWarnUsedPct)
 		h.cfg.ReadyRoomsCap = maps.Clone(hc.ReadyRoomsCap)
 		h.cfg.DiskTierAlerts = hc.DiskTierAlerts
+		h.cfg.PoolSlotShare = copyDiskLine(hc.PoolSlotShare)
+		h.cfg.PoolMemShare = copyDiskLine(hc.PoolMemShare)
+		h.cfg.PoolKeepFreeMemGiB = copyDiskLine(hc.PoolKeepFreeMemGiB)
 		h.cfgMu.Unlock()
 		if !hc.DiskTierAlerts {
 			h.diskTiers.poolStopped = false

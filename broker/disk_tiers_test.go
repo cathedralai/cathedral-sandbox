@@ -183,6 +183,13 @@ func TestCheckPoolTierConfig(t *testing.T) {
 		{hotelConfig{ReadyRoomsCap: map[string]int{"node-22": 2}}, true},
 		{hotelConfig{ReadyRoomsCap: map[string]int{"nope": 2}}, false},
 		{hotelConfig{ReadyRoomsCap: map[string]int{"node-22": -1}}, false},
+		{hotelConfig{PoolSlotShare: tierPct(0.30), PoolMemShare: tierPct(0.075)}, true},
+		{hotelConfig{PoolSlotShare: tierPct(0.50)}, true},
+		{hotelConfig{PoolSlotShare: tierPct(0.51)}, false},
+		{hotelConfig{PoolMemShare: tierPct(0.26)}, false},
+		{hotelConfig{PoolSlotShare: tierPct(0)}, false},
+		{hotelConfig{PoolKeepFreeMemGiB: tierPct(32)}, true},
+		{hotelConfig{PoolKeepFreeMemGiB: tierPct(-1)}, false},
 	}
 	for i, c := range cases {
 		if err := checkPoolTierConfig(c.hc, rr); (err == nil) != c.ok {
@@ -200,6 +207,7 @@ func TestReloadDiskTierFields(t *testing.T) {
 	c := reloadBase(t, dir)
 	rg := newReloadRig(t, c)
 	c.Hotels[0].PoolStopUsedPct, c.Hotels[0].PoolReleaseUsedPct, c.Hotels[0].DiskWarnUsedPct, c.Hotels[0].DiskTierAlerts = tierPct(70), tierPct(75), tierPct(70), true
+	c.Hotels[0].PoolSlotShare, c.Hotels[0].PoolMemShare, c.Hotels[0].PoolKeepFreeMemGiB = tierPct(0.30), tierPct(0.075), tierPct(32)
 	st, doc := rg.reload(c, "operator-key")
 	if st != 200 {
 		t.Fatalf("reload: %d %v", st, doc)
@@ -211,7 +219,9 @@ func TestReloadDiskTierFields(t *testing.T) {
 	rg.b.mu.Lock()
 	defer rg.b.mu.Unlock()
 	if h.cfg.PoolStopUsedPct == nil || *h.cfg.PoolStopUsedPct != 70 || h.cfg.PoolReleaseUsedPct == nil || *h.cfg.PoolReleaseUsedPct != 75 ||
-		h.cfg.DiskWarnUsedPct == nil || *h.cfg.DiskWarnUsedPct != 70 || !h.cfg.DiskTierAlerts {
+		h.cfg.DiskWarnUsedPct == nil || *h.cfg.DiskWarnUsedPct != 70 || !h.cfg.DiskTierAlerts ||
+		h.cfg.PoolSlotShare == nil || *h.cfg.PoolSlotShare != 0.30 || h.cfg.PoolMemShare == nil || *h.cfg.PoolMemShare != 0.075 ||
+		h.cfg.PoolKeepFreeMemGiB == nil || *h.cfg.PoolKeepFreeMemGiB != 32 {
 		t.Fatalf("hotel cfg after reload: %+v", h.cfg)
 	}
 }

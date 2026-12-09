@@ -64,7 +64,7 @@ func (b *broker) poolCanSupplyKeyLocked(h *hotel, ph *poolHotel, k *poolKey, now
 	if b.admissibleFree(h, now) <= 0 || float64(poolFreeSlots(h)) < poolMinFreeShare*float64(h.slots) {
 		return false
 	}
-	return b.diskFits(h, k.diskGiB) && h.capByMemQuota(1, memGiBOf(k.resources), now) > 0
+	return b.diskFits(h, k.diskGiB) && h.capByMemQuota(1, memGiBOf(k.resources), now) > 0 && poolKeepFreeAllowsCreateLocked(h, poolKeyMemGiB(k), now)
 }
 
 // poolSpilloverCapLocked is the maximum ready rooms of key name that h may
