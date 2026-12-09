@@ -197,7 +197,14 @@ guest crash, unit restart, `SEALED_SKIP_BUILD=1` reinstall), not a roll.
 That is better than before (nothing outlived a restart) and a roll can no
 longer drop or strand data without the operator saying so.
 
-### Phase 2 (proposal, not built): attested rekey before a roll
+### Phase 2 (Option A — decision locked 9 Dec 2026): attested rekey before a roll
+
+Decision: Option A (guest→guest on the same chip). Option B (key outside the
+guest) rejected. Build starts switched off (`SEALED_DATA_HANDOVER=0`); first
+handover-capable roll carries no files; dead machine still loses the disk.
+Details: `docs/decisions/2026-12-09-auto-slots-and-key-handover.md`. Scaffold:
+`cathedral/data_successor.py` → `POST /room/data/successor` answers
+`501 handover_off` until the flag is on.
 
 LUKS2 holds up to 32 key slots, so one volume can carry a slot for the old
 build and one for the next. Only a guest of the next build on this chip can

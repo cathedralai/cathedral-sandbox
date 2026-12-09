@@ -6057,6 +6057,11 @@ class Handler(BaseHTTPRequestHandler):
             # signing route. The install key read needs no bearer, like the hotel key install key.
             status, out = volumes.handle(path, self.command, body, self.authorized())
             return self.reply(status, canonical(out))
+        successor = getattr(self.server, "data_successor", None)
+        if successor is not None and path in successor.PATHS:
+            # Option A key handover (SEALED_DATA_HANDOVER): off → 501 handover_off.
+            status, out = successor.handle(path, self.command, body, self.authorized())
+            return self.reply(status, canonical(out))
         if path == "/room/escape-plant-key":
             return self.handle_escape_plant_key(ledger)
         if path == "/room/escape-nonce":
@@ -8117,6 +8122,24 @@ def start_volumes(ledger, env):
     return volumes
 
 
+def start_data_successor(env):
+    """Option A disk-key handover routes. Always attached; answers 501 until SEALED_DATA_HANDOVER=1."""
+    if "/opt/pool-room/src" not in sys.path:
+        sys.path.insert(0, "/opt/pool-room/src")
+    # Repo checkout (tests / host tools): cathedral/ next to room-kit/.
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        from cathedral import data_successor
+        agent = data_successor.from_env(env)
+    except Exception as exc:  # noqa: BLE001 never block the receipts front
+        print(f"room-receipts: data successor NOT serving: {type(exc).__name__}: {exc}", flush=True)
+        return None
+    state = "on" if agent.enabled else "off (501 handover_off)"
+    print(f"room-receipts: data successor {state}", flush=True)
+    return agent
+
 def console_line(msg: str) -> None:
     """One line to stderr and to the console: the guest serial port, the one log the host operator can read."""
     print(msg, file=sys.stderr, flush=True)
@@ -8194,6 +8217,7 @@ def main() -> int:
             # The hotel keeps serving rooms; expose goes to the API (501) as with the flag off.
             print(f"room-receipts: guest ingress NOT serving: {exc}", flush=True)
     volumes = start_volumes(ledger, env)
+    data_successor = start_data_successor(env)
     if room_report_wanted():
         if ledger.sealed:
             ledger.room_reports = RoomReports(env.get("ROOM_ROOM_ATTEST_DIR") or DEFAULT_ROOM_ATTEST_DIR, ledger,
@@ -8215,6 +8239,7 @@ def main() -> int:
     if miner is None:
         srv = Server((host, int(port)), *args, look_seconds=look or None, **reaper)
         srv.volumes = volumes
+        srv.data_successor = data_successor
         if ledger.room_reports is not None:
             ledger.room_reports.start(srv.api_get)
             print(f"room-receipts: in-room reports on: {ledger.room_reports.root}/<room>/{ROOM_REPORT_SOCKET}",
@@ -8225,6 +8250,7 @@ def main() -> int:
     tls = TLSServer((tls_host, int(tls_port)), *args, tls_context=miner.tls_context(store), look_seconds=look or None,
                     **reaper)
     tls.volumes = volumes
+    tls.data_successor = data_successor
     if ledger.room_reports is not None:
         ledger.room_reports.start(tls.api_get)
     plain = Server((host, int(port)), *args, attestation_only=True)
