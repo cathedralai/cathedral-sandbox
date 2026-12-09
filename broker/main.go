@@ -313,6 +313,22 @@ type config struct {
 	// room's command routes (room_token_route.go). Off by default; on needs the
 	// key id and secret file above.
 	RoomTokenEnabled bool `json:"room_token_enabled,omitempty"`
+	// ViewerGrantsEnabled turns on Ed25519 viewer stream-grant verification,
+	// optional X-Cathedral-Viewer-Grant-ID tracking in proxyGuestPortWS, and
+	// POST /v1/broker/viewer-grants/revoke (viewer_grants.go). Off by default.
+	// A change needs a restart.
+	ViewerGrantsEnabled bool `json:"viewer_grants_enabled,omitempty"`
+	// ViewerGrantPublicKeys maps kid -> 32-byte Ed25519 public key (hex or
+	// base64) used to verify viewer stream grants (viewer_grants.go). Supports
+	// key rotation by holding multiple kids. Required when
+	// viewer_grants_enabled is true. A change needs a restart.
+	ViewerGrantPublicKeys map[string]string `json:"viewer_grant_public_keys,omitempty"`
+	// ViewerGrantProxyGuests optionally narrows which authenticated configured
+	// guests (e.g. the Polaris API proxy guest) may supply bare
+	// X-Cathedral-Viewer-Grant-ID without a signed X-Cathedral-Viewer-Grant-Token
+	// (viewer_grants.go). Empty: any authenticated non-self-serve, non-dedicated
+	// configured guest. A change needs a restart.
+	ViewerGrantProxyGuests []string `json:"viewer_grant_proxy_guests,omitempty"`
 	// MinerHotkeyCaps is the operator-approved maximum number of joined hotels
 	// per miner hotkey. Miner joins without an entry are refused.
 	MinerHotkeyCaps map[string]int `json:"miner_hotkey_caps,omitempty"`
@@ -828,6 +844,7 @@ type broker struct {
 	terminalWSIdle   time.Duration                   // idle close of a terminal socket; 0: defaultTerminalWSIdle (terminal_ws.go)
 	hostProbes       hostProbes                      // the last ledger read of each VM host (host_probe.go)
 	roomTokens       roomTokenSecrets                // console room token secrets by kid, read at start (room_token.go)
+	viewerGrants     *viewerGrantState               // Ed25519 stream-grant verifier and live-socket revocation registry (viewer_grants.go); nil when off
 	mu               sync.Mutex
 	hset             atomic.Pointer[hotelSet] // hotels; replaced as a whole when one joins or leaves (hotels.go)
 	hotelsMu         sync.Mutex               // serialises joins and leaves
@@ -1016,11 +1033,19 @@ func loadBroker(path string) (*broker, error) {
 	if err != nil {
 		return nil, err
 	}
+	viewerGrantKeys, err := loadViewerGrantKeys(c)
+	if err != nil {
+		return nil, err
+	}
+	var viewerGrants *viewerGrantState
+	if c.ViewerGrantsEnabled {
+		viewerGrants = newViewerGrantState(viewerGrantKeys, nil)
+	}
 	alerts, err := newAlerter(c.Alerts)
 	if err != nil {
 		return nil, err
 	}
-	b := &broker{cfgPath: path, cfg: c, alerts: alerts, guests: map[string]*guestState{}, byKey: map[string]*guestState{}, byUUID: map[string]*room{}, compat: newCompat(), answers: newAnswerPool(), nexec: newNativeExecs(), shares: map[string]*liveShare{}, started: time.Now(), roomTokens: roomTokens}
+	b := &broker{cfgPath: path, cfg: c, alerts: alerts, guests: map[string]*guestState{}, byKey: map[string]*guestState{}, byUUID: map[string]*room{}, compat: newCompat(), answers: newAnswerPool(), nexec: newNativeExecs(), shares: map[string]*liveShare{}, started: time.Now(), roomTokens: roomTokens, viewerGrants: viewerGrants}
 	b.freshEnforcement = freshGuestEnforcementFor(c)
 	b.nidem = openNativeIdemStore(c.NativeIdemStore, c.StateDir) // reads its answers in the background
 	for _, gc := range c.Guests {
@@ -1143,6 +1168,9 @@ func validateTopConfig(c config) error {
 		return err
 	}
 	if err := validateVMConfig(c); err != nil {
+		return err
+	}
+	if _, err := loadViewerGrantKeys(c); err != nil {
 		return err
 	}
 	guestIDs := map[string]bool{}
@@ -4604,6 +4632,10 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if p == "/v1/broker/ready-rooms" {
 		b.handleReadyRooms(w, r) // operator key only (pool_settings.go)
+		return
+	}
+	if p == "/v1/broker/viewer-grants/revoke" {
+		b.handleViewerGrantRevoke(w, r) // operator key only; 503 when disabled (viewer_grants.go)
 		return
 	}
 	if id, action, ok := meterRoute(p); ok {
