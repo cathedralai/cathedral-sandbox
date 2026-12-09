@@ -47,6 +47,8 @@ Routes it adds:
   GET /room/hotel-key-install-key  miner hotels only: the guest X25519 install key, signed
                                    by the attested receipt key
   POST /room/hotel-key             miner hotels only: install the per-hotel API key, sealed
+  POST /room/data/successor        sealed data key handover to the next build (Option A);
+                                   off unless SEALED_DATA_HANDOVER=1 (data_handover.py)
                                    to the install key and signed by a pinned control plane key
   POST /v1/sandboxes/<id>/sealed-secrets
                                    ROOM_SEALED_SECRETS=1 on a sealed guest only: one customer
@@ -6000,6 +6002,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_attest(ledger, body)
         if path == "/room/release-proof":
             return self.handle_release_proof(ledger, body)
+        if path == "/room/data/successor":
+            # Option A key handover (data_handover.py); off unless SEALED_DATA_HANDOVER=1.
+            return self.handle_data_successor(ledger, body)
         if self.command == "GET" and path == "/room/receipts":
             if not self.authorized():
                 return self.reply(401, b'{"error":"unauthorized"}')
@@ -6808,6 +6813,46 @@ class Handler(BaseHTTPRequestHandler):
                 return refusal, {}
             fields = {**fields, **launch_fields}
         return None, (fields if action == "create" else {})
+
+    def handle_data_successor(self, ledger: "Ledger", body: bytes | None):
+        """POST /room/data/successor: Option A sealed-data key handover to the next build.
+
+        Off by default (SEALED_DATA_HANDOVER!=1): 404. When on, verifies the
+        release-key approval and the successor's SNP offer, then seals the
+        volume key (full seal path lands with the rekey guest; this gate is
+        the fail-closed front).
+        """
+        if self.command != "POST":
+            return self.reply(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
+        try:
+            from sealed import data_handover as dh  # type: ignore
+        except ImportError:
+            try:
+                import data_handover as dh  # type: ignore
+            except ImportError:
+                # Kit layout: sealed/ next to room_receipts via path insert.
+                import importlib.util
+                import pathlib
+                path = pathlib.Path(__file__).resolve().parent / "sealed" / "data_handover.py"
+                spec = importlib.util.spec_from_file_location("data_handover", path)
+                dh = importlib.util.module_from_spec(spec)
+                assert spec.loader is not None
+                spec.loader.exec_module(dh)
+        if not dh.handover_enabled():
+            status, code, msg = dh.refusal_when_off()
+            return self.reply(status, canonical({"error": {"code": code, "message": msg}}))
+        if not self.authorized():
+            return self.reply(401, b'{"error":"unauthorized"}')
+        if not getattr(ledger, "sealed", False):
+            return self.reply(503, canonical({"error": {"code": "not_sealed", "message": "data handover needs a sealed hotel"}}))
+        # Switch is on: full verify+seal lands with the rekey guest tooling.
+        # Until then refuse closed so a partial enable cannot leak a key.
+        return self.reply(501, canonical({
+            "error": {
+                "code": "data_handover_not_ready",
+                "message": "SEALED_DATA_HANDOVER is on but the rekey guest seal path is not enabled in this build",
+            }
+        }))
 
     def handle_release_proof(self, ledger: "Ledger", body: bytes | None):
         """POST /room/release-proof: sign only the fixed release-proof statement."""
