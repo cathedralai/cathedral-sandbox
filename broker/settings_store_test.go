@@ -184,3 +184,34 @@ func TestSettingsStoreCorruptFailsClosed(t *testing.T) {
 		t.Fatalf("PATCH on corrupt store want 503, got %d", code)
 	}
 }
+
+// A PATCH without limit_factor means the default factor, before and after a
+// restart, even when the config file names another factor (review of #1082).
+func TestSettingsStorePatchFactorSameAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	c := reloadBase(t, dir)
+	enableSettingsStore(&c)
+	three := 3.0
+	for i := range c.Hotels {
+		if c.Hotels[i].ID == "h1" {
+			c.Hotels[i].AutoSlots = &autoSlotsConfig{Mode: autoSlotsModeOff, LimitFactor: &three}
+		}
+	}
+	rg := newReloadRig(t, c)
+
+	code, doc := patchBrokerSettings(t, rg.b, `{"hotels":{"h1":{"auto_slots":{"mode":"shadow"}}}}`)
+	if code != 200 {
+		t.Fatalf("PATCH: %d %v", code, doc)
+	}
+	if got := rg.b.hotelByID("h1").cfg.AutoSlots.factor(); got != 2 {
+		t.Fatalf("factor after PATCH: %v", got)
+	}
+	b2, err := loadBroker(rg.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := b2.hotelByID("h1").cfg.AutoSlots
+	if a == nil || a.mode() != "shadow" || a.factor() != 2 {
+		t.Fatalf("after restart want shadow factor 2, got %+v", a)
+	}
+}

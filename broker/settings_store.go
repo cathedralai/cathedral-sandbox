@@ -180,10 +180,10 @@ func (b *broker) applyStoredSettingsLocked() {
 			}
 		}
 		if changed {
-			cfg := cloneAutoSlots(h.cfg.AutoSlots)
-			if cfg == nil {
-				cfg = &autoSlotsConfig{}
-			}
+			// A stored PATCH replaces the whole auto_slots block, as the PATCH did at
+			// runtime and as reload does: no factor row means the default factor, not
+			// the config file's (else the factor flips across restart and reload).
+			cfg := &autoSlotsConfig{}
 			if mode != "" {
 				cfg.Mode = mode
 			}
