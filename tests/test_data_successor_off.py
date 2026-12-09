@@ -20,6 +20,7 @@ def test_default_env_is_off(monkeypatch):
     monkeypatch.delenv("SEALED_DATA_HANDOVER", raising=False)
     assert data_successor.handover_on({}) is False
     assert data_successor.handover_on({"SEALED_DATA_HANDOVER": "0"}) is False
+    assert data_successor.handover_on({"SEALED_DATA_HANDOVER": " 1"}) is False
     assert data_successor.handover_on({"SEALED_DATA_HANDOVER": "1"}) is True
 
 
@@ -28,6 +29,28 @@ def test_route_answers_handover_off_when_disabled():
     status, body = agent.handle("/room/data/successor", "POST", b"{}", True)
     assert status == 501
     assert body["error"]["code"] == "handover_off"
+
+
+def test_enabled_default_fails_closed_without_real_verifier():
+    called = False
+
+    def boom():
+        nonlocal called
+        called = True
+        return b"k" * 32
+
+    agent = data_successor.DataSuccessor(
+        enabled=True,
+        self_measurement="11" * 48,
+        self_chip_id="chip1",
+        self_policy=0x30000,
+        pinned_signers={b"p" * 32},
+        volume_key_provider=boom,
+    )
+    status, body = agent.handle("/room/data/successor", "POST", b"{}", True)
+    assert status == 501
+    assert body["error"]["code"] == "handover_not_ready"
+    assert called is False
 
 
 def test_enabled_verify_and_seal():

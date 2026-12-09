@@ -68,52 +68,75 @@ func (h *hotel) memLimitsHeld() int {
 	return n
 }
 
-// memLimitBudgetGiB is the ceiling for sum(limits) under the limit rule:
-// factor × effective RAM − reserve. Effective RAM is the lower of config
-// ram_gib and reported usable (when fresh). Factor is 1 with auto_slots off,
-// else auto_slots.limit_factor (default 2). Caller holds b.mu.
+// memLimitBudgetGiB is the ceiling for sum(limits) under the limit rule.
+// When auto_slots is off or shadow, the ceiling is byte-identical to main:
+// ram_gib - reserve (no reported-RAM substitution, no factor).
+// Only in auto_slots enforce mode does the ceiling use factor × usable RAM
+// (without double-subtracting the reserve already removed by usable).
+// Caller holds b.mu.
 func (h *hotel) memLimitBudgetGiB(now time.Time) float64 {
 	reserve := 0.0
 	if h.cfg.MemLimitReserveGiB != nil {
 		reserve = *h.cfg.MemLimitReserveGiB
 	}
-	ram := float64(h.cfg.RAMGiB)
+	if h.cfg.AutoSlots.mode() != autoSlotsModeEnforce {
+		return float64(h.cfg.RAMGiB) - reserve
+	}
+	return h.memLimitFactorBudgetGiB(now)
+}
+
+// memLimitFactorBudgetGiB computes the factor-expanded memory-limit budget
+// (used for admission only in enforce mode, and exposed in shadow mode).
+// Caller holds b.mu.
+func (h *hotel) memLimitFactorBudgetGiB(now time.Time) float64 {
+	reserve := 0.0
+	if h.cfg.MemLimitReserveGiB != nil {
+		reserve = *h.cfg.MemLimitReserveGiB
+	}
+	factor := h.cfg.AutoSlots.factor()
 	if rep := reportedCapacityOf(h, now); rep.Fresh && rep.RAMGiB > 0 {
-		usable := rep.RAMGiB - rep.KernelHeldGiB - math.Max(autoSlotsReserveFloorGiB, autoSlotsReservePct*rep.RAMGiB)
-		if usable > 0 && usable < ram {
-			ram = usable
-		} else if h.cfg.RAMGiB <= 0 && usable > 0 {
-			ram = usable
+		autoReserve := math.Max(autoSlotsReserveFloorGiB, autoSlotsReservePct*rep.RAMGiB)
+		usable := rep.RAMGiB - rep.KernelHeldGiB - autoReserve
+		if usable < 0 {
+			usable = 0
 		}
+		ram := usable
+		if h.cfg.RAMGiB > 0 && float64(h.cfg.RAMGiB) < ram {
+			ram = float64(h.cfg.RAMGiB)
+		}
+		// usable already subtracted autoReserve; only subtract any extra
+		// operator reserve above autoReserve so reserve is not subtracted twice.
+		extraReserve := math.Max(0, reserve-autoReserve)
+		return factor*ram - extraReserve
 	}
-	factor := 1.0
-	if h.cfg.AutoSlots.mode() != autoSlotsModeOff {
-		factor = h.cfg.AutoSlots.factor()
-	}
-	return factor*ram - reserve
+	return factor*float64(h.cfg.RAMGiB) - reserve
 }
 
 // memLimitsFree is the memory h may still give rooms under the limit rule.
-// ok is false when the rule is off. With the rule on and the room list unread
-// or no ram_gib (and no fresh report), nothing is free. Caller holds b.mu.
+// ok is false when the rule is off or not readable (the room list has not
+// answered since start, or no ram_gib). Byte-identical to main when
+// auto_slots is off or shadow. Caller holds b.mu.
 func (h *hotel) memLimitsFree() (free float64, ok bool) {
 	reserve := h.cfg.MemLimitReserveGiB
-	if reserve == nil {
+	if reserve == nil || h.roomsUnchecked || h.cfg.RAMGiB <= 0 {
 		return 0, false
 	}
-	if h.roomsUnchecked || (h.cfg.RAMGiB <= 0 && !reportedCapacityOf(h, time.Now()).Fresh) {
-		return 0, true
+	if h.cfg.AutoSlots.mode() != autoSlotsModeEnforce {
+		return float64(h.cfg.RAMGiB) - *reserve - float64(h.memLimitsHeld()), true
 	}
 	return h.memLimitBudgetGiB(time.Now()) - float64(h.memLimitsHeld()), true
 }
 
 // capByMemLimits is f capped at the rooms of memGiB (0: the hotel default)
-// that h's limit rule still takes; f unchanged when the rule is off. Caller
-// holds b.mu.
+// that h's limit rule still takes; f unchanged when the rule is off. Fails
+// closed (0) when the rule is on and memory cannot be read. Caller holds b.mu.
 func (h *hotel) capByMemLimits(f, memGiB int) int {
+	if h.cfg.MemLimitReserveGiB == nil {
+		return f
+	}
 	free, ok := h.memLimitsFree()
 	if !ok {
-		return f
+		return 0
 	}
 	return min(f, max(int(math.Floor(free/float64(roomMemGiB(memGiB)))), 0))
 }

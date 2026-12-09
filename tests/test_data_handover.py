@@ -18,6 +18,7 @@ import data_handover as dh  # noqa: E402
 def test_handover_off_by_default():
     assert dh.handover_enabled({}) is False
     assert dh.handover_enabled({"SEALED_DATA_HANDOVER": "0"}) is False
+    assert dh.handover_enabled({"SEALED_DATA_HANDOVER": " 1"}) is False
     assert dh.handover_enabled({"SEALED_DATA_HANDOVER": "1"}) is True
 
 
@@ -115,4 +116,4 @@ def test_seal_volume_key_envelope():
 
 def test_refusal_when_off():
     status, code, _ = dh.refusal_when_off()
-    assert status == 404 and code == "data_handover_off"
+    assert status == 501 and code == "handover_off"

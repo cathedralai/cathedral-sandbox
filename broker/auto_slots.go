@@ -90,7 +90,7 @@ type reportedCapacity struct {
 
 // reportedCapacityOf parses h.resources into usable figures. Caller holds b.mu.
 func reportedCapacityOf(h *hotel, now time.Time) reportedCapacity {
-	out := reportedCapacity{At: now, Source: "none"}
+	out := reportedCapacity{At: h.resourcesAt, Source: "none"}
 	if h.resources == nil {
 		return out
 	}
@@ -117,21 +117,22 @@ func reportedCapacityOf(h *hotel, now time.Time) reportedCapacity {
 	if doc.Disk != nil && doc.Disk.TotalBytes != nil && *doc.Disk.TotalBytes > 0 {
 		out.DiskGiB = *doc.Disk.TotalBytes / float64(1<<30)
 	}
-	out.Fresh = true
+	out.Fresh = !h.resourcesAt.IsZero() && now.Sub(h.resourcesAt) <= autoSlotsReportMaxAge
 	return out
 }
 
 // autoSlotLimit is one computed slot ceiling.
 type autoSlotLimit struct {
-	Limit      int              `json:"limit"`
-	UsableGiB  float64          `json:"usable_gib"`
-	ByRAM      int              `json:"by_ram"`
-	ByDisk     int              `json:"by_disk"` // -1: disk unknown
-	HotelSlots int              `json:"hotel_slots"`
-	Mode       string           `json:"mode"`
-	Factor     float64          `json:"limit_factor"`
-	Reported   reportedCapacity `json:"reported"`
-	Applied    bool             `json:"applied"` // enforce changed slots this pass
+	Limit           int              `json:"limit"`
+	UsableGiB       float64          `json:"usable_gib"`
+	ShadowBudgetGiB float64          `json:"shadow_budget_gib,omitempty"`
+	ByRAM           int              `json:"by_ram"`
+	ByDisk          int              `json:"by_disk"` // -1: disk unknown
+	HotelSlots      int              `json:"hotel_slots"`
+	Mode            string           `json:"mode"`
+	Factor          float64          `json:"limit_factor"`
+	Reported        reportedCapacity `json:"reported"`
+	Applied         bool             `json:"applied"` // enforce changed slots this pass
 }
 
 // computeSlotLimit returns the automatic slot ceiling for h. hotelSlots is
@@ -157,6 +158,7 @@ func computeSlotLimit(h *hotel, hotelSlots int, now time.Time) autoSlotLimit {
 		usable = 0
 	}
 	out.UsableGiB = usable
+	out.ShadowBudgetGiB = h.memLimitFactorBudgetGiB(now)
 	// Factor expands how many limit-GiB fit in usable (decision a).
 	byRAM := int(math.Floor(usable * factor / autoSlotsGiBPerSlot))
 	out.ByRAM = byRAM
@@ -181,21 +183,58 @@ func computeSlotLimit(h *hotel, hotelSlots int, now time.Time) autoSlotLimit {
 	return out
 }
 
-// applyAutoSlotsLocked stores the computed limit and, in enforce mode with a
-// fresh report, lowers slots to it (never raises above the hotel's offer).
-// Caller holds b.mu. Returns whether slots were resized.
+// applyAutoSlotsLocked stores the computed limit and, in enforce mode, lowers
+// slots to it (never raises above the hotel's offer, never lowers below rooms
+// currently in use, never resizes to 0, and keeps the last enforced limit when
+// a report is missing or stale). Caller holds b.mu. Returns whether slots were
+// resized.
 func (h *hotel) applyAutoSlotsLocked(hotelSlots int, now time.Time) (autoSlotLimit, bool) {
+	prev := h.autoSlots
 	lim := computeSlotLimit(h, hotelSlots, now)
-	h.autoSlots = lim
-	if lim.Mode != autoSlotsModeEnforce || !lim.Reported.Fresh {
+	if lim.Mode != autoSlotsModeEnforce {
+		h.autoSlots = lim
 		return lim, false
 	}
+	inUse := len(h.rooms)
+	if !lim.Reported.Fresh {
+		// With no fresh report the last enforced limit stays and never rises.
+		if prev.Applied && prev.Limit > 0 {
+			keep := prev.Limit
+			if keep < inUse {
+				keep = inUse
+			}
+			if keep < hotelSlots && keep > 0 {
+				h.resize(keep)
+				lim.Limit = keep
+				lim.Applied = true
+				h.autoSlots = lim
+				return lim, true
+			}
+		}
+		h.autoSlots = lim
+		return lim, false
+	}
+	target := lim.Limit
+	if target <= 0 {
+		// resize(0) is a no-op; treat computed 0 as no change so offered slots
+		// stay consistent with placement.
+		h.autoSlots = lim
+		return lim, false
+	}
+	if target < inUse {
+		target = inUse
+	}
+	if hotelSlots > 0 && target > hotelSlots {
+		target = hotelSlots
+	}
+	lim.Limit = target
 	// Never raise: only lower hotel-reported slots (and respect max_slots already in lim).
-	if lim.Limit < hotelSlots && lim.Limit >= 0 {
-		h.resize(lim.Limit)
+	if target < hotelSlots && target > 0 {
+		h.resize(target)
 		lim.Applied = true
 		h.autoSlots = lim
 		return lim, true
 	}
+	h.autoSlots = lim
 	return lim, false
 }
