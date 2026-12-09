@@ -84,7 +84,11 @@ const (
 	attestRetry        = 5 * time.Second // a hotel that failed is asked again this often
 	snpReportMinLen    = 0x4A0
 	snpPolicyDebugBit  = 1 << 19
+	admParallel        = 8 // concurrent background hotel admission checks across the broker
 )
+
+// admSem bounds concurrent background admission checks across hotels (SB-05).
+var admSem = make(chan struct{}, admParallel)
 
 // admission is the attestation state of a hotel. Guarded by broker.mu.
 type admission struct {
@@ -114,6 +118,9 @@ type admission struct {
 	// strictWarn is what strict admission would have refused this pass for
 	// in "warn" mode (strict_admission.go); "" when nothing.
 	strictWarn string
+	// running is true while a syncAdmission check for this hotel is in flight
+	// (single flight per hotel, matching freshProof.running).
+	running bool
 }
 
 // errChipInUse is a check that passed for a chip another admitted hotel has.
@@ -315,7 +322,7 @@ func (b *broker) checkAttestation(ctx context.Context, h *hotel) (admission, err
 	}
 	// Dedicated customer Q3: optional membership in the published signed sealed-hotels list.
 	if b.cfg.SignedMeasurementsAdmission {
-		b.refreshSignedMeasurements()
+		b.refreshSignedMeasurements(ctx)
 		ok, why := measurementAllowed(h.cfg.ID, res.measurement, b.sealedMeasurements(), true)
 		if !ok {
 			return admission{}, fmt.Errorf("signed measurements: %s", why)
@@ -357,7 +364,7 @@ func (b *broker) checkAttestation(ctx context.Context, h *hotel) (admission, err
 	}
 	// strict_signed_measurements (strict_admission.go): off by default.
 	if st.mode != strictOff {
-		if err := b.strictCheck(h, st, att.Report, prev, res, time.Now().UTC()); err != nil {
+		if err := b.strictCheckCtx(ctx, h, st, att.Report, prev, res, time.Now().UTC()); err != nil {
 			if st.mode == strictEnforce {
 				return admission{}, err
 			}
@@ -631,21 +638,37 @@ func (b *broker) noteAttestation(h *hotel, res admission, err error, now time.Ti
 }
 
 // syncAdmission runs the attestation step of the sync loop for h.
+// Single-flight per hotel and bounded across hotels by admSem; never holds b.mu
+// across remote attestation, signed-list, or AMD KDS calls.
 func (b *broker) syncAdmission(ctx context.Context, h *hotel, healthOK bool) {
 	b.mu.Lock()
-	due := healthOK && b.attestDue(h, time.Now())
+	due := healthOK && !h.adm.running && b.attestDue(h, time.Now())
+	if due {
+		h.adm.running = true
+	}
 	b.mu.Unlock()
 	if !due {
+		return
+	}
+	select {
+	case admSem <- struct{}{}:
+		defer func() { <-admSem }()
+	case <-ctx.Done():
+		b.mu.Lock()
+		h.adm.running = false
+		b.mu.Unlock()
 		return
 	}
 	gen := b.admGen.Load()
 	res, err := b.checkAttestation(ctx, h)
 	b.mu.Lock()
 	// A reload changed the admission lists while this check ran with the
-	// old ones: drop it; checkedAt was cleared, so the next tick checks again.
-	if b.admGen.Load() == gen {
+	// old ones, or the hotel sync loop was stopped: drop it; checkedAt was
+	// cleared on reload, so the next tick checks again.
+	if b.admGen.Load() == gen && ctx.Err() == nil {
 		b.noteAttestation(h, res, err, time.Now())
 	}
+	h.adm.running = false
 	b.mu.Unlock()
 	b.saveEscapeSlotsIfDirty()
 }

@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
@@ -25,7 +26,10 @@ import (
 	"time"
 )
 
-const signedMeasurementsSchema = "cathedral_sealed_hotels_v1"
+const (
+	signedMeasurementsSchema       = "cathedral_sealed_hotels_v1"
+	signedMeasurementsRefreshEvery = 30 * time.Second // <= 1 min fetch bound (AB#382 Decision 3)
+)
 
 // Default pin for sealed-hotels-local-1 (same as room-kit/verify_sealed_hotels.py).
 var defaultSignedMeasurementPins = map[string]signedMeasurementPin{
@@ -66,6 +70,9 @@ type signedMeasurementsCache struct {
 	all      []string
 	loadedAt time.Time
 	source   string
+	tryURL   string
+	lastTry  time.Time
+	inflight chan struct{}
 }
 
 var signedMeas = &signedMeasurementsCache{}
@@ -308,6 +315,10 @@ func (c *signedMeasurementsCache) hotelsForChip(chipID string) []string {
 }
 
 func fetchSignedMeasurements(url string) ([]byte, error) {
+	return fetchSignedMeasurementsCtx(context.Background(), url)
+}
+
+func fetchSignedMeasurementsCtx(ctx context.Context, url string) ([]byte, error) {
 	if strings.HasPrefix(url, "file:") {
 		return os.ReadFile(strings.TrimPrefix(url, "file:"))
 	}
@@ -315,7 +326,11 @@ func fetchSignedMeasurements(url string) ([]byte, error) {
 		return os.ReadFile(url)
 	}
 	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -327,25 +342,63 @@ func fetchSignedMeasurements(url string) ([]byte, error) {
 }
 
 // refreshSignedMeasurements loads and verifies the signed list when configured.
-func (b *broker) refreshSignedMeasurements() {
+// Refreshes are coalesced (single-flight) and bounded by signedMeasurementsRefreshEvery
+// (30 s, within AB#382's 1-minute fetch bound) with zero locks held across network I/O.
+func (b *broker) refreshSignedMeasurements(ctx context.Context) {
 	url := strings.TrimSpace(b.cfg.SignedMeasurementsURL)
 	if url == "" || !b.cfg.SignedMeasurementsAdmission {
 		return
 	}
-	raw, err := fetchSignedMeasurements(url)
-	if err != nil {
-		log.Printf("signed measurements: fetch failed (%v); keeping prior cache / local pin fallback", err)
+	c := signedMeas
+	for {
+		now := time.Now().UTC()
+		c.mu.Lock()
+		if c.tryURL == url && !c.lastTry.IsZero() && now.Sub(c.lastTry) < signedMeasurementsRefreshEvery && c.inflight == nil {
+			c.mu.Unlock()
+			return
+		}
+		if c.inflight != nil {
+			wait := c.inflight
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return
+			}
+		}
+		done := make(chan struct{})
+		c.inflight = done
+		c.mu.Unlock()
+
+		raw, err := fetchSignedMeasurementsCtx(ctx, url)
+		if err == nil {
+			if err = verifySignedMeasurements(raw, pinsFor(&b.cfg), time.Now().UTC()); err == nil {
+				err = c.load(raw, url)
+			}
+		}
+		var nHotels int
+		c.mu.Lock()
+		if err == nil {
+			nHotels = len(c.byHotel)
+		}
+		if ctx.Err() == nil {
+			c.lastTry = time.Now().UTC()
+			c.tryURL = url
+		}
+		c.inflight = nil
+		close(done)
+		c.mu.Unlock()
+
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("signed measurements: refresh failed (%v); keeping prior cache / local pin fallback", err)
+			}
+			return
+		}
+		log.Printf("signed measurements: verified and loaded %d hotels from %s", nHotels, url)
 		return
 	}
-	if err := verifySignedMeasurements(raw, pinsFor(&b.cfg), time.Now().UTC()); err != nil {
-		log.Printf("signed measurements: verify failed (%v); keeping prior cache / local pin fallback", err)
-		return
-	}
-	if err := signedMeas.load(raw, url); err != nil {
-		log.Printf("signed measurements: load failed (%v); keeping prior cache / local pin fallback", err)
-		return
-	}
-	log.Printf("signed measurements: verified and loaded %d hotels from %s", len(signedMeas.byHotel), url)
 }
 
 // measurementAllowed reports whether measurement may admit hotelID. When the

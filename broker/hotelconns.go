@@ -47,12 +47,14 @@ const (
 
 // connGate is one hotel's data connection slots.
 type connGate struct {
-	slots   chan struct{}
-	wait    time.Duration // < 0: no bound of its own (the call's deadline only)
-	waiting atomic.Int64  // calls waiting for a slot now
-	waits   atomic.Int64  // calls that had to wait, since start
-	refused atomic.Int64  // calls that gave up after the bound (errHotelBusy), since start
-	lastLog atomic.Int64  // unix ns of the last wait log line
+	slots        chan struct{}
+	longSlots    chan struct{} // nil when data_conn_short_reserve == 0 (default off); cap = cap(slots) - shortReserve
+	shortReserve int
+	wait         time.Duration // < 0: no bound of its own (the call's deadline only)
+	waiting      atomic.Int64  // calls waiting for a slot now
+	waits        atomic.Int64  // calls that had to wait, since start
+	refused      atomic.Int64  // calls that gave up after the bound (errHotelBusy), since start
+	lastLog      atomic.Int64  // unix ns of the last wait log line
 }
 
 // dataConns is the hotel's data pool size: "data_conns", or concurrency + 64.
@@ -71,10 +73,18 @@ func newConnGate(hc hotelConfig) *connGate {
 	case hc.DataConnWaitSeconds > 0:
 		wait = time.Duration(hc.DataConnWaitSeconds) * time.Second
 	}
-	return &connGate{slots: make(chan struct{}, dataConns(hc)), wait: wait}
+	total := dataConns(hc)
+	reserve := hc.DataConnShortReserve
+	var longSlots chan struct{}
+	if reserve > 0 && reserve < total {
+		longSlots = make(chan struct{}, total-reserve)
+	} else {
+		reserve = 0
+	}
+	return &connGate{slots: make(chan struct{}, total), longSlots: longSlots, shortReserve: reserve, wait: wait}
 }
 
-// checkDataConnConfig validates the two pool fields of a config or join.
+// checkDataConnConfig validates the pool fields of a config or join.
 func checkDataConnConfig(hc hotelConfig) error {
 	if hc.DataConns < 0 || hc.DataConns > maxDataConns {
 		return fmt.Errorf("data_conns must be 0 (concurrency + 64) to %d", maxDataConns)
@@ -82,7 +92,33 @@ func checkDataConnConfig(hc hotelConfig) error {
 	if hc.DataConnWaitSeconds < -1 || hc.DataConnWaitSeconds > maxDataConnWaitSecs {
 		return fmt.Errorf("data_conn_wait_seconds must be -1 (until the call's deadline), 0 (10 s) or up to %d", maxDataConnWaitSecs)
 	}
+	total := dataConns(hc)
+	if hc.DataConns == 0 && hc.Concurrency <= 0 {
+		total = 16 + 64
+	}
+	if hc.DataConnShortReserve < 0 || hc.DataConnShortReserve >= total {
+		return fmt.Errorf("data_conn_short_reserve must be 0 (off) or less than data_conns (%d)", total)
+	}
 	return nil
+}
+
+// isLongHotelOp classifies hotel /v1/ calls that can hold a data connection
+// for minutes or hours (execs, exec long-polls, image pulls, snapshot
+// build/offload). When data_conn_short_reserve > 0, these calls are capped to
+// data_conns - data_conn_short_reserve so short room CRUD calls (create,
+// delete, status, heartbeat, claim, receipts) always retain dedicated slots.
+func isLongHotelOp(method, path string) bool {
+	switch {
+	case method == http.MethodPost && (strings.HasSuffix(path, "/exec") ||
+		strings.HasSuffix(path, "/execs") ||
+		path == "/v1/images/prefetch" ||
+		strings.HasSuffix(path, "/snapshot") ||
+		strings.HasSuffix(path, "/offload")):
+		return true
+	case method == http.MethodGet && strings.Contains(path, "/execs/"):
+		return true
+	}
+	return false
 }
 
 type connWaitKey struct{}
@@ -107,13 +143,38 @@ func noConnWait(ctx context.Context) context.Context {
 // acquire takes a data connection slot. release gives it back; call it once,
 // after the answer body is read and closed.
 func (g *connGate) acquire(ctx context.Context, hotelID string) (release func(), err error) {
-	release = func() { <-g.slots }
-	select {
-	case g.slots <- struct{}{}:
-		return release, nil
-	default:
+	return g.acquireFor(ctx, hotelID, false)
+}
+
+// acquireFor takes a data connection slot for a short or long hotel operation.
+// When short-op reservation is off (g.longSlots == nil, default), both classes
+// share g.slots identically. When on, long ops acquire g.longSlots before
+// g.slots so shortReserve slots in g.slots stay free for short control/CRUD ops.
+func (g *connGate) acquireFor(ctx context.Context, hotelID string, longOp bool) (release func(), err error) {
+	useLong := longOp && g.longSlots != nil
+	gotLong := false
+	if !useLong {
+		select {
+		case g.slots <- struct{}{}:
+			return func() { <-g.slots }, nil
+		default:
+		}
+	} else {
+		select {
+		case g.longSlots <- struct{}{}:
+			gotLong = true
+			select {
+			case g.slots <- struct{}{}:
+				return func() { <-g.slots; <-g.longSlots }, nil
+			default:
+			}
+		default:
+		}
 	}
 	if ctx.Value(connNoWaitKey{}) != nil {
+		if gotLong {
+			<-g.longSlots
+		}
 		return nil, errHotelBusy
 	}
 	g.waits.Add(1)
@@ -134,16 +195,49 @@ func (g *connGate) acquire(ctx context.Context, hotelID string) (release func(),
 		defer t.Stop()
 		deadline = t.C
 	}
+	if useLong && !gotLong {
+		select {
+		case g.longSlots <- struct{}{}:
+			gotLong = true
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-bound:
+			g.refused.Add(1)
+			g.logWait(hotelID, true)
+			return nil, errHotelBusy
+		case <-deadline:
+			return nil, errCreateDeadline
+		}
+		// Fast check before blocking on g.slots so an immediately-free slot
+		// cannot lose a tie to a simultaneously-expired timer.
+		select {
+		case g.slots <- struct{}{}:
+			return func() { <-g.slots; <-g.longSlots }, nil
+		default:
+		}
+	}
 	select {
 	case g.slots <- struct{}{}:
-		return release, nil
+		if gotLong {
+			return func() { <-g.slots; <-g.longSlots }, nil
+		}
+		return func() { <-g.slots }, nil
 	case <-ctx.Done():
+		if gotLong {
+			<-g.longSlots
+		}
 		return nil, ctx.Err()
 	case <-bound:
+		if gotLong {
+			<-g.longSlots
+		}
 		g.refused.Add(1)
 		g.logWait(hotelID, true)
 		return nil, errHotelBusy
 	case <-deadline:
+		if gotLong {
+			<-g.longSlots
+		}
 		return nil, errCreateDeadline
 	}
 }
@@ -164,8 +258,13 @@ func (g *connGate) logWait(hotelID string, refused bool) {
 
 // stats is the gate's part of /v1/broker/stats.
 func (g *connGate) stats() map[string]any {
-	return map[string]any{"data_conns": cap(g.slots), "conns_in_use": len(g.slots), "conns_waiting": g.waiting.Load(),
+	d := map[string]any{"data_conns": cap(g.slots), "conns_in_use": len(g.slots), "conns_waiting": g.waiting.Load(),
 		"conn_waits": g.waits.Load(), "conn_refused": g.refused.Load()}
+	if g.shortReserve > 0 {
+		d["data_conn_short_reserve"] = g.shortReserve
+		d["long_conns_in_use"] = len(g.longSlots)
+	}
+	return d
 }
 
 const hotelBusyMessage = " has no free connection; nothing was sent to it, retry shortly"

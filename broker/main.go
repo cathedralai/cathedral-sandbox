@@ -58,9 +58,11 @@ type hotelConfig struct {
 	// DataConns: data connections to the hotel (room calls; each exec holds
 	// one for its run). 0: concurrency + 64. DataConnWaitSeconds: how long a
 	// call waits for a free one before 503 sold_out; 0: 10 s, -1: until the
-	// call's own deadline (hotelconns.go, AB#819).
-	DataConns           int `json:"data_conns,omitempty"`
-	DataConnWaitSeconds int `json:"data_conn_wait_seconds,omitempty"`
+	// call's own deadline (hotelconns.go, AB#819). DataConnShortReserve: opt-in
+	// slots reserved for short room CRUD ops (default 0: off, SB-12).
+	DataConns            int `json:"data_conns,omitempty"`
+	DataConnWaitSeconds  int `json:"data_conn_wait_seconds,omitempty"`
+	DataConnShortReserve int `json:"data_conn_short_reserve,omitempty"`
 	// Labels describe the hotel, for example {"sealed": "true"}. A guest can
 	// ask for rooms only on hotels with (or without) some labels.
 	Labels   map[string]string `json:"labels"`
@@ -1438,7 +1440,7 @@ func (h *hotel) doHeadersMaxSend(ctx context.Context, base, method, path string,
 	// port, which has its own connections, and are not gated. The slot is held
 	// until the body below is read and closed (defers run last in, first out).
 	if !strings.HasPrefix(path, "/room/") {
-		releaseConn, err := h.conns.acquire(ctx, h.cfg.ID)
+		releaseConn, err := h.conns.acquireFor(ctx, h.cfg.ID, isLongHotelOp(method, path))
 		if err != nil {
 			return 0, nil, nil, noop, err
 		}
@@ -2214,6 +2216,9 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			ra, _ := strconv.Atoi(hdr.Get("Retry-After"))
 			if ra <= 0 {
 				ra = 2
+			}
+			if ra > maxHotelRetryAfter {
+				ra = maxHotelRetryAfter
 			}
 			b.restHotelLocked(h, time.Duration(ra)*time.Second, g, "answered 429")
 			reasons[h] = hotelRefusalReason(429, out, nil)
@@ -3880,8 +3885,31 @@ type healthDoc struct {
 	PoolStart *int `json:"pool_start"`
 }
 
+// syncHotel runs one full synchronous hotel tick (guest TLS pin, health/quota/
+// room-list sync, and attestation/fresh/lent/probation steps). Direct unit test
+// callers use it for deterministic single-step ticks; the live syncLoop runs
+// syncHotelHealth on the 2 s ticker and decouples the slow attestation steps
+// onto a per-hotel single-flight async worker (SB-05).
 func (b *broker) syncHotel(ctx context.Context, h *hotel) {
-	b.syncGuestPin(ctx, h) // a guest_tls hotel: no keyed call before its TLS key is verified
+	b.syncGuestPin(ctx, h)
+	healthOK := b.syncHotelHealth(ctx, h)
+	b.syncHotelAttest(ctx, h, healthOK)
+}
+
+// syncHotelAttest runs the slow attestation/admission steps for h in order:
+// admission -> fresh report -> lent baseline -> probation sample. Caller must
+// not hold b.mu.
+func (b *broker) syncHotelAttest(ctx context.Context, h *hotel, healthOK bool) {
+	b.syncAdmission(ctx, h, healthOK)
+	b.syncFresh(ctx, h, healthOK)
+	b.fillLentBaseline(ctx, h, healthOK)
+	b.sampleProbation(h)
+}
+
+// syncHotelHealth runs one fast health, quota, and room-list poll for h. It
+// never runs AMD KDS verification, signed-list HTTP fetches, or fresh
+// attestation, so external verifier stalls cannot age h.lastOK past okWindow.
+func (b *broker) syncHotelHealth(ctx context.Context, h *hotel) bool {
 	var hd healthDoc
 	t0 := time.Now()
 	herr := h.getJSON(ctx, h.cfg.Health, "/room/health", nil, &hd)
@@ -3915,11 +3943,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	listAsked := time.Now() // a hold ends only on a list asked for after it (allowance.go)
 	lerr := h.getJSON(ctx, h.cfg.API, "/v1/sandboxes", nil, &list)
 	listedAt := time.Now()
-	defer b.sampleProbation(h) // registered first, so it runs last: after the health and attestation steps
-	defer b.fillLentBaseline(ctx, h, herr == nil)
-	defer b.syncFresh(ctx, h, herr == nil)     // after admission: a miner hotel's fresh report (fresh_attest.go)
-	defer b.syncAdmission(ctx, h, herr == nil) // after the health state below is stored
-	forced := false                            // the fail-closed check below made the hotel lent: save it once b.mu is free
+	forced := false // the fail-closed check below made the hotel lent: save it once b.mu is free
 	defer func() {
 		if forced {
 			b.saveLendStateLogged(h)
@@ -4060,7 +4084,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	// Slot delivery credits only a trusted health report this tick (AB#331).
 	b.recordDelivery(h, offered, now, slotsTrusted) // before the room list return: a failed list does not stop the count
 	if lerr != nil {
-		return
+		return herr == nil
 	}
 	seen := make(map[string]bool, len(list.Sandboxes))
 	leftover := map[string]bool{} // recorded unreaped requests that still list a room
@@ -4187,14 +4211,67 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	forced = b.checkReservedRooms(h)
 	h.roomsUnchecked = false
 	b.listedLocked(h) // the metered recount of a joined hotel (allowance.go)
+	return herr == nil
+}
+
+// syncLoopIntervalNs overrides syncLoop's 2 s poll interval in tests (0 -> 2 s).
+var syncLoopIntervalNs atomic.Int64
+
+func syncLoopInterval() time.Duration {
+	if ns := syncLoopIntervalNs.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return 2 * time.Second
 }
 
 func (b *broker) syncLoop(ctx context.Context, h *hotel) {
 	defer close(h.syncDone)
-	t := time.NewTicker(2 * time.Second)
+	// Per-hotel single-flight async attestation worker (SB-05). Health polling
+	// stays on the 2 s ticker while AMD KDS, signed-list HTTP fetches, or fresh
+	// reports run asynchronously, so slow external verification can never age
+	// h.lastOK past okWindow and cause false hotel-down cascades.
+	attestCh := make(chan bool, 1)
+	var attestWG sync.WaitGroup
+	attestWG.Add(1)
+	go func() {
+		defer attestWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case healthOK := <-attestCh:
+				if ctx.Err() != nil {
+					return
+				}
+				b.syncGuestPin(ctx, h)
+				b.syncHotelAttest(ctx, h, healthOK)
+			}
+		}
+	}()
+	defer attestWG.Wait()
+
+	triggerAttest := func(healthOK bool) {
+		// Coalesce into at most one queued trigger so health ticks never block.
+		select {
+		case attestCh <- healthOK:
+		default:
+			select {
+			case <-attestCh:
+			default:
+			}
+			select {
+			case attestCh <- healthOK:
+			default:
+			}
+		}
+	}
+
+	t := time.NewTicker(syncLoopInterval())
 	defer t.Stop()
 	for {
-		b.syncHotel(ctx, h)
+		healthOK := b.syncHotelHealth(ctx, h)
+		b.sampleProbation(h)
+		triggerAttest(healthOK)
 		select {
 		case <-ctx.Done():
 			return
