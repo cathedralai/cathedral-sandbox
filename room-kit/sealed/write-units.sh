@@ -65,6 +65,13 @@ OnUnitActiveSec=1min
 [Install]
 WantedBy=timers.target
 UNITEOF
+# RefuseManualStop on a locked hotel so plain systemctl stop/restart cannot
+# bypass sealed-guest-ctl.sh. Never on an Escape slot (SEALED_ESCAPE_SLOT=1).
+# ROOM_DESTDIR prefixes /etc in installer behaviour tests.
+REFUSE_MANUAL=""
+if [ "${SEALED_ESCAPE_SLOT:-0}" != 1 ] && [ -f "${ROOM_DESTDIR:-}/etc/cathedral/restart-lock-$SEALED_NAME.env" ]; then
+  REFUSE_MANUAL=$'RefuseManualStop=yes\n'
+fi
 cat > "$ETC/$UNIT" <<UNITEOF
 [Unit]
 Description=Sealed hotel $SEALED_NAME (AMD SEV-SNP guest with the room kit)
@@ -89,7 +96,7 @@ TimeoutStartSec=180
 Restart=on-failure
 RestartSec=15
 LimitMEMLOCK=infinity
-[Install]
+${REFUSE_MANUAL}[Install]
 WantedBy=multi-user.target
 UNITEOF
 if [ -z "${ROOM_DESTDIR:-}" ]; then

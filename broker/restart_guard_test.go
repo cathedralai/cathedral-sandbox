@@ -334,3 +334,145 @@ func TestFailedDirSyncPutsTheOldDrainsFileBack(t *testing.T) {
 		t.Fatalf("first save: %d, file %v", w.Code, err)
 	}
 }
+
+// ?live=1 reads the hotel's /v1/sandboxes now: a stale empty cache cannot
+// clear a live room, and a failed live read refuses.
+func TestRestartCheckLiveListBeatsStaleCache(t *testing.T) {
+	liveRooms := 0
+	listFail := false
+	hotelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sandboxes":
+			if listFail {
+				w.WriteHeader(503)
+				return
+			}
+			list := []map[string]any{}
+			for i := 0; i < liveRooms; i++ {
+				list = append(list, map[string]any{
+					"id":     "live-" + string(rune('a'+i)),
+					"labels": map[string]string{guestLabel: "g1"},
+				})
+			}
+			writeJSON(w, 200, map[string]any{"sandboxes": list})
+		case "/v1/snapshots":
+			writeJSON(w, 200, map[string]any{"snapshots": []any{}})
+		case "/v1/workspaces":
+			writeJSON(w, 200, map[string]any{"workspaces": []any{}})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(hotelSrv.Close)
+
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].API = hotelSrv.URL
+	c.Hotels[0].Health = hotelSrv.URL
+	rg := newReloadRig(t, c)
+	b := rg.b
+	h := b.hotelByID("h1")
+	b.mu.Lock()
+	h.roomsUnchecked, h.listOK = false, true
+	b.mu.Unlock()
+	patchDrain(t, b, "h1", true)
+
+	// Cache says empty; live list has a room → refuse.
+	liveRooms = 1
+	code, doc := restartCheckCallQuery(t, b, "h1", "live=1", "operator-key")
+	if code != 409 || !strings.Contains(restartMsg(doc), "1 live room(s)") {
+		t.Fatalf("live room over empty cache: %d %v", code, doc)
+	}
+	chk, _ := doc["check"].(map[string]any)
+	if chk["list_ok"] != true || chk["rooms"] != 1.0 {
+		t.Fatalf("live fields: %v", chk)
+	}
+	rooms, _ := chk["live_rooms"].([]any)
+	if len(rooms) != 1 {
+		t.Fatalf("live_rooms: %v", rooms)
+	}
+
+	// Without ?live=1 the stale cache still answers OK.
+	code, doc = restartCheckCall(t, b, "h1", "operator-key")
+	if code != 200 || doc["restart_ok"] != true {
+		t.Fatalf("cache path unchanged: %d %v", code, doc)
+	}
+
+	liveRooms = 0
+	code, doc = restartCheckCallQuery(t, b, "h1", "live=1", "operator-key")
+	if code != 200 || doc["restart_ok"] != true || doc["list_ok"] != true {
+		t.Fatalf("live empty: %d %v", code, doc)
+	}
+
+	listFail = true
+	code, doc = restartCheckCallQuery(t, b, "h1", "live=1", "operator-key")
+	if code != 409 || !strings.Contains(restartMsg(doc), "live room list failed") {
+		t.Fatalf("live list fail: %d %v", code, doc)
+	}
+	chk, _ = doc["check"].(map[string]any)
+	if chk["list_ok"] != false {
+		t.Fatalf("list_ok on fail: %v", chk)
+	}
+}
+
+// A hotel guard key may GET restart-check for its own hotel only; no other
+// hotel admin route, and no other hotel's check.
+func TestRestartCheckGuardKeyScope(t *testing.T) {
+	emptyHotel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sandboxes":
+			writeJSON(w, 200, map[string]any{"sandboxes": []any{}})
+		case "/v1/snapshots":
+			writeJSON(w, 200, map[string]any{"snapshots": []any{}})
+		case "/v1/workspaces":
+			writeJSON(w, 200, map[string]any{"workspaces": []any{}})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(emptyHotel.Close)
+
+	c := reloadBase(t, t.TempDir())
+	c.Hotels[0].API = emptyHotel.URL
+	c.Hotels[0].Health = emptyHotel.URL
+	c.Hotels[0].GuardKeySHA256 = sha("guard-h1")
+	c.Hotels = append(c.Hotels, hotelConfig{
+		ID: "h2", Name: "H2", Threads: 2, RAMGiB: 4, API: emptyHotel.URL, Health: emptyHotel.URL,
+		KeyFile: c.Hotels[0].KeyFile, Concurrency: 2, Sealed: true, GuardKeySHA256: sha("guard-h2"),
+	})
+	rg := newReloadRig(t, c)
+	b := rg.b
+	for _, id := range []string{"h1", "h2"} {
+		h := b.hotelByID(id)
+		b.mu.Lock()
+		h.roomsUnchecked, h.listOK = false, true
+		b.mu.Unlock()
+		patchDrain(t, b, id, true)
+	}
+
+	code, doc := restartCheckCallQuery(t, b, "h1", "live=1", "guard-h1")
+	if code != 200 || doc["restart_ok"] != true {
+		t.Fatalf("own guard key: %d %v", code, doc)
+	}
+	if code, _ := restartCheckCall(t, b, "h2", "guard-h1"); code != 401 {
+		t.Fatalf("other hotel's guard: %d", code)
+	}
+	if code, _ := restartCheckCall(t, b, "h1", "guard-h2"); code != 401 {
+		t.Fatalf("wrong hotel guard on h1: %d", code)
+	}
+	r := httptest.NewRequest("GET", "/v1/broker/hotels/h1/snapshots", nil)
+	r.Header.Set("Authorization", "Bearer guard-h1")
+	w := httptest.NewRecorder()
+	b.handler().ServeHTTP(w, r)
+	if w.Code != 401 {
+		t.Fatalf("guard key on snapshots: %d", w.Code)
+	}
+}
+
+func TestGuardKeySHA256MustBeHex(t *testing.T) {
+	if err := checkGuardKeySHA256(hotelConfig{GuardKeySHA256: "not-hex"}); err == nil {
+		t.Fatal("expected bad hex refused")
+	}
+	if err := checkGuardKeySHA256(hotelConfig{GuardKeySHA256: sha("ok")}); err != nil {
+		t.Fatal(err)
+	}
+}

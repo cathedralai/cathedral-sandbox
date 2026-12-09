@@ -214,6 +214,10 @@ type hotelConfig struct {
 	// (mem_limits.go). Nil (the default): no limit rule, as before. Needs
 	// ram_gib. Config file or reload; a miner enroller cannot set it.
 	MemLimitReserveGiB *float64 `json:"mem_limit_reserve_gib,omitempty"`
+	// GuardKeySHA256: SHA-256 of a host-local key that may only GET this
+	// hotel's restart-check (restart_guard.go). Empty: no host key works.
+	// Config file or reload; never an operator or guest key.
+	GuardKeySHA256 string `json:"guard_key_sha256,omitempty"`
 }
 
 type guestConfig struct {
@@ -1285,6 +1289,10 @@ func prepareConfigHotel(c config, hc hotelConfig) (*hotel, error) {
 	if err := checkMemLimitReserve(hc); err != nil {
 		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
 	}
+	if err := checkGuardKeySHA256(hc); err != nil {
+		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
+	}
+	hc.GuardKeySHA256 = strings.ToLower(strings.TrimSpace(hc.GuardKeySHA256))
 	k, err := os.ReadFile(hc.KeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("hotel %s key: %w", hc.ID, err)

@@ -161,7 +161,7 @@ echo "$EXPECTED" > "$IMG/expected-measurement"
 log "expected measurement $EXPECTED"
 
 # ---------------------------------------------------------------- 4. unit
-install -m 0755 "$KIT/sealed/host-net.sh" "$KIT/sealed/launch-guest.sh" -t "$SEALED_DIR/"
+install -m 0755 "$KIT/sealed/host-net.sh" "$KIT/sealed/launch-guest.sh" "$KIT/sealed/sealed-guest-ctl.sh" -t "$SEALED_DIR/"
 # Host image cache before the guest starts: host-net.sh opens its ports and the guest's measured
 # room.env names it. A failure here never stops the install: the guest then pulls as before.
 if [ "${SEALED_ROOM_IMAGE_CACHE:-0}" = 1 ]; then
@@ -177,8 +177,34 @@ systemctl enable -q --now "${UNIT%.service}-net.timer"
 # ---------------------------------------------------------------- 5. start and check
 # A restart ends every room in the guest (a new guest, a new measurement
 # unless the build was skipped). Refuse while rooms are live.
+# Locked hotels (/etc/cathedral/restart-lock-<name>.env) go through sealed-guest-ctl
+# and never honour SEALED_RESTART_WITH_ROOMS.
+SEALED_CTL=${SEALED_CTL:-$KIT/sealed/sealed-guest-ctl.sh}
+sealed_hotel_locked() { [ -f "${ROOM_DESTDIR:-}/etc/cathedral/restart-lock-$SEALED_NAME.env" ]; }
+sealed_guest_ctl() { "$SEALED_CTL" "$SEALED_NAME" "$1"; }
+sealed_unit() {
+  # $1 = stop | restart | disable-now
+  if sealed_hotel_locked; then
+    sealed_guest_ctl "$1"
+  else
+    case "$1" in
+      stop) systemctl stop "$UNIT" ;;
+      restart) systemctl restart "$UNIT" ;;
+      disable-now) systemctl disable --now "$UNIT" ;;
+      *) echo "sealed: sealed_unit: bad action $1" >&2; exit 2 ;;
+    esac
+  fi
+}
 refuse_sealed_restart_with_rooms() {
   systemctl is-active -q "$UNIT" || return 0
+  if sealed_hotel_locked; then
+    if [ "${SEALED_RESTART_WITH_ROOMS:-0}" = 1 ]; then
+      echo "sealed: SEALED_RESTART_WITH_ROOMS is refused on a locked hotel ($SEALED_NAME)" >&2
+      exit 1
+    fi
+    sealed_guest_ctl check || exit 1
+    return 0
+  fi
   [ "${SEALED_RESTART_WITH_ROOMS:-0}" = 1 ] && return 0
   if [ "${SEALED_MINER:-0}" = 1 ]; then
     # The host holds no hotel key, and the guest's plain HTTP port answers
@@ -210,7 +236,7 @@ data_volume_restore_on_exit() {
   # A reset roll is reversible until the new build's measurement checks: stop the
   # guest, discard the fresh empty volume, and put the owner's volume back.
   if [ "$DATA_RESET" = 1 ] && [ "$DATA_ROLL_OK" = 0 ] && [ -f "$SEALED_DIR/data.raw.prev" ]; then
-    systemctl stop "$UNIT" 2>/dev/null || true
+    sealed_unit stop 2>/dev/null || true
     rm -f "$SEALED_DIR/data.raw"
     mv -f "$SEALED_DIR/data.raw.prev" "$SEALED_DIR/data.raw"
     log "data volume: roll not confirmed; restored the owner's volume from data.raw.prev"
@@ -283,7 +309,7 @@ data_volume_new_build() {
 }
 refuse_sealed_restart_with_rooms
 data_volume_new_build
-systemctl restart "$UNIT"
+sealed_unit restart
 log "guest starting; serial log $SEALED_DIR/run/serial.log"
 ATT=$SEALED_DIR/run/attestation.json
 rm -f "$ATT"
@@ -318,7 +344,7 @@ else
   # Do not serve a guest the operator cannot vouch for, and do not boot it
   # again at the next host start. The previous image is current again.
   log "MEASUREMENT DIFFERS: report $GOT, build $EXPECTED"
-  systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
+  sealed_unit disable-now >/dev/null 2>&1 || true
   [ -n "$PREV_IMG" ] && [ "$PREV_IMG" != "$IMG" ] && ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"
   # The EXIT trap restores the owner's data volume from data.raw.prev (it also
   # covers the early exits above, which the old manual restore here did not).
