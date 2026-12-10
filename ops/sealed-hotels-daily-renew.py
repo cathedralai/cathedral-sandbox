@@ -899,24 +899,23 @@ def _inspect_open_pr(
             )
             return {
                 "inventory_mismatch": False,
+                "key_id": key_id,
                 "fresh": remaining >= fresh_threshold_seconds,
                 "remaining_seconds": int(remaining),
                 "release": release_int,
                 "valid_until": str(pr_doc.get("valid_until") or ""),
             }
-        except RefusalError:
-            pass
-
-    created_dt = _parse_iso_utc(pr.get("createdAt", ""))
-    max_age_seconds = max(3600.0, MAX_POLICY_AGE.total_seconds() - fresh_threshold_seconds)
-    is_fresh = created_dt is not None and (now - created_dt).total_seconds() < max_age_seconds
-    return {
-        "inventory_mismatch": False,
-        "fresh": is_fresh,
-        "remaining_seconds": None,
-        "release": pr["release_hint"] or None,
-        "valid_until": None,
-    }
+        except RefusalError as exc:
+            # Never treat an unreadable PR as a renewal we may skip on or close later:
+            # it could be a manual or key-rotation signed_list PR on the same branch prefix.
+            raise RefusalError(
+                f"open PR #{pr['number']} ({head_ref}) has a signed list this job cannot read ({exc}); "
+                "merge or close it via the manual signed_list flow before resuming daily renewal"
+            ) from None
+    raise RefusalError(
+        f"could not fetch open PR #{pr['number']} ({head_ref}) to inspect it: "
+        f"{_scrub(fetch.stderr.strip(), secrets)}; refusing rather than skip on or close an unread PR"
+    )
 
 
 def _cleanup_orphan_worktrees_and_branches(
@@ -1615,6 +1614,7 @@ def _run_renew_locked(
     # and never pile up conflicting data/hotel-list-* PRs.
     pr_env = _gh_env(environ, gh_token)
     open_renewal_prs: list[dict[str, Any]] = []
+    inspected: list[tuple[dict[str, Any], dict[str, Any]]] = []
     if not dry_run_pr:
         open_renewal_prs = _list_open_renewal_prs(
             gh_bin=gh_bin,
@@ -1625,7 +1625,6 @@ def _run_renew_locked(
             secrets=secrets,
         )
         fresh_threshold_seconds = open_pr_fresh_hours * 3600.0
-        inspected: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for pr in open_renewal_prs:
             info = _inspect_open_pr(
                 pr,
@@ -1645,6 +1644,12 @@ def _run_renew_locked(
                     f"open PR #{pr['number']} ({pr['headRefName']}) changes hotels/measurements "
                     f"({info.get('diff')}); merge or close it via the manual signed_list flow "
                     "before resuming daily renewal"
+                )
+            if info.get("key_id") != site_doc.get("key_id"):
+                raise RefusalError(
+                    f"open PR #{pr['number']} ({pr['headRefName']}) is signed with key_id "
+                    f"{info.get('key_id')!r}, not the site's {site_doc.get('key_id')!r}; key rotation "
+                    "goes through the manual signed_list flow, so this job will not skip on or close it"
                 )
             inspected.append((pr, info))
 
@@ -1939,7 +1944,11 @@ def _run_renew_locked(
             closed_superseded = _close_superseded_prs(
                 gh_bin=gh_bin,
                 gh_repo=gh_repo,
-                stale_prs=open_renewal_prs,
+                # Only PRs this run inspected (same key, same hotels) with an older release.
+                stale_prs=[
+                    p for p, i in inspected
+                    if isinstance(i.get("release"), int) and i["release"] < release
+                ],
                 keep_number=pr_number,
                 replacement_url=pr_url,
                 replacement_number=pr_number,

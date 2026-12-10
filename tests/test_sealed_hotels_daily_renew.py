@@ -1259,3 +1259,77 @@ def test_systemd_units_and_env_example() -> None:
     assert "SEALED_HOTELS_TELEGRAM_TOKEN_FILE=" in env_text
     # Mode check on script itself: should have python shebang.
     assert DAILY_SCRIPT.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
+
+
+def test_unreadable_open_pr_refuses_and_is_never_closed(world) -> None:
+    """An open data/hotel-list-* PR the job cannot fetch must stop the run, not be skipped on or closed."""
+    world["gh_state"].write_text(
+        json.dumps(
+            {
+                "next_number": 500,
+                "prs": [
+                    {
+                        "number": 498,
+                        "url": "https://github.com/cathedralai/cathedral-site/pull/498",
+                        "headRefName": "data/hotel-list-7",
+                        "createdAt": "2026-01-01T00:00:00Z",
+                        "state": "open",
+                        "close_comments": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = _run(world["env"], "renew")
+    assert proc.returncode != 0
+    assert "open PR #498" in proc.stderr
+    gh_state = json.loads(world["gh_state"].read_text(encoding="utf-8"))
+    assert gh_state["prs"][0]["state"] == "open"
+    assert gh_state["prs"][0]["close_comments"] == []
+    assert _last_release(world["state"]) == 1
+    assert not (world["out"] / "release-2.json").exists()
+
+
+def test_open_pr_signed_with_another_key_refuses_and_is_never_closed(world) -> None:
+    """A key-rotation PR (same hotels, different key_id) is manual work: refuse, never supersede it."""
+    rel9 = json.loads((world["out"] / "release-1.json").read_bytes())
+    rel9["key_id"] = "rotated-key-2026-12"
+    rel9["release"] = 9
+    rel9_bytes = json.dumps(rel9).encode()
+    rel9_hex = hashlib.sha256(rel9_bytes).hexdigest()
+    _commit_site_branch(
+        world["seed"],
+        "data/hotel-list-9",
+        {
+            "public/approved-measurements.signed.json": rel9_bytes,
+            f"public/approved-measurements/{rel9_hex}.json": rel9_bytes,
+        },
+    )
+    _git(world["seed"], "push", "origin", "data/hotel-list-9")
+    world["gh_state"].write_text(
+        json.dumps(
+            {
+                "next_number": 500,
+                "prs": [
+                    {
+                        "number": 499,
+                        "url": "https://github.com/cathedralai/cathedral-site/pull/499",
+                        "headRefName": "data/hotel-list-9",
+                        "createdAt": "2026-01-01T00:00:00Z",
+                        "state": "open",
+                        "close_comments": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = _run(world["env"], "renew")
+    assert proc.returncode != 0
+    assert "open PR #499" in proc.stderr
+    assert "key_id" in proc.stderr
+    gh_state = json.loads(world["gh_state"].read_text(encoding="utf-8"))
+    assert gh_state["prs"][0]["state"] == "open"
+    assert gh_state["prs"][0]["close_comments"] == []
+    assert not (world["out"] / "release-2.json").exists()
