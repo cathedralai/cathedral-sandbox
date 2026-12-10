@@ -1038,11 +1038,8 @@ func (b *broker) handleSnapshot(w http.ResponseWriter, r *http.Request, g *guest
 	// Delete and push are owner-scoped on the hotel too (AB#650).
 	status, hdr, out, err := h.doGuest(r.Context(), g, r.Method, path, nil, arg, timeout)
 	if err != nil {
-		if fromStore && r.Method == "DELETE" {
-			b.onSnapshotDeleted(r.Context(), g, h.cfg.ID, sid)
-			writeJSON(w, 200, map[string]any{"deleted": true, "snapshot_id": h.cfg.ID + "." + sid})
-			return
-		}
+		// An unreachable hotel may still hold its copy: report the error so the
+		// caller retries, rather than tearing down the Hippius copy and saying deleted.
 		writeHotelErr(w, h, err)
 		return
 	}
