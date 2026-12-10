@@ -239,8 +239,11 @@ func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried ma
 	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	fs := b.fairShareNow()
+	useFairShare := fs.mode == placementWeightModeFreeShare
 	var best *hotel
 	most := 0
+	var cands []readyCandidate
 	target, readyTotal := 0, 0
 	journalOK := b.pool.journalOK()
 	perHotel := b.pool.settings.target(k.name)
@@ -249,7 +252,8 @@ func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried ma
 		if ph == nil || h.cfg.MinerHotkey != "" || !g.allowsHotel(h) {
 			continue
 		}
-		if b.admissibleFreeIn(h, now, nil) <= 0 || !b.poolAttestFieldsOKLocked(h, ph) {
+		free := b.admissibleFreeIn(h, now, nil)
+		if free <= 0 || !b.poolAttestFieldsOKLocked(h, ph) {
 			continue
 		}
 		ready := b.pool.readyOfLocked(h, ph, k.name)
@@ -258,9 +262,15 @@ func (b *broker) takeReadyRoom(g *guestState, k *poolKey, pl placement, tried ma
 		if ready <= 0 || tried[h] || now.Before(ph.busyUntil) || !pl.allows(h) || (internet && now.Before(ph.internetBrake)) {
 			continue
 		}
-		if n := ready - ph.claims - len(ph.claimQueue); best == nil || n > most {
-			best, most = h, n
+		avail := ready - ph.claims - len(ph.claimQueue)
+		if useFairShare {
+			cands = append(cands, readyCandidate{h: h, free: free, avail: avail})
+		} else if best == nil || avail > most {
+			best, most = h, avail
 		}
+	}
+	if useFairShare {
+		best = pickReadyCandidateFairShare(cands, fs)
 	}
 	if best == nil || !b.claimShareCountsAllowLocked(g, k, now, target, readyTotal) {
 		return nil
