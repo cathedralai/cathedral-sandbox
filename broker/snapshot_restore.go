@@ -379,13 +379,21 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 	}
 
 	// 1. Obtain a target-openable DEK wrap without exposing plaintext DEK to the broker.
-	//    When attested_reseal_on is enabled (Spec 068, default OFF), run the 3-step
-	//    untrusted relay so the source TEE verifies the target's SEV-SNP attestation,
-	//    freshness nonce, AMD chain, and signed approved list before wrapping DEK to
-	//    the target's per-boot X25519 public key (never persisted to snapshot-store.json).
-	//    When off, keep the existing cluster-KEK / stored key_wraps path unchanged.
+	//    - Same-hotel restore after a hotel restart (target == source_hotel):
+	//      the hotel deterministically re-derives its hardware K1 on reboot
+	//      (guest-boot.sh) and can unwrap entry.KeyWraps directly without a
+	//      cross-hotel reseal (even when attested_reseal_on is enabled).
+	//    - Cross-hotel restore with attested_reseal_on enabled (Spec 068, default OFF):
+	//      run the 3-step untrusted relay so the source TEE verifies the target's
+	//      SEV-SNP attestation, freshness nonce, AMD chain, and signed approved list
+	//      before wrapping DEK to the target's per-boot X25519 public key.
+	//    - Cross-hotel restore with attested_reseal_on off: keep the existing
+	//      cluster-KEK / stored key_wraps path unchanged.
+	sameHotel := target.cfg.ID == entry.SourceHotel
 	var keyWrap json.RawMessage
-	if attestedOn {
+	if sameHotel && len(entry.KeyWraps) > 0 {
+		// Source hotel restoring its own offloaded copy after restart: unwrap K1 directly.
+	} else if attestedOn {
 		var err error
 		keyWrap, err = b.doAttestedReseal(ctx, g, target, entry)
 		if err != nil {
@@ -461,7 +469,7 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 	if len(keyWrap) > 0 {
 		importDoc["key_wrap"] = keyWrap
 	}
-	if !attestedOn && len(entry.KeyWraps) > 0 {
+	if (!attestedOn || sameHotel) && len(entry.KeyWraps) > 0 {
 		importDoc["key_wraps"] = entry.KeyWraps
 	}
 	body, err := json.Marshal(importDoc)

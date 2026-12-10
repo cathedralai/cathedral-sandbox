@@ -464,3 +464,116 @@ func TestSnapshotDeleteRetriesUnreachableReplicaHotelOnTeardown(t *testing.T) {
 		t.Fatalf("catalog entry %s not removed after replica delete succeeded", snapID)
 	}
 }
+
+func TestForkAfterSourceHotelRestartRestoresBackOntoSameHotel(t *testing.T) {
+	st := newSnapStoreTest(t, true, true, "g1")
+	room := st.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"c"}})
+	_, sDoc := st.call(t, "key1", "POST", "/v1/sandboxes/"+room+"/snapshot", map[string]any{"name": "survive-reboot"})
+	snapID := sDoc["result"].(map[string]any)["snapshot_id"].(string)
+	entry := st.waitCatalogState(t, snapID, snapStateStored)
+
+	// Simulate hotel c restarting: local snapshot list is now empty, while c is UP and empty.
+	// Also mark a and b full so c is the ONLY hotel able to take the fork (single-hotel / dedicated case).
+	st.hotels["c"].mu.Lock()
+	delete(st.hotels["c"].snaps, entry.HotelSnapID)
+	st.hotels["c"].mu.Unlock()
+	setFull(st.testChain, "a", 0)
+	setFull(st.testChain, "b", 0)
+
+	code, doc, hdr := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": snapID})
+	if code != 202 {
+		t.Fatalf("fork after source hotel restart: %d %v", code, doc)
+	}
+	if doc["hotel"] != "c" {
+		t.Fatalf("expected restore back onto restarted hotel c, got %v", doc["hotel"])
+	}
+	if doc["snapshot_id"] != snapID {
+		t.Fatalf("expected snapshot_id %q, got %v", snapID, doc["snapshot_id"])
+	}
+	if doc["snapshot_restored"] != true || hdr.Get("X-Broker-Snapshot-Restored") != "true" {
+		t.Fatalf("expected snapshot_restored true after restart restore: doc=%v hdr=%v", doc, hdr)
+	}
+	// Same-hotel restore uses stored K1 key_wraps directly without calling cross-hotel /reseal.
+	st.mu.Lock()
+	reseals := len(st.reseals)
+	imports := len(st.imports)
+	st.mu.Unlock()
+	if reseals != 0 || imports != 1 {
+		t.Fatalf("expected 0 reseals and 1 import onto restarted source hotel, got reseals=%d imports=%d", reseals, imports)
+	}
+
+	// Second fork after c has the imported copy hits the local fast path (no second import).
+	code2, doc2, _ := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": snapID})
+	if code2 != 202 || doc2["hotel"] != "c" {
+		t.Fatalf("second fork on c after restore: %d %v", code2, doc2)
+	}
+	st.mu.Lock()
+	imports2 := len(st.imports)
+	st.mu.Unlock()
+	if imports2 != 1 {
+		t.Fatalf("expected second fork to hit local fast path (1 total import), got %d", imports2)
+	}
+}
+
+func TestForkAfterSourceHotelRestartBareNameAndAttestedResealOn(t *testing.T) {
+	st := newSnapStoreTest(t, true, true, "g1")
+	room := st.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"c"}})
+	_, sDoc := st.call(t, "key1", "POST", "/v1/sandboxes/"+room+"/snapshot", map[string]any{"name": "bare-reboot"})
+	snapID := sDoc["result"].(map[string]any)["snapshot_id"].(string)
+	entry := st.waitCatalogState(t, snapID, snapStateStored)
+
+	// Enable attested_reseal_on AND wipe c's local snapshots (hotel restart).
+	// Same-hotel restore must still unwrap K1 via entry.KeyWraps instead of calling
+	// /reseal-challenge on the restarted hotel (which no longer has the snapshot locally).
+	st.s.mu.Lock()
+	st.s.st.snap.attestedResealOn = true
+	st.s.mu.Unlock()
+	st.hotels["c"].mu.Lock()
+	delete(st.hotels["c"].snaps, entry.HotelSnapID)
+	st.hotels["c"].mu.Unlock()
+	setFull(st.testChain, "a", 0)
+	setFull(st.testChain, "b", 0)
+
+	// Fork using bare snapshot name (without "c." prefix).
+	code, doc, _ := forkCallWithHeaders(context.Background(), t, st.testChain, map[string]any{"snapshot_id": "bare-reboot"})
+	if code != 202 || doc["hotel"] != "c" || doc["snapshot_restored"] != true {
+		t.Fatalf("bare-name fork after restart with attested_reseal_on: %d %v", code, doc)
+	}
+	st.mu.Lock()
+	reseals := len(st.reseals)
+	imports := len(st.imports)
+	st.mu.Unlock()
+	if reseals != 0 || imports != 1 {
+		t.Fatalf("expected 0 reseals and 1 import, got reseals=%d imports=%d", reseals, imports)
+	}
+}
+
+func TestDeleteAfterSourceHotelRestartCleansUpHippiusCopy(t *testing.T) {
+	st := newSnapStoreTest(t, true, true, "g1")
+	room := st.room(t, "key1", map[string]any{"image": "alpine:3.20", "hotels": []string{"c"}})
+	_, sDoc := st.call(t, "key1", "POST", "/v1/sandboxes/"+room+"/snapshot", map[string]any{"name": "del-reboot"})
+	snapID := sDoc["result"].(map[string]any)["snapshot_id"].(string)
+	entry := st.waitCatalogState(t, snapID, snapStateStored)
+
+	// Simulate hotel c restarting (local snapshot missing, Hippius copy still stored).
+	st.hotels["c"].mu.Lock()
+	delete(st.hotels["c"].snaps, entry.HotelSnapID)
+	st.hotels["c"].mu.Unlock()
+
+	dCode, dDoc := st.call(t, "key1", "DELETE", "/v1/snapshots/"+snapID, nil)
+	if dCode != 200 || dDoc["deleted"] != true {
+		t.Fatalf("delete after restart: %d %v", dCode, dDoc)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st.b.snapshotStoreTick(context.Background())
+		st.s.mu.Lock()
+		_, exists := st.s.st.snap.entries[snapID]
+		st.s.mu.Unlock()
+		if !exists {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("catalog entry %s not cleaned up after delete on restarted hotel", snapID)
+}

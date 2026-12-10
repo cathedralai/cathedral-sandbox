@@ -650,7 +650,7 @@ func (b *broker) snapshotPlacement(ctx context.Context, g *guestState, payload m
 	if ref == "" {
 		return pl, nil
 	}
-	h, sid, e := b.findSnapshot(ctx, g, ref)
+	h, sid, fromStore, e := b.findSnapshot(ctx, g, ref)
 	if e != nil {
 		return pl, e
 	}
@@ -658,7 +658,19 @@ func (b *broker) snapshotPlacement(ctx context.Context, g *guestState, payload m
 	if !pl.selects(h) {
 		return pl, &apiErr{409, "snapshot_hotel_excluded", "the hotel that holds this snapshot does not match the hotel selection"}
 	}
-	pl.only, pl.snapshotRef, pl.hotelSnap = h, h.cfg.ID+"."+sid, sid
+	snapRef := h.cfg.ID + "." + sid
+	pl.only, pl.snapshotRef, pl.hotelSnap = h, snapRef, sid
+	if fromStore {
+		// Resolved from the Hippius catalog because the hotel did not list the
+		// snapshot locally (e.g. after a hotel restart). Force Hippius restore
+		// before POST /v1/sandboxes, and clear any stale per-boot import cache.
+		entry := b.snapshotStoreReadyForRestore(g.cfg.ID, snapRef)
+		if entry == nil {
+			return pl, &apiErr{404, "snapshot_not_found", "no snapshot " + ref}
+		}
+		b.invalidateImportedOnHotel(h.cfg.ID, entry.SnapshotID)
+		pl.snapshotFallback = entry
+	}
 	return pl, nil
 }
 
@@ -762,28 +774,30 @@ type snapshotHit struct {
 
 // findSnapshot finds the hotel and hotel snapshot id of a guest snapshot.
 // ref is "<hotel>.<snapshot id or name>", or a bare snapshot name or id.
-// The hotel must list the snapshot under the guest's label.
-func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*hotel, string, *apiErr) {
+// The hotel must list the snapshot under the guest's label, or (when restore_on
+// is enabled) the shared Hippius catalog must hold a verified copy, in which
+// case fromStore is true so callers know the hotel does not hold it locally.
+func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*hotel, string, bool, *apiErr) {
 	notFound := &apiErr{404, "snapshot_not_found", "no snapshot " + ref}
 	if hotelID, rest, ok := strings.Cut(ref, "."); ok && b.hotelByID(hotelID) != nil {
 		h := b.hotelByID(hotelID)
 		if !g.limitsAllow(b, h.cfg.ID) {
-			return nil, "", notFound
+			return nil, "", false, notFound
 		}
 		list, err := b.hotelSnapshots(ctx, g, h)
 		if err != nil {
 			if fh, fsid, ok := b.snapshotStoreResolveRef(g.cfg.ID, ref); ok {
-				return fh, fsid, nil
+				return fh, fsid, true, nil
 			}
-			return nil, "", hotelAPIErr(h, err)
+			return nil, "", false, hotelAPIErr(h, err)
 		}
 		if sid := matchSnapshot(g, list, rest); sid != "" {
-			return h, sid, nil
+			return h, sid, false, nil
 		}
 		if fh, fsid, ok := b.snapshotStoreResolveRef(g.cfg.ID, ref); ok {
-			return fh, fsid, nil
+			return fh, fsid, true, nil
 		}
-		return nil, "", notFound
+		return nil, "", false, notFound
 	}
 	// A bare name or id: ask every hotel. It must match on exactly one
 	// logical snapshot (replicas restored via Hippius are deduplicated).
@@ -822,7 +836,7 @@ func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*
 	wg.Wait()
 	switch len(hits) {
 	case 1:
-		return hits[0].h, hits[0].sid, nil
+		return hits[0].h, hits[0].sid, false, nil
 	case 0:
 		// A hotel that did not answer may hold the snapshot (AB#866): if it is
 		// up, the miss is a retry, not "not found". One already known down
@@ -841,23 +855,28 @@ func (b *broker) findSnapshot(ctx context.Context, g *guestState, ref string) (*
 		sort.Strings(up)
 		sort.Strings(down)
 		if len(up) > 0 {
-			return nil, "", &apiErr{502, "hotel_unreachable", "no answer from " + hotelsWord(up) + " " + strings.Join(up, ", ") +
+			return nil, "", false, &apiErr{502, "hotel_unreachable", "no answer from " + hotelsWord(up) + " " + strings.Join(up, ", ") +
 				", which may hold snapshot " + ref + "; retry, or use the id <hotel>.<snapshot id>"}
 		}
 		// A busy hotel was never asked; it may hold the snapshot (AB#819).
 		if len(busy) > 0 {
-			return nil, "", busyHotelsErr(busy)
+			return nil, "", false, busyHotelsErr(busy)
+		}
+		if fh, fsid, ok := b.snapshotStoreResolveRef(g.cfg.ID, ref); ok {
+			if g.limitsAllow(b, fh.cfg.ID) {
+				return fh, fsid, true, nil
+			}
 		}
 		if len(down) > 0 {
-			return nil, "", &apiErr{404, "snapshot_not_found", "no snapshot " + ref + " on the hotels that answered; " +
+			return nil, "", false, &apiErr{404, "snapshot_not_found", "no snapshot " + ref + " on the hotels that answered; " +
 				hotelsWord(down) + " " + strings.Join(down, ", ") + " down, not checked"}
 		}
-		return nil, "", notFound
+		return nil, "", false, notFound
 	default:
 		if dh, dsid, ok := b.snapshotStoreDedupeHits(g.cfg.ID, hits); ok {
-			return dh, dsid, nil
+			return dh, dsid, false, nil
 		}
-		return nil, "", &apiErr{409, "snapshot_ambiguous", "several hotels have a snapshot " + ref + "; use the id <hotel>.<snapshot id>"}
+		return nil, "", false, &apiErr{409, "snapshot_ambiguous", "several hotels have a snapshot " + ref + "; use the id <hotel>.<snapshot id>"}
 	}
 }
 
@@ -1003,7 +1022,7 @@ func (b *broker) handleSnapshot(w http.ResponseWriter, r *http.Request, g *guest
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	h, sid, e := b.findSnapshot(r.Context(), g, ref)
+	h, sid, fromStore, e := b.findSnapshot(r.Context(), g, ref)
 	if e != nil {
 		writeAPIErr(w, e)
 		return
@@ -1019,11 +1038,20 @@ func (b *broker) handleSnapshot(w http.ResponseWriter, r *http.Request, g *guest
 	// Delete and push are owner-scoped on the hotel too (AB#650).
 	status, hdr, out, err := h.doGuest(r.Context(), g, r.Method, path, nil, arg, timeout)
 	if err != nil {
+		if fromStore && r.Method == "DELETE" {
+			b.onSnapshotDeleted(r.Context(), g, h.cfg.ID, sid)
+			writeJSON(w, 200, map[string]any{"deleted": true, "snapshot_id": h.cfg.ID + "." + sid})
+			return
+		}
 		writeHotelErr(w, h, err)
 		return
 	}
-	if r.Method == "DELETE" && status/100 == 2 {
+	if r.Method == "DELETE" && (status/100 == 2 || (fromStore && status == 404)) {
 		b.onSnapshotDeleted(r.Context(), g, h.cfg.ID, sid)
+		if fromStore && status == 404 {
+			writeJSON(w, 200, map[string]any{"deleted": true, "snapshot_id": h.cfg.ID + "." + sid})
+			return
+		}
 	}
 	copyRoomHeaders(w.Header(), hdr)
 	var doc map[string]any
