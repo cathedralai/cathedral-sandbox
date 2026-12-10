@@ -1,0 +1,16 @@
+[Unit]
+Description=Renew the signed sealed hotel list via cathedral-site PR every 12 hours
+
+[Timer]
+# A signed release is valid for 24 h and site CI plus deploy take ~20 min.
+# Running every 12 h leaves ~12 h of margin per renewal and one missed run
+# before the 6 h expiry alarm fires.
+OnCalendar=*-*-* 00/12:00:00 UTC
+RandomizedDelaySec=15min
+AccuracySec=1min
+# A run missed while the host was down starts at the next boot.
+Persistent=true
+Unit=sealed-hotels-daily-renew.service
+
+[Install]
+WantedBy=timers.target

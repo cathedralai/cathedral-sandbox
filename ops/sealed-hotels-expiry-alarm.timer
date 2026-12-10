@@ -1,0 +1,11 @@
+[Unit]
+Description=Check served signed sealed hotel list expiry every 30 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30min
+AccuracySec=1min
+Unit=sealed-hotels-expiry-alarm.service
+
+[Install]
+WantedBy=timers.target

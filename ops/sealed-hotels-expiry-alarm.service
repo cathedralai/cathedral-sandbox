@@ -1,0 +1,27 @@
+[Unit]
+Description=Cathedral served signed sealed hotel list expiry alarm (< 6 h left)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/cathedral/sealed-hotels-daily-renew.env
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+EnvironmentFile=/etc/cathedral/sealed-hotels-daily-renew.env
+ExecStart=/usr/bin/python3 -I ${CATHEDRAL_SANDBOX_DIR}/ops/sealed-hotels-daily-renew.py check-served
+TimeoutStartSec=2min
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cathedral-sealed-hotels
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
