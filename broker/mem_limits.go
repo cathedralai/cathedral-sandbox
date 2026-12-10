@@ -33,6 +33,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"time"
 )
 
 const maxMemLimitReserveGiB = 1024 // a larger reserve is a typo, not a guest
@@ -67,15 +68,63 @@ func (h *hotel) memLimitsHeld() int {
 	return n
 }
 
+// memLimitBudgetGiB is the ceiling for sum(limits) under the limit rule.
+// When auto_slots is off or shadow, the ceiling is byte-identical to main:
+// ram_gib - reserve (no reported-RAM substitution, no factor).
+// Only in auto_slots enforce mode does the ceiling use factor × usable RAM
+// (without double-subtracting the reserve already removed by usable).
+// Caller holds b.mu.
+func (h *hotel) memLimitBudgetGiB(now time.Time) float64 {
+	reserve := 0.0
+	if h.cfg.MemLimitReserveGiB != nil {
+		reserve = *h.cfg.MemLimitReserveGiB
+	}
+	if h.cfg.AutoSlots.mode() != autoSlotsModeEnforce {
+		return float64(h.cfg.RAMGiB) - reserve
+	}
+	return h.memLimitFactorBudgetGiB(now)
+}
+
+// memLimitFactorBudgetGiB computes the factor-expanded memory-limit budget
+// (used for admission only in enforce mode, and exposed in shadow mode).
+// Caller holds b.mu.
+func (h *hotel) memLimitFactorBudgetGiB(now time.Time) float64 {
+	reserve := 0.0
+	if h.cfg.MemLimitReserveGiB != nil {
+		reserve = *h.cfg.MemLimitReserveGiB
+	}
+	factor := h.cfg.AutoSlots.factor()
+	if rep := reportedCapacityOf(h, now); rep.Fresh && rep.RAMGiB > 0 {
+		autoReserve := math.Max(autoSlotsReserveFloorGiB, autoSlotsReservePct*rep.RAMGiB)
+		usable := rep.RAMGiB - rep.KernelHeldGiB - autoReserve
+		if usable < 0 {
+			usable = 0
+		}
+		ram := usable
+		if h.cfg.RAMGiB > 0 && float64(h.cfg.RAMGiB) < ram {
+			ram = float64(h.cfg.RAMGiB)
+		}
+		// usable already subtracted autoReserve; only subtract any extra
+		// operator reserve above autoReserve so reserve is not subtracted twice.
+		extraReserve := math.Max(0, reserve-autoReserve)
+		return factor*ram - extraReserve
+	}
+	return factor*float64(h.cfg.RAMGiB) - reserve
+}
+
 // memLimitsFree is the memory h may still give rooms under the limit rule.
 // ok is false when the rule is off or not readable (the room list has not
-// answered since start, or no ram_gib). Caller holds b.mu.
+// answered since start, or no ram_gib). Byte-identical to main when
+// auto_slots is off or shadow. Caller holds b.mu.
 func (h *hotel) memLimitsFree() (free float64, ok bool) {
 	reserve := h.cfg.MemLimitReserveGiB
 	if reserve == nil || h.roomsUnchecked || h.cfg.RAMGiB <= 0 {
 		return 0, false
 	}
-	return float64(h.cfg.RAMGiB) - *reserve - float64(h.memLimitsHeld()), true
+	if h.cfg.AutoSlots.mode() != autoSlotsModeEnforce {
+		return float64(h.cfg.RAMGiB) - *reserve - float64(h.memLimitsHeld()), true
+	}
+	return h.memLimitBudgetGiB(time.Now()) - float64(h.memLimitsHeld()), true
 }
 
 // capByMemLimits is f capped at the rooms of memGiB (0: the hotel default)

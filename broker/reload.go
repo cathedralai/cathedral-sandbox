@@ -354,7 +354,7 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_quota_admit": true, "mem_limit_reserve_gib": true,
 				"pool_stop_used_pct": true, "pool_release_used_pct": true, "disk_warn_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true,
 				"pool_slot_share": true, "pool_mem_share": true, "pool_keep_free_mem_gib": true,
-				"disk_declared_admit": true, "guard_key_sha256": true}) {
+				"disk_declared_admit": true, "guard_key_sha256": true, "auto_slots": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
 		}
@@ -635,7 +635,36 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		h.cfgMu.Unlock()
 		sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
 	}
+	// auto_slots: mode/factor for shadow or enforce (auto_slots.go).
+	// Precedence matches startup: if settings_store is enabled, a stored PATCH
+	// row wins over the config file, and a corrupt store fails closed to off.
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || reflect.DeepEqual(o.AutoSlots, hc.AutoSlots) {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.fileAutoSlots = cloneAutoSlots(hc.AutoSlots)
+		if b.settingsStoreCorrupt() {
+			h.cfgMu.Lock()
+			h.cfg.AutoSlots = &autoSlotsConfig{Mode: autoSlotsModeOff}
+			h.cfgMu.Unlock()
+			sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
+			continue
+		}
+		if b.settingsHasAutoSlotsPatch(hc.ID) {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.AutoSlots = cloneAutoSlots(hc.AutoSlots)
+		h.cfgMu.Unlock()
+		sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
+	}
 	// mem_limit_reserve_gib: read under b.mu like mem_quota_admit.
+	// Stored PATCH rows win over config file on reload, matching startup.
 	for _, hc := range nc.Hotels {
 		o, ok := oldHotels[hc.ID]
 		if !ok || sameReserve(o.MemLimitReserveGiB, hc.MemLimitReserveGiB) {
@@ -643,6 +672,10 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		}
 		h := b.hotelByID(hc.ID)
 		if h == nil || h.runtime {
+			continue
+		}
+		h.fileMemLimitReserveGiB = copyDiskLine(hc.MemLimitReserveGiB)
+		if b.settingsHasReservePatch(hc.ID) {
 			continue
 		}
 		h.cfgMu.Lock()
