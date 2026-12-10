@@ -321,6 +321,15 @@ func (b *broker) invalidateImportedOnHotel(hotelID, snapID string) {
 // restoreSnapshotToHotel ensures target holds entry's snapshot (imported from
 // Hippius), deduplicating concurrent imports onto the same target hotel.
 func (b *broker) restoreSnapshotToHotel(ctx context.Context, g *guestState, target *hotel, entry *snapshotFallbackEntry) error {
+	return b.restoreSnapshotToHotelFrom(ctx, g, target, entry, nil)
+}
+
+// restoreSnapshotToHotelFrom ensures target holds entry's snapshot, asking
+// resealSource (or entry.SourceHotel when resealSource is nil) to re-seal the
+// DEK. Used by Way 1 operator move-out/bring-back so a live holding hotel can
+// reseal a snapshot back to its restarted original hotel with no key surviving
+// the restart.
+func (b *broker) restoreSnapshotToHotelFrom(ctx context.Context, g *guestState, target *hotel, entry *snapshotFallbackEntry, resealSource *hotel) error {
 	s := b.vms
 	if s == nil || s.st == nil || s.st.snap == nil {
 		return errors.New("snapshot restore unavailable")
@@ -347,7 +356,7 @@ func (b *broker) restoreSnapshotToHotel(ctx context.Context, g *guestState, targ
 	ss.importing[cacheKey] = fl
 	ss.restoreMu.Unlock()
 
-	err := b.doRestoreSnapshotToHotel(ctx, g, target, entry)
+	err := b.doRestoreSnapshotToHotel(ctx, g, target, entry, resealSource)
 
 	ss.restoreMu.Lock()
 	if err == nil {
@@ -360,7 +369,7 @@ func (b *broker) restoreSnapshotToHotel(ctx context.Context, g *guestState, targ
 	return err
 }
 
-func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, target *hotel, entry *snapshotFallbackEntry) error {
+func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, target *hotel, entry *snapshotFallbackEntry, resealSource *hotel) error {
 	s := b.vms
 	s.mu.Lock()
 	st := s.st
@@ -380,19 +389,24 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 
 	// 1. Obtain a target-openable DEK wrap without exposing plaintext DEK to the broker.
 	//    When attested_reseal_on is enabled (Spec 068, default OFF), run the 3-step
-	//    untrusted relay so the source TEE verifies the target's SEV-SNP attestation,
-	//    freshness nonce, AMD chain, and signed approved list before wrapping DEK to
-	//    the target's per-boot X25519 public key (never persisted to snapshot-store.json).
-	//    When off, keep the existing cluster-KEK / stored key_wraps path unchanged.
+	//    untrusted relay so the live reseal source TEE verifies the target's SEV-SNP
+	//    attestation, freshness nonce, AMD chain, and signed approved list before
+	//    wrapping DEK to the target's per-boot X25519 public key (never persisted to
+	//    snapshot-store.json). When off, keep the existing cluster-KEK / stored
+	//    key_wraps path unchanged.
 	var keyWrap json.RawMessage
 	if attestedOn {
 		var err error
-		keyWrap, err = b.doAttestedReseal(ctx, g, target, entry)
+		keyWrap, err = b.doAttestedReseal(ctx, g, target, entry, resealSource)
 		if err != nil {
 			return err
 		}
 	} else {
-		if src := b.hotelByID(entry.SourceHotel); src != nil {
+		src := resealSource
+		if src == nil {
+			src = b.hotelByID(entry.SourceHotel)
+		}
+		if src != nil {
 			b.mu.Lock()
 			srcUp := src.ok
 			targetBinding := target.adm.bindingSHA
@@ -408,7 +422,7 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 				})
 				status, _, out, rerr := src.doGuest(ctx, g, http.MethodPost, "/v1/snapshots/"+url.PathEscape(entry.HotelSnapID)+"/reseal", nil, resealReq, snapStoreResealTimeout)
 				if rerr == nil && status == http.StatusUnprocessableEntity {
-					return fmt.Errorf("source hotel %s refused cross-hotel reseal (HTTP 422)", entry.SourceHotel)
+					return fmt.Errorf("source hotel %s refused cross-hotel reseal (HTTP 422)", src.cfg.ID)
 				}
 				if rerr == nil && status/100 == 2 {
 					var res struct {
@@ -469,8 +483,11 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 		return err
 	}
 	// Persist target hotel BEFORE sending /import so a customer delete always
-	// knows to clean target even if the broker crashes mid-import.
-	b.recordImportedHotel(entry.SnapshotID, target.cfg.ID)
+	// knows to clean target even if the broker crashes mid-import. Skip when
+	// bringing a snapshot back onto its own canonical SourceHotel.
+	if target.cfg.ID != entry.SourceHotel {
+		b.recordImportedHotel(entry.SnapshotID, target.cfg.ID)
+	}
 
 	status, _, _, err := target.doGuest(ctx, g, http.MethodPost, "/v1/snapshots/import", nil, body, snapStoreImportTimeout)
 	if err != nil {
@@ -528,17 +545,21 @@ func certChainComplete(m map[string]string) bool {
 // signed approved list is missing/expired, or the source refuses (422). Retries
 // at most once on 409 snapshot_reseal_challenge_invalid. Never rests source hotel
 // and never persists the transient X25519 key_wrap to disk.
-func (b *broker) doAttestedReseal(ctx context.Context, g *guestState, target *hotel, entry *snapshotFallbackEntry) (json.RawMessage, error) {
-	src := b.hotelByID(entry.SourceHotel)
+func (b *broker) doAttestedReseal(ctx context.Context, g *guestState, target *hotel, entry *snapshotFallbackEntry, resealSource *hotel) (json.RawMessage, error) {
+	src := resealSource
+	if src == nil {
+		src = b.hotelByID(entry.SourceHotel)
+	}
 	if src == nil {
 		return nil, fmt.Errorf("source hotel %s not found for attested reseal", entry.SourceHotel)
 	}
+	srcID := src.cfg.ID
 	b.mu.Lock()
 	srcUp := src.ok
 	rawAtt := append(json.RawMessage(nil), target.adm.rawAttestation...)
 	b.mu.Unlock()
 	if !srcUp {
-		return nil, fmt.Errorf("source hotel %s is unavailable for attested reseal", entry.SourceHotel)
+		return nil, fmt.Errorf("source hotel %s is unavailable for attested reseal", srcID)
 	}
 
 	now := time.Now().UTC()
@@ -590,26 +611,28 @@ func (b *broker) doAttestedReseal(ctx context.Context, g *guestState, target *ho
 		chReq, _ := json.Marshal(map[string]string{"target_hotel": target.cfg.ID})
 		chStatus, _, chOut, chErr := src.doGuest(ctx, g, http.MethodPost, challengePath, nil, chReq, snapStoreResealTimeout)
 		if chErr != nil {
-			return nil, fmt.Errorf("source hotel %s reseal-challenge unreachable: %w", entry.SourceHotel, chErr)
+			return nil, fmt.Errorf("source hotel %s reseal-challenge unreachable: %w", srcID, chErr)
 		}
 		if chStatus/100 != 2 {
 			code := parseResealErrorCode(chOut)
-			return nil, fmt.Errorf("source hotel %s reseal-challenge refused (HTTP %d %s)", entry.SourceHotel, chStatus, code)
+			return nil, fmt.Errorf("source hotel %s reseal-challenge refused (HTTP %d %s)", srcID, chStatus, code)
 		}
 		var chResp struct {
 			ChallengeID string `json:"challenge_id"`
 			NonceHex    string `json:"nonce_hex"`
 		}
 		if err := json.Unmarshal(chOut, &chResp); err != nil || chResp.ChallengeID == "" {
-			return nil, fmt.Errorf("source hotel %s returned malformed reseal challenge", entry.SourceHotel)
+			return nil, fmt.Errorf("source hotel %s returned malformed reseal challenge", srcID)
 		}
 		nonce, err := hex.DecodeString(chResp.NonceHex)
 		if err != nil || len(nonce) != 32 {
-			return nil, fmt.Errorf("source hotel %s returned invalid reseal nonce", entry.SourceHotel)
+			return nil, fmt.Errorf("source hotel %s returned invalid reseal nonce", srcID)
 		}
 
 		// Step 2: obtain fresh SEV-SNP report from target hotel binding the challenge nonce.
-		rd := snapResealReportData(entry.SourceHotel, target.cfg.ID, entry.HotelSnapID, bindingBytes, nonce)
+		// Note: room_receipts.py:4773 binds REPORT_DATA to self.ledger.hotel (the live
+		// resealing hotel srcID, which is the holding hotel during Way 1 bring-back).
+		rd := snapResealReportData(srcID, target.cfg.ID, entry.HotelSnapID, bindingBytes, nonce)
 		attReq, _ := json.Marshal(map[string]string{"report_data_hex": hex.EncodeToString(rd[:])})
 		attStatus, _, attOut, attErr := target.doGuest(ctx, g, http.MethodPost, "/room/attest", nil, attReq, snapStoreResealTimeout)
 		if attErr != nil {

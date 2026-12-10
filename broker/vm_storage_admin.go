@@ -58,6 +58,10 @@ func (b *broker) handleStorageAdmin(w http.ResponseWriter, r *http.Request, rest
 		b.storageSnapshotsGet(w, r) // snapshot_store.go
 	case rest == "snapshots" && r.Method == "POST":
 		b.storageSnapshotsSwitch(w, r) // snapshot_store.go
+	case rest == "snapshots/move-out" && r.Method == "POST":
+		b.storageSnapshotsMoveOut(w, r) // snapshot_move.go
+	case rest == "snapshots/bring-back" && r.Method == "POST":
+		b.storageSnapshotsBringBack(w, r) // snapshot_move.go
 	case rest == "balance" && r.Method == "GET":
 		b.storageBalanceGet(w, r)
 	case rest == "topup" && r.Method == "POST":
