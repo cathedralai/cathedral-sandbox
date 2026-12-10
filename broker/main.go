@@ -490,6 +490,13 @@ type config struct {
 	// weighted spread, as before. Hotels without the limit rule keep their
 	// share. A config reload changes it.
 	PlacementMemStrategy string `json:"placement_mem_strategy,omitempty"`
+	// PlacementWeightMode: "slots" (default, also when absent) weights picks by
+	// raw free slot count and picks ready rooms from the largest shelf.
+	// "free_share" weights both creates and ready-room claims by live free
+	// memory/disk/slot share and lowers lent hotels by PlacementLentWeight
+	// (placement_fair_share.go). Reloadable.
+	PlacementWeightMode string   `json:"placement_weight_mode,omitempty"`
+	PlacementLentWeight *float64 `json:"placement_lent_weight,omitempty"`
 	// SnapshotHold: how a create from a snapshot waits for a room on its one
 	// hotel, and the rooms other creates leave for it (snapshot_hold.go).
 	// Absent: the defaults there.
@@ -967,6 +974,10 @@ type broker struct {
 	// start's b.cfg), placement_bestfit.go.
 	memStrategy atomic.Pointer[string]
 
+	// fairShareCfg: placement_weight_mode + placement_lent_weight as a reload
+	// set them (nil: the start's b.cfg), placement_fair_share.go.
+	fairShareCfg atomic.Pointer[fairShareSettings]
+
 	// snapHold: snapshot_hold as a reload set it (nil: the start's b.cfg),
 	// snapshot_hold.go.
 	snapHold atomic.Pointer[snapshotHold]
@@ -1179,6 +1190,9 @@ func loadBroker(path string) (*broker, error) {
 // fields. A live reload (reload.go) runs it on the new file too.
 func validateTopConfig(c config) error {
 	if err := checkMemStrategy(c.PlacementMemStrategy); err != nil {
+		return err
+	}
+	if err := checkFairSharePlacement(c); err != nil {
 		return err
 	}
 	if err := checkSnapshotHold(c.SnapshotHold); err != nil {
@@ -1719,7 +1733,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 			f -= b.reservedForForks(h, now) // keep rooms for forks (snapshot_hold.go)
 		}
 		if f = pl.yieldFree(f); f > 0 { // a yielding create (our CI) keeps min_free_rooms free (yield.go)
-			weight[i] = h.weight(f)
+			weight[i] = b.placementWeight(h, f)
 			total += weight[i]
 		}
 	}

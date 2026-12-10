@@ -100,6 +100,7 @@ func (b *broker) keyGuest(hash string) *guestState {
 // hotels are compared entry by entry.
 var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_measurements": true,
 	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true, "placement_mem_strategy": true,
+	"placement_weight_mode": true, "placement_lent_weight": true,
 	"snapshot_hold":              true, // swapped like placement_mem_strategy (snapshot_hold.go)
 	"create_hold":                true, // swapped like snapshot_hold (create_hold.go)
 	"autopilot_alarms":           true, // autopilot_alarms: read from fileCfg each pass (autopilot_alarms.go)
@@ -134,6 +135,7 @@ type reloadSummary struct {
 	HotelsDiskDeclaredChanged []string `json:"hotels_disk_declared_admit_changed"`
 	HotelsGuardKeyChanged     []string `json:"hotels_guard_key_changed"`
 	MemStrategyChanged        bool     `json:"placement_mem_strategy_changed"`
+	PlacementFairShareChanged bool     `json:"placement_fair_share_changed"`
 	AutopilotAlarmsChanged    bool     `json:"autopilot_alarms_changed"`
 	AutopilotRemediateChanged bool     `json:"autopilot_remediate_changed"`
 	SnapshotHoldChanged       bool     `json:"snapshot_hold_changed"`
@@ -145,7 +147,7 @@ type reloadSummary struct {
 
 func (s reloadSummary) empty() bool {
 	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+len(s.HotelsGuardKeyChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
-		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.SnapshotHoldChanged && !s.CreateHoldChanged && !s.AutopilotAlarmsChanged && !s.AutopilotRemediateChanged && !s.StrictChanged
+		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.PlacementFairShareChanged && !s.SnapshotHoldChanged && !s.CreateHoldChanged && !s.AutopilotAlarmsChanged && !s.AutopilotRemediateChanged && !s.StrictChanged
 }
 
 // reloadErr is a refused reload.
@@ -687,6 +689,13 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		s := nc.PlacementMemStrategy
 		b.memStrategy.Store(&s)
 		sum.MemStrategyChanged = true
+	}
+	// placement_weight_mode / placement_lent_weight (placement_fair_share.go):
+	// swapped atomically like memStrategy.
+	if old.PlacementWeightMode != nc.PlacementWeightMode || !sameLentWeight(old.PlacementLentWeight, nc.PlacementLentWeight) {
+		v := fairShareSettingsOf(nc)
+		b.fairShareCfg.Store(&v)
+		sum.PlacementFairShareChanged = true
 	}
 	// snapshot_hold (snapshot_hold.go): swapped the same way.
 	if !reflect.DeepEqual(old.SnapshotHold, nc.SnapshotHold) {
