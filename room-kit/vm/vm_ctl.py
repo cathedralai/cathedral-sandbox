@@ -2020,6 +2020,42 @@ def close_unreached_generation(name: str, d: Path) -> None:
         append_close(name, nxt, "deleted")
 
 
+# The guest formats root.raw as LUKS2 from offset 0 with its volume at 16 MiB
+# (custom-guest/internal/vmdisk/layout.go LUKSDataOffset). The header and keyslots in
+# those first 16 MiB are the only place the volume key is wrapped.
+LUKS_HEADER_BYTES = 16 << 20
+
+
+def erase_luks_header(disk: Path) -> None:
+    """Overwrite the LUKS2 header and keyslots of *disk* with zeros, in place, and fsync.
+
+    An unlink alone frees the blocks with the keyslots still in them. Never follows a link
+    and never writes through anything but a regular file: anything else is a Refusal, so the
+    caller keeps the VM directory for the operator to look at. A missing disk (a create cut
+    before the disk) has nothing to erase. The file keeps its size.
+    """
+    try:
+        fd = os.open(disk, os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Refusal("erase_failed", f"cannot open {disk} to erase its header: {exc.strerror}", 1) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refusal("erase_failed", f"{disk} is not a regular file", 1)
+        left = min(st.st_size, LUKS_HEADER_BYTES)
+        zeros = bytes(1 << 20)
+        offset = 0
+        while offset < left:
+            offset += os.pwrite(fd, zeros[: min(len(zeros), left - offset)], offset)
+        os.fsync(fd)
+    except OSError as exc:
+        raise Refusal("erase_failed", f"cannot erase the header of {disk}: {exc.strerror}", 1) from None
+    finally:
+        os.close(fd)
+
+
 def cmd_delete(args: list[str]) -> dict:
     opts = parse_opts(args, {"--confirm"}, 1)
     name = check_name(opts["_"][0])
@@ -2041,6 +2077,7 @@ def cmd_delete(args: list[str]) -> dict:
             if d.resolve().parent != root().resolve():
                 raise Refusal("unsafe_path", f"{d} is not inside {root()}", 1)
             user = read_env(d / "vm.env").get("VM_USER")
+            erase_luks_header(d / "root.raw")
             shutil.rmtree(d)
             if user:
                 # After the files it owned are gone; a delete cut before this leaves a user that
