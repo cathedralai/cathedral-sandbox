@@ -42,7 +42,7 @@ APPROVAL_SCHEMA = "cathedral_sealed_data_successor_v1"
 
 def handover_enabled(env: dict | None = None) -> bool:
     src = env if env is not None else os.environ
-    return str(src.get("SEALED_DATA_HANDOVER", "0")).strip() == "1"
+    return src.get("SEALED_DATA_HANDOVER") == "1"
 
 
 def approval_message(*, hotel: str, from_measurement: str, to_measurement: str) -> bytes:
@@ -162,4 +162,4 @@ def seal_volume_key_to_successor(*, volume_key: bytes, successor_x25519_public_b
 
 
 def refusal_when_off() -> tuple[int, str, str]:
-    return 404, "data_handover_off", "SEALED_DATA_HANDOVER is off; successor handover is not enabled on this build"
+    return 501, "handover_off", "SEALED_DATA_HANDOVER is off; successor handover is not enabled on this build"

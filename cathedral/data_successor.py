@@ -60,7 +60,7 @@ def _handover_mod():
 
 def handover_on(env: dict | None = None) -> bool:
     e = env if env is not None else os.environ
-    return (e.get("SEALED_DATA_HANDOVER") or "0").strip() == "1"
+    return e.get("SEALED_DATA_HANDOVER") == "1"
 
 
 def from_env(env: dict | None = None) -> "DataSuccessor":
@@ -177,8 +177,17 @@ class DataSuccessor:
                 }
             }
 
-        verify_ed25519 = self.verify_ed25519 or _default_verify_ed25519
-        verify_amd = self.verify_amd_report or _default_verify_amd_report
+        if self.verify_amd_report is None or self.verify_ed25519 is None or self.seal_fn is None:
+            return 501, {
+                "error": {
+                    "code": "handover_not_ready",
+                    "message": "Option A ON path is fail-closed until full AMD VCEK/ASK/ARK chain verification, "
+                    "hardware-bound guest self-report identity, challenge/nonce approval binding, "
+                    "signed-list enforcement, and key-custody signoff land.",
+                }
+            }
+        verify_ed25519 = self.verify_ed25519
+        verify_amd = self.verify_amd_report
         try:
             verified = dh.verify_successor_request(
                 body=doc,
@@ -210,7 +219,7 @@ class DataSuccessor:
                 }
             }
 
-        seal_fn = self.seal_fn or _default_seal_fn(dh)
+        seal_fn = self.seal_fn
         try:
             envelope = dh.seal_volume_key_to_successor(
                 volume_key=volume_key,
@@ -229,63 +238,9 @@ class DataSuccessor:
         }
 
 
-def _default_verify_ed25519(pub: bytes, msg: bytes, sig: bytes) -> bool:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    try:
-        Ed25519PublicKey.from_public_bytes(pub).verify(sig, msg)
-        return True
-    except Exception:
-        return False
-
-
-def _default_verify_amd_report(report_b64: str, expected_rd: bytes) -> dict:
-    """Decode a raw SNP report and check REPORT_DATA. Full ARK chain is host-side
-    for the rekey guest admission; M1 checks measurement/chip/policy + REPORT_DATA.
-    """
-    import hashlib
-    report = base64.b64decode(report_b64, validate=True)
-    if len(report) < 0x1E0:
-        raise ValueError("SNP report too short")
-    # REPORT_DATA at 0x50, 64 bytes; measurement 0x90, chip_id 0x1A0, policy 0x08
-    rd = report[0x50:0x90]
-    if rd[: len(expected_rd)] != expected_rd and rd != expected_rd.ljust(64, b"\x00"):
-        # Accept exact 32-byte digest left-aligned in REPORT_DATA (offer_report_data).
-        if rd[:32] != expected_rd:
-            raise ValueError("REPORT_DATA does not cover the offer")
-    measurement = report[0x90:0xC0].hex()
-    chip_id = report[0x1A0:0x1E0].hex()
-    policy = int.from_bytes(report[0x08:0x0C], "little")
-    # Silence unused import if hashlib ever needed for digests.
-    _ = hashlib
-    return {"measurement": measurement, "chip_id": chip_id, "policy": policy}
-
-
-def _default_seal_fn(dh):
-    """Seal with the same X25519-HKDF-AESGCM envelope as hotel-key install."""
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
-    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-    def seal_fn(public_b64: str, plaintext: bytes) -> dict:
-        recipient = X25519PublicKey.from_public_bytes(base64.b64decode(public_b64, validate=True))
-        ephemeral = X25519PrivateKey.generate()
-        shared = ephemeral.exchange(recipient)
-        eph_pub = ephemeral.public_key().public_bytes_raw()
-        rec_pub = recipient.public_bytes_raw()
-        key = HKDF(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=eph_pub + rec_pub,
-            info=dh.HANDOVER_HKDF_INFO,
-        ).derive(shared)
-        nonce = os.urandom(12)
-        ct = AESGCM(key).encrypt(nonce, plaintext, dh.HANDOVER_PURPOSE.encode())
-        return {
-            "algorithm": "x25519-hkdf-sha256-aes256gcm-v1",
-            "ephemeral_public_b64": base64.b64encode(eph_pub).decode(),
-            "nonce_b64": base64.b64encode(nonce).decode(),
-            "ciphertext_b64": base64.b64encode(ct).decode(),
-        }
-
-    return seal_fn
+# NOTE: Production default AMD VCEK/ASK/ARK chain verification, hardware
+# /dev/sev-guest self-report identity, challenge/nonce/expiry/volume-id
+# approval binding, signed-hotel-list check, and per-envelope bound AAD are
+# intentionally NOT wired here yet. Until that Phase 2 ON PR lands and Fred
+# signs off on key custody, DataSuccessor.handle() fails closed with 501
+# handover_not_ready whenever default verifiers would be needed.

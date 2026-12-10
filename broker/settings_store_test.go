@@ -113,3 +113,105 @@ func TestSettingsStorePatchRequiresOperator(t *testing.T) {
 		t.Fatalf("want 401, got %d", w.Code)
 	}
 }
+
+func TestSettingsStorePatchAtomicOnValidationError(t *testing.T) {
+	dir := t.TempDir()
+	c := reloadBase(t, dir)
+	enableSettingsStore(&c)
+	c.Hotels[0].RAMGiB = 128
+	rg := newReloadRig(t, c)
+
+	// Valid auto_slots + invalid negative reserve must reject with 400 and leave
+	// running state untouched (never half-apply enforce).
+	code, doc := patchBrokerSettings(t, rg.b, `{"hotels":{"h1":{"auto_slots":{"mode":"enforce"},"mem_limit_reserve_gib":-5}}}`)
+	if code != 400 {
+		t.Fatalf("want 400, got %d %v", code, doc)
+	}
+	h := rg.b.hotelByID("h1")
+	if h.cfg.AutoSlots.mode() != autoSlotsModeOff {
+		t.Fatalf("PATCH half-applied auto_slots=%s", h.cfg.AutoSlots.mode())
+	}
+	if _, err := os.Stat(filepath.Join(c.StateDir, settingsStoreFile)); !os.IsNotExist(err) {
+		t.Fatalf("invalid PATCH should not write settings.json (err=%v)", err)
+	}
+}
+
+func TestSettingsStorePatchSurvivesReload(t *testing.T) {
+	dir := t.TempDir()
+	c := reloadBase(t, dir)
+	enableSettingsStore(&c)
+	rg := newReloadRig(t, c)
+
+	code, doc := patchBrokerSettings(t, rg.b, `{"hotels":{"h1":{"auto_slots":{"mode":"shadow"}}}}`)
+	if code != 200 {
+		t.Fatalf("PATCH: %d %v", code, doc)
+	}
+	// Reload config file setting auto_slots=enforce: stored PATCH (shadow) must win,
+	// matching restart precedence.
+	c.Hotels[0].AutoSlots = &autoSlotsConfig{Mode: autoSlotsModeEnforce}
+	rc, rdoc := rg.reload(c, "operator-key")
+	if rc != 200 {
+		t.Fatalf("reload: %d %v", rc, rdoc)
+	}
+	h := rg.b.hotelByID("h1")
+	if h.cfg.AutoSlots.mode() != autoSlotsModeShadow {
+		t.Fatalf("reload clobbered stored PATCH: got %s want shadow", h.cfg.AutoSlots.mode())
+	}
+}
+
+func TestSettingsStoreCorruptFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	c := reloadBase(t, dir)
+	enableSettingsStore(&c)
+	c.Hotels[0].AutoSlots = &autoSlotsConfig{Mode: autoSlotsModeEnforce}
+	if err := os.MkdirAll(c.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.StateDir, settingsStoreFile), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rg := newReloadRig(t, c)
+	h := rg.b.hotelByID("h1")
+	if h.cfg.AutoSlots.mode() != autoSlotsModeOff {
+		t.Fatalf("corrupt settings.json must fail auto_slots closed (off), got %s", h.cfg.AutoSlots.mode())
+	}
+	code, doc := getBrokerSettings(t, rg.b)
+	if code != 200 || doc["corrupt"] != true {
+		t.Fatalf("GET must report corrupt=true: %d %v", code, doc)
+	}
+	code, _ = patchBrokerSettings(t, rg.b, `{"hotels":{"h1":{"auto_slots":{"mode":"shadow"}}}}`)
+	if code != 503 {
+		t.Fatalf("PATCH on corrupt store want 503, got %d", code)
+	}
+}
+
+// A PATCH without limit_factor means the default factor, before and after a
+// restart, even when the config file names another factor (review of #1082).
+func TestSettingsStorePatchFactorSameAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	c := reloadBase(t, dir)
+	enableSettingsStore(&c)
+	three := 3.0
+	for i := range c.Hotels {
+		if c.Hotels[i].ID == "h1" {
+			c.Hotels[i].AutoSlots = &autoSlotsConfig{Mode: autoSlotsModeOff, LimitFactor: &three}
+		}
+	}
+	rg := newReloadRig(t, c)
+
+	code, doc := patchBrokerSettings(t, rg.b, `{"hotels":{"h1":{"auto_slots":{"mode":"shadow"}}}}`)
+	if code != 200 {
+		t.Fatalf("PATCH: %d %v", code, doc)
+	}
+	if got := rg.b.hotelByID("h1").cfg.AutoSlots.factor(); got != 2 {
+		t.Fatalf("factor after PATCH: %v", got)
+	}
+	b2, err := loadBroker(rg.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := b2.hotelByID("h1").cfg.AutoSlots
+	if a == nil || a.mode() != "shadow" || a.factor() != 2 {
+		t.Fatalf("after restart want shadow factor 2, got %+v", a)
+	}
+}

@@ -186,6 +186,16 @@ type hotelConfig struct {
 	// setting. Absent key: the per_hotel setting, as before. A config
 	// reload changes it.
 	ReadyRoomsCap map[string]int `json:"ready_rooms_cap,omitempty"`
+	// PoolSlotShare: ready-room bound as this share of hotel slots (pool.go).
+	// Nil: 0.20. Hard maximum 0.50. A config reload changes it.
+	PoolSlotShare *float64 `json:"pool_slot_share,omitempty"`
+	// PoolMemShare: ready-room memory bound as this share of hotel RAM at
+	// idle footprint. Nil: 0.05. Hard maximum 0.25. A config reload changes it.
+	PoolMemShare *float64 `json:"pool_mem_share,omitempty"`
+	// PoolKeepFreeMemGiB: keep at least this many GiB free (min of quota and
+	// limit free); under it, release idle ready rooms and refuse new ones.
+	// Nil: off. Needs a readable free figure. A config reload changes it.
+	PoolKeepFreeMemGiB *float64 `json:"pool_keep_free_mem_gib,omitempty"`
 	// DiskTierAlerts: an OPS-ALERT line each time this hotel's disk crosses
 	// its pool stop line or its disk_admit_used_pct, and again when it is 5
 	// points under (disk_tiers.go). Off by default. A config reload changes it.
@@ -422,6 +432,9 @@ type config struct {
 	// AutopilotAlarms: capacity floor and silent hotel alarms
 	// (autopilot_alarms.go, AB#1183). Absent: off. A reload applies it.
 	AutopilotAlarms *autopilotAlarmsConfig `json:"autopilot_alarms,omitempty"`
+	// AutopilotRemediate: safe closed-loop refill resume + per-hotel pause
+	// (autopilot_remediate.go). Absent: off. Never drains or deletes rooms.
+	AutopilotRemediate *autopilotRemediateConfig `json:"autopilot_remediate,omitempty"`
 	// UsageMeterEverySeconds: a running room gets a usage reading this
 	// often while hotel lists show it (usage_meter.go). 0: 60. The meter
 	// needs state_dir; without one it is off.
@@ -718,6 +731,7 @@ type hotel struct {
 	apiDeleting     int
 	removingDiskGiB int             // usage.removing_disk_gib: disk of killed rooms not yet removed (AB#863, disk.go); 0 from an old hotel
 	resources       json.RawMessage // "resources" of the last good health (hotel_resources.go, AB#1186); nil: none
+	resourcesAt     time.Time       // when resources was last refreshed from health (auto_slots.go)
 	deletes         *hotelDeletes   // open deletes of the last good quota (hotel_resources.go); nil: none yet
 	autoSlots       autoSlotLimit   // last computed auto slot ceiling (auto_slots.go)
 	created         int
@@ -787,6 +801,10 @@ type hotel struct {
 	// fileMaxSlots: this config file hotel's max_slots in the last file
 	// applied (max_slots.go). Guarded by broker.mu.
 	fileMaxSlots int
+	// fileAutoSlots and fileMemLimitReserveGiB: last config file baseline
+	// before settings.json overrides (settings_store.go). Guarded by broker.mu.
+	fileAutoSlots          *autoSlotsConfig
+	fileMemLimitReserveGiB *float64
 	// fileReservedFor: this config file hotel's reserved_for in the last
 	// file applied (reservations.go). Guarded by broker.mu.
 	fileReservedFor string
@@ -953,6 +971,12 @@ type broker struct {
 	// listSilentSaved: hotels that were listSilent across restart (list_silence_persist.go).
 	listSilentSaved  map[string]time.Time
 	listSilentSaveMu sync.Mutex // serialises hotel-list-silent.json writes outside b.mu
+	// autopilotPaused: hotels where set-and-forget remediate must not act
+	// (autopilot_remediate.go). Guarded by b.mu; disk writes serialised by
+	// autopilotPauseSaveMu outside b.mu.
+	autopilotPaused       map[string]bool
+	autopilotPauseCorrupt bool
+	autopilotPauseSaveMu  sync.Mutex
 
 	reservations map[string]reservationRecord
 
@@ -1129,6 +1153,7 @@ func loadBroker(path string) (*broker, error) {
 	b.initSettingsStore()  // GET /v1/broker/settings scaffold (settings_store.go)
 	b.loadHoldPressure()   // create/fork wait pressure across restart (hold_persist.go)
 	b.loadListSilent()     // listSilent hotels across restart (list_silence_persist.go)
+	b.loadAutopilotPause() // per-hotel remediate pause (autopilot_remediate.go)
 	b.loadRefillLists()    // the images to pull back after a reboot (refill.go)
 	// PATCHed reservations of config file hotels (reservations.go, AB#982),
 	// before the lend state below, which wins over reserved_for.
@@ -1191,6 +1216,9 @@ func validateTopConfig(c config) error {
 		guestIDs[gc.ID] = true
 	}
 	if err := c.AutopilotAlarms.validate(guestIDs); err != nil {
+		return err
+	}
+	if err := c.AutopilotRemediate.validate(guestIDs); err != nil {
 		return err
 	}
 	if err := validateFreshMeasurements(c); err != nil {
@@ -4114,6 +4142,11 @@ func (b *broker) syncHotelHealth(ctx context.Context, h *hotel) bool {
 		b.noteDiskTiersLocked(h)
 		h.imageStore = imageStoreOf(hd)
 		h.resources = resourcesOf(hd.Resources)
+		if h.resources != nil {
+			h.resourcesAt = now
+		} else {
+			h.resourcesAt = time.Time{}
+		}
 		// Auto slots after resources are stored so the report is this tick's.
 		if lim, applied := h.applyAutoSlotsLocked(slots, now); applied {
 			offered = max(lim.Limit, 0)
@@ -4927,7 +4960,8 @@ func main() {
 		close(saved)
 	}()
 	go b.alerts.run(ctx)
-	go b.runAlarms(ctx) // autopilot alarms; idle without the config block (autopilot_alarms.go)
+	go b.runAlarms(ctx)    // autopilot alarms; idle without the config block (autopilot_alarms.go)
+	go b.runRemediate(ctx) // safe closed-loop refill; idle without autopilot_remediate
 	go b.usageMeter.run(ctx)
 	for _, h := range b.hotelList() {
 		b.startSync(ctx, h)
