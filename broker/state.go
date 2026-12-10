@@ -76,9 +76,13 @@ func (b *broker) saveLoop(ctx context.Context) {
 				}
 			}
 			b.saveRefillListsIfChanged()
+			b.saveHoldPressureIfDirty() // hold_persist.go
+			b.saveEscapeSlotsIfDirty()  // escape_destroy.go
 			return
 		case <-t.C:
 			b.saveRefillListsIfChanged() // refill.go
+			b.saveHoldPressureIfDirty()  // hold_persist.go
+			b.saveEscapeSlotsIfDirty()   // escape_destroy.go
 			if b.dirty.Swap(false) {
 				if err := b.saveCompat(); err != nil {
 					b.markDirty()

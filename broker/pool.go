@@ -434,16 +434,140 @@ type poolBounds struct {
 	memMiB                   float64
 }
 
+// poolSlotShareOf is h's slot share for the ready-room bound. Caller holds b.mu.
+func poolSlotShareOf(h *hotel) float64 {
+	if p := h.cfg.PoolSlotShare; p != nil {
+		return *p
+	}
+	return poolSlotShare
+}
+
+// poolMemShareOf is h's memory share for the ready-room bound. Caller holds b.mu.
+func poolMemShareOf(h *hotel) float64 {
+	if p := h.cfg.PoolMemShare; p != nil {
+		return *p
+	}
+	return poolMemShare
+}
+
 // poolBoundsLocked is h's bound now. Caller holds b.mu.
 func (b *broker) poolBoundsLocked(h *hotel) poolBounds {
-	bs := poolBounds{bySlots: int(math.Floor(poolSlotShare * float64(max(h.slots, 0)))), byMemory: -1, memMiB: -1}
+	slotShare, memShare := poolSlotShareOf(h), poolMemShareOf(h)
+	bs := poolBounds{bySlots: int(math.Floor(slotShare * float64(max(h.slots, 0)))), byMemory: -1, memMiB: -1}
 	bs.bound = bs.bySlots
 	if mib := poolHotelMemMiB(h, b.pool.hotel(h.cfg.ID)); mib > 0 {
-		bs.memMiB = poolMemShare * mib
-		bs.byMemory = int(math.Floor(poolMemShare * mib / float64(b.pool.maxIdleMiB())))
+		bs.memMiB = memShare * mib
+		bs.byMemory = int(math.Floor(memShare * mib / float64(b.pool.maxIdleMiB())))
 		bs.bound = min(bs.bound, bs.byMemory)
 	}
 	return bs
+}
+
+// poolKeepFreeGiB is the free memory the keep-free guard uses: the smaller of
+// quotaMemFree and memLimitsFree when each is readable. ok is false when the
+// room list is unchecked or not ok, when a configured limit rule is not
+// readable, or when neither reading exists (then: no create and no keep-free
+// release). Caller holds b.mu.
+func poolKeepFreeGiB(h *hotel, now time.Time) (free float64, ok bool) {
+	if h.roomsUnchecked || !h.listOK {
+		return 0, false
+	}
+	qFree, qOK := h.quotaMemFree(now)
+	lFree, lOK := h.memLimitsFree()
+	if h.cfg.MemLimitReserveGiB != nil && !lOK {
+		return 0, false
+	}
+	switch {
+	case qOK && lOK:
+		return min(qFree, lFree), true
+	case qOK:
+		return qFree, true
+	case lOK:
+		return lFree, true
+	default:
+		return 0, false
+	}
+}
+
+// poolKeyMemGiB is the memory limit (GiB) a room of key k holds against
+// memory quota and limit rules.
+func poolKeyMemGiB(k *poolKey) float64 {
+	if k == nil {
+		return float64(defaultRoomMemGiB)
+	}
+	return float64(roomMemGiB(memGiBOf(k.resources)))
+}
+
+// minRoomMemGiBLocked is the smallest room memory limit (GiB) among keys with
+// a target, or among all configured keys when no target is set. Caller holds
+// b.mu.
+func (p *readyRooms) minRoomMemGiBLocked() float64 {
+	n := 0
+	for i := range p.keys {
+		if p.settings.target(p.keys[i].name) <= 0 {
+			continue
+		}
+		m := roomMemGiB(memGiBOf(p.keys[i].resources))
+		if n == 0 || m < n {
+			n = m
+		}
+	}
+	if n == 0 {
+		for i := range p.keys {
+			m := roomMemGiB(memGiBOf(p.keys[i].resources))
+			if n == 0 || m < n {
+				n = m
+			}
+		}
+	}
+	if n <= 0 {
+		return float64(defaultRoomMemGiB)
+	}
+	return float64(n)
+}
+
+// roomMemGiBOf is the memory limit (GiB) of pool room pr on h. Caller holds
+// b.mu.
+func (p *readyRooms) roomMemGiBOf(h *hotel, pr *poolRoom) float64 {
+	if rm := h.rooms[pr.hid]; rm != nil && rm.memGiB > 0 {
+		return float64(rm.memGiB)
+	}
+	if k := p.key(pr.key); k != nil {
+		return poolKeyMemGiB(k)
+	}
+	return float64(defaultRoomMemGiB)
+}
+
+// poolLeavingMemGiBLocked is the memory (GiB) of h's pool rooms that still
+// hold memory in h.rooms/quota but are on their way out: stale (to be deleted)
+// or deleted and not yet gone from the room map. Keep-free release counts them
+// as freed already, so back-to-back steps before the next sync never release
+// more ready rooms than needed. Caller holds b.mu.
+func (p *readyRooms) poolLeavingMemGiBLocked(h *hotel, ph *poolHotel) float64 {
+	var gib float64
+	for _, pr := range ph.rooms {
+		if pr.state == poolStale && pr.proven {
+			gib += p.roomMemGiBOf(h, pr)
+		}
+	}
+	for hid, rm := range h.rooms {
+		if rm.guest == poolGuestID && rm.state == stDeleting && rm.deleteSent && ph.rooms[hid] == nil {
+			gib += float64(roomMemGiB(rm.memGiB))
+		}
+	}
+	return gib
+}
+
+// poolKeepFreeAllowsCreateLocked reports whether creating one room of memGiB
+// on h keeps free memory at or above pool_keep_free_mem_gib (or true when the
+// guard is off). Caller holds b.mu.
+func poolKeepFreeAllowsCreateLocked(h *hotel, memGiB float64, now time.Time) bool {
+	keep := h.cfg.PoolKeepFreeMemGiB
+	if keep == nil {
+		return true
+	}
+	free, ok := poolKeepFreeGiB(h, now)
+	return ok && free-memGiB >= *keep
 }
 
 // poolHeldIdle is what a hotel's pool rooms hold against its bound: rooms, and
@@ -564,6 +688,9 @@ func (b *broker) poolRateLocked(h *hotel, ph *poolHotel, now time.Time) float64 
 		if t := b.poolTargetLocked(h, k.name); t > 0 && h.warm[k.image] && float64(p.readyOfLocked(h, ph, k.name)) < poolBelowQuarter*float64(t) {
 			return fast
 		}
+		if want, fleetHave, fleetTarget := b.poolSpilloverNeedLocked(h, ph, k, now); want && fleetTarget > 0 && float64(fleetHave) < poolBelowQuarter*float64(fleetTarget) {
+			return fast
+		}
 	}
 	return min(p.settings.RefillDuringClaims, fast)
 }
@@ -638,7 +765,15 @@ func (b *broker) poolClaimEnd(h *hotel) {
 	b.mu.Unlock()
 }
 
-type poolCounts struct{ ready, stale, unverified, quarantined, creating, held int }
+// isClaiming reports whether pr is currently taken by an in-flight claim.
+// Claiming rooms stay in poolQuarantined so poolPlan never hands them out or
+// deletes them, and still count in held and the hotel bound, but they are not
+// quarantined rooms and must not trigger quarantine alarms.
+func (pr *poolRoom) isClaiming() bool {
+	return pr.state == poolQuarantined && pr.why == "claiming"
+}
+
+type poolCounts struct{ ready, claiming, stale, unverified, quarantined, creating, held int }
 
 func (p *readyRooms) countsLocked(id string) poolCounts {
 	ph := p.hotel(id)
@@ -652,7 +787,11 @@ func (p *readyRooms) countsLocked(id string) poolCounts {
 		case poolUnverified:
 			c.unverified++
 		case poolQuarantined:
-			c.quarantined++
+			if pr.isClaiming() {
+				c.claiming++
+			} else {
+				c.quarantined++
+			}
 		}
 	}
 	for _, n := range ph.creating {
@@ -711,21 +850,39 @@ func (b *broker) runPool(ctx context.Context) {
 	}
 }
 
+// poolAttestFieldsOKLocked checks the receipt key and AMD binding fields of h
+// assuming the caller has already verified h.ok and b.admitted(h, now).
+// Caller holds b.mu.
+func (b *broker) poolAttestFieldsOKLocked(h *hotel, ph *poolHotel) bool {
+	if b.cfg.ReadyRoomsUnsealedForTests && admissionOff(h) && loopbackURL(h.cfg.API) && loopbackURL(h.cfg.Health) {
+		return ph.level1 != nil
+	}
+	return strictAttestation(h) && !h.adm.attestedAt.IsZero() &&
+		len(h.adm.receiptKey) == ed25519.PublicKeySize && h.adm.bindingSHA != "" &&
+		h.adm.amd != nil && h.adm.amdBinding == h.adm.bindingSHA
+}
+
+// poolAttestOKLocked reports whether h has a verified attestation the pool may
+// use now, without copying its receipt key. Caller holds b.mu.
+func (b *broker) poolAttestOKLocked(h *hotel, ph *poolHotel, now time.Time) bool {
+	if b.cfg.ReadyRoomsUnsealedForTests && admissionOff(h) && loopbackURL(h.cfg.API) && loopbackURL(h.cfg.Health) {
+		return ph.level1 != nil && h.ok
+	}
+	if !strictAttestation(h) || !b.admitted(h, now) || h.adm.attestedAt.IsZero() {
+		return false
+	}
+	return len(h.adm.receiptKey) == ed25519.PublicKeySize && h.adm.bindingSHA != "" && h.adm.amd != nil && h.adm.amdBinding == h.adm.bindingSHA
+}
+
 // poolAttestLocked is what h's pool rooms are proven under now, or false
 // when the hotel has no verified attestation the pool may use. Caller holds
 // b.mu.
 func (b *broker) poolAttestLocked(h *hotel, ph *poolHotel, now time.Time) (poolAttest, bool) {
+	if !b.poolAttestOKLocked(h, ph, now) {
+		return poolAttest{}, false
+	}
 	if b.cfg.ReadyRoomsUnsealedForTests && admissionOff(h) && loopbackURL(h.cfg.API) && loopbackURL(h.cfg.Health) {
-		if ph.level1 == nil || !h.ok {
-			return poolAttest{}, false
-		}
 		return *ph.level1, true
-	}
-	if !strictAttestation(h) || !b.admitted(h, now) || h.adm.attestedAt.IsZero() {
-		return poolAttest{}, false
-	}
-	if len(h.adm.receiptKey) != ed25519.PublicKeySize || h.adm.bindingSHA == "" || h.adm.amd == nil || h.adm.amdBinding != h.adm.bindingSHA {
-		return poolAttest{}, false
 	}
 	return poolAttest{binding: h.adm.bindingSHA, key: append(ed25519.PublicKey(nil), h.adm.receiptKey...), schema: sealedReceiptSchema}, true
 }
@@ -743,8 +900,12 @@ func (b *broker) poolCreateRefusalLocked(h *hotel, ph *poolHotel, now time.Time)
 		return "miner hotel"
 	case h.reservedFor() != "":
 		return "reserved for a guest"
+	case h.held():
+		return "custom guest hold"
+	case b.remediateCfg() != nil && b.hotelAutopilotPausedLocked(h):
+		return "autopilot paused"
 	}
-	if _, ok := b.poolAttestLocked(h, ph, now); !ok {
+	if !b.poolAttestOKLocked(h, ph, now) {
 		return "no verified attestation with a receipt key"
 	}
 	if b.admissibleFree(h, now) <= 0 {
@@ -759,6 +920,16 @@ func (b *broker) poolCreateRefusalLocked(h *hotel, ph *poolHotel, now time.Time)
 			return fmt.Sprintf("room disk %.1f%% used: %.0f%% or more", *h.roomDataPct, line)
 		}
 		return fmt.Sprintf("room disk %.1f%% used: stopped at %.0f%%, on again under %.0f%%", *h.roomDataPct, line, line-diskTierClearPts)
+	}
+	if keep := h.cfg.PoolKeepFreeMemGiB; keep != nil {
+		free, ok := poolKeepFreeGiB(h, now)
+		if !ok {
+			return "keep-free memory not readable"
+		}
+		need := p.minRoomMemGiBLocked()
+		if free-need < *keep {
+			return fmt.Sprintf("keep-free memory: %.1f GiB free, need %.0f after %.0f GiB room", free, *keep, need)
+		}
 	}
 	return ""
 }
@@ -942,13 +1113,34 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 	}
 	for name, list := range ready {
 		// Oldest first: they retire first anyway.
-		for i := 0; i < len(list)-b.poolTargetLocked(h, name); i++ {
+		for i := 0; i < len(list)-b.poolTrimLimitLocked(h, name, now); i++ {
 			list[i].state, list[i].why = poolStale, "over target"
 		}
 	}
 	// At or over the hotel's pool_release_used_pct (AB#1182, off unless
 	// set): its idle ready rooms go, to give their disk back.
 	b.poolDiskReleaseLocked(h, ph)
+	// pool_keep_free_mem_gib: under N GiB free (quota/limits), release only
+	// enough oldest idle ready rooms to bring free back up to N GiB. Stale
+	// and deleting pool rooms already on their way out count as freed so
+	// back-to-back steps before the next sync never over-release. No reading:
+	// skip release (creates are refused separately).
+	if keep := h.cfg.PoolKeepFreeMemGiB; keep != nil {
+		if free, ok := poolKeepFreeGiB(h, now); ok {
+			eff := free + p.poolLeavingMemGiBLocked(h, ph)
+			if eff < *keep {
+				for _, pr := range sortedPoolRooms(ph) {
+					if eff >= *keep {
+						break
+					}
+					if pr.state == poolReady {
+						pr.state, pr.why = poolStale, fmt.Sprintf("keep-free memory: under %.0f GiB free", *keep)
+						eff += p.roomMemGiBOf(h, pr)
+					}
+				}
+			}
+		}
+	}
 	// Above the hotel's bound (fewer slots or less memory reported, or a pool
 	// made under an older bound): the oldest ready rooms go until it holds no
 	// more than the bound, its stale rooms (being deleted) counted as gone.
@@ -1008,10 +1200,11 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 			return w // the receipts reads come first, after a restart or a late journal open
 		}
 	}
-	for _, k := range b.poolKeysByNeedLocked(h, ph) {
-		// The memory quota per key here too, not only at dispatch: a key too
-		// big for what is left must not hold back a smaller key that fits.
-		if b.poolNeedsLocked(h, ph, k) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && h.capByMemQuota(1, memGiBOf(k.resources), now) > 0 && poolStartOK(h, k) {
+	for _, k := range b.poolKeysByNeedLocked(h, ph, now) {
+		// The memory quota and keep-free guard per key here too, not only at
+		// dispatch: a key too big for what is left must not hold back a
+		// smaller key that fits.
+		if b.poolNeedsLocked(h, ph, k, now) && h.warm[k.image] && b.diskFits(h, k.diskGiB) && h.capByMemQuota(1, memGiBOf(k.resources), now) > 0 && poolKeepFreeAllowsCreateLocked(h, poolKeyMemGiB(k), now) && poolStartOK(h, k) {
 			if at.Before(now) {
 				at = now
 			}
@@ -1024,14 +1217,19 @@ func (b *broker) poolPlan(h *hotel) *poolWork {
 
 // poolNeedsLocked reports whether h's pool needs one more room of key k
 // now: every pool room the hotel holds and its creates in flight are under
-// the hotel's bound (design 6.1), and the key's ready rooms and creates in
-// flight are under its target. Caller holds b.mu.
-func (b *broker) poolNeedsLocked(h *hotel, ph *poolHotel, k *poolKey) bool {
+// the hotel's bound (design 6.1), and either the key's ready rooms and creates
+// in flight on h are under its own target or spillover_stopped_hotels asks h
+// to cover a stopped shared hotel's share. Caller holds b.mu.
+func (b *broker) poolNeedsLocked(h *hotel, ph *poolHotel, k *poolKey, now time.Time) bool {
 	p := b.pool
 	if !b.poolFitsLocked(h, ph, k.idleMiB) {
 		return false
 	}
-	return ph.creating[k.name]+p.readyOfLocked(h, ph, k.name) < b.poolTargetLocked(h, k.name)
+	if ph.creating[k.name]+p.readyOfLocked(h, ph, k.name) < b.poolTargetLocked(h, k.name) {
+		return true
+	}
+	want, _, _ := b.poolSpilloverNeedLocked(h, ph, k, now)
+	return want
 }
 
 // anyTargetLocked reports whether some key has a target above 0. Caller
@@ -1047,8 +1245,10 @@ func (p *readyRooms) anyTargetLocked() bool {
 
 // poolKeysByNeedLocked is the keys, the one furthest below its target (as a
 // share of it) on h first: a key below a quarter is the one the full rate
-// during claims is for. Caller holds b.mu.
-func (b *broker) poolKeysByNeedLocked(h *hotel, ph *poolHotel) []*poolKey {
+// during claims is for. When spillover_stopped_hotels is on, keys needing
+// spillover on h come after h's own unmet targets, ordered by lowest fleet
+// fill ratio first. Caller holds b.mu.
+func (b *broker) poolKeysByNeedLocked(h *hotel, ph *poolHotel, now time.Time) []*poolKey {
 	p := b.pool
 	out := make([]*poolKey, 0, len(p.keys))
 	share := map[string]float64{}
@@ -1056,7 +1256,14 @@ func (b *broker) poolKeysByNeedLocked(h *hotel, ph *poolHotel) []*poolKey {
 		k := &p.keys[i]
 		out = append(out, k)
 		if t := b.poolTargetLocked(h, k.name); t > 0 {
-			share[k.name] = float64(p.readyOfLocked(h, ph, k.name)+ph.creating[k.name]) / float64(t)
+			have := p.readyOfLocked(h, ph, k.name) + ph.creating[k.name]
+			if have < t {
+				share[k.name] = float64(have) / float64(t)
+			} else if want, fleetHave, fleetTarget := b.poolSpilloverNeedLocked(h, ph, k, now); want && fleetTarget > 0 {
+				share[k.name] = 1.0 + float64(fleetHave)/float64(fleetTarget)
+			} else {
+				share[k.name] = math.Inf(1)
+			}
 		} else {
 			share[k.name] = math.Inf(1)
 		}
@@ -1089,9 +1296,12 @@ func (b *broker) poolAlarmLocked(h *hotel, ph *poolHotel, now time.Time) {
 	bound := bs.bound
 	// Quarantine fills the bound when no room of the smallest key fits
 	// beside it: with one 35 MiB key, quarantined >= bound as before.
+	// In-flight claims ("claiming") are excluded from both c.quarantined and
+	// qMiB so a claim in flight never raises a quarantine alarm or marks
+	// ph.full.
 	qMiB := 0.0
 	for _, pr := range ph.rooms {
-		if pr.state == poolQuarantined {
+		if pr.state == poolQuarantined && !pr.isClaiming() {
 			qMiB += float64(b.pool.idleOf(pr.key))
 		}
 	}
@@ -1358,13 +1568,13 @@ func (b *broker) poolCreate(ctx context.Context, h *hotel, k poolKey, att poolAt
 	ph := p.hotel(h.cfg.ID)
 	// Read again at dispatch: the step's reads and deletes ran since the plan.
 	now := time.Now()
-	if why := b.poolCreateRefusalLocked(h, ph, now); why != "" || !b.poolNeedsLocked(h, ph, &k) || !h.warm[k.image] || !b.diskFits(h, k.diskGiB) ||
-		h.capByMemQuota(1, pl.memGiB, now) == 0 || !poolStartOK(h, &k) {
+	if why := b.poolCreateRefusalLocked(h, ph, now); why != "" || !b.poolNeedsLocked(h, ph, &k, now) || !h.warm[k.image] || !b.diskFits(h, k.diskGiB) ||
+		h.capByMemQuota(1, pl.memGiB, now) == 0 || !poolKeepFreeAllowsCreateLocked(h, poolKeyMemGiB(&k), now) || !poolStartOK(h, &k) {
 		b.mu.Unlock()
 		<-h.sem
 		return
 	}
-	rm := &room{h: h, guest: poolGuestID, state: stCreating, since: time.Now(), diskGiB: k.diskGiB}
+	rm := &room{h: h, guest: poolGuestID, state: stCreating, since: time.Now(), diskGiB: k.diskGiB, memGiB: pl.memGiB}
 	h.creating++
 	h.holdCreate(pl, 1)
 	h.place(rm)

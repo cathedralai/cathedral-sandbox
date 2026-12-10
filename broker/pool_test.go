@@ -1036,3 +1036,163 @@ func TestPoolCreatesWaitForEveryFirstReceiptsRead(t *testing.T) {
 		t.Fatalf("first create at %s before the last first read at %s", creates[0].at, lastRead)
 	}
 }
+
+// A pool room taken by an in-flight claim (poolQuarantined, why == "claiming")
+// is reported under claiming rather than quarantined, still counts toward held
+// and the hotel's pool bound, is never deleted or trimmed, and triggers zero
+// quarantine alarms. A genuine quarantined room (why != "claiming") still
+// counts in quarantined and fires the quarantine alarm normally.
+func TestPoolClaimingNotQuarantinedOrAlarmed(t *testing.T) {
+	pc := newPoolChain(t, []string{"a"}, nil)
+	fa := pc.hotels["a"]
+	fa.set(func(f *fakePoolHotel) {
+		f.slots = 100 // slot bound = 20
+		f.memGiB = 0.14
+		f.memPct = 10.0 // 1.4 GiB total -> 5% = 71.68 MiB (memory bound = 2 x 35 MiB, not 3)
+	})
+	pc.b.alerts.opsChat = "-100200"
+	pc.b.alerts.post = func(context.Context, alertMsg) error { return nil }
+	drainAlerts := func() []alertMsg {
+		var out []alertMsg
+		for {
+			select {
+			case job := <-pc.b.alerts.queue:
+				out = append(out, job.msg)
+			default:
+				return out
+			}
+		}
+	}
+
+	pc.up("a")
+	pc.target(2)
+	pc.fill("a", 2)
+	createsBefore := len(fa.creates())
+
+	// Move 1 ready room into in-flight claiming.
+	var claimingID string
+	pc.b.mu.Lock()
+	ph := pc.b.pool.hotel("a")
+	for hid, pr := range ph.rooms {
+		if pr.state == poolReady {
+			pr.state, pr.why = poolQuarantined, "claiming"
+			claimingID = hid
+			break
+		}
+	}
+	pc.b.mu.Unlock()
+	if claimingID == "" {
+		t.Fatal("no ready room found to mark claiming")
+	}
+
+	pc.step("a")
+
+	// Counts: claiming=1, quarantined=0, ready=1, held=2 (bound still enforced).
+	if c := pc.counts("a"); c.claiming != 1 || c.quarantined != 0 || c.ready != 1 || c.held != 2 {
+		t.Fatalf("with 1 claiming room: counts=%+v, want claiming=1 quarantined=0 ready=1 held=2", c)
+	}
+	if got := len(fa.creates()); got != createsBefore {
+		t.Fatalf("claiming room did not count toward pool bound: creates %d -> %d", createsBefore, got)
+	}
+	if n := len(fa.roomDeletes()); n != 0 {
+		t.Fatalf("claiming room triggered %d deletes, want 0", n)
+	}
+	if msgs := drainAlerts(); len(msgs) != 0 {
+		t.Fatalf("in-flight claim fired %d alerts, want 0: %+v", len(msgs), msgs)
+	}
+
+	st, doc := pc.operator("GET", "/v1/broker/ready-rooms", nil)
+	if st != 200 {
+		t.Fatalf("GET ready-rooms: %d %v", st, doc)
+	}
+	ha := doc["hotels"].(map[string]any)["a"].(map[string]any)
+	totals := doc["totals"].(map[string]any)
+	if ha["claiming"] != float64(1) || ha["quarantined"] != float64(0) {
+		t.Fatalf("hotel view claiming=%v quarantined=%v, want 1 and 0", ha["claiming"], ha["quarantined"])
+	}
+	if totals["claiming"] != float64(1) || totals["quarantined"] != float64(0) {
+		t.Fatalf("totals claiming=%v quarantined=%v, want 1 and 0", totals["claiming"], totals["quarantined"])
+	}
+	if alarm, _ := ha["alarm"].(string); alarm != "" {
+		t.Fatalf("hotel view alarm=%q while only claiming, want empty", alarm)
+	}
+	pc.b.mu.Lock()
+	full := pc.b.pool.hotel("a").full
+	pc.b.mu.Unlock()
+	if full {
+		t.Fatal("ph.full=true while only claiming, want false")
+	}
+
+	// Move the second ready room to claiming too (now 2 of 2 bound are claiming):
+	// still zero quarantine alarms and ph.full stays false, while bound still blocks creates.
+	pc.b.mu.Lock()
+	for _, pr := range pc.b.pool.hotel("a").rooms {
+		if pr.state == poolReady {
+			pr.state, pr.why = poolQuarantined, "claiming"
+		}
+	}
+	pc.b.mu.Unlock()
+	pc.step("a")
+	if c := pc.counts("a"); c.claiming != 2 || c.quarantined != 0 || c.held != 2 {
+		t.Fatalf("with 2 claiming rooms: counts=%+v, want claiming=2 quarantined=0 held=2", c)
+	}
+	if msgs := drainAlerts(); len(msgs) != 0 {
+		t.Fatalf("2 claiming rooms filling bound fired %d alerts, want 0: %+v", len(msgs), msgs)
+	}
+	pc.b.mu.Lock()
+	full = pc.b.pool.hotel("a").full
+	pc.b.mu.Unlock()
+	if full {
+		t.Fatal("ph.full=true when 2 claiming rooms fill bound, want false")
+	}
+	if got := len(fa.creates()); got != createsBefore {
+		t.Fatalf("2 claiming rooms did not hold pool bound: creates %d -> %d", createsBefore, got)
+	}
+
+	// Now turn the second claiming room into a genuine quarantined room
+	// (why != "claiming", e.g. a lost claim or receipts-read quarantine) while
+	// keeping claimingID in-flight claiming.
+	// Real quarantine count is 1 (not 2) and qMiB is 35 MiB (not 70 MiB), so
+	// the alarm fires for "1 pool rooms quarantined" and ph.full stays false.
+	pc.b.mu.Lock()
+	for hid, pr := range pc.b.pool.hotel("a").rooms {
+		if hid != claimingID {
+			pr.state, pr.why = poolQuarantined, "lost claim attempt att-1"
+		}
+	}
+	pc.b.mu.Unlock()
+	pc.step("a")
+
+	if c := pc.counts("a"); c.claiming != 1 || c.quarantined != 1 || c.held != 2 {
+		t.Fatalf("with 1 claiming + 1 quarantined: counts=%+v, want claiming=1 quarantined=1 held=2", c)
+	}
+	msgs := drainAlerts()
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Text, "1 pool rooms quarantined") {
+		t.Fatalf("alerts with 1 claiming + 1 quarantined: %+v, want 1 alert for 1 pool rooms quarantined", msgs)
+	}
+	if strings.Contains(msgs[0].Text, "no pool refill") {
+		t.Fatalf("alert falsely claimed quarantine filled the bound: %q", msgs[0].Text)
+	}
+	pc.b.mu.Lock()
+	full = pc.b.pool.hotel("a").full
+	pc.b.mu.Unlock()
+	if full {
+		t.Fatal("ph.full=true with 1 claiming + 1 quarantined on bound 2, want false")
+	}
+
+	st, doc = pc.operator("GET", "/v1/broker/ready-rooms", nil)
+	if st != 200 {
+		t.Fatalf("GET ready-rooms: %d %v", st, doc)
+	}
+	ha = doc["hotels"].(map[string]any)["a"].(map[string]any)
+	totals = doc["totals"].(map[string]any)
+	if ha["claiming"] != float64(1) || ha["quarantined"] != float64(1) {
+		t.Fatalf("hotel view claiming=%v quarantined=%v, want 1 and 1", ha["claiming"], ha["quarantined"])
+	}
+	if totals["claiming"] != float64(1) || totals["quarantined"] != float64(1) {
+		t.Fatalf("totals claiming=%v quarantined=%v, want 1 and 1", totals["claiming"], totals["quarantined"])
+	}
+	if alarm, _ := ha["alarm"].(string); !strings.Contains(alarm, "1 pool rooms quarantined") {
+		t.Fatalf("hotel view alarm=%q, want 1 pool rooms quarantined", alarm)
+	}
+}

@@ -21,6 +21,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +34,8 @@ import (
 	"strings"
 	"time"
 )
+
+const snapResealFreshDomain = "cathedral.snapshot.reseal-fresh/v1"
 
 // snapshotFallbackEntry is an immutable snapshot of a verified "stored" catalog
 // entry eligible for cross-hotel restore.
@@ -145,6 +150,58 @@ func (b *broker) snapshotStoreResolveRef(guestID, ref string) (*hotel, string, b
 		return nil, "", false
 	}
 	return h, match.HotelSnapID, true
+}
+
+// snapshotStoreRestorableIDs returns the sorted broker snapshot IDs
+// ("<source_hotel>.<hotel_snap_id>") for which guestID has a verified,
+// unexpired "stored" shared copy, and whether that list is known. known is
+// false when restore is on for this guest but the catalog or storage cannot be
+// read right now: an empty list then means "cannot tell", not "no copy", and
+// the API's lost-snapshot reconciler must not count a miss (polaris#2579).
+// With restore off (or not for this guest) there is no restore path, so an
+// empty list is known.
+func (b *broker) snapshotStoreRestorableIDs(guestID string) ([]string, bool) {
+	s := b.vms
+	if s == nil || s.st == nil || guestID == "" {
+		return []string{}, true // Hippius storage not configured: no restore path exists
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.st
+	ss := st.snap
+	// A fenced VM storage or snapshot catalog leaves the restore flag false, but the
+	// catalog's true contents are then unknown: never report that as "no copy".
+	if st.err != nil || ss == nil || ss.err != nil {
+		return []string{}, false
+	}
+	if !st.snapRestoreOn.Load() || !ss.restoreOn || !slices.Contains(ss.guests, guestID) {
+		return []string{}, true // restore off (or not for this guest): no Hippius fork path
+	}
+	if !s.storageLiveLocked() {
+		return []string{}, false
+	}
+	if ok, _ := s.storageHealthLocked(); !ok {
+		return []string{}, false
+	}
+	now := s.now().Unix()
+	out := make([]string, 0, len(ss.entries))
+	for _, e := range ss.entries {
+		if e == nil || e.Guest != guestID || e.State != snapStateStored {
+			continue
+		}
+		if e.ExpiresAt > 0 && now >= e.ExpiresAt {
+			continue
+		}
+		sid := e.SnapshotID
+		if sid == "" && e.SourceHotel != "" && e.HotelSnapID != "" {
+			sid = e.SourceHotel + "." + e.HotelSnapID
+		}
+		if sid != "" {
+			out = append(out, sid)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out), true
 }
 
 // snapshotStoreDedupeHits resolves multiple hotel hits for a bare snapshot name
@@ -313,6 +370,7 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 	}
 	client := st.client
 	endpoint, region := st.cfg.S3Endpoint, st.cfg.S3Region
+	attestedOn := st.snap.attestedResealOn
 	s.mu.Unlock()
 
 	targetIP := roomStorageEgressIP(target)
@@ -321,39 +379,50 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 	}
 
 	// 1. Obtain a target-openable DEK wrap without exposing plaintext DEK to the broker.
-	//    When the source hotel is up, ask it to re-seal DEK to the target's attested
-	//    binding; otherwise use any stored cross-hotel key_wraps.
+	//    When attested_reseal_on is enabled (Spec 068, default OFF), run the 3-step
+	//    untrusted relay so the source TEE verifies the target's SEV-SNP attestation,
+	//    freshness nonce, AMD chain, and signed approved list before wrapping DEK to
+	//    the target's per-boot X25519 public key (never persisted to snapshot-store.json).
+	//    When off, keep the existing cluster-KEK / stored key_wraps path unchanged.
 	var keyWrap json.RawMessage
-	if src := b.hotelByID(entry.SourceHotel); src != nil {
-		b.mu.Lock()
-		srcUp := src.ok
-		targetBinding := target.adm.bindingSHA
-		targetMeas := target.adm.measurement
-		targetChip := target.adm.chipFull
-		b.mu.Unlock()
-		if srcUp {
-			resealReq, _ := json.Marshal(map[string]any{
-				"target_hotel":          target.cfg.ID,
-				"target_binding_sha256": targetBinding,
-				"target_measurement":    targetMeas,
-				"target_chip_id":        targetChip,
-			})
-			status, _, out, rerr := src.doGuest(ctx, g, http.MethodPost, "/v1/snapshots/"+url.PathEscape(entry.HotelSnapID)+"/reseal", nil, resealReq, snapStoreResealTimeout)
-			if rerr == nil && status == http.StatusUnprocessableEntity {
-				return fmt.Errorf("source hotel %s refused cross-hotel reseal (HTTP 422)", entry.SourceHotel)
-			}
-			if rerr == nil && status/100 == 2 {
-				var res struct {
-					KeyWrap json.RawMessage `json:"key_wrap"`
+	if attestedOn {
+		var err error
+		keyWrap, err = b.doAttestedReseal(ctx, g, target, entry)
+		if err != nil {
+			return err
+		}
+	} else {
+		if src := b.hotelByID(entry.SourceHotel); src != nil {
+			b.mu.Lock()
+			srcUp := src.ok
+			targetBinding := target.adm.bindingSHA
+			targetMeas := target.adm.measurement
+			targetChip := target.adm.chipFull
+			b.mu.Unlock()
+			if srcUp {
+				resealReq, _ := json.Marshal(map[string]any{
+					"target_hotel":          target.cfg.ID,
+					"target_binding_sha256": targetBinding,
+					"target_measurement":    targetMeas,
+					"target_chip_id":        targetChip,
+				})
+				status, _, out, rerr := src.doGuest(ctx, g, http.MethodPost, "/v1/snapshots/"+url.PathEscape(entry.HotelSnapID)+"/reseal", nil, resealReq, snapStoreResealTimeout)
+				if rerr == nil && status == http.StatusUnprocessableEntity {
+					return fmt.Errorf("source hotel %s refused cross-hotel reseal (HTTP 422)", entry.SourceHotel)
 				}
-				if json.Unmarshal(out, &res) == nil && len(res.KeyWrap) > 0 {
-					keyWrap = res.KeyWrap
+				if rerr == nil && status/100 == 2 {
+					var res struct {
+						KeyWrap json.RawMessage `json:"key_wrap"`
+					}
+					if json.Unmarshal(out, &res) == nil && len(res.KeyWrap) > 0 {
+						keyWrap = res.KeyWrap
+					}
 				}
 			}
 		}
-	}
-	if len(keyWrap) == 0 && len(entry.KeyWraps) == 0 {
-		return fmt.Errorf("no target key wrap available for %s on %s", entry.SnapshotID, target.cfg.ID)
+		if len(keyWrap) == 0 && len(entry.KeyWraps) == 0 {
+			return fmt.Errorf("no target key wrap available for %s on %s", entry.SnapshotID, target.cfg.ID)
+		}
 	}
 
 	// 2. Mint a short-lived read-only Hippius sub-token for target's egress_ip.
@@ -392,7 +461,7 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 	if len(keyWrap) > 0 {
 		importDoc["key_wrap"] = keyWrap
 	}
-	if len(entry.KeyWraps) > 0 {
+	if !attestedOn && len(entry.KeyWraps) > 0 {
 		importDoc["key_wraps"] = entry.KeyWraps
 	}
 	body, err := json.Marshal(importDoc)
@@ -412,4 +481,194 @@ func (b *broker) doRestoreSnapshotToHotel(ctx context.Context, g *guestState, ta
 	}
 	log.Printf("snapshots: restored %s onto hotel %s from %s/%s", entry.SnapshotID, target.cfg.ID, entry.Bucket, entry.Prefix)
 	return nil
+}
+
+// snapResealReportData computes the 64-byte SHA-512 REPORT_DATA that the source
+// hotel TEE expects in the target hotel's fresh SEV-SNP report (Spec 068 §3.2).
+func snapResealReportData(sourceHotel, targetHotel, snapshotID string, bindingBytes, nonce []byte) [64]byte {
+	h := sha512.New()
+	h.Write([]byte(snapResealFreshDomain))
+	h.Write([]byte{0})
+	h.Write([]byte(sourceHotel))
+	h.Write([]byte{0})
+	h.Write([]byte(targetHotel))
+	h.Write([]byte{0})
+	h.Write([]byte(snapshotID))
+	h.Write([]byte{0})
+	h.Write(bindingBytes)
+	h.Write(nonce)
+	var out [64]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func parseResealErrorCode(body []byte) string {
+	var doc struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &doc) == nil {
+		return doc.Error.Code
+	}
+	return ""
+}
+
+func certChainComplete(m map[string]string) bool {
+	return m != nil && m["vcek"] != "" && m["ask"] != "" && m["ark"] != ""
+}
+
+// doAttestedReseal executes the Spec 068 3-step untrusted relay:
+//  1. POST /v1/snapshots/{sid}/reseal-challenge on source hotel
+//  2. POST /room/attest on target hotel over SHA-512(domain||src||dst||sid||binding||nonce)
+//  3. POST /v1/snapshots/{sid}/reseal on source hotel with target boot attestation,
+//     fresh SNP report, AMD cert chain (auxblob or kds_cache fallback), and signed approved list.
+//
+// Fails closed without minting a Hippius read token if the source is down, the
+// signed approved list is missing/expired, or the source refuses (422). Retries
+// at most once on 409 snapshot_reseal_challenge_invalid. Never rests source hotel
+// and never persists the transient X25519 key_wrap to disk.
+func (b *broker) doAttestedReseal(ctx context.Context, g *guestState, target *hotel, entry *snapshotFallbackEntry) (json.RawMessage, error) {
+	src := b.hotelByID(entry.SourceHotel)
+	if src == nil {
+		return nil, fmt.Errorf("source hotel %s not found for attested reseal", entry.SourceHotel)
+	}
+	b.mu.Lock()
+	srcUp := src.ok
+	rawAtt := append(json.RawMessage(nil), target.adm.rawAttestation...)
+	b.mu.Unlock()
+	if !srcUp {
+		return nil, fmt.Errorf("source hotel %s is unavailable for attested reseal", entry.SourceHotel)
+	}
+
+	now := time.Now().UTC()
+	if b.vms != nil && b.vms.now != nil {
+		now = b.vms.now().UTC()
+	}
+	approvedRaw, err := b.rawApprovedListForReseal(ctx, now)
+	if err != nil {
+		if b.vms != nil {
+			b.vms.opsAlert(fmt.Sprintf("ATTESTED RESEAL REFUSED: %v", err))
+		}
+		return nil, fmt.Errorf("attested reseal refused: %w", err)
+	}
+
+	// Ensure we have target's raw boot attestation JSON (cached per boot, or fetch on demand).
+	if len(rawAtt) == 0 {
+		base := target.cfg.Health
+		if base == "" {
+			base = target.cfg.API
+		}
+		st, _, fetched, ferr := target.doBase(ctx, base, http.MethodGet, "/room/attestation", nil, nil, 10*time.Second)
+		if ferr != nil || st != http.StatusOK || len(fetched) == 0 {
+			return nil, fmt.Errorf("target hotel %s boot attestation unavailable (HTTP %d, err=%v)", target.cfg.ID, st, ferr)
+		}
+		rawAtt = fetched
+	}
+	var attMeta struct {
+		BindingSHA string `json:"binding_sha256"`
+		ReportB64  string `json:"report_b64"`
+	}
+	if err := json.Unmarshal(rawAtt, &attMeta); err != nil || !snapStoreSHARe.MatchString(attMeta.BindingSHA) || attMeta.ReportB64 == "" {
+		return nil, fmt.Errorf("target hotel %s boot attestation is malformed or unsealed", target.cfg.ID)
+	}
+	bindingBytes, err := hex.DecodeString(attMeta.BindingSHA)
+	if err != nil || len(bindingBytes) != 32 {
+		return nil, fmt.Errorf("target hotel %s binding_sha256 invalid", target.cfg.ID)
+	}
+
+	kdsCacheDir := ""
+	if b.cfg.AMDVerifier != nil {
+		kdsCacheDir = b.cfg.AMDVerifier.KDSCache
+	}
+	approvedB64 := base64.StdEncoding.EncodeToString(approvedRaw)
+	challengePath := "/v1/snapshots/" + url.PathEscape(entry.HotelSnapID) + "/reseal-challenge"
+	resealPath := "/v1/snapshots/" + url.PathEscape(entry.HotelSnapID) + "/reseal"
+
+	for attempt := 0; attempt < 2; attempt++ {
+		// Step 1: obtain single-use 60s challenge nonce from source hotel TEE.
+		chReq, _ := json.Marshal(map[string]string{"target_hotel": target.cfg.ID})
+		chStatus, _, chOut, chErr := src.doGuest(ctx, g, http.MethodPost, challengePath, nil, chReq, snapStoreResealTimeout)
+		if chErr != nil {
+			return nil, fmt.Errorf("source hotel %s reseal-challenge unreachable: %w", entry.SourceHotel, chErr)
+		}
+		if chStatus/100 != 2 {
+			code := parseResealErrorCode(chOut)
+			return nil, fmt.Errorf("source hotel %s reseal-challenge refused (HTTP %d %s)", entry.SourceHotel, chStatus, code)
+		}
+		var chResp struct {
+			ChallengeID string `json:"challenge_id"`
+			NonceHex    string `json:"nonce_hex"`
+		}
+		if err := json.Unmarshal(chOut, &chResp); err != nil || chResp.ChallengeID == "" {
+			return nil, fmt.Errorf("source hotel %s returned malformed reseal challenge", entry.SourceHotel)
+		}
+		nonce, err := hex.DecodeString(chResp.NonceHex)
+		if err != nil || len(nonce) != 32 {
+			return nil, fmt.Errorf("source hotel %s returned invalid reseal nonce", entry.SourceHotel)
+		}
+
+		// Step 2: obtain fresh SEV-SNP report from target hotel binding the challenge nonce.
+		rd := snapResealReportData(entry.SourceHotel, target.cfg.ID, entry.HotelSnapID, bindingBytes, nonce)
+		attReq, _ := json.Marshal(map[string]string{"report_data_hex": hex.EncodeToString(rd[:])})
+		attStatus, _, attOut, attErr := target.doGuest(ctx, g, http.MethodPost, "/room/attest", nil, attReq, snapStoreResealTimeout)
+		if attErr != nil {
+			return nil, fmt.Errorf("target hotel %s /room/attest unreachable: %w", target.cfg.ID, attErr)
+		}
+		if attStatus/100 != 2 {
+			return nil, fmt.Errorf("target hotel %s /room/attest failed (HTTP %d)", target.cfg.ID, attStatus)
+		}
+		var freshResp struct {
+			ReportB64 string            `json:"report_b64"`
+			CertChain map[string]string `json:"cert_chain"`
+		}
+		if err := json.Unmarshal(attOut, &freshResp); err != nil || freshResp.ReportB64 == "" {
+			return nil, fmt.Errorf("target hotel %s returned malformed /room/attest response", target.cfg.ID)
+		}
+		certChain := freshResp.CertChain
+		if !certChainComplete(certChain) {
+			certChain, err = loadKDSCertChainFromCache(kdsCacheDir, attMeta.ReportB64)
+			if err != nil {
+				return nil, fmt.Errorf("target hotel %s AMD cert_chain unavailable (auxblob empty and KDS cache fallback failed: %w)", target.cfg.ID, err)
+			}
+		}
+
+		// Step 3: submit all proofs to source hotel TEE /reseal (untrusted relay).
+		resealReq, err := json.Marshal(map[string]any{
+			"challenge_id":            chResp.ChallengeID,
+			"target_hotel":            target.cfg.ID,
+			"target_attestation":      json.RawMessage(rawAtt),
+			"target_fresh_report_b64": freshResp.ReportB64,
+			"target_cert_chain":       certChain,
+			"approved_list_b64":       approvedB64,
+		})
+		if err != nil {
+			return nil, err
+		}
+		rStatus, _, rOut, rErr := src.doGuest(ctx, g, http.MethodPost, resealPath, nil, resealReq, snapStoreResealTimeout)
+		if rErr != nil {
+			return nil, fmt.Errorf("source hotel %s reseal unreachable: %w", entry.SourceHotel, rErr)
+		}
+		if rStatus/100 == 2 {
+			var res struct {
+				KeyWrap json.RawMessage `json:"key_wrap"`
+			}
+			if err := json.Unmarshal(rOut, &res); err != nil || len(res.KeyWrap) == 0 {
+				return nil, fmt.Errorf("source hotel %s returned empty key_wrap on reseal", entry.SourceHotel)
+			}
+			return res.KeyWrap, nil
+		}
+		code := parseResealErrorCode(rOut)
+		if rStatus == http.StatusConflict && code == "snapshot_reseal_challenge_invalid" && attempt == 0 {
+			continue // retry once with a fresh challenge
+		}
+		if rStatus == http.StatusUnprocessableEntity {
+			if code == "snapshot_reseal_approved_list_invalid" && b.vms != nil {
+				b.vms.opsAlert(fmt.Sprintf("ATTESTED RESEAL APPROVED LIST REFUSED by source hotel %s (422 %s)", entry.SourceHotel, code))
+			}
+			return nil, fmt.Errorf("source hotel %s refused attested reseal (HTTP 422 %s)", entry.SourceHotel, code)
+		}
+		return nil, fmt.Errorf("source hotel %s attested reseal failed (HTTP %d %s)", entry.SourceHotel, rStatus, code)
+	}
+	return nil, fmt.Errorf("source hotel %s attested reseal exhausted challenge retry", entry.SourceHotel)
 }

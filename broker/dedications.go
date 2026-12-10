@@ -307,7 +307,7 @@ func (b *broker) hotelHoldings(r *http.Request, h *hotel, guests []*guestState) 
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			sl, serr := b.hotelSnapshots(r.Context(), g, h)
-			wl, werr := b.hotelGuestWorkspaces(r, g, h)
+			wl, werr := b.hotelGuestWorkspaces(r.Context(), g, h)
 			mu.Lock()
 			defer mu.Unlock()
 			if serr != nil || werr != nil {
@@ -734,22 +734,74 @@ func (b *broker) postDedication(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Stage the hotel ownership snapshot under b.mu without mutating h.cfg yet,
+	// write it durably outside b.mu (under hotelsMutationMu + ds.mu), then commit
+	// in memory only if the durable write succeeds.
+	ref := "dedication:" + req.ClientID
 	b.mu.Lock()
-	h.cfgMu.Lock()
-	oldCfg := h.cfg
-	setReservation(h, req.ClientID, "dedication:"+req.ClientID)
-	h.cfgMu.Unlock()
-	if err := b.saveHotelOwnershipLocked(h, oldCfg); err != nil {
-		h.cfgMu.Lock()
-		h.cfg.ReservedFor, h.cfg.ReservationRef, h.cfg.ReservationGeneration, h.cfg.PinOnly = oldCfg.ReservedFor, oldCfg.ReservationRef, oldCfg.ReservationGeneration, oldCfg.PinOnly
-		h.cfgMu.Unlock()
-		b.mu.Unlock()
+	var rtSnap []hotelConfig
+	var resSnap map[string]reservationRecord
+	if h.runtime {
+		rtSnap = b.snapshotRuntimeHotelsLocked()
+		for i := range rtSnap {
+			if rtSnap[i].ID == h.cfg.ID {
+				if rtSnap[i].ReservedFor != req.ClientID || rtSnap[i].ReservationRef != ref {
+					rtSnap[i].ReservationGeneration++
+				}
+				if rtSnap[i].ReservedFor != req.ClientID {
+					rtSnap[i].PinOnly = false
+				}
+				rtSnap[i].ReservedFor, rtSnap[i].ReservationRef = req.ClientID, ref
+				break
+			}
+		}
+	} else {
+		h.cfgMu.RLock()
+		cand := h.cfg
+		h.cfgMu.RUnlock()
+		oldGen := cand.ReservationGeneration
+		if cand.ReservedFor != req.ClientID || cand.ReservationRef != ref {
+			cand.ReservationGeneration++
+		}
+		if cand.ReservedFor != req.ClientID {
+			cand.PinOnly = false
+		}
+		cand.ReservedFor, cand.ReservationRef = req.ClientID, ref
+		if cand.ReservationGeneration != oldGen {
+			resSnap = b.snapshotConfigReservationsLocked()
+			resSnap[h.cfg.ID] = reservationRecord{
+				ReservedFor:       cand.ReservedFor,
+				Ref:               cand.ReservationRef,
+				Generation:        cand.ReservationGeneration,
+				ConfigReservedFor: h.fileReservedFor,
+				PinOnly:           cand.PinOnly,
+				CustomGuestHold:   cand.CustomGuestHold,
+			}
+		}
+	}
+	b.mu.Unlock()
+
+	var ownErr error
+	if h.runtime {
+		ownErr = b.writeRuntimeHotels(rtSnap)
+	} else if resSnap != nil {
+		ownErr = b.writeConfigReservations(resSnap)
+	}
+	if ownErr != nil {
 		if e := b.saveDedications(ds.recs, ds.skipped, ds.adopted); e != nil {
 			log.Printf("dedication %s: %s not put back: %v; its key is in the file but not in use until a restart", req.ClientID, dedicationsFile, e)
 		}
-		log.Printf("dedication %s: hotel %s reservation not saved: %v; nothing changed", req.ClientID, h.cfg.ID, err)
+		log.Printf("dedication %s: hotel %s reservation not saved: %v; nothing changed", req.ClientID, h.cfg.ID, ownErr)
 		writeErr(w, 500, "state_write_failed", "could not save the hotel reservation; nothing changed")
 		return
+	}
+
+	b.mu.Lock()
+	h.cfgMu.Lock()
+	setReservation(h, req.ClientID, ref)
+	h.cfgMu.Unlock()
+	if !h.runtime {
+		b.noteConfigReservationLocked(h)
 	}
 	g := b.guests[req.ClientID]
 	if g == nil {
@@ -769,32 +821,6 @@ func (b *broker) postDedication(w http.ResponseWriter, r *http.Request) {
 	view["api_key"] = key // the only time the key leaves the broker
 	view["api_key_note"] = "shown once: the broker keeps only its SHA-256"
 	writeJSON(w, 201, view)
-}
-
-// saveHotelOwnershipLocked writes h's reservation and drain where they are
-// kept: hotel-reservations.json and hotel-drains.json for a config file
-// hotel, hotels.json for a joined one. Caller holds hotelsMutationMu and b.mu.
-func (b *broker) saveHotelOwnershipLocked(h *hotel, oldCfg hotelConfig) error {
-	if h.runtime {
-		return b.saveRuntimeHotelsLocked()
-	}
-	if h.cfg.Drain != oldCfg.Drain {
-		before := maps.Clone(b.drains)
-		b.noteConfigDrainLocked(h)
-		if err := b.saveConfigDrainsLocked(); err != nil {
-			b.drains = before
-			return err
-		}
-	}
-	if h.cfg.ReservationGeneration != oldCfg.ReservationGeneration {
-		before := maps.Clone(b.reservations)
-		b.noteConfigReservationLocked(h)
-		if err := b.saveConfigReservationsLocked(); err != nil {
-			b.reservations = before
-			return err
-		}
-	}
-	return nil
 }
 
 func (b *broker) deleteDedication(w http.ResponseWriter, r *http.Request, id string) {
@@ -910,13 +936,19 @@ func (b *broker) finishDedicationEnd(w http.ResponseWriter, r *http.Request, id 
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	rec := ds.recs[id]
 	if rec == nil || rec.active() {
+		b.mu.Unlock()
 		writeErr(w, 409, "dedication_changed", "dedication "+id+" changed meanwhile; read it again")
 		return
 	}
 	if h := b.hotelByID(rec.Hotel); h != nil && rec.NeedsReseal && !rec.HotelReleased {
+		var rtSnap []hotelConfig
+		var drainsSnap map[string]drainRecord
+		var resSnap map[string]reservationRecord
+		var drainsBefore map[string]drainRecord
+		var resBefore map[string]reservationRecord
+		saveOwner := false
 		// Only while the hotel is still this client's or no one's: a hotel
 		// reserved or lent to someone else since is theirs, never drained here.
 		if owner := handOwner(h); owner == "" || owner == id {
@@ -926,12 +958,23 @@ func (b *broker) finishDedicationEnd(w http.ResponseWriter, r *http.Request, id 
 				setReservation(h, "", "")
 			}
 			h.cfg.Drain = true // no one else's room until the re-seal
+			drainChanged := h.cfg.Drain != oldCfg.Drain
+			resChanged := h.cfg.ReservationGeneration != oldCfg.ReservationGeneration
 			h.cfgMu.Unlock()
-			if err := b.saveHotelOwnershipLocked(h, oldCfg); err != nil {
-				// Kept in memory (released and drained): the key is already gone.
-				log.Printf("dedication %s: hotel %s release and drain not saved: %v", id, h.cfg.ID, err)
-				writeErr(w, 500, "state_write_failed", "the dedication is ended and its key revoked, but the hotel's release and drain were not saved, so a restart would bring the reservation back; send the DELETE again")
-				return
+			saveOwner = true
+			if h.runtime {
+				rtSnap = b.snapshotRuntimeHotelsLocked()
+			} else {
+				if drainChanged {
+					drainsBefore = maps.Clone(b.drains)
+					b.noteConfigDrainLocked(h)
+					drainsSnap = b.snapshotConfigDrainsLocked()
+				}
+				if resChanged {
+					resBefore = maps.Clone(b.reservations)
+					b.noteConfigReservationLocked(h)
+					resSnap = b.snapshotConfigReservationsLocked()
+				}
 			}
 		} else {
 			log.Printf("dedication %s: hotel %s is held for %s now; left as it is", id, h.cfg.ID, owner)
@@ -940,15 +983,50 @@ func (b *broker) finishDedicationEnd(w http.ResponseWriter, r *http.Request, id 
 		done.HotelReleased = true
 		next := maps.Clone(ds.recs)
 		next[id] = &done
+		b.mu.Unlock()
+
+		if saveOwner {
+			var err error
+			if h.runtime {
+				err = b.writeRuntimeHotels(rtSnap)
+			} else {
+				if drainsSnap != nil {
+					if err = b.writeConfigDrains(drainsSnap); err != nil {
+						b.mu.Lock()
+						b.drains = drainsBefore
+						b.mu.Unlock()
+					}
+				}
+				if err == nil && resSnap != nil {
+					if err = b.writeConfigReservations(resSnap); err != nil {
+						b.mu.Lock()
+						b.reservations = resBefore
+						b.mu.Unlock()
+					}
+				}
+			}
+			if err != nil {
+				// Kept in memory (released and drained): the key is already gone.
+				log.Printf("dedication %s: hotel %s release and drain not saved: %v", id, h.cfg.ID, err)
+				writeErr(w, 500, "state_write_failed", "the dedication is ended and its key revoked, but the hotel's release and drain were not saved, so a restart would bring the reservation back; send the DELETE again")
+				return
+			}
+		}
 		if err := b.saveDedications(next, ds.skipped, ds.adopted); err != nil {
 			// The hotel side is saved; only the marker is not. A repeat still
 			// leaves a hotel held by someone else alone (the owner check).
 			log.Printf("dedication %s: hotel_released not written: %v; kept in memory", id, err)
 		}
+		b.mu.Lock()
 		ds.recs = next
-		rec = &done
+		view := b.dedicationViewLocked(&done)
+		b.mu.Unlock()
+		writeJSON(w, 200, view)
+		return
 	}
-	writeJSON(w, 200, b.dedicationViewLocked(rec))
+	view := b.dedicationViewLocked(rec)
+	b.mu.Unlock()
+	writeJSON(w, 200, view)
 }
 
 // handleOperatorHotels is GET /v1/broker/hotels with the operator key: every

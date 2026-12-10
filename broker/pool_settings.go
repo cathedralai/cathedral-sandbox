@@ -100,10 +100,16 @@ const poolIdleMiBMax = 65536
 
 // readyRoomsSettings are the runtime settings of PUT /v1/broker/ready-rooms.
 type readyRoomsSettings struct {
-	PerHotel           map[string]int `json:"per_hotel"`
-	RefillPerSecond    float64        `json:"refill_per_second"`
-	RefillDuringClaims float64        `json:"refill_during_claims"`
-	ReserveShare       float64        `json:"reserve_share"`
+	PerHotel               map[string]int `json:"per_hotel"`
+	RefillPerSecond        float64        `json:"refill_per_second"`
+	RefillDuringClaims     float64        `json:"refill_during_claims"`
+	ReserveShare           float64        `json:"reserve_share"`
+	SpilloverStoppedHotels bool           `json:"spillover_stopped_hotels,omitempty"`
+	// RefillResumableByAutopilot is a positive opt-in marker set only when a
+	// non-operator path temporarily stops refill and allows Autopilot to resume
+	// it. Absent/false (including any pre-deploy ready-rooms.json or operator
+	// PUT with refill_per_second=0) means Autopilot keeps hands off.
+	RefillResumableByAutopilot bool `json:"refill_resumable_by_autopilot,omitempty"`
 }
 
 // defaultReadyRoomsSettings: every target 0 (nothing is made); the refill
@@ -477,10 +483,11 @@ func (b *broker) handleReadyRooms(w http.ResponseWriter, r *http.Request) {
 func (b *broker) putReadyRooms(w http.ResponseWriter, r *http.Request) {
 	p := b.pool
 	var req struct {
-		PerHotel           *map[string]int `json:"per_hotel"`
-		RefillPerSecond    *float64        `json:"refill_per_second"`
-		RefillDuringClaims *float64        `json:"refill_during_claims"`
-		ReserveShare       *float64        `json:"reserve_share"`
+		PerHotel               *map[string]int `json:"per_hotel"`
+		RefillPerSecond        *float64        `json:"refill_per_second"`
+		RefillDuringClaims     *float64        `json:"refill_during_claims"`
+		ReserveShare           *float64        `json:"reserve_share"`
+		SpilloverStoppedHotels *bool           `json:"spillover_stopped_hotels"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -493,8 +500,14 @@ func (b *broker) putReadyRooms(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid_ready_rooms", "per_hotel, refill_per_second, refill_during_claims and reserve_share are all required")
 		return
 	}
-	s := readyRoomsSettings{PerHotel: map[string]int{}, RefillPerSecond: *req.RefillPerSecond,
-		RefillDuringClaims: *req.RefillDuringClaims, ReserveShare: *req.ReserveShare}
+	s := readyRoomsSettings{
+		PerHotel:                   map[string]int{},
+		RefillPerSecond:            *req.RefillPerSecond,
+		RefillDuringClaims:         *req.RefillDuringClaims,
+		ReserveShare:               *req.ReserveShare,
+		SpilloverStoppedHotels:     req.SpilloverStoppedHotels != nil && *req.SpilloverStoppedHotels,
+		RefillResumableByAutopilot: false,
+	}
 	for k, v := range *req.PerHotel {
 		s.PerHotel[k] = v
 	}
@@ -535,7 +548,7 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 	for _, k := range p.keys {
 		per[k.name] = p.settings.target(k.name)
 	}
-	totals := map[string]int{}
+	totals := map[string]int{"claiming": 0, "mapped": 0}
 	hotels := map[string]any{}
 	ids := []string{}
 	for _, h := range b.hotelList() {
@@ -560,7 +573,7 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 		if bs.byMemory >= 0 {
 			byMem = bs.byMemory
 		}
-		d := map[string]any{"ready": c.ready, "claiming": 0, "stale": c.stale, "quarantined": c.quarantined,
+		d := map[string]any{"ready": c.ready, "claiming": c.claiming, "stale": c.stale, "quarantined": c.quarantined,
 			"unverified": c.unverified, "creating": c.creating, "mapped": 0, "bound": bs.bound,
 			"bound_by_slots": bs.bySlots, "bound_by_memory": byMem, "slots": h.slots, "free_slots": poolFreeSlots(h),
 			"claims_in_flight": ph.claims, "refill_per_second_now": b.poolRateLocked(h, ph, now),
@@ -572,8 +585,16 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 		if l := h.cfg.PoolReleaseUsedPct; l != nil {
 			d["pool_release_used_pct"] = *l
 		}
+		if l := h.cfg.DiskWarnUsedPct; l != nil {
+			d["disk_warn_used_pct"] = *l
+		}
 		if c := h.cfg.ReadyRoomsCap; len(c) > 0 {
 			d["ready_rooms_cap"] = c
+		}
+		d["pool_slot_share"] = poolSlotShareOf(h)
+		d["pool_mem_share"] = poolMemShareOf(h)
+		if l := h.cfg.PoolKeepFreeMemGiB; l != nil {
+			d["pool_keep_free_mem_gib"] = *l
 		}
 		if off := b.poolStartOffKeysLocked(h); len(off) > 0 {
 			d["no_pool_start_keys"] = off // start keys get no pool create on a hotel without pool_start
@@ -593,12 +614,12 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 		}
 		hotels[id] = d
 		totals["ready"] += c.ready
+		totals["claiming"] += c.claiming
 		totals["stale"] += c.stale
 		totals["quarantined"] += c.quarantined
 		totals["unverified"] += c.unverified
 		totals["creating"] += c.creating
 	}
-	totals["claiming"], totals["mapped"] = 0, 0
 	journal := map[string]any{"state": p.journalState, "opens_tried": p.journalTries}
 	if p.journalWhy != "" {
 		journal["why"] = p.journalWhy
@@ -606,10 +627,14 @@ func (b *broker) readyRoomsViewLocked(now time.Time) map[string]any {
 	if p.journalState == "unavailable" && !p.journalNextTry.IsZero() {
 		journal["next_try"] = p.journalNextTry.UTC().Format(time.RFC3339)
 	}
+	settingsView := map[string]any{"per_hotel": per, "refill_per_second": p.settings.RefillPerSecond,
+		"refill_during_claims": p.settings.RefillDuringClaims, "reserve_share": p.settings.ReserveShare}
+	if p.settings.SpilloverStoppedHotels {
+		settingsView["spillover_stopped_hotels"] = true
+	}
 	return map[string]any{
 		"guest": poolGuestID, "keys": keys,
-		"settings": map[string]any{"per_hotel": per, "refill_per_second": p.settings.RefillPerSecond,
-			"refill_during_claims": p.settings.RefillDuringClaims, "reserve_share": p.settings.ReserveShare},
+		"settings":                         settingsView,
 		"creates_per_second_per_hotel_max": min(p.settings.RefillPerSecond, poolRefillCap), "journal": journal, "hotels": hotels, "totals": totals,
 		"would_claim": p.would.view(),
 	}

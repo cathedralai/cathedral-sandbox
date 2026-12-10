@@ -36,7 +36,7 @@ Code: `cathedral/sealed_hotels.py` (parser, verifier, signing), `room-kit/verify
 
 - Signature input: canonical JSON of the document without `signature` (sorted keys, `ensure_ascii`, separators `,` and `:`), the `cathedral/policy_registry.py` convention. Floats and non-finite numbers refuse.
 - The published bytes are the canonical JSON of the whole document, signature included, with no trailing newline. Verifiers refuse any other serialization, so the digest (`sha256:` + SHA-256 of the exact bytes) has one value per release. The immutable copy is published as `<sha256 hex>.json`.
-- The signed bytes must fit the 4096-byte KMS `Sign` RAW limit (`cathedral/signer.py`); about 10 hotels at 2 builds fit. Past that needs a new format version.
+- Size limits: AWS KMS `Sign` (`MessageType=RAW`) caps the signed bytes at 4,096 bytes (~10 hotels at 2 builds), which `AwsKmsSigner` and default `LocalFileSigner` both enforce (`cathedral/signer.py`). While the interim `local_file` key (`sealed-hotels-local-1`) is active, the publisher opts into `LocalFileSigner` up to `MAX_ENVELOPE_BYTES` (64 KiB, ~165 hotels at 2 builds, matching every verifier's 64 KiB cap) and warns on `stderr` whenever the unsigned payload exceeds 4,096 bytes. Moving to AWS KMS above 4,096 bytes requires `cathedral_sealed_hotels_v2`.
 
 ## Key pins
 
@@ -56,7 +56,7 @@ Open: the Go vector test belongs to the broker slice (work packages 3 and 4).
 
 ## Publisher
 
-`scripts/cathedral_sealed_hotels_publish.py` signs via `signer_from_config(path, "sealed_hotels")`, checks the signer key against the pin file, verifies its own output, and keeps durable state (last release and digest, mode 600, atomic write with directory sync, outside the repository). A missing state needs `--init-state` with an explicit `--release` above every release ever published (`--release 1` for the first); a corrupt state refuses and is never reset silently. Outputs are never overwritten.
+`scripts/cathedral_sealed_hotels_publish.py` signs via `signer_from_config(path, "sealed_hotels", local_max_message_bytes=MAX_ENVELOPE_BYTES)`, checks the signer key against the pin file, verifies its own output, and keeps durable state (last release and digest, mode 600, atomic write with directory sync, outside the repository). A missing state needs `--init-state` with an explicit `--release` above every release ever published (`--release 1` for the first); a corrupt state refuses and is never reset silently. Outputs are never overwritten.
 
 ## Renewal (AB#800)
 

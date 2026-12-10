@@ -7,6 +7,7 @@
 #   roll.sh apply <hotel>               preflight, then drain, install, admit, undrain. Detached, resumable.
 #   roll.sh apply <hotel> --check       every preflight check, read only, before anyone drains or closes Escape.
 #   roll.sh apply <hotel> --accept-snapshot-loss   go on although the hotel holds snapshots (a roll loses them).
+#   roll.sh lock <hotel>                copy kit, rewrite units (RefuseManualStop when lock env present). No guest restart.
 #   roll.sh status                      plans, state files, systemd units. Local only.
 #
 # apply refuses unless the site list AND the broker pins contain the new measurement, the hotel has
@@ -161,10 +162,12 @@ except Exception:
   echo "$r"
 }
 # guard_rooms: "0" when the broker's restart guard proves the hotel holds no room: it says restart_ok,
-# or it refuses for one reason only, "the hotel is not drained" (preflight runs before the drain).
+# or it refuses only for drain/snapshot/workspace reasons (preflight runs before the drain; snapshots
+# and workspaces are not rooms and are judged by their own gates).
 # Anything else prints "?": a broker without the guard (404), an unknown count, any room or create.
 guard_rooms() {
-  curl -s -m 20 -w '\n%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL/restart-check" |
+  local q=""; if [ "$ACCEPT_SNAPSHOT_LOSS" = 1 ]; then q="?accept_snapshot_loss=1"; fi
+  curl -s -m 20 -w '\n%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL/restart-check$q" |
     python3 -I -c '
 import json, sys
 raw = sys.stdin.read().rsplit("\n", 1)
@@ -179,7 +182,10 @@ if isinstance(d, dict):
         ok = True
     elif code == "409" and isinstance(d.get("error"), dict) and d["error"].get("code") == "restart_refused":
         c = d.get("check") if isinstance(d.get("check"), dict) else {}
-        ok = c.get("count_known") is True and c.get("reasons") == ["the hotel is not drained"]
+        # Snapshots and workspaces are not rooms; their own gates (snapshot_gate, restart_ok) judge them.
+        reasons = c.get("reasons") if isinstance(c.get("reasons"), list) else []
+        rest = [x for x in reasons if not (isinstance(x, str) and ("snapshot" in x or "workspace" in x))]
+        ok = c.get("count_known") is True and bool(reasons) and rest in ([], ["the hotel is not drained"])
 print("0" if ok else "?")'
 }
 # The broker's own count before a guest restart (AB#875): "<drain> <rooms_in_use>". rooms_in_use
@@ -198,7 +204,9 @@ except Exception:
 # from before the guard reads "<hotel>/restart-check" as a hotel id, or the hotel is unknown) or
 # "unknown <why>".
 restart_check() {
-  curl -s -m 20 -w '\n%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL/restart-check" |
+  # --accept-snapshot-loss must reach the guard too, or its snapshot reason refuses the restart.
+  local q=""; if [ "$ACCEPT_SNAPSHOT_LOSS" = 1 ]; then q="?accept_snapshot_loss=1"; fi
+  curl -s -m 20 -w '\n%{http_code}' -H @<(printf 'Authorization: Bearer %s\n' "$(opkey)") "$BROKER/v1/broker/hotels/$HOTEL/restart-check$q" |
     python3 -I -c '
 import json, sys
 raw = sys.stdin.read().rsplit("\n", 1)
@@ -370,6 +378,8 @@ LOGF=${ROLL_REMOTE_LOGDIR:-/root}/sealed-roll-$(basename "$D")-$TS.log
 # 0 rooms, creates, queued, claims and unreaped batches, from a known count. Otherwise the installer
 # keeps its own refusal.
 RWR=0; [ "$GUARD" = ok ] && grep -q "^SEALED_MINER=1" "$D/sealed.env" && RWR=1
+# A locked hotel never takes the SEALED_RESTART_WITH_ROOMS override.
+[ -f "/etc/cathedral/restart-lock-$H.env" ] && RWR=0
 ( cd "$KIT" && SEALED_SKIP_BUILD=1 SEALED_RESTART_WITH_ROOMS=$RWR ./install.sh --sealed "$D/sealed.env" ) > "$LOGF" 2>&1
 rc=$?
 grep -E "expected measurement|measurement matches|MEASUREMENT DIFFERS|no attestation|guest stopped|live room|guest starting" "$LOGF" | cut -c1-200
@@ -389,7 +399,14 @@ if ! grep -q "guest starting" "$LOGF" && [ "${RUN1%% *}" = active ] && [ "$RUN1"
   echo "RESULT=refused installer stopped before the guest restart; guest untouched unit=$(systemctl is-active "$UNIT") current=$(readlink "$D/images/current")"
   exit 0
 fi
-systemctl restart "$UNIT"; sleep 5
+sealed_unit_restart() {
+  if [ -f "/etc/cathedral/restart-lock-$H.env" ] && [ -x "$D/sealed-guest-ctl.sh" ]; then
+    "$D/sealed-guest-ctl.sh" "$H" restart
+  else
+    systemctl restart "$UNIT"
+  fi
+}
+sealed_unit_restart; sleep 5
 echo "RESULT=rolledback unit=$(systemctl is-active "$UNIT") current=$(readlink "$D/images/current")"
 REMOTE
   } | ssh "${SSHO[@]}" "root@$HOST" timeout --kill-after=30s "$HOST_STEP_MAX" \
@@ -407,7 +424,11 @@ trap snp_lock_release EXIT
 if HOLD=$(snp_hold_marker "$D"); then echo "RESULT=held launch=${HOLD#* } state=${HOLD%% *} nothing changed; resume this roll after that launch's return finishes"; exit 0; fi
 if [ -e "$D/roll-reset-$TS" ]; then
   [ -f "$D/data.raw.prev" ] || { echo "RESULT=held this run reset the data volume but data.raw.prev is gone; not booting $OLDIMG on the wrong volume"; exit 0; }
-  systemctl stop "$UNIT"
+  if [ -f "/etc/cathedral/restart-lock-$H.env" ] && [ -x "$D/sealed-guest-ctl.sh" ]; then
+    "$D/sealed-guest-ctl.sh" "$H" stop
+  else
+    systemctl stop "$UNIT"
+  fi
   { [ ! -e "$D/data.raw" ] || mv -f "$D/data.raw" "$D/data.raw.rolled-back-$TS"; } && mv -f "$D/data.raw.prev" "$D/data.raw" \
     || { echo "RESULT=held could not restore data.raw from data.raw.prev; guest stopped"; exit 0; }
   rm -f "$D/roll-reset-$TS"
@@ -415,7 +436,12 @@ if [ -e "$D/roll-reset-$TS" ]; then
 fi
 ln -sfn "$OLDIMG" "$D/images/current"
 [ -e "$D/sealed.env.bak-$TS" ] && cp -a "$D/sealed.env.bak-$TS" "$D/sealed.env"
-systemctl restart "$UNIT"; sleep 5
+if [ -f "/etc/cathedral/restart-lock-$H.env" ] && [ -x "$D/sealed-guest-ctl.sh" ]; then
+  "$D/sealed-guest-ctl.sh" "$H" restart
+else
+  systemctl restart "$UNIT"
+fi
+sleep 5
 echo "RESULT=rolledback unit=$(systemctl is-active "$UNIT") current=$(readlink "$D/images/current")"
 REMOTE
   } | ssh "${SSHO[@]}" "root@$HOST" timeout --kill-after=30s "$HOST_STEP_MAX" \
@@ -856,10 +882,56 @@ cmd_status() {
   echo "log: $LOG"
 }
 
+# lock <hotel>: copy the sealed kit scripts and rewrite units only. No guest
+# restart (write-units.sh never starts/stops). With
+# /etc/cathedral/restart-lock-<hotel>.env present, the unit gains RefuseManualStop.
+cmd_lock() {
+  local hotel=${1:-}
+  [ -n "$hotel" ] && valid_hotel "$hotel" || { echo "usage: roll.sh lock <hotel>" >&2; exit 2; }
+  hotel_conf "$hotel" || { echo "hotel $hotel not in $HOTELS_CONF" >&2; exit 2; }
+  CTX="lock $hotel"
+  local kit_src=$HERE/../../room-kit
+  [ -x "$kit_src/sealed/write-units.sh" ] || { echo "room-kit write-units.sh missing next to roll.sh" >&2; exit 2; }
+  local remote_kit=$STAGE_ROOT/lock-kit-$hotel
+  log "lock: copy kit + rewrite units on $HOST:$D (no guest restart)"
+  ssh "${SSHO[@]}" "root@$HOST" "mkdir -p $(printf %q "$remote_kit/sealed")" || { log "mkdir kit failed"; exit 1; }
+  scp "${SSHO[@]}" -q \
+    "$kit_src/sealed/host-net.sh" "$kit_src/sealed/launch-guest.sh" "$kit_src/sealed/sealed-guest-ctl.sh" \
+    "$kit_src/sealed/write-units.sh" "$kit_src/sealed/host-lock.sh" "$kit_src/sealed/guest-constants.sh" \
+    "root@$HOST:$remote_kit/sealed/" || { log "scp kit failed"; exit 1; }
+  {
+    cat "$HOST_LOCK_LIB"
+    cat <<'REMOTE'
+D=$1 KIT=$2 H=$3 MAX=$4
+snp_lock_take roll lock "$H" - "$MAX" 2>&1 || { echo "RESULT=busy nothing changed"; exit 0; }
+trap snp_lock_release EXIT
+chmod +x "$KIT/sealed/"*.sh
+install -m 0755 "$KIT/sealed/host-net.sh" "$KIT/sealed/launch-guest.sh" "$KIT/sealed/sealed-guest-ctl.sh" -t "$D/"
+install -m 0644 "$KIT/sealed/host-lock.sh" -t "$D/"
+install -m 0644 "$KIT/sealed/guest-constants.sh" -t "$D/" 2>/dev/null || true
+"$KIT/sealed/write-units.sh" "$D/sealed.env"
+# Read back: unit text must name the hotel; RefuseManualStop only when the lock env is present.
+UNIT=room-sealed-$H.service
+grep -q "Sealed hotel $H" "/etc/systemd/system/$UNIT" || { echo "RESULT=failed unit text missing hotel name"; exit 1; }
+if [ -f "/etc/cathedral/restart-lock-$H.env" ]; then
+  grep -q '^RefuseManualStop=yes' "/etc/systemd/system/$UNIT" \
+    || { echo "RESULT=failed locked hotel unit lacks RefuseManualStop"; exit 1; }
+  echo "RESULT=locked RefuseManualStop=yes unit=$UNIT"
+else
+  ! grep -q '^RefuseManualStop=yes' "/etc/systemd/system/$UNIT" \
+    || { echo "RESULT=failed unlocked hotel unexpectedly has RefuseManualStop"; exit 1; }
+  echo "RESULT=units_rewritten no_lock_env unit=$UNIT"
+fi
+REMOTE
+  } | ssh "${SSHO[@]}" "root@$HOST" timeout --kill-after=30s 600 \
+      bash -s -- "$D" "$remote_kit" "$hotel" 600 2>&1 | tee -a "$LOG"
+}
+
 case "${1:-}" in
   stage) shift; require_conf; cmd_stage "$@" ;;
   pin-patch) shift; cmd_pin_patch "$@" ;;
   apply) shift; require_conf; cmd_apply "$@" ;;
+  lock) shift; require_conf; cmd_lock "$@" ;;
   status) cmd_status ;;
   *) usage ;;
 esac

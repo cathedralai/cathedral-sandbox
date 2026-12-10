@@ -20,6 +20,9 @@ import uuid
 GREEN, AMBER, RED = "green", "amber", "red"
 REPEAT_RED_SECONDS = 3600
 NEAR_LIMIT_FRACTION = 0.8
+HOTEL_DISK_WARN_PCT = 70.0
+HOTEL_DISK_HIGH_PCT = 80.0
+HOTEL_DISK_CLEAR_PTS = 5.0
 SITE = "https://cathedral.computer"
 API_HEALTH = "https://api.polaris.computer/health"
 RAILWAY_GQL = "https://backboard.railway.com/graphql/v2"
@@ -240,18 +243,121 @@ def check_railway(http, token, workspace_id):
     return result(GREEN)
 
 
-def run_checks(http, environ):
+def _is_enabled(environ, key):
+    return environ.get(key, "").strip().lower() in ("1", "true", "yes")
+
+
+def _parse_pct(environ, key, default):
+    raw = environ.get(key, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    if val < 1.0 or val > 99.0:
+        return None
+    return val
+
+
+def _is_shared_hotel(hotel):
+    """True when hotel is a shared operator hotel (excludes reserved, lent/Const, dedicated, pin-only, miner)."""
+    if not isinstance(hotel, dict):
+        return False
+    if hotel.get("reserved_for") or hotel.get("lent_from") or hotel.get("dedicated_to"):
+        return False
+    if hotel.get("miner_hotkey") or hotel.get("pin_only"):
+        return False
+    return True
+
+
+def check_hotel_disk(http, broker_url, broker_key, warn_pct=HOTEL_DISK_WARN_PCT,
+                     high_pct=HOTEL_DISK_HIGH_PCT, prev_hot=()):
+    """Check GET /v1/broker/hotels for shared hotels with room_data_used_pct >= warn_pct.
+
+    Returns (check_result, hot_hotel_ids). Hysteresis clears a hot hotel only once
+    its disk drops HOTEL_DISK_CLEAR_PTS below warn_pct.
+    """
+    if warn_pct is None or high_pct is None:
+        return result(AMBER, "hotel disk thresholds are invalid"), sorted(set(prev_hot))
+    if not broker_url or not broker_key:
+        return result(AMBER, "the monitor has no broker key, so hotel disk is not being checked"), sorted(set(prev_hot))
+    url = broker_url.rstrip("/") + "/v1/broker/hotels"
+    headers = auth_headers(broker_key)
+    headers["User-Agent"] = "Mozilla/5.0"
+    try:
+        status, _, raw = http("GET", url, headers, None, 20)
+    except OSError:
+        return result(AMBER, "the broker did not answer, so hotel disk is not being checked"), sorted(set(prev_hot))
+    if status in (401, 403):
+        return result(AMBER, "the broker key was refused, so hotel disk is not being checked"), sorted(set(prev_hot))
+    if status != 200:
+        return result(AMBER, "the broker answered with status %d" % status), sorted(set(prev_hot))
+    try:
+        data = json.loads(raw or b"{}")
+    except ValueError:
+        return result(AMBER, "the broker hotel list was not valid JSON"), sorted(set(prev_hot))
+    hotels = data.get("hotels") if isinstance(data, dict) else None
+    if not isinstance(hotels, list):
+        return result(AMBER, "the broker hotel list had no hotels array"), sorted(set(prev_hot))
+
+    prev_set = set(prev_hot or ())
+    clear_below = max(0.0, warn_pct - HOTEL_DISK_CLEAR_PTS)
+    hot = []
+    any_red = False
+    for h in hotels:
+        if not _is_shared_hotel(h):
+            continue
+        if h.get("up") is False:
+            continue
+        hid = h.get("id")
+        pct = h.get("room_data_used_pct")
+        if not isinstance(hid, str) or not hid:
+            continue
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+            continue
+        pct_f = float(pct)
+        safe_hid = clean(hid, [broker_key], 40)
+        if not safe_hid:
+            continue
+        if pct_f >= warn_pct or (safe_hid in prev_set and pct_f >= clear_below):
+            hot.append((safe_hid, pct_f))
+            if pct_f >= high_pct:
+                any_red = True
+
+    if not hot:
+        return result(GREEN), []
+    hot.sort(key=lambda item: (-item[1], item[0]))
+    summary = " - ".join("%s %.1f pct" % (safe_hid, pct_f) for safe_hid, pct_f in hot)
+    hot_ids = sorted(safe_hid for safe_hid, _ in hot)
+    if any_red:
+        return result(RED, "shared hotel disk high: " + summary), hot_ids
+    return result(AMBER, "shared hotel disk at or over %.0f pct: %s" % (warn_pct, summary)), hot_ids
+
+
+def run_checks(http, environ, prev_state=None):
     api_key = read_secret("OUTSIDE_MONITOR_API_KEY_FILE", environ)
     rw_token = read_secret("OUTSIDE_MONITOR_RAILWAY_TOKEN_FILE", environ)
     workspace = environ.get("OUTSIDE_MONITOR_RAILWAY_WORKSPACE_ID", "")
     base = environ.get("OUTSIDE_MONITOR_SITE", SITE)
-    return {
+    checks = {
         "site": check_page(http, base + "/", "the site"),
         "console": check_page(http, base + "/console/", "the console"),
         "api_health": check_health(http, environ.get("OUTSIDE_MONITOR_API_HEALTH", API_HEALTH)),
         "sandbox_create": check_create(http, api_key, base),
         "hosting_limit": check_railway(http, rw_token, workspace),
     }
+    if _is_enabled(environ, "OUTSIDE_MONITOR_HOTEL_DISK_ENABLED"):
+        broker_url = environ.get("OUTSIDE_MONITOR_BROKER_URL", "").strip()
+        broker_key = read_secret("OUTSIDE_MONITOR_BROKER_KEY_FILE", environ)
+        warn_pct = _parse_pct(environ, "OUTSIDE_MONITOR_HOTEL_DISK_WARN_PCT", HOTEL_DISK_WARN_PCT)
+        high_pct = _parse_pct(environ, "OUTSIDE_MONITOR_HOTEL_DISK_HIGH_PCT", HOTEL_DISK_HIGH_PCT)
+        prev_hot = (prev_state or {}).get("hotel_disk_hot", [])
+        disk_res, hot_ids = check_hotel_disk(http, broker_url, broker_key, warn_pct=warn_pct,
+                                             high_pct=high_pct, prev_hot=prev_hot)
+        disk_res["_hot_ids"] = hot_ids
+        checks["hotel_disk"] = disk_res
+    return checks
 
 
 def load_state(path):
@@ -307,16 +413,17 @@ def run(http=real_http, environ=None, now=None, out=None):
     out = sys.stdout if out is None else out
     now = time.time() if now is None else now
     state_path = environ.get("OUTSIDE_MONITOR_STATE_FILE", "/var/lib/outside-monitor/state.json")
-    results = run_checks(http, environ)
+    state = load_state(state_path)
+    results = run_checks(http, environ, prev_state=state)
+    disk_hot = results["hotel_disk"].pop("_hot_ids", None) if "hotel_disk" in results else None
     # Last line of defence: no known secret survives into any detail text.
     known = [read_secret(v, environ) for v in (
         "OUTSIDE_MONITOR_API_KEY_FILE", "OUTSIDE_MONITOR_RAILWAY_TOKEN_FILE",
-        "OUTSIDE_MONITOR_TELEGRAM_TOKEN_FILE")]
+        "OUTSIDE_MONITOR_TELEGRAM_TOKEN_FILE", "OUTSIDE_MONITOR_BROKER_KEY_FILE")]
     for r in results.values():
         r["detail"] = clean(r["detail"], known, 200)
     for name, r in sorted(results.items()):
         out.write("%s %s\n" % (name, r["state"]))
-    state = load_state(state_path)
     previous = state.get("checks", {})
     message, red_time = build_alert(results, previous, now, state.get("last_red_alert", 0))
     if message:
@@ -330,8 +437,11 @@ def run(http=real_http, environ=None, now=None, out=None):
             # Keep the old state so the change is retried on the next run.
             out.write("alert not sent: %s\n" % clean(err))
             return 1
-    save_state(state_path, {"checks": {n: {"state": r["state"]} for n, r in results.items()},
-                            "last_red_alert": red_time})
+    next_state = {"checks": {n: {"state": r["state"]} for n, r in results.items()},
+                  "last_red_alert": red_time}
+    if disk_hot is not None:
+        next_state["hotel_disk_hot"] = [clean(hid, known, 40) for hid in disk_hot]
+    save_state(state_path, next_state)
     return 0
 
 

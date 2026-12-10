@@ -5,7 +5,7 @@
 //
 //	GET    /v1/broker/hotels/<id>   the hotel document with its admission state
 //	POST   /v1/broker/hotels        {id, name, api, health, key, concurrency, labels, threads, ram_gib, sealed, max_slots, reserved_for, miner_hotkey, require_attestation, commitment}
-//	PATCH  /v1/broker/hotels/<id>   {drain, drain_notice, labels, reserved_for, reservation_ref, expect_generation, max_slots, lend}  (reserved_for null: back to the pool; lend and reclaim: lend.go; drain_notice: drain_notice.go)
+//	PATCH  /v1/broker/hotels/<id>   {drain, drain_notice, labels, reserved_for, reservation_ref, expect_generation, max_slots, lend, autopilot_pause}  (reserved_for null: back to the pool; lend and reclaim: lend.go; drain_notice: drain_notice.go; max_slots on config hotels: hotel-max-slots.json; autopilot_pause: autopilot_remediate.go)
 //	                                (reservation_ref: only with reserved_for; expect_generation: 409 reservation_conflict unless it is the hotel's reservation_generation; reservations.go)
 
 //	DELETE /v1/broker/hotels/<id>   (only a hotel with no rooms; drain it first)
@@ -364,6 +364,23 @@ func validURL(s string) bool {
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
 }
 
+// isHotelGuardKey is true when the Bearer matches this hotel's guard_key_sha256.
+// That key may only call GET restart-check for its own hotel (restart_guard.go).
+func (b *broker) isHotelGuardKey(r *http.Request, hotelID string) bool {
+	h := b.hotelByID(hotelID)
+	if h == nil {
+		return false
+	}
+	h.cfgMu.Lock()
+	want := strings.ToLower(strings.TrimSpace(h.cfg.GuardKeySHA256))
+	h.cfgMu.Unlock()
+	a := r.Header.Get("Authorization")
+	if want == "" || len(a) < 8 || !strings.EqualFold(a[:7], "bearer ") {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(sha(strings.TrimSpace(a[7:]))), []byte(want)) == 1
+}
+
 func (b *broker) handleHotelAdmin(w http.ResponseWriter, r *http.Request, id string) {
 	// The fresh slot's host pulls retires and confirms stops with the slot's
 	// own hotel key, not an administration key (escape_destroy.go).
@@ -371,19 +388,24 @@ func (b *broker) handleHotelAdmin(w http.ResponseWriter, r *http.Request, id str
 		b.handleEscapeRetire(w, r, hotelID)
 		return
 	}
+	hotelID, action, hadAction := strings.Cut(id, "/")
+	if hadAction && action == "restart-check" && hotelID != "" && r.Method == "GET" {
+		operator := b.isOperator(r)
+		if !operator && !b.isHotelGuardKey(r, hotelID) {
+			if b.isMinerEnroller(r) {
+				writeErr(w, 403, "enroller_scope", "miner enrollment cannot check a hotel restart")
+				return
+			}
+			writeErr(w, 401, "unauthorized", "a hotel administration key is required")
+			return
+		}
+		b.handleRestartCheck(w, r, hotelID)
+		return
+	}
 	operator := b.isOperator(r)
 	enroller := !operator && b.isMinerEnroller(r)
 	if !operator && !enroller {
 		writeErr(w, 401, "unauthorized", "a hotel administration key is required")
-		return
-	}
-	hotelID, action, hadAction := strings.Cut(id, "/")
-	if hadAction && action == "restart-check" && hotelID != "" && r.Method == "GET" {
-		if !operator {
-			writeErr(w, 403, "enroller_scope", "miner enrollment cannot check a hotel restart")
-			return
-		}
-		b.handleRestartCheck(w, hotelID)
 		return
 	}
 	if hadAction && action == "snapshots" && hotelID != "" && r.Method == "GET" {
@@ -458,8 +480,8 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 	hc.ReservationGeneration, hc.ReservationRef = 0, ""
 	if enroller {
 		if hc.MinerHotkey == "" || !hc.Sealed || (req.Verify != nil && !*req.Verify) ||
-			hc.ReservedFor != "" || hc.PinOnly || hc.Labels != nil || hc.DataConns != 0 || hc.DataConnWaitSeconds != 0 || hc.MemFullPct != nil || hc.PullOutsideSlot ||
-			hc.RefillImages != 0 || hc.RefillStopUsedPct != nil || hc.MemQuotaAdmit || hc.MemLimitReserveGiB != nil || hc.DiskDeclaredAdmit ||
+			hc.ReservedFor != "" || hc.PinOnly || hc.Labels != nil || hc.DataConns != 0 || hc.DataConnWaitSeconds != 0 || hc.DataConnShortReserve != 0 || hc.MemFullPct != nil || hc.PullOutsideSlot ||
+			hc.RefillImages != 0 || hc.RefillStopUsedPct != nil || hc.MemQuotaAdmit || hc.MemLimitReserveGiB != nil || hc.DiskDeclaredAdmit || hc.AutoSlots != nil ||
 			!strings.HasPrefix(hc.API, "https://") || (hc.Health != "" && !strings.HasPrefix(hc.Health, "https://")) {
 			writeErr(w, 403, "enroller_scope", "miner enrollment requires a verified HTTPS sealed miner hotel without custom labels or reservation")
 			return
@@ -503,6 +525,9 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 	case checkDataConnConfig(hc) != nil:
 		writeErr(w, 400, "invalid_hotel", checkDataConnConfig(hc).Error())
 		return
+	case checkAutoSlotsConfig(hc) != nil:
+		writeErr(w, 400, "invalid_hotel", checkAutoSlotsConfig(hc).Error())
+		return
 	case checkDiskConfig(hc) != nil:
 		writeErr(w, 400, "invalid_hotel", checkDiskConfig(hc).Error())
 		return
@@ -522,9 +547,9 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 		// Its saved lists are read at start, before joined hotels (refill.go).
 		writeErr(w, 400, "invalid_hotel", "refill_images and refill_stop_used_pct are set in the config file, not at join")
 		return
-	case hc.PoolStopUsedPct != nil || hc.PoolReleaseUsedPct != nil || hc.ReadyRoomsCap != nil || hc.DiskTierAlerts:
+	case hc.PoolStopUsedPct != nil || hc.PoolReleaseUsedPct != nil || hc.DiskWarnUsedPct != nil || hc.ReadyRoomsCap != nil || hc.DiskTierAlerts:
 		// Disk tiers (disk_tiers.go, AB#1182): config file hotels only.
-		writeErr(w, 400, "invalid_hotel", "pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap and disk_tier_alerts are set in the config file, not at join")
+		writeErr(w, 400, "invalid_hotel", "pool_stop_used_pct, pool_release_used_pct, disk_warn_used_pct, ready_rooms_cap and disk_tier_alerts are set in the config file, not at join")
 		return
 	}
 	if err := b.checkJoinCommitment(hc); err != nil {
@@ -623,6 +648,7 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 			b.mu.Lock()
 			err = b.noteAttestation(h, res, nil, time.Now())
 			b.mu.Unlock()
+			b.saveEscapeSlotsIfDirty()
 			if err != nil {
 				writeErr(w, 409, "chip_in_use", err.Error())
 				return
@@ -697,15 +723,18 @@ func (b *broker) joinHotel(w http.ResponseWriter, r *http.Request, enroller bool
 		return
 	}
 	b.mu.Lock()
-	err := b.saveRuntimeHotelsLocked()
+	rtSnap := b.snapshotRuntimeHotelsLocked()
+	b.mu.Unlock()
+	err := b.writeRuntimeHotels(rtSnap)
 	if err == nil {
+		b.mu.Lock()
 		h.leaving = false
 		// Only now that the join stands and before its sync loop starts: a
 		// revoked claimed room of this hotel, replayed while the hotel was
 		// away, is held revoked and its cleanup starts (claims_state.go).
 		b.installRevocationsLocked()
+		b.mu.Unlock()
 	}
-	b.mu.Unlock()
 	if err != nil {
 		log.Printf("runtime hotels not saved: %v", err)
 		b.dropHotel(h.cfg.ID)
@@ -752,6 +781,9 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 		// custom_guest_hold.go (AB#1008): set and cleared by the API's fence
 		// route only. Operator only.
 		CustomGuestHold json.RawMessage `json:"custom_guest_hold"`
+		// autopilot_pause (autopilot_remediate.go): freeze set-and-forget
+		// remediation on this hotel. Operator only. Does not drain or touch rooms.
+		AutopilotPause *bool `json:"autopilot_pause"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if json.Unmarshal(raw, &req) != nil {
@@ -759,8 +791,29 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 		return
 	}
 	if enroller && (req.Drain == nil || !*req.Drain || req.MaxSlots != nil || req.Labels != nil || len(req.ReservedFor) != 0 || req.Lend != nil || req.AlertChatID != nil || len(req.MemFullPct) != 0 ||
-		req.ReservationRef != nil || req.ExpectGeneration != nil || req.PinOnly != nil || len(req.CustomGuestHold) != 0) {
+		req.ReservationRef != nil || req.ExpectGeneration != nil || req.PinOnly != nil || len(req.CustomGuestHold) != 0 || req.AutopilotPause != nil) {
 		writeErr(w, 403, "enroller_scope", "miner enrollment may only set drain=true, with or without a drain_notice")
+		return
+	}
+	// Pause-only PATCH: no drain/slots/lend path; never touches running rooms.
+	if req.AutopilotPause != nil {
+		if req.Drain != nil || req.MaxSlots != nil || req.Labels != nil ||
+			len(req.ReservedFor) != 0 || req.Lend != nil || len(req.DrainNotice) != 0 ||
+			req.AlertChatID != nil || len(req.MemFullPct) != 0 || req.ReservationRef != nil ||
+			req.ExpectGeneration != nil || req.PinOnly != nil || len(req.CustomGuestHold) != 0 {
+			writeErr(w, 400, "invalid_patch", "autopilot_pause must be sent on its own")
+			return
+		}
+		found, err := b.setAutopilotPause(id, *req.AutopilotPause)
+		if !found {
+			writeErr(w, 404, "hotel_not_found", "no hotel "+id)
+			return
+		}
+		if err != nil {
+			writeErr(w, 500, "state_write_failed", "could not write "+remediateFile+"; nothing changed in memory")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": id, "autopilot_pause": *req.AutopilotPause})
 		return
 	}
 	hr, herr := parseHoldRequest(req.CustomGuestHold)
@@ -1071,6 +1124,19 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 			drainSaved = true
 		}
 	}
+	// A config file hotel's max_slots is kept in hotel-max-slots.json
+	// (max_slots.go). Same save-before-200 and put-back rules as drains.
+	var maxSlotsBefore map[string]maxSlotsRecord
+	maxSlotsSaved := false
+	if err == nil && req.MaxSlots != nil && !h.runtime && b.cfg.StateDir != "" {
+		maxSlotsBefore = maps.Clone(b.maxSlots)
+		b.noteConfigMaxSlotsLocked(h)
+		if err = b.saveConfigMaxSlotsLocked(); err != nil {
+			b.maxSlots = maxSlotsBefore
+		} else {
+			maxSlotsSaved = true
+		}
+	}
 	// A config file hotel's reservation is kept in hotel-reservations.json
 	// (reservations.go, AB#982), the same way: saved before the 200 and put
 	// back if a later save fails.
@@ -1096,6 +1162,12 @@ func (b *broker) patchHotel(w http.ResponseWriter, r *http.Request, id string, e
 		b.drains = drainsBefore
 		if e := b.saveConfigDrainsLocked(); e != nil {
 			log.Printf("hotel %s: %s not put back: %v", h.cfg.ID, drainsFile, e)
+		}
+	}
+	if err != nil && maxSlotsSaved {
+		b.maxSlots = maxSlotsBefore
+		if e := b.saveConfigMaxSlotsLocked(); e != nil {
+			log.Printf("hotel %s: %s not put back: %v", h.cfg.ID, maxSlotsFile, e)
 		}
 	}
 	if err != nil && reservationSaved {
@@ -1202,8 +1274,9 @@ func (b *broker) leaveHotel(w http.ResponseWriter, id string, enroller, forget b
 		return
 	}
 	b.mu.Lock()
-	err := b.saveRuntimeHotelsLocked()
+	rtSnap := b.snapshotRuntimeHotelsLocked()
 	b.mu.Unlock()
+	err := b.writeRuntimeHotels(rtSnap)
 	if err != nil {
 		log.Printf("runtime hotels not saved: %v", err)
 		if addErr := b.addHotelRestored(h); addErr != nil {
@@ -1270,6 +1343,9 @@ func (b *broker) hotelDoc(h *hotel) map[string]any {
 	}
 	b.memQuotaDoc(h, now, mb, d) // memory quota rule (quota_mem.go)
 	resourcesDoc(h, d)           // real RAM, disk split, open deletes (hotel_resources.go, AB#1186)
+	if h.cfg.AutoSlots.mode() != autoSlotsModeOff {
+		d["auto_slots"] = h.autoSlots
+	}
 	if p := b.probationDoc(h); p != nil {
 		d["probation"] = p
 	}
@@ -1286,21 +1362,35 @@ func (b *broker) guestExists(id string) bool {
 
 const runtimeHotelsFile = "hotels.json"
 
-// saveRuntimeHotelsLocked keeps the current runtime snapshot stable through
-// the atomic file replacement. Callers hold b.mu and hotelsMutationMu.
-func (b *broker) saveRuntimeHotelsLocked() error {
+// snapshotRuntimeHotelsLocked copies the current runtime hotel configs so
+// marshalling and writeFileDurable can run outside b.mu. Caller holds b.mu.
+func (b *broker) snapshotRuntimeHotelsLocked() []hotelConfig {
 	var list []hotelConfig
 	for _, h := range b.hotelList() {
 		if h.runtime {
+			h.cfgMu.RLock()
 			list = append(list, h.cfg)
+			h.cfgMu.RUnlock()
 		}
 	}
+	return list
+}
+
+// writeRuntimeHotels writes state_dir/hotels.json durably. Caller holds
+// hotelsMutationMu and should not hold b.mu.
+func (b *broker) writeRuntimeHotels(list []hotelConfig) error {
 	raw, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
 	}
 	// A joined hotel's drain lives here: synced like the drains file (AB#875).
 	return writeFileDurable(filepath.Join(b.cfg.StateDir, runtimeHotelsFile), raw)
+}
+
+// saveRuntimeHotelsLocked keeps the current runtime snapshot stable through
+// the atomic file replacement. Callers hold b.mu and hotelsMutationMu.
+func (b *broker) saveRuntimeHotelsLocked() error {
+	return b.writeRuntimeHotels(b.snapshotRuntimeHotelsLocked())
 }
 
 // loadRuntimeHotels adds the hotels that joined at runtime before a restart,

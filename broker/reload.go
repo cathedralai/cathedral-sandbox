@@ -23,10 +23,12 @@
 //     pull_outside_slot of a config file hotel (create_pull.go);
 //     refill_images and refill_stop_used_pct of a config file hotel
 //     (refill.go); mem_quota_admit of a config file hotel (quota_mem.go);
-//     pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap and
-//     disk_tier_alerts of a config file hotel (disk_tiers.go);
+//     pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap,
+//     pool_slot_share, pool_mem_share, pool_keep_free_mem_gib and
+//     disk_tier_alerts of a config file hotel (disk_tiers.go / pool.go);
 //     disk_declared_admit of a config file hotel (disk.go) and the top-level
-//     placement_mem_strategy (placement_bestfit.go), AB#1185.
+//     placement_mem_strategy (placement_bestfit.go), AB#1185;
+//     guard_key_sha256 of a config file hotel (restart_guard.go).
 //
 // A guest or hotel removed from the file, and every other field, needs a
 // restart: they have start-time state (allowances, the usage meter, the pool,
@@ -98,9 +100,11 @@ func (b *broker) keyGuest(hash string) *guestState {
 // hotels are compared entry by entry.
 var configReloadable = map[string]bool{"guests": true, "hotels": true, "sealed_measurements": true,
 	"sealed_host_data": true, "miner_hotkey_caps": true, "miner_max_hotels": true, "placement_mem_strategy": true,
+	"placement_weight_mode": true, "placement_lent_weight": true,
 	"snapshot_hold":              true, // swapped like placement_mem_strategy (snapshot_hold.go)
 	"create_hold":                true, // swapped like snapshot_hold (create_hold.go)
 	"autopilot_alarms":           true, // autopilot_alarms: read from fileCfg each pass (autopilot_alarms.go)
+	"autopilot_remediate":        true, // autopilot_remediate: read from fileCfg each pass (autopilot_remediate.go)
 	"strict_signed_measurements": true, "min_tcb": true, "signed_measurements_max_age_seconds": true}
 
 // guestLimitFields are the guest fields a reload applies one by one.
@@ -129,8 +133,11 @@ type reloadSummary struct {
 	// AB#1185: hotels whose disk_declared_admit changed, and whether
 	// placement_mem_strategy did.
 	HotelsDiskDeclaredChanged []string `json:"hotels_disk_declared_admit_changed"`
+	HotelsGuardKeyChanged     []string `json:"hotels_guard_key_changed"`
 	MemStrategyChanged        bool     `json:"placement_mem_strategy_changed"`
+	PlacementFairShareChanged bool     `json:"placement_fair_share_changed"`
 	AutopilotAlarmsChanged    bool     `json:"autopilot_alarms_changed"`
+	AutopilotRemediateChanged bool     `json:"autopilot_remediate_changed"`
 	SnapshotHoldChanged       bool     `json:"snapshot_hold_changed"`
 	CreateHoldChanged         bool     `json:"create_hold_changed"`
 	// strict_signed_measurements, min_tcb or signed_measurements_max_age_seconds
@@ -139,8 +146,8 @@ type reloadSummary struct {
 }
 
 func (s reloadSummary) empty() bool {
-	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
-		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.SnapshotHoldChanged && !s.CreateHoldChanged && !s.AutopilotAlarmsChanged && !s.StrictChanged
+	return len(s.GuestsAdded)+len(s.GuestKeysChanged)+len(s.GuestLimitsChanged)+len(s.HotelsAdded)+len(s.HotelsDrainChanged)+len(s.HotelsDiskLineChanged)+len(s.HotelsPullChanged)+len(s.HotelsRefillChanged)+len(s.HotelsMemQuotaChanged)+len(s.HotelsDiskTierChanged)+len(s.HotelsDiskDeclaredChanged)+len(s.HotelsGuardKeyChanged)+s.MeasurementsAdded+s.MeasurementsGone == 0 &&
+		!s.HostDataChanged && !s.MinerCapsChanged && !s.MemStrategyChanged && !s.PlacementFairShareChanged && !s.SnapshotHoldChanged && !s.CreateHoldChanged && !s.AutopilotAlarmsChanged && !s.AutopilotRemediateChanged && !s.StrictChanged
 }
 
 // reloadErr is a refused reload.
@@ -298,7 +305,8 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	// Lists are [] when empty, never null: readers index them.
 	sum := reloadSummary{GuestsAdded: []string{}, GuestKeysChanged: []string{}, GuestLimitsChanged: []string{},
 		HotelsAdded: []string{}, HotelsDrainChanged: []string{}, HotelsDiskLineChanged: []string{}, HotelsPullChanged: []string{},
-		HotelsRefillChanged: []string{}, HotelsMemQuotaChanged: []string{}, HotelsDiskTierChanged: []string{}, HotelsDiskDeclaredChanged: []string{}}
+		HotelsRefillChanged: []string{}, HotelsMemQuotaChanged: []string{}, HotelsDiskTierChanged: []string{}, HotelsDiskDeclaredChanged: []string{},
+		HotelsGuardKeyChanged: []string{}}
 	if raw, err := hex.DecodeString(wantSHA); err != nil || len(raw) != sha256.Size {
 		return sum, &reloadErr{400, "invalid_sha256", "sha256 must be the hex SHA-256 of the config file"}
 	}
@@ -344,8 +352,9 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		if o, ok := oldHotels[hc.ID]; ok {
 			for _, f := range changedFields(o, hc, map[string]bool{"drain": true, "disk_admit_used_pct": true, "hippius_admit_used_pct": true,
 				"pull_outside_slot": true, "refill_images": true, "refill_stop_used_pct": true, "mem_quota_admit": true, "mem_limit_reserve_gib": true,
-				"pool_stop_used_pct": true, "pool_release_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true,
-				"disk_declared_admit": true}) {
+				"pool_stop_used_pct": true, "pool_release_used_pct": true, "disk_warn_used_pct": true, "ready_rooms_cap": true, "disk_tier_alerts": true,
+				"pool_slot_share": true, "pool_mem_share": true, "pool_keep_free_mem_gib": true,
+				"disk_declared_admit": true, "guard_key_sha256": true, "auto_slots": true}) {
 				restart = append(restart, "hotels["+hc.ID+"]."+f)
 			}
 		}
@@ -515,10 +524,9 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		delete(b.drains, hc.ID) // the file wins over a saved PATCH
 		sum.HotelsDrainChanged = append(sum.HotelsDrainChanged, hc.ID)
 	}
+	var drainsSnap map[string]drainRecord
 	if len(sum.HotelsDrainChanged) > 0 || drainKept {
-		if err := b.saveConfigDrainsLocked(); err != nil {
-			log.Printf("config reload: drains not saved: %v; a restart reads the file's drain", err)
-		}
+		drainsSnap = b.snapshotConfigDrainsLocked()
 	}
 
 	// disk_admit_used_pct: swap the pointer, never write through it. Readers
@@ -576,12 +584,16 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		sum.HotelsRefillChanged = append(sum.HotelsRefillChanged, hc.ID)
 	}
 	// pool_stop_used_pct, pool_release_used_pct, ready_rooms_cap,
-	// disk_tier_alerts (disk_tiers.go): read by the pool and the health
-	// pass under b.mu, which this block holds. The pool's next step follows.
+	// disk_tier_alerts, disk_warn_used_pct (disk_tiers.go), plus pool_slot_share,
+	// pool_mem_share, pool_keep_free_mem_gib (pool.go): read by the pool under
+	// b.mu, which this block holds. The pool's next step follows.
 	for _, hc := range nc.Hotels {
 		o, ok := oldHotels[hc.ID]
 		if !ok || (diskLineEqual(o.PoolStopUsedPct, hc.PoolStopUsedPct) && diskLineEqual(o.PoolReleaseUsedPct, hc.PoolReleaseUsedPct) &&
-			maps.Equal(o.ReadyRoomsCap, hc.ReadyRoomsCap) && o.DiskTierAlerts == hc.DiskTierAlerts) {
+			diskLineEqual(o.DiskWarnUsedPct, hc.DiskWarnUsedPct) &&
+			maps.Equal(o.ReadyRoomsCap, hc.ReadyRoomsCap) && o.DiskTierAlerts == hc.DiskTierAlerts &&
+			diskLineEqual(o.PoolSlotShare, hc.PoolSlotShare) && diskLineEqual(o.PoolMemShare, hc.PoolMemShare) &&
+			diskLineEqual(o.PoolKeepFreeMemGiB, hc.PoolKeepFreeMemGiB)) {
 			continue
 		}
 		h := b.hotelByID(hc.ID)
@@ -591,11 +603,19 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		h.cfgMu.Lock()
 		h.cfg.PoolStopUsedPct = copyDiskLine(hc.PoolStopUsedPct)
 		h.cfg.PoolReleaseUsedPct = copyDiskLine(hc.PoolReleaseUsedPct)
+		h.cfg.DiskWarnUsedPct = copyDiskLine(hc.DiskWarnUsedPct)
 		h.cfg.ReadyRoomsCap = maps.Clone(hc.ReadyRoomsCap)
 		h.cfg.DiskTierAlerts = hc.DiskTierAlerts
+		h.cfg.PoolSlotShare = copyDiskLine(hc.PoolSlotShare)
+		h.cfg.PoolMemShare = copyDiskLine(hc.PoolMemShare)
+		h.cfg.PoolKeepFreeMemGiB = copyDiskLine(hc.PoolKeepFreeMemGiB)
 		h.cfgMu.Unlock()
 		if !hc.DiskTierAlerts {
-			h.diskTiers = diskTierState{}
+			h.diskTiers.poolStopped = false
+			h.diskTiers.createStopped = false
+		}
+		if hc.DiskWarnUsedPct == nil {
+			h.diskTiers.warned = false
 		}
 		sum.HotelsDiskTierChanged = append(sum.HotelsDiskTierChanged, hc.ID)
 	}
@@ -615,7 +635,36 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		h.cfgMu.Unlock()
 		sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
 	}
+	// auto_slots: mode/factor for shadow or enforce (auto_slots.go).
+	// Precedence matches startup: if settings_store is enabled, a stored PATCH
+	// row wins over the config file, and a corrupt store fails closed to off.
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || reflect.DeepEqual(o.AutoSlots, hc.AutoSlots) {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.fileAutoSlots = cloneAutoSlots(hc.AutoSlots)
+		if b.settingsStoreCorrupt() {
+			h.cfgMu.Lock()
+			h.cfg.AutoSlots = &autoSlotsConfig{Mode: autoSlotsModeOff}
+			h.cfgMu.Unlock()
+			sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
+			continue
+		}
+		if b.settingsHasAutoSlotsPatch(hc.ID) {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.AutoSlots = cloneAutoSlots(hc.AutoSlots)
+		h.cfgMu.Unlock()
+		sum.HotelsMemQuotaChanged = append(sum.HotelsMemQuotaChanged, hc.ID)
+	}
 	// mem_limit_reserve_gib: read under b.mu like mem_quota_admit.
+	// Stored PATCH rows win over config file on reload, matching startup.
 	for _, hc := range nc.Hotels {
 		o, ok := oldHotels[hc.ID]
 		if !ok || sameReserve(o.MemLimitReserveGiB, hc.MemLimitReserveGiB) {
@@ -623,6 +672,10 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		}
 		h := b.hotelByID(hc.ID)
 		if h == nil || h.runtime {
+			continue
+		}
+		h.fileMemLimitReserveGiB = copyDiskLine(hc.MemLimitReserveGiB)
+		if b.settingsHasReservePatch(hc.ID) {
 			continue
 		}
 		h.cfgMu.Lock()
@@ -647,12 +700,35 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 		h.cfgMu.Unlock()
 		sum.HotelsDiskDeclaredChanged = append(sum.HotelsDiskDeclaredChanged, hc.ID)
 	}
+	// guard_key_sha256: host restart-check key (restart_guard.go). Read under
+	// h.cfgMu by isHotelGuardKey; empty disables the host key.
+	for _, hc := range nc.Hotels {
+		o, ok := oldHotels[hc.ID]
+		if !ok || strings.EqualFold(strings.TrimSpace(o.GuardKeySHA256), strings.TrimSpace(hc.GuardKeySHA256)) {
+			continue
+		}
+		h := b.hotelByID(hc.ID)
+		if h == nil || h.runtime {
+			continue
+		}
+		h.cfgMu.Lock()
+		h.cfg.GuardKeySHA256 = strings.ToLower(strings.TrimSpace(hc.GuardKeySHA256))
+		h.cfgMu.Unlock()
+		sum.HotelsGuardKeyChanged = append(sum.HotelsGuardKeyChanged, hc.ID)
+	}
 	// placement_mem_strategy (AB#1185): swapped, never written into b.cfg,
 	// which other readers copy without b.mu (like adml).
 	if old.PlacementMemStrategy != nc.PlacementMemStrategy {
 		s := nc.PlacementMemStrategy
 		b.memStrategy.Store(&s)
 		sum.MemStrategyChanged = true
+	}
+	// placement_weight_mode / placement_lent_weight (placement_fair_share.go):
+	// swapped atomically like memStrategy.
+	if old.PlacementWeightMode != nc.PlacementWeightMode || !sameLentWeight(old.PlacementLentWeight, nc.PlacementLentWeight) {
+		v := fairShareSettingsOf(nc)
+		b.fairShareCfg.Store(&v)
+		sum.PlacementFairShareChanged = true
 	}
 	// snapshot_hold (snapshot_hold.go): swapped the same way.
 	if !reflect.DeepEqual(old.SnapshotHold, nc.SnapshotHold) {
@@ -691,12 +767,22 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 			delete(b.lendsOnDisk, h.cfg.ID)
 		}
 	}
+	var reservationsSnap map[string]reservationRecord
 	if reservationsChanged {
-		if err := b.saveConfigReservationsLocked(); err != nil {
+		reservationsSnap = b.snapshotConfigReservationsLocked()
+	}
+	b.mu.Unlock()
+	// Durable writes run outside b.mu while hotelsMutationMu serialises them.
+	if drainsSnap != nil {
+		if err := b.writeConfigDrains(drainsSnap); err != nil {
+			log.Printf("config reload: drains not saved: %v; a restart reads the file's drain", err)
+		}
+	}
+	if reservationsSnap != nil {
+		if err := b.writeConfigReservations(reservationsSnap); err != nil {
 			log.Printf("config reload: reservations not saved: %v; a restart applies the same file-wins rule", err)
 		}
 	}
-	b.mu.Unlock()
 	for _, h := range added {
 		if err := b.addHotel(h); err != nil {
 			// Checked above under hotelsMutationMu, which every join takes
@@ -712,8 +798,13 @@ func (b *broker) reloadConfig(wantSHA string) (reloadSummary, error) {
 	}{old.AutopilotAlarms}, struct {
 		A *autopilotAlarmsConfig `json:"a"`
 	}{nc.AutopilotAlarms}, nil)) > 0
+	sum.AutopilotRemediateChanged = len(changedFields(struct {
+		A *autopilotRemediateConfig `json:"a"`
+	}{old.AutopilotRemediate}, struct {
+		A *autopilotRemediateConfig `json:"a"`
+	}{nc.AutopilotRemediate}, nil)) > 0
 	b.fileCfg.Store(&nc)
-	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged, sum.HotelsDiskTierChanged} {
+	for _, l := range [][]string{sum.GuestsAdded, sum.GuestKeysChanged, sum.GuestLimitsChanged, sum.HotelsAdded, sum.HotelsDrainChanged, sum.HotelsDiskLineChanged, sum.HotelsPullChanged, sum.HotelsRefillChanged, sum.HotelsMemQuotaChanged, sum.HotelsDiskTierChanged, sum.HotelsGuardKeyChanged} {
 		sort.Strings(l)
 	}
 	if sum.empty() {

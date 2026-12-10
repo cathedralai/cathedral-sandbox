@@ -58,9 +58,11 @@ type hotelConfig struct {
 	// DataConns: data connections to the hotel (room calls; each exec holds
 	// one for its run). 0: concurrency + 64. DataConnWaitSeconds: how long a
 	// call waits for a free one before 503 sold_out; 0: 10 s, -1: until the
-	// call's own deadline (hotelconns.go, AB#819).
-	DataConns           int `json:"data_conns,omitempty"`
-	DataConnWaitSeconds int `json:"data_conn_wait_seconds,omitempty"`
+	// call's own deadline (hotelconns.go, AB#819). DataConnShortReserve: opt-in
+	// slots reserved for short room CRUD ops (default 0: off, SB-12).
+	DataConns            int `json:"data_conns,omitempty"`
+	DataConnWaitSeconds  int `json:"data_conn_wait_seconds,omitempty"`
+	DataConnShortReserve int `json:"data_conn_short_reserve,omitempty"`
 	// Labels describe the hotel, for example {"sealed": "true"}. A guest can
 	// ask for rooms only on hotels with (or without) some labels.
 	Labels   map[string]string `json:"labels"`
@@ -184,10 +186,24 @@ type hotelConfig struct {
 	// setting. Absent key: the per_hotel setting, as before. A config
 	// reload changes it.
 	ReadyRoomsCap map[string]int `json:"ready_rooms_cap,omitempty"`
+	// PoolSlotShare: ready-room bound as this share of hotel slots (pool.go).
+	// Nil: 0.20. Hard maximum 0.50. A config reload changes it.
+	PoolSlotShare *float64 `json:"pool_slot_share,omitempty"`
+	// PoolMemShare: ready-room memory bound as this share of hotel RAM at
+	// idle footprint. Nil: 0.05. Hard maximum 0.25. A config reload changes it.
+	PoolMemShare *float64 `json:"pool_mem_share,omitempty"`
+	// PoolKeepFreeMemGiB: keep at least this many GiB free (min of quota and
+	// limit free); under it, release idle ready rooms and refuse new ones.
+	// Nil: off. Needs a readable free figure. A config reload changes it.
+	PoolKeepFreeMemGiB *float64 `json:"pool_keep_free_mem_gib,omitempty"`
 	// DiskTierAlerts: an OPS-ALERT line each time this hotel's disk crosses
 	// its pool stop line or its disk_admit_used_pct, and again when it is 5
 	// points under (disk_tiers.go). Off by default. A config reload changes it.
 	DiskTierAlerts bool `json:"disk_tier_alerts,omitempty"`
+	// DiskWarnUsedPct: early OPS-ALERT line when this hotel's room_data_used_pct
+	// reaches or exceeds this value (recommended: 70), clearing 5 points under
+	// (disk_tiers.go). Nil: off by default. A config reload changes it.
+	DiskWarnUsedPct *float64 `json:"disk_warn_used_pct,omitempty"`
 	// HippiusAdmitUsedPct: the line for a Hippius fallback room only
 	// (room_storage.go), whose local disk is the base 10 GiB: such a room is
 	// still admitted while room_data_used_pct is under this value, when a
@@ -208,6 +224,14 @@ type hotelConfig struct {
 	// (mem_limits.go). Nil (the default): no limit rule, as before. Needs
 	// ram_gib. Config file or reload; a miner enroller cannot set it.
 	MemLimitReserveGiB *float64 `json:"mem_limit_reserve_gib,omitempty"`
+	// GuardKeySHA256: SHA-256 of a host-local key that may only GET this
+	// hotel's restart-check (restart_guard.go). Empty: no host key works.
+	// Config file or reload; never an operator or guest key.
+	GuardKeySHA256 string `json:"guard_key_sha256,omitempty"`
+	// AutoSlots: automatic slot ceiling from reported RAM/disk (auto_slots.go).
+	// mode off (default) | shadow | enforce. With shadow/enforce the memory
+	// limit rule uses limit_factor (default 2) over usable RAM. Reloadable.
+	AutoSlots *autoSlotsConfig `json:"auto_slots,omitempty"`
 }
 
 type guestConfig struct {
@@ -303,6 +327,22 @@ type config struct {
 	// room's command routes (room_token_route.go). Off by default; on needs the
 	// key id and secret file above.
 	RoomTokenEnabled bool `json:"room_token_enabled,omitempty"`
+	// ViewerGrantsEnabled turns on Ed25519 viewer stream-grant verification,
+	// optional X-Cathedral-Viewer-Grant-ID tracking in proxyGuestPortWS, and
+	// POST /v1/broker/viewer-grants/revoke (viewer_grants.go). Off by default.
+	// A change needs a restart.
+	ViewerGrantsEnabled bool `json:"viewer_grants_enabled,omitempty"`
+	// ViewerGrantPublicKeys maps kid -> 32-byte Ed25519 public key (hex or
+	// base64) used to verify viewer stream grants (viewer_grants.go). Supports
+	// key rotation by holding multiple kids. Required when
+	// viewer_grants_enabled is true. A change needs a restart.
+	ViewerGrantPublicKeys map[string]string `json:"viewer_grant_public_keys,omitempty"`
+	// ViewerGrantProxyGuests optionally narrows which authenticated configured
+	// guests (e.g. the Polaris API proxy guest) may supply bare
+	// X-Cathedral-Viewer-Grant-ID without a signed X-Cathedral-Viewer-Grant-Token
+	// (viewer_grants.go). Empty: any authenticated non-self-serve, non-dedicated
+	// configured guest. A change needs a restart.
+	ViewerGrantProxyGuests []string `json:"viewer_grant_proxy_guests,omitempty"`
 	// MinerHotkeyCaps is the operator-approved maximum number of joined hotels
 	// per miner hotkey. Miner joins without an entry are refused.
 	MinerHotkeyCaps map[string]int `json:"miner_hotkey_caps,omitempty"`
@@ -392,6 +432,9 @@ type config struct {
 	// AutopilotAlarms: capacity floor and silent hotel alarms
 	// (autopilot_alarms.go, AB#1183). Absent: off. A reload applies it.
 	AutopilotAlarms *autopilotAlarmsConfig `json:"autopilot_alarms,omitempty"`
+	// AutopilotRemediate: safe closed-loop refill resume + per-hotel pause
+	// (autopilot_remediate.go). Absent: off. Never drains or deletes rooms.
+	AutopilotRemediate *autopilotRemediateConfig `json:"autopilot_remediate,omitempty"`
 	// UsageMeterEverySeconds: a running room gets a usage reading this
 	// often while hotel lists show it (usage_meter.go). 0: 60. The meter
 	// needs state_dir; without one it is off.
@@ -451,6 +494,13 @@ type config struct {
 	// weighted spread, as before. Hotels without the limit rule keep their
 	// share. A config reload changes it.
 	PlacementMemStrategy string `json:"placement_mem_strategy,omitempty"`
+	// PlacementWeightMode: "slots" (default, also when absent) weights picks by
+	// raw free slot count and picks ready rooms from the largest shelf.
+	// "free_share" weights both creates and ready-room claims by live free
+	// memory/disk/slot share and lowers lent hotels by PlacementLentWeight
+	// (placement_fair_share.go). Reloadable.
+	PlacementWeightMode string   `json:"placement_weight_mode,omitempty"`
+	PlacementLentWeight *float64 `json:"placement_lent_weight,omitempty"`
 	// SnapshotHold: how a create from a snapshot waits for a room on its one
 	// hotel, and the rooms other creates leave for it (snapshot_hold.go).
 	// Absent: the defaults there.
@@ -523,6 +573,11 @@ type config struct {
 	// understands open_attest and open_skip. Required when open attest is on;
 	// check-config and broker start refuse an empty value.
 	VMReservationOpenAttestReaderRelease string `json:"vm_reservation_open_attest_reader_release,omitempty"`
+	// SettingsStore turns on GET+PATCH /v1/broker/settings (settings_store.go):
+	// file/stored/running/computed auto-slots views, and durable PATCH of
+	// auto_slots + mem_limit_reserve_gib into state_dir/settings.json. Off by default.
+	// Restart only for the switch itself; PATCH rows reload with the broker.
+	SettingsStore bool `json:"settings_store,omitempty"`
 }
 
 func (b *broker) maxExec() int {
@@ -683,7 +738,9 @@ type hotel struct {
 	apiDeleting     int
 	removingDiskGiB int             // usage.removing_disk_gib: disk of killed rooms not yet removed (AB#863, disk.go); 0 from an old hotel
 	resources       json.RawMessage // "resources" of the last good health (hotel_resources.go, AB#1186); nil: none
+	resourcesAt     time.Time       // when resources was last refreshed from health (auto_slots.go)
 	deletes         *hotelDeletes   // open deletes of the last good quota (hotel_resources.go); nil: none yet
+	autoSlots       autoSlotLimit   // last computed auto slot ceiling (auto_slots.go)
 	created         int
 	failed          int
 	rejected        int
@@ -748,6 +805,13 @@ type hotel struct {
 	// fileDrain: this config file hotel's drain in the last file applied
 	// (drains.go). Guarded by broker.mu.
 	fileDrain bool
+	// fileMaxSlots: this config file hotel's max_slots in the last file
+	// applied (max_slots.go). Guarded by broker.mu.
+	fileMaxSlots int
+	// fileAutoSlots and fileMemLimitReserveGiB: last config file baseline
+	// before settings.json overrides (settings_store.go). Guarded by broker.mu.
+	fileAutoSlots          *autoSlotsConfig
+	fileMemLimitReserveGiB *float64
 	// fileReservedFor: this config file hotel's reserved_for in the last
 	// file applied (reservations.go). Guarded by broker.mu.
 	fileReservedFor string
@@ -804,6 +868,8 @@ type broker struct {
 	freshReplays     freshReplays                    // AB#683 fresh creates by attempt and launch (escape_fresh_create.go)
 	freshEnforcement freshGuestGuarantees            // AB#683 guarantees this broker enforces, set at start from cfg (fresh_guest.go)
 	escSlots         map[string]*escapeSlotState     // AB#683 fresh slot launches and destroys by hotel (escape_destroy.go); guarded by mu
+	escSaveMu        sync.Mutex                      // serialises escape-slots.json writes and destroy/retire transitions outside b.mu (escape_destroy.go)
+	escSlotsDirty    atomic.Bool                     // set when noteEscapeLaunch adds a launch under b.mu; flushed outside b.mu
 	escDestroyWait   time.Duration                   // escape-destroy wait for the host's stop; 0: defaultEscapeDestroyWait
 	portWSRecheck    time.Duration                   // room re-check period of a live port socket; 0: guestPortWSRecheck
 	portWSMaxSession time.Duration                   // session bound of a guest port socket; 0: guestPortWSMaxSession (guest_port_ws.go)
@@ -813,6 +879,7 @@ type broker struct {
 	terminalWSIdle   time.Duration                   // idle close of a terminal socket; 0: defaultTerminalWSIdle (terminal_ws.go)
 	hostProbes       hostProbes                      // the last ledger read of each VM host (host_probe.go)
 	roomTokens       roomTokenSecrets                // console room token secrets by kid, read at start (room_token.go)
+	viewerGrants     *viewerGrantState               // Ed25519 stream-grant verifier and live-socket revocation registry (viewer_grants.go); nil when off
 	mu               sync.Mutex
 	hset             atomic.Pointer[hotelSet] // hotels; replaced as a whole when one joins or leaves (hotels.go)
 	hotelsMu         sync.Mutex               // serialises joins and leaves
@@ -898,12 +965,35 @@ type broker struct {
 	guestsMu sync.RWMutex
 	admGen   atomic.Uint64
 	drains   map[string]drainRecord
+	// maxSlots: saved runtime max_slots of config file hotels (max_slots.go),
+	// guarded by b.mu.
+	maxSlots map[string]maxSlotsRecord
+	// settings: optional settings store (settings_store.go).
+	settings *settingsStore
+	// holdPressure / holdGraceUntil: last wait pressure and post-restart grace
+	// (hold_persist.go). Guarded by b.mu for pressure; graceUntil read unlocked.
+	holdPressure      holdPressureRecord
+	holdGraceUntil    time.Time
+	holdPressureDirty atomic.Bool // saveLoop writes the pressure (hold_persist.go)
+	// listSilentSaved: hotels that were listSilent across restart (list_silence_persist.go).
+	listSilentSaved  map[string]time.Time
+	listSilentSaveMu sync.Mutex // serialises hotel-list-silent.json writes outside b.mu
+	// autopilotPaused: hotels where set-and-forget remediate must not act
+	// (autopilot_remediate.go). Guarded by b.mu; disk writes serialised by
+	// autopilotPauseSaveMu outside b.mu.
+	autopilotPaused       map[string]bool
+	autopilotPauseCorrupt bool
+	autopilotPauseSaveMu  sync.Mutex
 
 	reservations map[string]reservationRecord
 
 	// memStrategy: placement_mem_strategy as a reload set it (nil: the
 	// start's b.cfg), placement_bestfit.go.
 	memStrategy atomic.Pointer[string]
+
+	// fairShareCfg: placement_weight_mode + placement_lent_weight as a reload
+	// set them (nil: the start's b.cfg), placement_fair_share.go.
+	fairShareCfg atomic.Pointer[fairShareSettings]
 
 	// snapHold: snapshot_hold as a reload set it (nil: the start's b.cfg),
 	// snapshot_hold.go.
@@ -990,11 +1080,19 @@ func loadBroker(path string) (*broker, error) {
 	if err != nil {
 		return nil, err
 	}
+	viewerGrantKeys, err := loadViewerGrantKeys(c)
+	if err != nil {
+		return nil, err
+	}
+	var viewerGrants *viewerGrantState
+	if c.ViewerGrantsEnabled {
+		viewerGrants = newViewerGrantState(viewerGrantKeys, nil)
+	}
 	alerts, err := newAlerter(c.Alerts)
 	if err != nil {
 		return nil, err
 	}
-	b := &broker{cfgPath: path, cfg: c, alerts: alerts, guests: map[string]*guestState{}, byKey: map[string]*guestState{}, byUUID: map[string]*room{}, compat: newCompat(), answers: newAnswerPool(), nexec: newNativeExecs(), shares: map[string]*liveShare{}, started: time.Now(), roomTokens: roomTokens}
+	b := &broker{cfgPath: path, cfg: c, alerts: alerts, guests: map[string]*guestState{}, byKey: map[string]*guestState{}, byUUID: map[string]*room{}, compat: newCompat(), answers: newAnswerPool(), nexec: newNativeExecs(), shares: map[string]*liveShare{}, started: time.Now(), roomTokens: roomTokens, viewerGrants: viewerGrants}
 	b.freshEnforcement = freshGuestEnforcementFor(c)
 	b.nidem = openNativeIdemStore(c.NativeIdemStore, c.StateDir) // reads its answers in the background
 	for _, gc := range c.Guests {
@@ -1061,8 +1159,13 @@ func loadBroker(path string) (*broker, error) {
 		}
 		h.roomsUnchecked = true
 	}
-	b.loadConfigDrains() // PATCHed drains of config file hotels (drains.go, AB#946)
-	b.loadRefillLists()  // the images to pull back after a reboot (refill.go)
+	b.loadConfigDrains()   // PATCHed drains of config file hotels (drains.go, AB#946)
+	b.loadConfigMaxSlots() // PATCHed max_slots of config file hotels (max_slots.go)
+	b.initSettingsStore()  // GET /v1/broker/settings scaffold (settings_store.go)
+	b.loadHoldPressure()   // create/fork wait pressure across restart (hold_persist.go)
+	b.loadListSilent()     // listSilent hotels across restart (list_silence_persist.go)
+	b.loadAutopilotPause() // per-hotel remediate pause (autopilot_remediate.go)
+	b.loadRefillLists()    // the images to pull back after a reboot (refill.go)
 	// PATCHed reservations of config file hotels (reservations.go, AB#982),
 	// before the lend state below, which wins over reserved_for.
 	b.loadConfigReservations()
@@ -1107,6 +1210,9 @@ func validateTopConfig(c config) error {
 	if err := checkMemStrategy(c.PlacementMemStrategy); err != nil {
 		return err
 	}
+	if err := checkFairSharePlacement(c); err != nil {
+		return err
+	}
 	if err := checkSnapshotHold(c.SnapshotHold); err != nil {
 		return err
 	}
@@ -1116,11 +1222,17 @@ func validateTopConfig(c config) error {
 	if err := validateVMConfig(c); err != nil {
 		return err
 	}
+	if _, err := loadViewerGrantKeys(c); err != nil {
+		return err
+	}
 	guestIDs := map[string]bool{}
 	for _, gc := range c.Guests {
 		guestIDs[gc.ID] = true
 	}
 	if err := c.AutopilotAlarms.validate(guestIDs); err != nil {
+		return err
+	}
+	if err := c.AutopilotRemediate.validate(guestIDs); err != nil {
 		return err
 	}
 	if err := validateFreshMeasurements(c); err != nil {
@@ -1258,6 +1370,13 @@ func prepareConfigHotel(c config, hc hotelConfig) (*hotel, error) {
 		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
 	}
 	if err := checkMemLimitReserve(hc); err != nil {
+		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
+	}
+	if err := checkGuardKeySHA256(hc); err != nil {
+		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
+	}
+	hc.GuardKeySHA256 = strings.ToLower(strings.TrimSpace(hc.GuardKeySHA256))
+	if err := checkAutoSlotsConfig(hc); err != nil {
 		return nil, fmt.Errorf("config: hotel %q: %w", hc.ID, err)
 	}
 	k, err := os.ReadFile(hc.KeyFile)
@@ -1419,7 +1538,7 @@ func (h *hotel) doHeadersMaxSend(ctx context.Context, base, method, path string,
 	// port, which has its own connections, and are not gated. The slot is held
 	// until the body below is read and closed (defers run last in, first out).
 	if !strings.HasPrefix(path, "/room/") {
-		releaseConn, err := h.conns.acquire(ctx, h.cfg.ID)
+		releaseConn, err := h.conns.acquireFor(ctx, h.cfg.ID, isLongHotelOp(method, path))
 		if err != nil {
 			return 0, nil, nil, noop, err
 		}
@@ -1635,7 +1754,7 @@ func (b *broker) pickIn(exclude map[*hotel]bool, pl placement, mb *minerBudget) 
 			f -= b.reservedForForks(h, now) // keep rooms for forks (snapshot_hold.go)
 		}
 		if f = pl.yieldFree(f); f > 0 { // a yielding create (our CI) keeps min_free_rooms free (yield.go)
-			weight[i] = h.weight(f)
+			weight[i] = b.placementWeight(h, f)
 			total += weight[i]
 		}
 	}
@@ -1889,7 +2008,11 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 				}
 				return finish(diskSoldOut(hip.ordered))
 			}
-			return finish(b.noRoom(asked))
+			// After a restart that dropped live waiters, the plain all-full
+			// answer (slots or memory) becomes capacity_recovering with a
+			// longer Retry-After, so clients back off instead of storming.
+			// Every specific answer above and in noRoom stays (hold_persist.go).
+			return finish(b.holdGraceAnswer(b.noRoom(asked)))
 		}
 		tried[h] = true
 		attempt++
@@ -2191,6 +2314,9 @@ func (b *broker) createOne(ctx context.Context, g *guestState, body []byte, labe
 			ra, _ := strconv.Atoi(hdr.Get("Retry-After"))
 			if ra <= 0 {
 				ra = 2
+			}
+			if ra > maxHotelRetryAfter {
+				ra = maxHotelRetryAfter
 			}
 			b.restHotelLocked(h, time.Duration(ra)*time.Second, g, "answered 429")
 			reasons[h] = hotelRefusalReason(429, out, nil)
@@ -3857,8 +3983,31 @@ type healthDoc struct {
 	PoolStart *int `json:"pool_start"`
 }
 
+// syncHotel runs one full synchronous hotel tick (guest TLS pin, health/quota/
+// room-list sync, and attestation/fresh/lent/probation steps). Direct unit test
+// callers use it for deterministic single-step ticks; the live syncLoop runs
+// syncHotelHealth on the 2 s ticker and decouples the slow attestation steps
+// onto a per-hotel single-flight async worker (SB-05).
 func (b *broker) syncHotel(ctx context.Context, h *hotel) {
-	b.syncGuestPin(ctx, h) // a guest_tls hotel: no keyed call before its TLS key is verified
+	b.syncGuestPin(ctx, h)
+	healthOK := b.syncHotelHealth(ctx, h)
+	b.syncHotelAttest(ctx, h, healthOK)
+}
+
+// syncHotelAttest runs the slow attestation/admission steps for h in order:
+// admission -> fresh report -> lent baseline -> probation sample. Caller must
+// not hold b.mu.
+func (b *broker) syncHotelAttest(ctx context.Context, h *hotel, healthOK bool) {
+	b.syncAdmission(ctx, h, healthOK)
+	b.syncFresh(ctx, h, healthOK)
+	b.fillLentBaseline(ctx, h, healthOK)
+	b.sampleProbation(h)
+}
+
+// syncHotelHealth runs one fast health, quota, and room-list poll for h. It
+// never runs AMD KDS verification, signed-list HTTP fetches, or fresh
+// attestation, so external verifier stalls cannot age h.lastOK past okWindow.
+func (b *broker) syncHotelHealth(ctx context.Context, h *hotel) bool {
 	var hd healthDoc
 	t0 := time.Now()
 	herr := h.getJSON(ctx, h.cfg.Health, "/room/health", nil, &hd)
@@ -3892,14 +4041,16 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	listAsked := time.Now() // a hold ends only on a list asked for after it (allowance.go)
 	lerr := h.getJSON(ctx, h.cfg.API, "/v1/sandboxes", nil, &list)
 	listedAt := time.Now()
-	defer b.sampleProbation(h) // registered first, so it runs last: after the health and attestation steps
-	defer b.fillLentBaseline(ctx, h, herr == nil)
-	defer b.syncFresh(ctx, h, herr == nil)     // after admission: a miner hotel's fresh report (fresh_attest.go)
-	defer b.syncAdmission(ctx, h, herr == nil) // after the health state below is stored
-	forced := false                            // the fail-closed check below made the hotel lent: save it once b.mu is free
+	forced := false // the fail-closed check below made the hotel lent: save it once b.mu is free
 	defer func() {
 		if forced {
 			b.saveLendStateLogged(h)
+		}
+	}()
+	listSilentChanged := false // listSilent transitioned below: write hotel-list-silent.json once b.mu is free
+	defer func() {
+		if listSilentChanged {
+			b.saveListSilent()
 		}
 	}()
 
@@ -3929,7 +4080,12 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		h.lastErr = err.Error()
 	}
 	h.listOK = lerr == nil
+	wasListSilent := h.listSilent
 	h.noteList(lerr == nil, listAsked, listedAt) // before the meter's pass, deferred above, reads it
+	if h.listSilent != wasListSilent {
+		b.recordListSilentLocked(h) // list_silence_persist.go; saved outside b.mu by defer above
+		listSilentChanged = true
+	}
 	hadHealth := !h.lastOK.IsZero()
 	if herr == nil {
 		h.lastOK, h.healthMs = now, healthMs
@@ -4000,6 +4156,17 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 		b.noteDiskTiersLocked(h)
 		h.imageStore = imageStoreOf(hd)
 		h.resources = resourcesOf(hd.Resources)
+		if h.resources != nil {
+			h.resourcesAt = now
+		} else {
+			h.resourcesAt = time.Time{}
+		}
+		// Auto slots after resources are stored so the report is this tick's.
+		if lim, applied := h.applyAutoSlotsLocked(slots, now); applied {
+			offered = max(lim.Limit, 0)
+		} else if h.cfg.AutoSlots.mode() != autoSlotsModeOff {
+			_ = lim // shadow/off: computed on h.autoSlots for GET /settings
+		}
 		if hd.SandboxesRunning != nil {
 			h.containers = *hd.SandboxesRunning
 		}
@@ -4026,7 +4193,7 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	// Slot delivery credits only a trusted health report this tick (AB#331).
 	b.recordDelivery(h, offered, now, slotsTrusted) // before the room list return: a failed list does not stop the count
 	if lerr != nil {
-		return
+		return herr == nil
 	}
 	seen := make(map[string]bool, len(list.Sandboxes))
 	leftover := map[string]bool{} // recorded unreaped requests that still list a room
@@ -4153,14 +4320,67 @@ func (b *broker) syncHotel(ctx context.Context, h *hotel) {
 	forced = b.checkReservedRooms(h)
 	h.roomsUnchecked = false
 	b.listedLocked(h) // the metered recount of a joined hotel (allowance.go)
+	return herr == nil
+}
+
+// syncLoopIntervalNs overrides syncLoop's 2 s poll interval in tests (0 -> 2 s).
+var syncLoopIntervalNs atomic.Int64
+
+func syncLoopInterval() time.Duration {
+	if ns := syncLoopIntervalNs.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return 2 * time.Second
 }
 
 func (b *broker) syncLoop(ctx context.Context, h *hotel) {
 	defer close(h.syncDone)
-	t := time.NewTicker(2 * time.Second)
+	// Per-hotel single-flight async attestation worker (SB-05). Health polling
+	// stays on the 2 s ticker while AMD KDS, signed-list HTTP fetches, or fresh
+	// reports run asynchronously, so slow external verification can never age
+	// h.lastOK past okWindow and cause false hotel-down cascades.
+	attestCh := make(chan bool, 1)
+	var attestWG sync.WaitGroup
+	attestWG.Add(1)
+	go func() {
+		defer attestWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case healthOK := <-attestCh:
+				if ctx.Err() != nil {
+					return
+				}
+				b.syncGuestPin(ctx, h)
+				b.syncHotelAttest(ctx, h, healthOK)
+			}
+		}
+	}()
+	defer attestWG.Wait()
+
+	triggerAttest := func(healthOK bool) {
+		// Coalesce into at most one queued trigger so health ticks never block.
+		select {
+		case attestCh <- healthOK:
+		default:
+			select {
+			case <-attestCh:
+			default:
+			}
+			select {
+			case attestCh <- healthOK:
+			default:
+			}
+		}
+	}
+
+	t := time.NewTicker(syncLoopInterval())
 	defer t.Stop()
 	for {
-		b.syncHotel(ctx, h)
+		healthOK := b.syncHotelHealth(ctx, h)
+		b.sampleProbation(h)
+		triggerAttest(healthOK)
 		select {
 		case <-ctx.Done():
 			return
@@ -4483,6 +4703,14 @@ func (b *broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.handleReadyRooms(w, r) // operator key only (pool_settings.go)
 		return
 	}
+	if p == "/v1/broker/viewer-grants/revoke" {
+		b.handleViewerGrantRevoke(w, r) // operator key only; 503 when disabled (viewer_grants.go)
+		return
+	}
+	if p == "/v1/broker/settings" {
+		b.handleBrokerSettings(w, r) // operator key; settings_store.go
+		return
+	}
 	if id, action, ok := meterRoute(p); ok {
 		b.handleMeter(w, r, id, action) // meter key only (meter.go)
 		return
@@ -4746,7 +4974,8 @@ func main() {
 		close(saved)
 	}()
 	go b.alerts.run(ctx)
-	go b.runAlarms(ctx) // autopilot alarms; idle without the config block (autopilot_alarms.go)
+	go b.runAlarms(ctx)    // autopilot alarms; idle without the config block (autopilot_alarms.go)
+	go b.runRemediate(ctx) // safe closed-loop refill; idle without autopilot_remediate
 	go b.usageMeter.run(ctx)
 	for _, h := range b.hotelList() {
 		b.startSync(ctx, h)

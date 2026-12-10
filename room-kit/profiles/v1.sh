@@ -76,6 +76,11 @@ EOV
     echo "CATHEDRAL_IMAGE_GC_STATE=/var/lib/pool-room-$ROOM_ID-image-gc/state.json"
     echo "CATHEDRAL_IMAGE_DATA_DIR=$ROOM_DATA_DIR"
     echo "ROOM_IMAGE_PIN_MAX_PCT=${ROOM_IMAGE_PIN_MAX_PCT:-50}"
+    # Snapshot persistence on per-boot scratch (Spec 070 v2 PR B; default OFF,
+    # delete legacy in-memory fallback 14 days after last sealed hotel rolls or by 2027-02-28).
+    if [ "${ROOM_SNAPSHOTS_PERSIST:-0}" = 1 ]; then
+      echo "CATHEDRAL_SNAPSHOT_STORE_DIR=$ROOM_DATA_DIR/snapshots"
+    fi
   fi
   if [ "${ROOM_RECEIPTS:-0}" = 1 ] || [ "${ROOM_SHARED_HOTEL_BUILDS:-}" = "refuse" ]; then
     echo "CATHEDRAL_SHARED_HOTEL_BUILDS=${ROOM_SHARED_HOTEL_BUILDS:-refuse}"
@@ -92,6 +97,12 @@ EOV
     [ -z "${ROOM_HOTEL_NAME:-}" ] || echo "ROOM_HOTEL_NAME=$ROOM_HOTEL_NAME"
     [ -z "${ROOM_SNAPSHOT_S3_HOST:-}" ] || echo "ROOM_SNAPSHOT_S3_HOST=$ROOM_SNAPSHOT_S3_HOST"
     [ -z "${ROOM_SNAPSHOT_CLUSTER_KEK_FILE:-}" ] || echo "ROOM_SNAPSHOT_CLUSTER_KEK_FILE=$ROOM_SNAPSHOT_CLUSTER_KEK_FILE"
+    if [ "${ROOM_SNAPSHOT_ATTESTED_RESEAL:-0}" = 1 ]; then
+      echo "ROOM_SNAPSHOT_ATTESTED_RESEAL=1"
+      echo "ROOM_SNAPSHOT_X25519_FILE=${ROOM_SNAPSHOT_X25519_FILE:-/run/sealed-snapshot-x25519}"
+      echo "ROOM_SNAPSHOT_BINDING_FILE=${ROOM_SNAPSHOT_BINDING_FILE:-/run/sealed-snapshot-binding}"
+      echo "ROOM_SNAPSHOT_IPC_KEY_FILE=${ROOM_SNAPSHOT_IPC_KEY_FILE:-/run/sealed-snapshot-ipc-key}"
+    fi
   fi
   # Room networks: one bridge per ROOM_NETS CIDR, ROOM_NET_SIZE guests each.
   # install.sh resolves unset and auto to this list before the profile runs.

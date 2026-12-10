@@ -67,6 +67,7 @@ IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
 # Switch and marks (spec 2.3, 5). The marks are bounded in code, so a measured room.env cannot set a mark
 # that frees nothing or one that frees too early.
 OFFLOAD_SWITCH = "ROOM_SNAPSHOT_OFFLOAD"
+ATTESTED_RESEAL_SWITCH = "ROOM_SNAPSHOT_ATTESTED_RESEAL"
 OFFLOAD_PCT = "ROOM_SNAPSHOT_OFFLOAD_PCT"
 COLD_AFTER = "ROOM_SNAPSHOT_COLD_AFTER_SECONDS"
 OFFLOAD_PCT_DEFAULT, OFFLOAD_PCT_MIN, OFFLOAD_PCT_MAX = 75, 60, 90
@@ -87,6 +88,11 @@ class SnapshotSealError(Exception):
 def offload_enabled(env: Mapping[str, str]) -> bool:
     """True only for ROOM_SNAPSHOT_OFFLOAD=1. Missing, "0" or any other value: off (today's behaviour)."""
     return env.get(OFFLOAD_SWITCH, "0").strip() == "1"
+
+
+def attested_reseal_enabled(env: Mapping[str, str]) -> bool:
+    """True only when both ROOM_SNAPSHOT_OFFLOAD=1 and ROOM_SNAPSHOT_ATTESTED_RESEAL=1 (default off)."""
+    return offload_enabled(env) and env.get(ATTESTED_RESEAL_SWITCH, "0").strip() == "1"
 
 
 def _bounded_int(env: Mapping[str, str], name: str, default: int, low: int, high: int) -> int:
@@ -366,11 +372,14 @@ def seal_dek_x25519(
         raise SnapshotSealError("bad_hotel")
     if not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
         raise SnapshotSealError("bad_snapshot_id")
-    if target_binding_sha256 and not SHA256_RE.fullmatch(target_binding_sha256):
+    if not isinstance(target_binding_sha256, str) or not SHA256_RE.fullmatch(target_binding_sha256):
         raise SnapshotSealError("bad_binding")
     recipient = _decode_x25519_pub(recipient_public_b64)
     eph = X25519PrivateKey.generate()
-    shared = eph.exchange(recipient)
+    try:
+        shared = eph.exchange(recipient)
+    except ValueError:
+        raise SnapshotSealError("bad_target_key") from None
     if shared == bytes(KEY_BYTES):
         raise SnapshotSealError("bad_target_key")
     eph_pub_b64 = base64.b64encode(eph.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
@@ -412,12 +421,12 @@ def open_dek_x25519(
         raise SnapshotSealError("bad_key")
     if wrap.get("source_hotel") != source_hotel or wrap.get("target_hotel") != target_hotel:
         raise SnapshotSealError("wrap_does_not_open")
+    if not isinstance(target_binding_sha256, str) or not SHA256_RE.fullmatch(target_binding_sha256):
+        raise SnapshotSealError("wrap_does_not_open")
     wrap_binding = wrap.get("target_binding_sha256")
-    if not isinstance(wrap_binding, str):
+    if not isinstance(wrap_binding, str) or not SHA256_RE.fullmatch(wrap_binding):
         raise SnapshotSealError("wrap_does_not_open")
-    if target_binding_sha256 and wrap_binding != target_binding_sha256:
-        raise SnapshotSealError("wrap_does_not_open")
-    if wrap_binding and not SHA256_RE.fullmatch(wrap_binding):
+    if not hmac.compare_digest(wrap_binding, target_binding_sha256):
         raise SnapshotSealError("wrap_does_not_open")
     try:
         eph_pub_b64 = str(wrap["ephemeral_public_b64"])

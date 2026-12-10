@@ -28,6 +28,7 @@ import base64
 import concurrent.futures
 import contextlib
 import hashlib
+import hmac
 import errno
 import io
 import os
@@ -56,6 +57,7 @@ from typing import Callable, Any, Iterable, Iterator, Mapping, Protocol
 
 from cathedral import sandbox_api as api
 from cathedral import agent_interactive as agent_ux
+from cathedral.sandbox_snapshot_store import fsync_dir
 from cathedral.sandbox_api import (
     ApiKey,
     CreateSandboxRequest,
@@ -168,6 +170,9 @@ class SandboxOpError(Exception):
 # AB#604: per-machine cap on stored snapshot bytes (/work archives plus committed layers).
 # The operator sets it with CATHEDRAL_SANDBOX_SNAPSHOT_MAX_BYTES; this is the default.
 DEFAULT_MAX_SNAPSHOT_BYTES = 100 << 30
+# Task 104b: opt-in switch to also count deduplicated pinned base-image bytes
+# against CATHEDRAL_SANDBOX_SNAPSHOT_MAX_BYTES. Default OFF ("0"/unset).
+SNAPSHOT_COUNT_BASE_BYTES_ENV = "CATHEDRAL_SANDBOX_SNAPSHOT_COUNT_BASE_BYTES"
 # The shape of a snapshot id (this provider mints "snap_" + 12 hex; the receipts front signs ids of this shape).
 # A fork whose reference has this shape is looked up by id only, never by name: a snapshot whose NAME equals an
 # id that expired or went must not be started under that id (AB#604).
@@ -221,7 +226,9 @@ def _write_work_archive(src: Path, dest: Path, *, max_bytes: int | None = None, 
     Stops as soon as the archive would pass *max_bytes* (nothing past the cap is written) or
     *deadline* (a time.monotonic() value) has passed.
     """
-    with open(dest, "wb") as raw:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(dest, flags, 0o600)
+    with os.fdopen(fd, "wb") as raw:
         out = _CappedWriter(raw, max_bytes, deadline)
         tf = tarfile.open(fileobj=out, mode="w:gz")
         try:
@@ -307,6 +314,9 @@ class SnapshotCapture:
     disk_cap: int = 0  # the room's disk_gib in bytes: what a fork may unpack
     env_names: tuple[str, ...] = ()  # create-time variables of the room, blanked in the commit
     done: bool = False
+    tmp_path: Path | None = None  # in-flight same-dir temp file when durable snapshot dir is enabled
+    base_image_key: str | None = None  # pinned base image identity for store cap accounting (Task 104b)
+    base_image_bytes: int = 0  # pinned base image bytes for store cap accounting (Task 104b)
 
 
 @contextlib.contextmanager
@@ -587,11 +597,13 @@ class InMemorySandboxProvider:
         require_known_keys: bool = False,
         max_snapshots: int = api.MIN_SNAPSHOTS,
         max_snapshot_bytes: int | None = None,
+        count_base_bytes: bool | None = None,
         creates_per_minute: int = api.MIN_CREATES_PER_MINUTE,
         region: str | None = None,
         enforce_disk: bool = False,
         runtime_label: str = "memory",
         disk_background: bool | None = None,
+        snapshot_dir: Path | None = None,
     ) -> None:
         self._lock = threading.RLock()
         # AB#1204: never block a list or GET on a disk walk. Default: today's
@@ -612,6 +624,9 @@ class InMemorySandboxProvider:
         # Returns bytes, or None when it has no number for that room.
         self.disk_used_probe: Callable[[str], int | None] | None = None
         self._base = Path(tempfile.mkdtemp(prefix="cathedral-sandbox-"))
+        self._snapshot_dir: Path | None = Path(snapshot_dir) if snapshot_dir is not None else None
+        if self._snapshot_dir is not None:
+            self._snapshot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._sandboxes: dict[str, _Sandbox] = {}
         self._snapshots: dict[str, tuple[Path, SnapshotRecord]] = {}  # id -> (tar path, record)
         self._snapshot_owner: dict[str, str | None] = {}  # id -> the key that made it
@@ -643,11 +658,17 @@ class InMemorySandboxProvider:
                     "invalid_snapshot_cap", f"CATHEDRAL_SANDBOX_SNAPSHOT_MAX_BYTES {raw!r} is not an integer"
                 ) from None
         self._max_snapshot_bytes = max_snapshot_bytes
+        if count_base_bytes is None:
+            raw_count_base = os.environ.get(SNAPSHOT_COUNT_BASE_BYTES_ENV, "").strip().lower()
+            count_base_bytes = raw_count_base in ("1", "true", "yes")
+        self._count_base_bytes = bool(count_base_bytes)
         # AB#604 capture state, all under self._lock (no second lock). A room with an entry in
         # _captures takes no API writes and no second capture; _reserved_names holds the names of
         # captures that run; _snapshot_capture holds the finished record's source room and answer.
         self._captures: dict[str, SnapshotCapture] = {}
         self._imports_in_flight: dict[str, int] = {}  # snap_id -> reserved manifest size_bytes during Hippius import
+        self._imports_base: dict[str, tuple[str, int]] = {}  # snap_id -> (base_image_key, base_image_bytes)
+        self._snapshot_base: dict[str, tuple[str, int]] = {}  # snap_id -> (base_image_key, base_image_bytes)
         self._reserved_names: dict[tuple[str | None, str], str] = {}
         self._snapshot_capture: dict[str, dict[str, Any]] = {}
         self._writes_in_flight: dict[str, int] = {}
@@ -1677,8 +1698,20 @@ class InMemorySandboxProvider:
         finally:
             self.abort_snapshot(capture)
 
+    @property
+    def count_base_bytes(self) -> bool:
+        """Whether deduplicated pinned base-image bytes count against the snapshot byte cap."""
+        return self._count_base_bytes
+
     def begin_snapshot(
-        self, sandbox_id: str, *, ttl_seconds: int | None = None, name: str | None = None, labels: dict[str, str] | None = None
+        self,
+        sandbox_id: str,
+        *,
+        ttl_seconds: int | None = None,
+        name: str | None = None,
+        labels: dict[str, str] | None = None,
+        base_image_key: str | None = None,
+        base_image_bytes: int = 0,
     ) -> tuple[str | None, SnapshotCapture | None]:
         """Start a capture: check, reserve the id and the name, and close the room to API writes.
 
@@ -1713,8 +1746,14 @@ class InMemorySandboxProvider:
             if sandbox_id in self._captures:
                 raise SandboxOpError("snapshot_in_progress", 409, f"sandbox {sandbox_id} is already being snapshotted")
             # The store's room before the tar starts: stored bytes plus what captures in flight may still
-            # write. This capture may write up to the smaller of its room's disk and what is left.
-            left = self._max_snapshot_bytes - self._stored_bytes_locked() - sum(c.max_bytes for c in self._captures.values())
+            # write (plus in-flight imports and deduplicated pinned base-image bytes only when
+            # count_base_bytes is enabled, keeping switch-OFF cap math identical to main).
+            # This capture may write up to the smaller of its room's disk and what is left.
+            base_bytes = max(0, int(base_image_bytes))
+            extra_base = (base_image_key, base_bytes) if base_image_key and base_bytes > 0 else None
+            left = self._max_snapshot_bytes - self._used_snapshot_bytes_locked(
+                extra_base=extra_base, include_captures=True, include_imports=self._count_base_bytes
+            )
             each = sandbox.resources.disk_gib << 30
             # A capture that starts while another runs must fit its whole cap; a lone one is cut at what is left.
             if len(self._snapshots) + len(self._captures) >= self._max_snapshots or left <= 0 or (self._captures and left < each):
@@ -1723,10 +1762,12 @@ class InMemorySandboxProvider:
                 )
             snap_id = "snap_" + uuid.uuid4().hex[:12]
             capture = SnapshotCapture(
-                snapshot_id=snap_id, sandbox_id=sandbox_id, path=self._base / f"{snap_id}.tar.gz", work=sandbox.root / "work",
+                snapshot_id=snap_id, sandbox_id=sandbox_id, path=self._snapshot_tar_path(snap_id), work=sandbox.root / "work",
                 ttl_seconds=ttl_seconds, name=name or None, labels=dict(labels or {}), api_key=sandbox.api_key,
                 name_key=name_key, max_bytes=min(each, left), store_limited=left < each, disk_cap=each, was_frozen=sandbox.state == "frozen",
                 env_names=tuple(sorted(sandbox.env)),
+                base_image_key=base_image_key if extra_base is not None else None,
+                base_image_bytes=base_bytes if extra_base is not None else 0,
             )
             self._captures[sandbox_id] = capture  # from here new API writes to the room answer 409
             if name_key is not None:
@@ -1735,6 +1776,51 @@ class InMemorySandboxProvider:
 
     def _stored_bytes_locked(self) -> int:
         return sum(rec.size_bytes for _, rec in self._snapshots.values())
+
+    def _pinned_base_bytes_locked(
+        self,
+        *,
+        extra_base: tuple[str, int] | None = None,
+        include_captures: bool = False,
+        include_imports: bool = False,
+    ) -> int:
+        """Deduplicated sum of pinned base-image bytes across live snapshots (and optionally in-flight captures/imports)."""
+        bases: dict[str, int] = {}
+        for sid in self._snapshots:
+            info = self._snapshot_base.get(sid)
+            if info is not None and info[0] and info[1] > 0:
+                bases[info[0]] = max(bases.get(info[0], 0), info[1])
+        if include_captures:
+            for cap in self._captures.values():
+                if cap.base_image_key and cap.base_image_bytes > 0:
+                    bases[cap.base_image_key] = max(bases.get(cap.base_image_key, 0), cap.base_image_bytes)
+        if include_imports:
+            for key, size in self._imports_base.values():
+                if key and size > 0:
+                    bases[key] = max(bases.get(key, 0), size)
+        if extra_base is not None and extra_base[0] and extra_base[1] > 0:
+            bases[extra_base[0]] = max(bases.get(extra_base[0], 0), extra_base[1])
+        return sum(bases.values())
+
+    def _used_snapshot_bytes_locked(
+        self,
+        *,
+        extra_size: int = 0,
+        extra_base: tuple[str, int] | None = None,
+        include_captures: bool = False,
+        include_imports: bool = False,
+    ) -> int:
+        """Total bytes counted against _max_snapshot_bytes under self._lock."""
+        used = self._stored_bytes_locked() + extra_size
+        if include_captures:
+            used += sum(c.max_bytes for c in self._captures.values())
+        if include_imports:
+            used += sum(self._imports_in_flight.values())
+        if self._count_base_bytes:
+            used += self._pinned_base_bytes_locked(
+                extra_base=extra_base, include_captures=include_captures, include_imports=include_imports
+            )
+        return used
 
     def wait_for_api_writes(self, capture: SnapshotCapture) -> None:
         """Wait, bounded, for API writes that were in flight when the capture started."""
@@ -1750,25 +1836,95 @@ class InMemorySandboxProvider:
 
     def write_snapshot_archive(self, capture: SnapshotCapture) -> int:
         """Tar /work to the capture's path. Runs outside the provider lock, stops at the byte cap and at
-        the tar deadline. Returns the archive size."""
+        the tar deadline. Returns the archive size.
+
+        When durable snapshot storage is enabled (``self._snapshot_dir`` is set), writes to a
+        same-directory 0600 temp file (``O_NOFOLLOW``) and atomically renames into place so a
+        crash mid-capture never leaves a partial ``<id>.tar.gz`` behind.
+        """
         too_large = (
             SandboxOpError("snapshot_store_sold_out", 429, "the snapshot store is sold out; try again later", retry_after=30)
             if capture.store_limited
             else SandboxOpError("snapshot_too_large", 413, f"the /work archive is over the room's disk ({capture.max_bytes} bytes)")
         )
+        if self._snapshot_dir is None:
+            try:
+                _write_work_archive(
+                    capture.work, capture.path, max_bytes=capture.max_bytes,
+                    deadline=time.monotonic() + self._snapshot_tar_timeout,
+                )
+                size = capture.path.stat().st_size
+            except SandboxOpError as exc:
+                raise too_large if exc.code == "snapshot_too_large" else exc
+            except (OSError, tarfile.TarError) as exc:
+                raise SandboxOpError("snapshot_failed", 502, f"could not archive /work: {exc}"[:300]) from exc
+            if size > capture.max_bytes:  # a writer that ignored the cap
+                raise too_large
+            return size
+
+        parent = capture.path.parent
+        tmp_path = parent / f".{capture.path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        renamed = False
+        with self._lock:
+            capture.tmp_path = tmp_path
         try:
+            if self._snapshot_dir.is_symlink() or parent.is_symlink():
+                raise OSError(f"refusing symlink snapshot directory: {parent}")
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            pre_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            pre_fd = os.open(tmp_path, pre_flags, 0o600)
+            try:
+                try:
+                    os.fchmod(pre_fd, 0o600)
+                except (AttributeError, OSError):
+                    pass
+            finally:
+                os.close(pre_fd)
+
             _write_work_archive(
-                capture.work, capture.path, max_bytes=capture.max_bytes,
+                capture.work, tmp_path, max_bytes=capture.max_bytes,
                 deadline=time.monotonic() + self._snapshot_tar_timeout,
             )
-            size = capture.path.stat().st_size
+
+            verify_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            vfd = os.open(tmp_path, verify_flags)
+            try:
+                st = os.fstat(vfd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"snapshot temp archive is not a regular file: {tmp_path}")
+                try:
+                    os.fchmod(vfd, 0o600)
+                except (AttributeError, OSError):
+                    pass
+                try:
+                    os.fsync(vfd)
+                except OSError:
+                    pass
+                size = st.st_size
+            finally:
+                os.close(vfd)
+
+            if size > capture.max_bytes:  # a writer that ignored the cap
+                raise too_large
+            if capture.path.is_symlink():
+                raise OSError(f"refusing symlink snapshot destination: {capture.path}")
+            os.replace(tmp_path, capture.path)
+            renamed = True
+            fsync_dir(parent)
+            return size
         except SandboxOpError as exc:
             raise too_large if exc.code == "snapshot_too_large" else exc
         except (OSError, tarfile.TarError) as exc:
             raise SandboxOpError("snapshot_failed", 502, f"could not archive /work: {exc}"[:300]) from exc
-        if size > capture.max_bytes:  # a writer that ignored the cap
-            raise too_large
-        return size
+        finally:
+            if not renamed:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            with self._lock:
+                if capture.tmp_path == tmp_path:
+                    capture.tmp_path = None
 
     def hash_snapshot_archive(self, capture: SnapshotCapture) -> str:
         return _sha256_file(capture.path)
@@ -1780,6 +1936,7 @@ class InMemorySandboxProvider:
     def finish_snapshot(
         self, capture: SnapshotCapture, *, size_bytes: int, work_archive_bytes: int, work_archive_sha256: str,
         extra: Mapping[str, Any] | None = None, publish: Callable[[], None] | None = None,
+        base_image_key: str | None = None, base_image_bytes: int | None = None,
     ) -> str:
         """Write the record in one step. It is complete here and never changed after.
 
@@ -1789,9 +1946,23 @@ class InMemorySandboxProvider:
         """
         with self._lock:
             sandbox = self._require_active(capture.sandbox_id)  # a room deleted meanwhile: 409/404, no record
-            if size_bytes > capture.max_bytes:
+            if self._count_base_bytes:
+                if capture.disk_cap and size_bytes > capture.disk_cap:
+                    raise SandboxOpError("snapshot_too_large", 413, f"the snapshot is {size_bytes} bytes, over the room's disk ({capture.disk_cap})")
+                if size_bytes > capture.max_bytes:
+                    if capture.store_limited:
+                        raise SandboxOpError(
+                            "snapshot_store_sold_out", 429, "the snapshot store is sold out; try again later", retry_after=30
+                        )
+                    raise SandboxOpError("snapshot_too_large", 413, f"the snapshot is {size_bytes} bytes, over the room's disk ({capture.max_bytes})")
+            elif size_bytes > capture.max_bytes:
                 raise SandboxOpError("snapshot_too_large", 413, f"the snapshot is {size_bytes} bytes, over the room's disk ({capture.max_bytes})")
-            if len(self._snapshots) >= self._max_snapshots or self._stored_bytes_locked() + size_bytes > self._max_snapshot_bytes:
+            eff_base_key = base_image_key if base_image_key is not None else capture.base_image_key
+            eff_base_bytes = max(0, int(base_image_bytes if base_image_bytes is not None else capture.base_image_bytes))
+            extra_base = (eff_base_key, eff_base_bytes) if eff_base_key and eff_base_bytes > 0 else None
+            if len(self._snapshots) >= self._max_snapshots or self._used_snapshot_bytes_locked(
+                extra_size=size_bytes, extra_base=extra_base
+            ) > self._max_snapshot_bytes:
                 raise SandboxOpError(
                     "snapshot_store_sold_out", 429, "the snapshot store is sold out; try again later", retry_after=30
                 )
@@ -1811,6 +1982,8 @@ class InMemorySandboxProvider:
             self._snapshot_capture[sid] = {
                 "source_sandbox_id": capture.sandbox_id, "result": result, "disk_cap_bytes": capture.disk_cap,
             }
+            if extra_base is not None:
+                self._snapshot_base[sid] = extra_base
             self._operations[op_id] = {"status": "done", "result": dict(result)}
             try:
                 if publish is not None:
@@ -1819,6 +1992,7 @@ class InMemorySandboxProvider:
                 self._snapshots.pop(sid, None)
                 self._snapshot_owner.pop(sid, None)
                 self._snapshot_capture.pop(sid, None)
+                self._snapshot_base.pop(sid, None)
                 self._operations.pop(op_id, None)
                 raise
             capture.done = True
@@ -1830,14 +2004,35 @@ class InMemorySandboxProvider:
         with self._lock:
             return {c.snapshot_id for c in self._captures.values()}
 
+    def active_snapshot_tar_names(self) -> set[str]:
+        """Tar and temp filenames currently owned by live snapshots, active captures, or imports."""
+        with self._lock:
+            names: set[str] = set()
+            for cap in self._captures.values():
+                names.add(cap.path.name)
+                if cap.tmp_path is not None:
+                    names.add(cap.tmp_path.name)
+            for sid in self._imports_in_flight:
+                names.add(f"{sid}.tar.gz")
+            for path, _ in self._snapshots.values():
+                names.add(Path(path).name)
+            return names
+
     def abort_snapshot(self, capture: SnapshotCapture) -> None:
         """End a capture that did not finish; after a finished one it releases nothing. Idempotent.
         The tar is removed after the lock is released."""
         with self._lock:
             self._end_capture_locked(capture)
             remove = not capture.done
+            tmp_path = capture.tmp_path
+            capture.tmp_path = None
         if remove:
             capture.path.unlink(missing_ok=True)
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _end_capture_locked(self, capture: SnapshotCapture) -> None:
         if self._captures.get(capture.sandbox_id) is capture:
@@ -1857,7 +2052,11 @@ class InMemorySandboxProvider:
             path, _ = self._snapshots.pop(sid)
             self._snapshot_owner.pop(sid, None)
             self._snapshot_capture.pop(sid, None)
-            Path(path).unlink(missing_ok=True)
+            self._snapshot_base.pop(sid, None)
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def list_snapshots(self, labels: Iterable[str] = (), *, owner: str | None = None) -> list[dict[str, Any]]:
         want = _parse_label_filters(labels)
@@ -1888,6 +2087,7 @@ class InMemorySandboxProvider:
             meta = self._snapshots.pop(snapshot_id)
             self._snapshot_owner.pop(snapshot_id, None)
             self._snapshot_capture.pop(snapshot_id, None)
+            self._snapshot_base.pop(snapshot_id, None)
             Path(meta[0]).unlink(missing_ok=True)
             return True
 
@@ -1906,7 +2106,15 @@ class InMemorySandboxProvider:
             cap = dict(self._snapshot_capture.get(snapshot_id) or {})
             return tar_path, rec, self._snapshot_owner.get(snapshot_id), cap
 
-    def begin_import(self, snapshot_id: str, *, size_bytes: int, ttl_seconds: int) -> None:
+    def begin_import(
+        self,
+        snapshot_id: str,
+        *,
+        size_bytes: int,
+        ttl_seconds: int,
+        base_image_key: str | None = None,
+        base_image_bytes: int = 0,
+    ) -> None:
         """Reserve snapshot store quota before downloading an imported snapshot from Hippius.
 
         Prevents a nearly full hotel from downloading multi-GiB archives and running
@@ -1918,6 +2126,8 @@ class InMemorySandboxProvider:
             )
         if size_bytes < 0:
             raise SandboxOpError("snapshot_corrupt", 409, "invalid size_bytes in snapshot manifest")
+        base_bytes = max(0, int(base_image_bytes))
+        extra_base = (base_image_key, base_bytes) if base_image_key and base_bytes > 0 else None
         with self._lock:
             self._sweep_snapshots_locked()
             if snapshot_id in self._imports_in_flight:
@@ -1928,21 +2138,22 @@ class InMemorySandboxProvider:
                     retry_after=15,
                 )
             used_count = len(self._snapshots) + len(self._captures) + len(self._imports_in_flight)
-            used_bytes = (
-                self._stored_bytes_locked()
-                + sum(c.max_bytes for c in self._captures.values())
-                + sum(self._imports_in_flight.values())
+            used_bytes = self._used_snapshot_bytes_locked(
+                extra_size=size_bytes, extra_base=extra_base, include_captures=True, include_imports=True
             )
-            if used_count >= self._max_snapshots or used_bytes + size_bytes > self._max_snapshot_bytes:
+            if used_count >= self._max_snapshots or used_bytes > self._max_snapshot_bytes:
                 raise SandboxOpError(
                     "snapshot_store_sold_out", 429, "the snapshot store is sold out; try again later", retry_after=30
                 )
             self._imports_in_flight[snapshot_id] = size_bytes
+            if extra_base is not None:
+                self._imports_base[snapshot_id] = extra_base
 
     def end_import(self, snapshot_id: str) -> None:
         """Release any in-flight import reservation for *snapshot_id*."""
         with self._lock:
             self._imports_in_flight.pop(snapshot_id, None)
+            self._imports_base.pop(snapshot_id, None)
 
     def import_snapshot(
         self,
@@ -1960,6 +2171,8 @@ class InMemorySandboxProvider:
         source_sandbox_id: str,
         extra: Mapping[str, Any] | None = None,
         publish: Callable[[], None] | None = None,
+        base_image_key: str | None = None,
+        base_image_bytes: int = 0,
     ) -> dict[str, Any]:
         """Atomically register an imported snapshot (AB#1187 Step 4 / AB#897).
 
@@ -1971,7 +2184,7 @@ class InMemorySandboxProvider:
             raise SandboxContractError(
                 "invalid_ttl", f"snapshot ttl_seconds must be between 1 and {api.SNAPSHOT_TTL_MAX_SECONDS}"
             )
-        dest_path = self._base / f"{snapshot_id}.tar.gz"
+        dest_path = self._snapshot_tar_path(snapshot_id)
         with self._lock:
             self._sweep_snapshots_locked()
             if snapshot_id in self._snapshots:
@@ -1985,7 +2198,11 @@ class InMemorySandboxProvider:
                     temp_tar_path.unlink(missing_ok=True)
                     return dict(existing_res)
                 raise SandboxOpError("snapshot_conflict", 409, f"snapshot {snapshot_id} already exists with different content")
-            if len(self._snapshots) >= self._max_snapshots or self._stored_bytes_locked() + size_bytes > self._max_snapshot_bytes:
+            base_bytes = max(0, int(base_image_bytes))
+            extra_base = (base_image_key, base_bytes) if base_image_key and base_bytes > 0 else None
+            if len(self._snapshots) >= self._max_snapshots or self._used_snapshot_bytes_locked(
+                extra_size=size_bytes, extra_base=extra_base
+            ) > self._max_snapshot_bytes:
                 raise SandboxOpError(
                     "snapshot_store_sold_out", 429, "the snapshot store is sold out; try again later", retry_after=30
                 )
@@ -2007,7 +2224,46 @@ class InMemorySandboxProvider:
                 **dict(extra or {}),
             }
             disk_cap = max(size_bytes, api.DISK_GIB_MAX << 30)
-            os.replace(temp_tar_path, dest_path)
+            try:
+                os.replace(temp_tar_path, dest_path)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                staging = dest_path.with_name(f".{dest_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                try:
+                    sflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                    sfd = os.open(staging, sflags, 0o600)
+                    fd_owned = True
+                    try:
+                        try:
+                            os.fchmod(sfd, 0o600)
+                        except (AttributeError, OSError):
+                            pass
+                        dst_fh = os.fdopen(sfd, "wb")
+                        fd_owned = False
+                        with dst_fh, open(temp_tar_path, "rb") as src_fh:
+                            shutil.copyfileobj(src_fh, dst_fh)
+                            dst_fh.flush()
+                            try:
+                                os.fsync(dst_fh.fileno())
+                            except OSError:
+                                pass
+                    finally:
+                        if fd_owned:
+                            try:
+                                os.close(sfd)
+                            except OSError:
+                                pass
+                    os.replace(staging, dest_path)
+                    fsync_dir(dest_path.parent)
+                finally:
+                    staging.unlink(missing_ok=True)
+                temp_tar_path.unlink(missing_ok=True)
+            if self._snapshot_dir is not None:
+                try:
+                    os.chmod(dest_path, 0o600)
+                except OSError:
+                    pass
             self._snapshots[snapshot_id] = (dest_path, record)
             self._snapshot_owner[snapshot_id] = api_key
             self._snapshot_capture[snapshot_id] = {
@@ -2015,7 +2271,10 @@ class InMemorySandboxProvider:
                 "result": result,
                 "disk_cap_bytes": disk_cap,
             }
+            if extra_base is not None:
+                self._snapshot_base[snapshot_id] = extra_base
             self._imports_in_flight.pop(snapshot_id, None)
+            self._imports_base.pop(snapshot_id, None)
             try:
                 if publish is not None:
                     publish()
@@ -2023,9 +2282,57 @@ class InMemorySandboxProvider:
                 self._snapshots.pop(snapshot_id, None)
                 self._snapshot_owner.pop(snapshot_id, None)
                 self._snapshot_capture.pop(snapshot_id, None)
+                self._snapshot_base.pop(snapshot_id, None)
                 dest_path.unlink(missing_ok=True)
                 raise
             return dict(result)
+
+    def _snapshot_tar_path(self, snapshot_id: str) -> Path:
+        if self._snapshot_dir is not None:
+            self._snapshot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            return self._snapshot_dir / f"{snapshot_id}.tar.gz"
+        return self._base / f"{snapshot_id}.tar.gz"
+
+    def resolve_api_key_by_sha256(self, digest: str) -> str | None:
+        """Resolve a SHA-256 hex digest to a configured API key, or None (fail-closed)."""
+        if not isinstance(digest, str) or len(digest) != 64:
+            return None
+        with self._lock:
+            keys = list(self._keys.keys())
+        for key in keys:
+            if hmac.compare_digest(hashlib.sha256(key.encode("utf-8")).hexdigest(), digest):
+                return key
+        return None
+
+    def restore_snapshot_record(
+        self,
+        *,
+        snapshot_id: str,
+        tar_path: Path,
+        record: SnapshotRecord,
+        api_key: str,
+        source_sandbox_id: str,
+        result: Mapping[str, Any],
+        disk_cap_bytes: int,
+        base_image_key: str | None = None,
+        base_image_bytes: int = 0,
+    ) -> None:
+        """Restore a persisted snapshot record at startup (fail-closed on owner key)."""
+        if not isinstance(api_key, str) or not api_key:
+            raise ValueError("cannot restore snapshot without a non-empty api_key")
+        with self._lock:
+            if api_key not in self._keys:
+                raise ValueError("cannot restore snapshot for an unconfigured api_key")
+            self._snapshots[snapshot_id] = (Path(tar_path), record)
+            self._snapshot_owner[snapshot_id] = api_key
+            self._snapshot_capture[snapshot_id] = {
+                "source_sandbox_id": source_sandbox_id,
+                "result": dict(result),
+                "disk_cap_bytes": int(disk_cap_bytes),
+            }
+            base_bytes = max(0, int(base_image_bytes))
+            if base_image_key and base_bytes > 0:
+                self._snapshot_base[snapshot_id] = (base_image_key, base_bytes)
 
     def _unpack_snapshot(
         self, tar_path: Path, root: Path, expected_sha256: str | None, expected_bytes: int | None = None,
@@ -3551,6 +3858,7 @@ def provider_from_environment(
     base_url: str | None = None,
     enforce_disk: bool = True,
     runtime_label: str = "memory",
+    snapshot_dir: Path | None = None,
 ) -> InMemorySandboxProvider:
     """Build a strict provider from the Cathedral operator environment.
 
@@ -3583,6 +3891,7 @@ def provider_from_environment(
         require_known_keys=True,
         enforce_disk=enforce_disk,
         runtime_label=runtime_label,
+        snapshot_dir=snapshot_dir,
     )
 
 

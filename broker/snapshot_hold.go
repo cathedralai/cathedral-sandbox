@@ -226,8 +226,12 @@ func (b *broker) lockForkTurn(ctx context.Context, pl placement, tried map[*hote
 	}
 	t := &forkTicket{since: now, pl: pl}
 	h.forkLine = append(h.forkLine, t)
+	b.noteHoldPressureLocked()
 	end := now.Add(cfg.wait)
-	leave := func() { h.forkLine = dropTicket(h.forkLine, t) }
+	leave := func() {
+		h.forkLine = dropTicket(h.forkLine, t)
+		b.noteHoldPressureLocked()
+	}
 	for {
 		now = time.Now()
 		h.forkSeen = now

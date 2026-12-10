@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -377,5 +380,42 @@ func TestCompatFileWriteAnswers503SoldOut(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 503 || resp.Header.Get("Retry-After") != "5" || !strings.Contains(string(raw), `"sold_out"`) {
 		t.Fatalf("compat file write with no connection: %d %q %s", resp.StatusCode, resp.Header.Get("Retry-After"), raw)
+	}
+}
+
+func TestWriteHotelErrClassifiesTimeoutVsConnectionFailure(t *testing.T) {
+	h := &hotel{cfg: hotelConfig{ID: "nc-sealed-3"}}
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{"busy", errHotelBusy, 503, "sold_out"},
+		{"deadline_exceeded", context.DeadlineExceeded, 504, "hotel_timeout"},
+		{"wrapped_url_deadline", &url.Error{Op: "Post", URL: "http://h/v1/sandboxes/x/heartbeat", Err: context.DeadlineExceeded}, 504, "hotel_timeout"},
+		{"dial_deadline_stays_502", &url.Error{Op: "Post", URL: "http://h/v1/sandboxes/x/heartbeat", Err: &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}}, 502, "hotel_unreachable"},
+		{"dial_refused_502", &url.Error{Op: "Post", URL: "http://h/v1/sandboxes/x/heartbeat", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}}, 502, "hotel_unreachable"},
+		{"eof_502", io.EOF, 502, "hotel_unreachable"},
+		{"canceled_502", context.Canceled, 502, "hotel_unreachable"},
+		{"too_large_502", errAnswerTooLarge, 502, "hotel_unreachable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeHotelErr(rec, h, tc.err)
+			if rec.Code != tc.wantStatus || !strings.Contains(rec.Body.String(), `"`+tc.wantCode+`"`) {
+				t.Fatalf("writeHotelErr(%v): %d %s, want %d %s", tc.err, rec.Code, rec.Body.String(), tc.wantStatus, tc.wantCode)
+			}
+			crec := httptest.NewRecorder()
+			compatHotelErr(crec, tc.err, "the hotel did not answer")
+			if crec.Code != tc.wantStatus || !strings.Contains(crec.Body.String(), `"`+tc.wantCode+`"`) {
+				t.Fatalf("compatHotelErr(%v): %d %s, want %d %s", tc.err, crec.Code, crec.Body.String(), tc.wantStatus, tc.wantCode)
+			}
+			ae := hotelAPIErr(h, tc.err)
+			if ae.status != tc.wantStatus || ae.code != tc.wantCode {
+				t.Fatalf("hotelAPIErr(%v): %+v, want %d %s", tc.err, ae, tc.wantStatus, tc.wantCode)
+			}
+		})
 	}
 }

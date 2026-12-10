@@ -59,6 +59,7 @@ from cathedral.sandbox_api import (
     network_policy_sha256,
     ProcessHandle,
     SandboxContractError,
+    SnapshotRecord,
     StatResult,
     StatusReport,
     validated_env_overlay,
@@ -67,6 +68,16 @@ from cathedral.sandbox_api import (
 from cathedral.sandbox_egress import EgressClient
 from cathedral.sandbox_image_owners import ImageOwnerStore, normalize_image_id, refuse_shared_hotel_build
 from cathedral.sandbox_image_pins import ImagePinStore, hotel_ceiling_bytes, pins_path
+from cathedral.sandbox_snapshot_store import (
+    SnapshotIndexStore,
+    api_key_sha256,
+    is_valid_committed_image_id,
+    is_valid_sha256_hex,
+    is_valid_snapshot_id,
+    resolve_safe_tar_path,
+    safe_tar_relpath,
+    stat_regular_nofollow,
+)
 from cathedral.start_commands import (
     READY_TIMEOUT_MAX_SECONDS,
     ReadyProbe,
@@ -618,6 +629,9 @@ class GuestRecord:
     # or a non-empty env overlay), taken before the install lands. Set once; from
     # it on the room's entrypoint log is withheld. None: never sealed.
     sealed_since_ns: int | None = None
+    # Task 104b: root (base_image_key, base_image_bytes) inherited on fork from a snapshot,
+    # preserved even if the parent snapshot is deleted before this room is snapshotted.
+    snapshot_base: tuple[str, int] | None = None
 
 
 # A room's exec output, process log and the API's own log record are capped
@@ -2686,6 +2700,7 @@ class _ForkPin:
     image_name: str
     image_id: str
     entry: tuple
+    base_meta: tuple[str, int] | None = None
 
 
 class DockerGuestProvider:
@@ -2706,7 +2721,9 @@ class DockerGuestProvider:
         snapshot_x25519_private: bytes | None = None,
         snapshot_hotel_name: str | None = None,
         snapshot_binding_sha256: str | None = None,
+        snapshot_ipc_key: bytes | None = None,
         rclone_bin: str | None = None,
+        snapshot_store: SnapshotIndexStore | None = None,
     ) -> None:
         self._client = client if client is not None else DockerClient()
         self._use_kata = use_kata
@@ -2716,6 +2733,7 @@ class DockerGuestProvider:
         self._snapshot_x25519_private = snapshot_x25519_private
         self._snapshot_hotel_name = snapshot_hotel_name
         self._snapshot_binding_sha256 = snapshot_binding_sha256 or ""
+        self._snapshot_ipc_key = snapshot_ipc_key
         self._rclone_bin = rclone_bin
         self._snapshot_offload: dict[str, dict[str, Any]] = {}  # snap_id -> offload metadata & K1-wrapped DEK
         self._snapshot_offload_inflight: set[str] = set()  # snap_ids with an offload currently running
@@ -2736,6 +2754,7 @@ class DockerGuestProvider:
         # lock). D7 keeps refusing a plain create from it: a room started from it would keep the image in use.
         self._doomed_image_ids: dict[str, str] = {}
         self._snapshot_meta: dict[str, dict[str, Any]] = {}  # snapshot id -> sizes and image
+        self._snapshot_base_meta: dict[str, tuple[str, int]] = {}  # snapshot id -> (base_image_key, base_image_bytes)
         self._snapshot_owners: dict[str, str] = {}  # snapshot id -> owner_id (AB#650)
         self._built_images: dict[str, str] = {}  # content_hash -> tag
         self._build_locks: dict[str, threading.Lock] = {}  # tag -> lock; one build per tag
@@ -2779,6 +2798,11 @@ class DockerGuestProvider:
         # Per-guest image ownership (AB#650 Gate S.1). Fail closed when metadata
         # is missing: a local image with no grant cannot start.
         self._image_owners = ImageOwnerStore()
+        # Durable per-boot snapshot index on scratch (Spec 070 v2 PR B; default OFF,
+        # delete legacy in-memory fallback 14 days after last sealed hotel rolls or by 2027-02-28).
+        self._snapshot_store: SnapshotIndexStore | None = (
+            snapshot_store if snapshot_store is not None else SnapshotIndexStore.from_env()
+        )
         # Images owners keep from the image GC (AB#860). None: no pins file set.
         pins_file = pins_path()
         self._image_pins = ImagePinStore(pins_file) if pins_file is not None else None
@@ -2874,17 +2898,23 @@ class DockerGuestProvider:
             if use_kata
             else (self._client.guest_runtime or self._client.default_runtime())
         )
+        snapshot_tars_dir = self._snapshot_store.tars_dir if self._snapshot_store is not None else None
         if inner is not None:
             self._inner = inner
+            if snapshot_tars_dir is not None and self._inner._snapshot_dir is None:  # noqa: SLF001
+                self._inner._snapshot_dir = snapshot_tars_dir  # noqa: SLF001
+                snapshot_tars_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         elif os.environ.get("CATHEDRAL_SANDBOX_KEYS", "").strip():
             self._inner = provider_from_environment(
                 enforce_disk=True,
                 runtime_label=runtime_label,
+                snapshot_dir=snapshot_tars_dir,
             )
         else:
             self._inner = InMemorySandboxProvider(
                 enforce_disk=True,
                 runtime_label=runtime_label,
+                snapshot_dir=snapshot_tars_dir,
             )
         if self._work_quota is not None:
             # AB#1204: in background disk mode a write checks the room's quota
@@ -2892,6 +2922,7 @@ class DockerGuestProvider:
             self._inner.disk_used_probe = self._room_disk_used
         self._capabilities_dind = False
         self._runtimes: dict[str, Any] | None = None  # daemon runtimes, read on the first tunables create
+        self._load_persisted_snapshots()
         if os.environ.get("CATHEDRAL_SANDBOX_SWEEP_STALE_BASES", "") == "1":
             _sweep_stale_bases(self._inner._base)  # noqa: SLF001
 
@@ -3231,13 +3262,14 @@ class DockerGuestProvider:
             entry = self._inner._snapshots.get(snap_id)  # noqa: SLF001
             image = self._snapshot_images.get(snap_id)
             expected = self._snapshot_meta.get(snap_id, {}).get("committed_image_id")
+            base_meta = self._snapshot_base_meta.get(snap_id)
         if entry is None:
             raise SandboxOpError("snapshot_not_found", 404, f"no snapshot {ref} on this host")
         if not image or not expected or not self._client.image_exists(image):
             raise SandboxOpError("snapshot_corrupt", 409, f"snapshot {snap_id} has no committed image on this host")
         if self._image_id_of(image) != expected:
             raise SandboxOpError("snapshot_corrupt", 409, f"snapshot {snap_id}: its image is not the one that was captured")
-        return _ForkPin(snap_id, image, expected, entry)
+        return _ForkPin(snap_id, image, expected, entry, base_meta)
 
     def _snapshot_changed_during_start(
         self, request: CreateSandboxRequest, pin: "_ForkPin | None", run_image: str
@@ -3840,6 +3872,7 @@ class DockerGuestProvider:
             owner=owner,
             tunables=room_tunables[2] if room_tunables is not None else None,
             start_command=start_command,
+            snapshot_base=pin.base_meta if pin is not None else None,
         )
         return self._after_start(doc, sandbox_id, container_id, dind, ready)
 
@@ -4664,6 +4697,24 @@ class DockerGuestProvider:
     def stat(self, sandbox_id: str, path: str) -> StatResult:
         return self._inner.stat(sandbox_id, _in_work(path))
 
+    def _snapshot_base_info(self, base_image: str) -> tuple[str | None, int]:
+        """Resolve the pinned base image identity and size for snapshot cap accounting.
+
+        If *base_image* is itself a snapshot image whose parent snapshot is still known,
+        inherit the parent's root base key and size so snapshot chains deduplicate to
+        their shared base image rather than double-counting.
+        """
+        if base_image.startswith("cathedral-snap-") and base_image.endswith(":latest"):
+            parent_sid = base_image[len("cathedral-snap-") : -len(":latest")]
+            with self._inner._lock:  # noqa: SLF001
+                parent_base = self._snapshot_base_meta.get(parent_sid)
+            if parent_base is not None and parent_base[0] and parent_base[1] > 0:
+                return parent_base
+        img_id = self._image_id_of(base_image)
+        key = img_id or base_image
+        size = self._client.image_size(base_image)
+        return (key if key else None), max(0, size)
+
     def snapshot(
         self,
         sandbox_id: str,
@@ -4685,7 +4736,21 @@ class DockerGuestProvider:
                 "snapshot_overlay_unsupported", 422,
                 "this room runs with a runsc overlay, which keeps root file system writes out of a snapshot",
             )
-        done, capture = self._inner.begin_snapshot(sandbox_id, ttl_seconds=ttl_seconds, name=name, labels=labels)
+        base_image_key: str | None = None
+        base_image_bytes = 0
+        if guest is not None and self._inner.count_base_bytes:
+            if guest.snapshot_base is not None and guest.snapshot_base[0] and guest.snapshot_base[1] > 0:
+                base_image_key, base_image_bytes = guest.snapshot_base
+            else:
+                base_image_key, base_image_bytes = self._snapshot_base_info(guest.image)
+        done, capture = self._inner.begin_snapshot(
+            sandbox_id,
+            ttl_seconds=ttl_seconds,
+            name=name,
+            labels=labels,
+            base_image_key=base_image_key,
+            base_image_bytes=base_image_bytes,
+        )
         if capture is None:
             return done  # type: ignore[return-value]  # a repeat from the same room: the stored record
         snap_id = capture.snapshot_id
@@ -4749,23 +4814,36 @@ class DockerGuestProvider:
             granted = (image_id, snap_owner)
             meta = {**self._snapshot_sizes(snap_id, image_name, guest.image, size), "committed_image_id": image_id,
                     "work_archive_sha256": sha}
+            if base_image_key is None and self._inner.count_base_bytes:
+                if guest.snapshot_base is not None and guest.snapshot_base[0] and guest.snapshot_base[1] > 0:
+                    base_image_key, base_image_bytes = guest.snapshot_base
+                else:
+                    base_image_key, base_image_bytes = self._snapshot_base_info(guest.image)
+            if base_image_key is not None and base_image_bytes <= 0:
+                base_image_bytes = max(0, int(meta.get("image_size_bytes", 0)) - int(meta.get("layer_size_bytes", 0)))
             extra = {k: v for k, v in meta.items() if k not in ("size_bytes", "work_archive_bytes", "work_archive_sha256")}
 
             def publish() -> None:
                 # Runs under the provider lock, in the same hold that inserts the record.
+                # Commit-after rule (Spec 070 v2 Finding 13): only persist after docker commit
+                # completes and committed_image_id is verified.
                 self._snapshot_images[snap_id] = image_name
                 self._snapshot_owners[snap_id] = snap_owner
                 self._snapshot_meta[snap_id] = meta
+                if base_image_key is not None and base_image_bytes > 0:
+                    self._snapshot_base_meta[snap_id] = (base_image_key, base_image_bytes)
+                self._persist_snapshot_entry_locked(snap_id)
 
             return self._inner.finish_snapshot(
                 capture, size_bytes=meta["size_bytes"], work_archive_bytes=size, work_archive_sha256=sha, extra=extra,
-                publish=publish,
+                publish=publish, base_image_key=base_image_key, base_image_bytes=base_image_bytes,
             )
         except BaseException:
             with self._inner._lock:  # noqa: SLF001
                 self._snapshot_images.pop(snap_id, None)
                 self._snapshot_owners.pop(snap_id, None)
                 self._snapshot_meta.pop(snap_id, None)
+                self._snapshot_base_meta.pop(snap_id, None)
             if granted is not None:
                 try:
                     self._image_owners.drop_owner(*granted)
@@ -5005,9 +5083,20 @@ class DockerGuestProvider:
         with self._inner._lock:  # noqa: SLF001
             self._doom_image_locked(snap_id)
         self._snapshot_meta.pop(snap_id, None)
+        self._snapshot_base_meta.pop(snap_id, None)
         self._snapshot_owners.pop(snap_id, None)
         self._snapshot_offload.pop(snap_id, None)
         image = self._snapshot_images.pop(snap_id, None)
+        if self._snapshot_store is not None:
+            try:
+                self._snapshot_store.delete(snap_id)
+            except OSError as exc:
+                print(
+                    f"ALERT cathedral-sandbox: snapshot store delete failed for {snap_id} "
+                    f"({exc.__class__.__name__}: {exc}); snapshot was already removed",
+                    file=sys.stderr,
+                    flush=True,
+                )
         removed = True
         if image:
             image_id = self._image_id_of(image)
@@ -5218,6 +5307,8 @@ class DockerGuestProvider:
                     "manifest_sha256": manifest_sha,
                     "sealed_bytes": sealed_bytes,
                 }
+                if self._snapshot_store is not None:
+                    self._snapshot_store.update_offload(snap_id, self._snapshot_offload[snap_id])
 
             return {
                 "snapshot_id": snap_id,
@@ -5236,6 +5327,7 @@ class DockerGuestProvider:
         payload: Mapping[str, Any],
         *,
         owner: str | None = None,
+        verified_target: tuple[str | None, str | None, str | None] | None = None,
     ) -> dict[str, Any]:
         """Re-wrap an offloaded snapshot's DEK to an attested target hotel without exposing plaintext DEK."""
         ss, so = self._require_snapshot_offload_enabled()
@@ -5257,8 +5349,42 @@ class DockerGuestProvider:
             raise SandboxOpError(
                 "snapshot_reseal_x25519_unverified",
                 422,
-                "caller-supplied target_x25519_public_b64 is refused until target attestation verification is wired",
+                "caller-supplied target_x25519_public_b64 is refused; target attestation must be verified in the TEE",
             )
+
+        verified_pub: str | None = None
+        verified_binding = ""
+        if verified_target is not None:
+            if not ss.attested_reseal_enabled(os.environ):
+                raise SandboxOpError(
+                    "snapshot_attested_reseal_disabled",
+                    404,
+                    "attested cross-hotel snapshot reseal is disabled on this hotel",
+                )
+            ver_x25519, ver_binding, ver_mac = verified_target
+            ipc_key = so.resolve_ipc_key(explicit_ipc_key=self._snapshot_ipc_key)
+            if (
+                not isinstance(ver_x25519, str)
+                or not ver_x25519
+                or not isinstance(ver_binding, str)
+                or not ss.SHA256_RE.fullmatch(ver_binding)
+                or ver_binding != target_binding
+                or not so.verify_reseal_ipc_mac(
+                    ipc_key,
+                    snapshot_id=snap_id,
+                    target_hotel=target_hotel,
+                    target_binding_sha256=ver_binding,
+                    target_x25519_public_b64=ver_x25519,
+                    mac_hex=ver_mac,
+                )
+            ):
+                raise SandboxOpError(
+                    "snapshot_reseal_ipc_unverified",
+                    403,
+                    "verified target reseal directive failed loopback authentication",
+                )
+            verified_pub = ver_x25519
+            verified_binding = ver_binding
 
         kek, cluster_kek = so.resolve_keks(
             explicit_kek=self._snapshot_kek,
@@ -5280,7 +5406,16 @@ class DockerGuestProvider:
             raise SandboxOpError("snapshot_wrap_unopenable", 500, "failed to open local snapshot DEK wrap") from None
 
         try:
-            if target_hotel == source_hotel:
+            if verified_pub is not None:
+                new_wrap = ss.seal_dek_x25519(
+                    dek,
+                    verified_pub,
+                    source_hotel=source_hotel,
+                    target_hotel=target_hotel,
+                    snapshot_id=snap_id,
+                    target_binding_sha256=verified_binding,
+                )
+            elif target_hotel == source_hotel:
                 new_wrap = ss.wrap_dek(dek, kek, hotel=target_hotel, snapshot_id=snap_id)
             elif cluster_kek is not None:
                 new_wrap = ss.wrap_dek(dek, cluster_kek, hotel=target_hotel, snapshot_id=snap_id)
@@ -5288,7 +5423,7 @@ class DockerGuestProvider:
                 raise SandboxOpError(
                     "snapshot_reseal_target_key_required",
                     422,
-                    "cross-hotel reseal requires a configured shared snapshot KEK until attested target key verification is wired",
+                    "cross-hotel reseal requires a configured shared snapshot KEK or attested target verification",
                 )
         except ss.SnapshotSealError as exc:
             raise SandboxOpError(exc.code, 400, f"reseal failed ({exc.code})") from None
@@ -5318,8 +5453,12 @@ class DockerGuestProvider:
             explicit_cluster_kek=self._snapshot_cluster_kek,
         )
         keks = [k for k in (kek, cluster_kek) if k is not None]
+        x25519_private, target_binding = so.resolve_x25519_identity(
+            explicit_private=self._snapshot_x25519_private,
+            explicit_binding=self._snapshot_binding_sha256,
+        )
         target_hotel = self._snapshot_hotel_id() or source_hotel
-        if not keks and self._snapshot_x25519_private is None:
+        if not keks and x25519_private is None:
             raise SandboxOpError("snapshot_offload_nokey", 503, "snapshot encryption key is not available on this hotel", retry_after=30)
 
         try:
@@ -5329,11 +5468,11 @@ class DockerGuestProvider:
                 key_wrap=payload.get("key_wrap"),
                 key_wraps=payload.get("key_wraps"),
                 keks=keks,
-                x25519_private=self._snapshot_x25519_private,
+                x25519_private=x25519_private,
                 source_hotel=source_hotel,
                 target_hotel=target_hotel,
                 snapshot_id=snap_id,
-                target_binding_sha256=self._snapshot_binding_sha256,
+                target_binding_sha256=target_binding,
             )
             manifest, manifest_raw = so.fetch_and_parse_manifest(
                 rclone_bin=rclone_bin,
@@ -5419,7 +5558,16 @@ class DockerGuestProvider:
 
         # Pre-flight quota and TTL check BEFORE downloading work/image archives or running docker load.
         size_bytes = int(manifest["size_bytes"])
-        self._inner.begin_import(snap_id, size_bytes=size_bytes, ttl_seconds=ttl_seconds)
+        work_plain_bytes = int(work_spec["plain_bytes"])
+        est_layer_bytes = max(0, size_bytes - work_plain_bytes)
+        est_base_bytes = max(0, int(image_spec["plain_bytes"]) - est_layer_bytes) if self._inner.count_base_bytes else 0
+        self._inner.begin_import(
+            snap_id,
+            size_bytes=size_bytes,
+            ttl_seconds=ttl_seconds,
+            base_image_key=committed_image_id if est_base_bytes > 0 else None,
+            base_image_bytes=est_base_bytes,
+        )
 
         work_tmp = self._inner._base / f".import-{snap_id}-{uuid.uuid4().hex[:8]}.tar.gz"  # noqa: SLF001
         img_tmp = self._inner._base / f".import-{snap_id}-{uuid.uuid4().hex[:8]}.image.tar"  # noqa: SLF001
@@ -5477,10 +5625,12 @@ class DockerGuestProvider:
             work_bytes = int(work_spec["plain_bytes"])
             image_size = self._client.image_size(image_name)
             layer_size = max(0, size_bytes - work_bytes)
+            effective_image_size = image_size or image_spec["plain_bytes"]
+            import_base_bytes = max(0, effective_image_size - layer_size) if self._inner.count_base_bytes else 0
             meta = {
                 "size_bytes": size_bytes,
                 "layer_size_bytes": layer_size,
-                "image_size_bytes": image_size or image_spec["plain_bytes"],
+                "image_size_bytes": effective_image_size,
                 "work_archive_bytes": work_bytes,
                 "image": image_name,
                 "committed_image_id": committed_image_id,
@@ -5494,6 +5644,8 @@ class DockerGuestProvider:
                 self._snapshot_images[snap_id] = image_name
                 self._snapshot_owners[snap_id] = effective_owner
                 self._snapshot_meta[snap_id] = meta
+                if import_base_bytes > 0 and self._inner.count_base_bytes:
+                    self._snapshot_base_meta[snap_id] = (committed_image_id, import_base_bytes)
                 if local_k1_wrap is not None:
                     self._snapshot_offload[snap_id] = {
                         "hotel": target_hotel,
@@ -5502,6 +5654,7 @@ class DockerGuestProvider:
                         "manifest_sha256": manifest_sha,
                         "sealed_bytes": work_spec["sealed_bytes"] + image_spec["sealed_bytes"],
                     }
+                self._persist_snapshot_entry_locked(snap_id)
 
             self._inner.import_snapshot(
                 snapshot_id=snap_id,
@@ -5517,6 +5670,8 @@ class DockerGuestProvider:
                 source_sandbox_id=source_sandbox_id,
                 extra=extra,
                 publish=publish,
+                base_image_key=committed_image_id if import_base_bytes > 0 else None,
+                base_image_bytes=import_base_bytes,
             )
         except so.SnapshotOffloadError as exc:
             if granted is not None:
@@ -6180,7 +6335,8 @@ class DockerGuestProvider:
         return marked
 
     def _gc_snapshot_images(self) -> None:
-        """Remove the committed image of a snapshot whose record expired."""
+        """Remove the committed image of a snapshot whose record expired, prune expired
+        unloaded index entries, retry any deferred index flush, and sweep orphan tars."""
         with self._inner._lock:  # noqa: SLF001
             self._inner._sweep_snapshots_locked()  # noqa: SLF001
             live = set(self._inner._snapshots)  # noqa: SLF001
@@ -6194,13 +6350,359 @@ class DockerGuestProvider:
                 if sid not in self._inner._snapshots:  # noqa: SLF001
                     self._snapshot_images.pop(sid, None)
                     self._snapshot_meta.pop(sid, None)
+                    self._snapshot_base_meta.pop(sid, None)
                     self._snapshot_owners.pop(sid, None)
                     self._snapshot_offload.pop(sid, None)
+                    if self._snapshot_store is not None:
+                        try:
+                            self._snapshot_store.delete(sid)
+                        except OSError as exc:
+                            print(
+                                f"ALERT cathedral-sandbox: GC snapshot store delete failed for {sid} "
+                                f"({exc.__class__.__name__}: {exc}); continuing sweep",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+        if self._snapshot_store is not None and not self._snapshot_store.corrupt:
+            with self._inner._lock:  # noqa: SLF001
+                active_ids = set(self._inner._snapshots) | set(self._snapshot_images)  # noqa: SLF001
+            expired_unloaded = self._snapshot_store.expired_entries(
+                exclude_ids=active_ids,
+                now=datetime.now(timezone.utc),
+            )
+            for sid, entry in expired_unloaded:
+                try:
+                    self._snapshot_store.delete(sid)
+                except OSError as exc:
+                    print(
+                        f"ALERT cathedral-sandbox: GC failed to prune expired unloaded snapshot {sid} "
+                        f"({exc.__class__.__name__}: {exc}); continuing sweep",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                image_name = entry.get("image_name")
+                if isinstance(image_name, str) and image_name == f"cathedral-snap-{sid}:latest":
+                    self._remove_snapshot_image(image_name)
+            try:
+                self._snapshot_store.flush_if_dirty()
+            except OSError as exc:
+                print(
+                    f"ALERT cathedral-sandbox: GC snapshot index flush failed ({exc.__class__.__name__}: {exc})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            self._sweep_orphan_tars(startup=False)
+
+    def _persist_snapshot_entry_locked(self, snap_id: str) -> None:
+        """Write a committed snapshot's non-secret metadata to the scratch index."""
+        if self._snapshot_store is None:
+            return
+        api_key = self._inner._snapshot_owner.get(snap_id)  # noqa: SLF001
+        if not isinstance(api_key, str) or not api_key:
+            return
+        pair = self._inner._snapshots.get(snap_id)  # noqa: SLF001
+        cap = self._inner._snapshot_capture.get(snap_id)  # noqa: SLF001
+        meta = self._snapshot_meta.get(snap_id)
+        image_name = self._snapshot_images.get(snap_id)
+        snap_owner = self._snapshot_owners.get(snap_id)
+        if pair is None or cap is None or meta is None or not image_name or not snap_owner:
+            return
+        _, rec = pair
+        committed_image_id = meta.get("committed_image_id")
+        if not is_valid_committed_image_id(committed_image_id):
+            return
+        created_at = rec.created_at or datetime.now(timezone.utc)
+        entry: dict[str, Any] = {
+            "snapshot_id": snap_id,
+            "name": rec.name,
+            "labels": dict(rec.labels or {}),
+            "created_at": created_at.isoformat(),
+            "ttl_seconds": rec.ttl_seconds,
+            "source_sandbox_id": str(cap.get("source_sandbox_id") or ""),
+            "api_key_sha256": api_key_sha256(api_key),
+            "owner_id": snap_owner,
+            "image_name": image_name,
+            "committed_image_id": committed_image_id,
+            "work_archive_relpath": safe_tar_relpath(snap_id),
+            "work_archive_sha256": meta.get("work_archive_sha256"),
+            "work_archive_bytes": meta.get("work_archive_bytes", 0),
+            "layer_size_bytes": meta.get("layer_size_bytes", 0),
+            "image_size_bytes": meta.get("image_size_bytes", 0),
+            "size_bytes": meta.get("size_bytes", rec.size_bytes),
+            "disk_cap_bytes": cap.get("disk_cap_bytes", rec.size_bytes),
+        }
+        base_info = self._snapshot_base_meta.get(snap_id)
+        if base_info is not None and base_info[0] and base_info[1] > 0:
+            entry["base_image_key"] = base_info[0]
+            entry["base_image_bytes"] = base_info[1]
+        offload = self._snapshot_offload.get(snap_id)
+        if offload:
+            entry["offload"] = offload
+        self._snapshot_store.put(snap_id, entry)
+
+    def _load_persisted_snapshots(self) -> None:
+        """Reload committed snapshots from scratch index at startup (Spec 070 v2 Section 1.3)."""
+        if self._snapshot_store is None:
+            return
+        entries = self._snapshot_store.load()
+        if self._snapshot_store.corrupt:
+            return
+        listed = self._client.run(
+            [
+                "docker",
+                "images",
+                "--filter",
+                "reference=cathedral-snap-*",
+                "--no-trunc",
+                "--format",
+                "{{.Repository}}:{{.Tag}} {{.ID}}",
+            ],
+            timeout=60.0,
+        )
+        if listed.returncode != 0:
+            print(
+                f"cathedral-sandbox: could not list snapshot images on startup (rc={listed.returncode}); "
+                "leaving persisted snapshot index untouched",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        local_images: dict[str, str] = {}
+        for line in (listed.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                local_images[parts[0]] = parts[1].strip().lower()
+
+        now = datetime.now(timezone.utc)
+        kept: dict[str, dict[str, Any]] = {}
+        dirty = False
+        for snap_id, entry in entries.items():
+            if not is_valid_snapshot_id(snap_id) or not isinstance(entry, dict):
+                dirty = True
+                continue
+            committed_image_id = entry.get("committed_image_id")
+            image_name = entry.get("image_name")
+            if not is_valid_committed_image_id(committed_image_id) or image_name != f"cathedral-snap-{snap_id}:latest":
+                dirty = True
+                continue
+
+            key_digest = entry.get("api_key_sha256")
+            snap_owner = entry.get("owner_id")
+            if not is_valid_sha256_hex(key_digest) or not isinstance(snap_owner, str) or not snap_owner.startswith(f"{key_digest[:16]}:"):
+                print(
+                    f"ALERT cathedral-sandbox: refusing to restore snapshot {snap_id} with invalid owner metadata",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                dirty = True
+                continue
+
+            try:
+                created_at = datetime.fromisoformat(str(entry["created_at"]))
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+                ttl_seconds = int(entry["ttl_seconds"])
+                if ttl_seconds < 1:
+                    raise ValueError("ttl_seconds must be >= 1")
+            except (KeyError, TypeError, ValueError):
+                dirty = True
+                continue
+
+            tar_path = resolve_safe_tar_path(self._snapshot_store.root, entry.get("work_archive_relpath"))
+            if now >= created_at + timedelta(seconds=ttl_seconds):
+                if tar_path is not None and stat_regular_nofollow(tar_path) is not None:
+                    try:
+                        tar_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if image_name in local_images:
+                    self._remove_snapshot_image(image_name)
+                dirty = True
+                continue
+
+            api_key = self._inner.resolve_api_key_by_sha256(key_digest)
+            if api_key is None:
+                # Fail closed (Finding 4): never restore with api_key=None or owner=None.
+                # Non-expired unmatched-key entries stay unloaded until TTL expires.
+                print(
+                    f"ALERT cathedral-sandbox: snapshot {snap_id} api_key_sha256 matches no configured key; leaving unloaded",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                kept[snap_id] = entry
+                continue
+
+            if tar_path is None:
+                print(
+                    f"ALERT cathedral-sandbox: snapshot {snap_id} has unsafe work_archive_relpath; dropping entry",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                dirty = True
+                continue
+
+            st = stat_regular_nofollow(tar_path)
+            work_sha = entry.get("work_archive_sha256")
+            work_bytes = entry.get("work_archive_bytes")
+            if (
+                st is None
+                or not is_valid_sha256_hex(work_sha)
+                or not isinstance(work_bytes, int)
+                or isinstance(work_bytes, bool)
+                or st.st_size != work_bytes
+            ):
+                if st is not None:
+                    tar_path.unlink(missing_ok=True)
+                dirty = True
+                continue
+
+            if local_images.get(image_name) != committed_image_id:
+                tar_path.unlink(missing_ok=True)
+                dirty = True
+                continue
+
+            if not self._image_owners.owns(committed_image_id, snap_owner):
+                self._image_owners.grant(committed_image_id, snap_owner, provenance="snapshot", ref=image_name)
+
+            size_bytes = int(entry.get("size_bytes", work_bytes))
+            layer_size_bytes = int(entry.get("layer_size_bytes", max(0, size_bytes - work_bytes)))
+            image_size_bytes = int(entry.get("image_size_bytes", 0))
+            disk_cap_bytes = int(entry.get("disk_cap_bytes", size_bytes))
+            source_sandbox_id = str(entry.get("source_sandbox_id") or "")
+            name = entry.get("name") if isinstance(entry.get("name"), str) and entry.get("name") else None
+            labels_raw = entry.get("labels")
+            labels = {str(k): str(v) for k, v in labels_raw.items()} if isinstance(labels_raw, Mapping) else {}
+            record = SnapshotRecord(
+                snapshot_id=snap_id,
+                size_bytes=size_bytes,
+                ttl_seconds=ttl_seconds,
+                created_at=created_at,
+                name=name,
+                labels=labels,
+            )
+            base_image_key = entry.get("base_image_key") if isinstance(entry.get("base_image_key"), str) and entry.get("base_image_key") else f"snap:{snap_id}"
+            raw_base_bytes = entry.get("base_image_bytes")
+            base_image_bytes = (
+                int(raw_base_bytes)
+                if isinstance(raw_base_bytes, int) and not isinstance(raw_base_bytes, bool) and raw_base_bytes > 0
+                else max(0, image_size_bytes - layer_size_bytes)
+            )
+            meta = {
+                "size_bytes": size_bytes,
+                "layer_size_bytes": layer_size_bytes,
+                "image_size_bytes": image_size_bytes,
+                "work_archive_bytes": work_bytes,
+                "image": image_name,
+                "committed_image_id": committed_image_id,
+                "work_archive_sha256": work_sha,
+            }
+            result = {
+                "snapshot_id": snap_id,
+                "size_bytes": size_bytes,
+                "work_archive_bytes": work_bytes,
+                "work_archive_sha256": work_sha,
+                "source_sandbox_id": source_sandbox_id,
+                **({"name": name} if name else {}),
+                "layer_size_bytes": layer_size_bytes,
+                "image_size_bytes": image_size_bytes,
+                "image": image_name,
+                "committed_image_id": committed_image_id,
+            }
+            self._inner.restore_snapshot_record(
+                snapshot_id=snap_id,
+                tar_path=tar_path,
+                record=record,
+                api_key=api_key,
+                source_sandbox_id=source_sandbox_id,
+                result=result,
+                disk_cap_bytes=disk_cap_bytes,
+                base_image_key=base_image_key if base_image_bytes > 0 else None,
+                base_image_bytes=base_image_bytes,
+            )
+            with self._inner._lock:  # noqa: SLF001
+                self._snapshot_images[snap_id] = image_name
+                self._snapshot_owners[snap_id] = snap_owner
+                self._snapshot_meta[snap_id] = meta
+                if base_image_bytes > 0:
+                    self._snapshot_base_meta[snap_id] = (base_image_key, base_image_bytes)
+                offload = entry.get("offload")
+                if isinstance(offload, dict) and offload:
+                    self._snapshot_offload[snap_id] = dict(offload)
+            kept[snap_id] = entry
+
+        if dirty:
+            try:
+                self._snapshot_store.replace_all(kept)
+            except OSError as exc:
+                print(
+                    f"ALERT cathedral-sandbox: startup snapshot index prune failed ({exc.__class__.__name__}: {exc})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        referenced_tars = {
+            Path(e["work_archive_relpath"]).name
+            for e in kept.values()
+            if isinstance(e.get("work_archive_relpath"), str)
+        }
+        self._sweep_orphan_tars(startup=True, referenced=referenced_tars)
+        try:
+            self._snapshot_store.flush_if_dirty()
+        except OSError:
+            pass
+
+    def _sweep_orphan_tars(self, *, startup: bool = False, referenced: set[str] | None = None) -> int:
+        """Remove unindexed ``.tar.gz`` files and leftover ``.tmp`` files in ``tars_dir``.
+
+        At startup, no capture from a prior process can still be writing, so any leftover
+        ``.tmp`` or unindexed ``.tar.gz`` is swept immediately regardless of age. On periodic
+        ticks, active in-process captures/imports (tracked under ``_inner._lock``) and indexed
+        tars are read *after* listing ``tars_dir`` so an in-flight capture's temp or final tar
+        is never removed. Symlinks and non-regular files are refused via ``O_NOFOLLOW``.
+        """
+        if self._snapshot_store is None or self._snapshot_store.corrupt:
+            return 0
+        tars_dir = self._snapshot_store.tars_dir
+        try:
+            if self._snapshot_store.root.is_symlink() or tars_dir.is_symlink():
+                return 0
+            candidates = list(tars_dir.iterdir())
+        except OSError:
+            return 0
+
+        # Read known/active filenames *after* listing tars_dir so a capture that started
+        # or finished during iterdir() is always present in `known`.
+        known: set[str] = (
+            set(referenced) if referenced is not None else self._snapshot_store.referenced_tar_names()
+        )
+        if not startup:
+            known |= self._inner.active_snapshot_tar_names()
+
+        removed = 0
+        for candidate in candidates:
+            name = candidate.name
+            if not (name.endswith(".tar.gz") or name.endswith(".tmp")):
+                continue
+            if name in known:
+                continue
+            st = stat_regular_nofollow(candidate)
+            if st is None:
+                continue
+            try:
+                candidate.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+        return removed
 
     def _reconcile_snapshot_images(self) -> None:
         """Remove cathedral-snap-* images no snapshot record names (left by a restart).
 
-        An image of a capture in flight is not left over: it is committed, not yet recorded."""
+        An image of a capture in flight is not left over: it is committed, not yet recorded.
+        When the persisted snapshot index is corrupt or has an unknown schema version, fail
+        safe and skip reconciliation for this process lifetime (Spec 070 v2 Findings 14-15)."""
+        if self._snapshot_store is not None and self._snapshot_store.corrupt:
+            return
         listed = self._client.run(
             ["docker", "images", "--filter", "reference=cathedral-snap-*", "--format", "{{.Repository}}:{{.Tag}}"],
             timeout=60.0,
@@ -6211,6 +6713,8 @@ class DockerGuestProvider:
         with self._inner._lock:  # noqa: SLF001
             known = set(self._snapshot_images.values())
             known |= {f"cathedral-snap-{sid}:latest" for sid in self._inner.capture_snapshot_ids()}
+        if self._snapshot_store is not None:
+            known |= self._snapshot_store.named_images()
         for image in listed.stdout.split():
             if image not in known:
                 self._client.run(["docker", "image", "rm", image], timeout=60.0)

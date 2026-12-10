@@ -253,12 +253,74 @@ func (b *broker) noteEscapeLaunch(h *hotel, res admission, now time.Time) error 
 	}
 	s.Launches = append(s.Launches, &escapeLaunch{ReportID: res.reportID, BindingSHA: res.bindingSHA, Measurement: res.measurement, AdmittedAt: now.UTC()})
 	s.prune()
-	if err := b.saveEscapeSlotsLocked(); err != nil && b.cfg.StateDir != "" {
-		// Not fatal for admission: the record matters only to a later destroy,
-		// which refuses (409 unknown launch) until a save lands.
-		log.Printf("escape slot %s: launch %s... not saved: %v", h.cfg.ID, res.reportID[:16], err)
-	}
+	// Persisted outside b.mu by saveEscapeSlotsIfDirty (called after b.mu.Unlock()
+	// in syncAdmission / joinHotel and retried by saveLoop). Not fatal for
+	// admission: the record matters only to a later destroy.
+	b.escSlotsDirty.Store(true)
 	return nil
+}
+
+// cloneEscapeSlotsLocked returns a deep copy of b.escSlots so marshalling and
+// writeFileDurable can run outside b.mu without sharing mutable pointers.
+// Caller holds b.mu.
+func (b *broker) cloneEscapeSlotsLocked() map[string]*escapeSlotState {
+	out := make(map[string]*escapeSlotState, len(b.escSlots))
+	for id, s := range b.escSlots {
+		if s == nil {
+			continue
+		}
+		cs := &escapeSlotState{
+			Launches: make([]*escapeLaunch, len(s.Launches)),
+			Destroys: make([]*escapeDestroy, len(s.Destroys)),
+		}
+		for i, l := range s.Launches {
+			cp := *l
+			cp.stopped = nil
+			cs.Launches[i] = &cp
+		}
+		for i, d := range s.Destroys {
+			cp := *d
+			cs.Destroys[i] = &cp
+		}
+		out[id] = cs
+	}
+	return out
+}
+
+// writeEscapeSlotsSnapshot writes snap to state_dir/escape-slots.json durably.
+// Caller holds b.escSaveMu and must NOT hold b.mu.
+func (b *broker) writeEscapeSlotsSnapshot(snap map[string]*escapeSlotState) error {
+	if b.cfg.StateDir == "" {
+		return errors.New("no state_dir: an escape destroy cannot be recorded durably")
+	}
+	raw, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(b.cfg.StateDir, 0o700); err != nil {
+		return err
+	}
+	return writeFileDurable(filepath.Join(b.cfg.StateDir, escapeSlotsFile), raw)
+}
+
+// saveEscapeSlotsIfDirty flushes any launches recorded by noteEscapeLaunch to
+// state_dir/escape-slots.json outside b.mu.
+func (b *broker) saveEscapeSlotsIfDirty() {
+	if b.cfg.StateDir == "" || !b.escSlotsDirty.Load() {
+		return
+	}
+	b.escSaveMu.Lock()
+	defer b.escSaveMu.Unlock()
+	if !b.escSlotsDirty.Swap(false) {
+		return
+	}
+	b.mu.Lock()
+	snap := b.cloneEscapeSlotsLocked()
+	b.mu.Unlock()
+	if err := b.writeEscapeSlotsSnapshot(snap); err != nil {
+		b.escSlotsDirty.Store(true)
+		log.Printf("escape slots: launches not saved: %v", err)
+	}
 }
 
 func (s *escapeSlotState) prune() {
@@ -288,22 +350,6 @@ func (s *escapeSlotState) prune() {
 		}
 		s.Destroys = append(s.Destroys[:drop], s.Destroys[drop+1:]...)
 	}
-}
-
-// saveEscapeSlotsLocked writes state_dir/escape-slots.json durably. Caller
-// holds b.mu.
-func (b *broker) saveEscapeSlotsLocked() error {
-	if b.cfg.StateDir == "" {
-		return errors.New("no state_dir: an escape destroy cannot be recorded durably")
-	}
-	raw, err := json.MarshalIndent(b.escSlots, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(b.cfg.StateDir, 0o700); err != nil {
-		return err
-	}
-	return writeFileDurable(filepath.Join(b.cfg.StateDir, escapeSlotsFile), raw)
 }
 
 // loadEscapeSlots reads state_dir/escape-slots.json at start. A file that
@@ -392,9 +438,15 @@ func (b *broker) freshFenceLocked(q escapeDestroyRequest) bool {
 	return sent["attempt_id"] == q.AttemptID && sent["report_id"] == q.ReportID && sent["request_sha256"] == q.RequestSHA
 }
 
-// escapeDestroyLocked decides one destroy request. Caller holds b.mu.
-func (b *broker) escapeDestroyLocked(h *hotel, q escapeDestroyRequest, now time.Time) escapeAnswer {
+// escapeDestroyPass decides one pass of a destroy request. It serialises
+// mutations and disk writes with b.escSaveMu and never holds b.mu across
+// json.MarshalIndent or writeFileDurable.
+func (b *broker) escapeDestroyPass(h *hotel, q escapeDestroyRequest, now time.Time) escapeAnswer {
 	id := h.cfg.ID
+	b.escSaveMu.Lock()
+	defer b.escSaveMu.Unlock()
+
+	b.mu.Lock()
 	s := b.escSlots[id]
 	var d *escapeDestroy
 	if s != nil {
@@ -406,13 +458,17 @@ func (b *broker) escapeDestroyLocked(h *hotel, q escapeDestroyRequest, now time.
 		}
 	}
 	if d != nil && !d.same(q) {
+		b.mu.Unlock()
 		return escapeRefuse(409, "escape_destroy_mismatch", "this destroy_request_sha256 was recorded with another fence")
 	}
 	if d != nil && d.Result != "" {
-		return escapeAnswer{status: 200, body: []byte(d.Result)}
+		body := []byte(d.Result)
+		b.mu.Unlock()
+		return escapeAnswer{status: 200, body: body}
 	}
 	if d == nil {
 		if !h.cfg.Sealed || !h.isEscape() || h.cfg.MaxSlots != 1 {
+			b.mu.Unlock()
 			return escapeRefuse(409, "escape_slot_required", "escape-destroy is only for a sealed escape=true hotel with max_slots 1")
 		}
 		var l *escapeLaunch
@@ -420,37 +476,55 @@ func (b *broker) escapeDestroyLocked(h *hotel, q escapeDestroyRequest, now time.
 			l = s.launch(q.ReportID)
 		}
 		if l == nil {
+			b.mu.Unlock()
 			return escapeRefuse(409, "escape_destroy_unknown_launch", "this broker admitted no such launch on hotel "+id)
 		}
 		if l.BindingSHA != q.BindingSHA || l.Measurement != q.Measurement {
+			b.mu.Unlock()
 			return escapeRefuse(409, "escape_destroy_fence_mismatch", "binding_sha256 or measurement is not that launch's")
 		}
 		for _, x := range s.Destroys {
 			if x.ReportID == q.ReportID || x.AttemptID == q.AttemptID {
+				b.mu.Unlock()
 				return escapeRefuse(409, "escape_destroy_conflict", "another destroy request is recorded for this launch or attempt")
 			}
 		}
 		if !b.freshFenceLocked(q) {
+			b.mu.Unlock()
 			return escapeRefuse(409, "escape_destroy_attempt_mismatch", "attempt_id or request_sha256 is not the fresh create this broker sent to that launch")
 		}
-		d = &escapeDestroy{DestroySHA: q.DestroySHA, AttemptID: q.AttemptID, ReportID: q.ReportID, BindingSHA: q.BindingSHA,
-			Measurement: q.Measurement, RequestSHA: q.RequestSHA, RequestedAt: now.UTC()}
-		retireBefore := l.RetireAt
-		s.Destroys = append(s.Destroys, d)
-		if !l.retired() {
-			l.RetireAt = now.UTC()
+		retireAt := now.UTC()
+		dNew := &escapeDestroy{DestroySHA: q.DestroySHA, AttemptID: q.AttemptID, ReportID: q.ReportID, BindingSHA: q.BindingSHA,
+			Measurement: q.Measurement, RequestSHA: q.RequestSHA, RequestedAt: retireAt}
+		snap := b.cloneEscapeSlotsLocked()
+		ss := snap[id]
+		dCopy := *dNew
+		ss.Destroys = append(ss.Destroys, &dCopy)
+		if sl := ss.launch(q.ReportID); sl != nil && !sl.retired() {
+			sl.RetireAt = retireAt
 		}
-		s.prune()
-		if err := b.saveEscapeSlotsLocked(); err != nil {
-			s.Destroys = s.Destroys[:len(s.Destroys)-1]
-			l.RetireAt = retireBefore
+		ss.prune()
+		b.mu.Unlock()
+
+		if err := b.writeEscapeSlotsSnapshot(snap); err != nil {
 			log.Printf("escape slot %s: destroy of %s... not recorded: %v", id, q.ReportID[:16], err)
 			return escapeRefuse(503, "escape_destroy_unsaved", "the destroy could not be recorded durably; nothing changed, retry")
 		}
+
+		b.mu.Lock()
+		s = b.escSlots[id]
+		l = s.launch(q.ReportID)
+		s.Destroys = append(s.Destroys, dNew)
+		if l != nil && !l.retired() {
+			l.RetireAt = retireAt
+		}
+		s.prune()
+		d = dNew
 		log.Printf("escape slot %s: launch %s... retired by escape-destroy (attempt %s); waiting for the host to stop it", id, q.ReportID[:16], q.AttemptID)
 	}
 	l := s.launch(q.ReportID)
 	if l == nil || !l.retired() {
+		b.mu.Unlock()
 		// Pruning never drops a launch retired and not yet stopped.
 		return escapeRefuse(500, "escape_destroy_lost_launch", "the recorded launch is missing")
 	}
@@ -458,14 +532,36 @@ func (b *broker) escapeDestroyLocked(h *hotel, q escapeDestroyRequest, now time.
 		if l.stopped == nil {
 			l.stopped = make(chan struct{})
 		}
-		return escapeAnswer{wait: l.stopped}
+		ch := l.stopped
+		b.mu.Unlock()
+		return escapeAnswer{wait: ch}
 	}
 	result := escapeDestroyResult(id, q)
-	d.Result = string(result)
-	if err := b.saveEscapeSlotsLocked(); err != nil {
-		d.Result = ""
+	snap := b.cloneEscapeSlotsLocked()
+	if ss := snap[id]; ss != nil {
+		for _, x := range ss.Destroys {
+			if x.DestroySHA == q.DestroySHA {
+				x.Result = string(result)
+				break
+			}
+		}
+	}
+	b.mu.Unlock()
+
+	if err := b.writeEscapeSlotsSnapshot(snap); err != nil {
 		return escapeRefuse(503, "escape_destroy_unsaved", "the host confirmed the stop, but the answer could not be recorded; retry")
 	}
+
+	b.mu.Lock()
+	if s := b.escSlots[id]; s != nil {
+		for _, x := range s.Destroys {
+			if x.DestroySHA == q.DestroySHA {
+				x.Result = string(result)
+				break
+			}
+		}
+	}
+	b.mu.Unlock()
 	return escapeAnswer{status: 200, body: result}
 }
 
@@ -488,9 +584,7 @@ func (b *broker) handleEscapeDestroy(w http.ResponseWriter, r *http.Request, id 
 	deadline := time.NewTimer(b.escapeDestroyWaitFor())
 	defer deadline.Stop()
 	for waited := false; ; waited = true {
-		b.mu.Lock()
-		a := b.escapeDestroyLocked(h, q, time.Now())
-		b.mu.Unlock()
+		a := b.escapeDestroyPass(h, q, time.Now())
 		if a.wait == nil {
 			if a.body != nil {
 				w.Header().Set("Content-Type", "application/json")
@@ -563,30 +657,51 @@ func (b *broker) handleEscapeRetire(w http.ResponseWriter, r *http.Request, id s
 			writeErr(w, 400, "invalid_request", "body must be exactly the "+escapeRetireConfirmSchema+" confirm for this slot")
 			return
 		}
+		b.escSaveMu.Lock()
+		defer b.escSaveMu.Unlock()
 		b.mu.Lock()
-		defer b.mu.Unlock()
 		var l *escapeLaunch
 		if s := b.escSlots[id]; s != nil {
 			l = s.launch(doc["report_id"])
 		}
 		if l == nil || !l.retired() || l.BindingSHA != doc["binding_sha256"] {
+			b.mu.Unlock()
 			writeErr(w, 409, "escape_retire_not_requested", "no retire is requested for that launch")
 			return
 		}
-		if l.StoppedAt.IsZero() {
-			l.StoppedAt = time.Now().UTC()
-			if err := b.saveEscapeSlotsLocked(); err != nil {
-				l.StoppedAt = time.Time{}
+		reportID, bindingSHA := l.ReportID, l.BindingSHA
+		needSave := l.StoppedAt.IsZero()
+		var stoppedAt time.Time
+		var snap map[string]*escapeSlotState
+		if needSave {
+			stoppedAt = time.Now().UTC()
+			snap = b.cloneEscapeSlotsLocked()
+			if ss := snap[id]; ss != nil {
+				if sl := ss.launch(reportID); sl != nil {
+					sl.StoppedAt = stoppedAt
+				}
+			}
+		}
+		b.mu.Unlock()
+		if needSave {
+			if err := b.writeEscapeSlotsSnapshot(snap); err != nil {
 				writeErr(w, 503, "escape_retire_unsaved", "the stop could not be recorded durably; retry")
 				return
 			}
-			if l.stopped != nil {
-				close(l.stopped)
+			b.mu.Lock()
+			if s := b.escSlots[id]; s != nil {
+				if l := s.launch(reportID); l != nil && l.StoppedAt.IsZero() {
+					l.StoppedAt = stoppedAt
+					if l.stopped != nil {
+						close(l.stopped)
+					}
+					log.Printf("escape slot %s: host confirmed launch %s... stopped", id, l.ReportID[:16])
+				}
 			}
-			log.Printf("escape slot %s: host confirmed launch %s... stopped", id, l.ReportID[:16])
+			b.mu.Unlock()
 		}
-		writeJSON(w, 200, map[string]any{"schema": escapeRetireConfirmSchema, "slot": id, "report_id": l.ReportID,
-			"binding_sha256": l.BindingSHA, "state": "stopped"})
+		writeJSON(w, 200, map[string]any{"schema": escapeRetireConfirmSchema, "slot": id, "report_id": reportID,
+			"binding_sha256": bindingSHA, "state": "stopped"})
 	default:
 		writeErr(w, 405, "method_not_allowed", "escape-retire takes GET or POST")
 	}

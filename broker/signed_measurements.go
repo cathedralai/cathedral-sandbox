@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
@@ -25,7 +26,10 @@ import (
 	"time"
 )
 
-const signedMeasurementsSchema = "cathedral_sealed_hotels_v1"
+const (
+	signedMeasurementsSchema       = "cathedral_sealed_hotels_v1"
+	signedMeasurementsRefreshEvery = 30 * time.Second // <= 1 min fetch bound (AB#382 Decision 3)
+)
 
 // Default pin for sealed-hotels-local-1 (same as room-kit/verify_sealed_hotels.py).
 var defaultSignedMeasurementPins = map[string]signedMeasurementPin{
@@ -60,12 +64,17 @@ type signedHotelsRelease struct {
 }
 
 type signedMeasurementsCache struct {
-	mu       sync.Mutex
-	byHotel  map[string][]string
-	byChip   map[string][]string // chip_id -> hotel ids that list it
-	all      []string
-	loadedAt time.Time
-	source   string
+	mu         sync.Mutex
+	byHotel    map[string][]string
+	byChip     map[string][]string // chip_id -> hotel ids that list it
+	all        []string
+	raw        []byte
+	validUntil time.Time
+	loadedAt   time.Time
+	source     string
+	tryURL     string
+	lastTry    time.Time
+	inflight   chan struct{}
 }
 
 var signedMeas = &signedMeasurementsCache{}
@@ -272,10 +281,33 @@ func (c *signedMeasurementsCache) load(raw []byte, source string) error {
 	if len(all) == 0 {
 		return fmt.Errorf("signed measurements list has no 96-hex measurements")
 	}
+	var vu time.Time
+	if doc.ValidUntil != "" {
+		if parsed, err := parsePinTime(doc.ValidUntil); err == nil {
+			vu = parsed
+		}
+	}
 	c.mu.Lock()
-	c.byHotel, c.byChip, c.all, c.loadedAt, c.source = byHotel, byChip, all, time.Now().UTC(), source
+	c.byHotel, c.byChip, c.all = byHotel, byChip, all
+	c.raw = append([]byte(nil), raw...)
+	c.validUntil = vu
+	c.loadedAt, c.source = time.Now().UTC(), source
 	c.mu.Unlock()
 	return nil
+}
+
+// rawApprovedList returns a copy of the verified raw approved-measurements.signed.json
+// bytes for untrusted relay to source hotels during attested snapshot reseal (Spec 068).
+func (c *signedMeasurementsCache) rawApprovedList(now time.Time) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.raw) == 0 {
+		return nil, fmt.Errorf("signed approved measurements list is not loaded")
+	}
+	if !c.validUntil.IsZero() && now.After(c.validUntil) {
+		return nil, fmt.Errorf("signed approved measurements list expired at %s", c.validUntil.UTC().Format(time.RFC3339))
+	}
+	return append([]byte(nil), c.raw...), nil
 }
 
 func (c *signedMeasurementsCache) allow(hotelID, measurement string) (bool, string) {
@@ -308,6 +340,10 @@ func (c *signedMeasurementsCache) hotelsForChip(chipID string) []string {
 }
 
 func fetchSignedMeasurements(url string) ([]byte, error) {
+	return fetchSignedMeasurementsCtx(context.Background(), url)
+}
+
+func fetchSignedMeasurementsCtx(ctx context.Context, url string) ([]byte, error) {
 	if strings.HasPrefix(url, "file:") {
 		return os.ReadFile(strings.TrimPrefix(url, "file:"))
 	}
@@ -315,7 +351,11 @@ func fetchSignedMeasurements(url string) ([]byte, error) {
 		return os.ReadFile(url)
 	}
 	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -327,25 +367,79 @@ func fetchSignedMeasurements(url string) ([]byte, error) {
 }
 
 // refreshSignedMeasurements loads and verifies the signed list when configured.
-func (b *broker) refreshSignedMeasurements() {
+// Refreshes are coalesced (single-flight) and bounded by signedMeasurementsRefreshEvery
+// (30 s, within AB#382's 1-minute fetch bound) with zero locks held across network I/O.
+func (b *broker) refreshSignedMeasurements(ctx context.Context) {
+	if !b.cfg.SignedMeasurementsAdmission {
+		return
+	}
+	b.refreshSignedMeasurementsURL(ctx)
+}
+
+func (b *broker) refreshSignedMeasurementsURL(ctx context.Context) {
 	url := strings.TrimSpace(b.cfg.SignedMeasurementsURL)
-	if url == "" || !b.cfg.SignedMeasurementsAdmission {
+	if url == "" {
 		return
 	}
-	raw, err := fetchSignedMeasurements(url)
-	if err != nil {
-		log.Printf("signed measurements: fetch failed (%v); keeping prior cache / local pin fallback", err)
+	c := signedMeas
+	for {
+		now := time.Now().UTC()
+		c.mu.Lock()
+		if c.tryURL == url && !c.lastTry.IsZero() && now.Sub(c.lastTry) < signedMeasurementsRefreshEvery && c.inflight == nil {
+			c.mu.Unlock()
+			return
+		}
+		if c.inflight != nil {
+			wait := c.inflight
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return
+			}
+		}
+		done := make(chan struct{})
+		c.inflight = done
+		c.mu.Unlock()
+
+		raw, err := fetchSignedMeasurementsCtx(ctx, url)
+		if err == nil {
+			if err = verifySignedMeasurements(raw, pinsFor(&b.cfg), time.Now().UTC()); err == nil {
+				err = c.load(raw, url)
+			}
+		}
+		var nHotels int
+		c.mu.Lock()
+		if err == nil {
+			nHotels = len(c.byHotel)
+		}
+		if ctx.Err() == nil {
+			c.lastTry = time.Now().UTC()
+			c.tryURL = url
+		}
+		c.inflight = nil
+		close(done)
+		c.mu.Unlock()
+
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("signed measurements: refresh failed (%v); keeping prior cache / local pin fallback", err)
+			}
+			return
+		}
+		log.Printf("signed measurements: verified and loaded %d hotels from %s", nHotels, url)
 		return
 	}
-	if err := verifySignedMeasurements(raw, pinsFor(&b.cfg), time.Now().UTC()); err != nil {
-		log.Printf("signed measurements: verify failed (%v); keeping prior cache / local pin fallback", err)
-		return
+}
+
+// rawApprovedListForReseal refreshes (if configured) and returns the raw canonical
+// approved-measurements.signed.json bytes for untrusted relay to source TEE /reseal.
+func (b *broker) rawApprovedListForReseal(ctx context.Context, now time.Time) ([]byte, error) {
+	if strings.TrimSpace(b.cfg.SignedMeasurementsURL) != "" {
+		b.refreshSignedMeasurementsURL(ctx)
 	}
-	if err := signedMeas.load(raw, url); err != nil {
-		log.Printf("signed measurements: load failed (%v); keeping prior cache / local pin fallback", err)
-		return
-	}
-	log.Printf("signed measurements: verified and loaded %d hotels from %s", len(signedMeas.byHotel), url)
+	return signedMeas.rawApprovedList(now)
 }
 
 // measurementAllowed reports whether measurement may admit hotelID. When the

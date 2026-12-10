@@ -50,6 +50,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -436,6 +437,10 @@ func shortHex(s string) string {
 // most every strictRefreshEvery. A failure keeps the cache, which goes on
 // being checked against its own window (check), and is logged.
 func (b *broker) refreshStrictSigned(url string, st *strictSettings, now time.Time) {
+	b.refreshStrictSignedCtx(context.Background(), url, st, now)
+}
+
+func (b *broker) refreshStrictSignedCtx(ctx context.Context, url string, st *strictSettings, now time.Time) {
 	c := strictSigned
 	c.mu.Lock()
 	if c.tryURL == url && !c.lastTry.IsZero() && now.Sub(c.lastTry) < strictRefreshEvery {
@@ -444,19 +449,23 @@ func (b *broker) refreshStrictSigned(url string, st *strictSettings, now time.Ti
 	}
 	c.lastTry, c.tryURL = now, url
 	c.mu.Unlock()
-	raw, err := fetchSignedMeasurements(url)
+	raw, err := fetchSignedMeasurementsCtx(ctx, url)
 	if err == nil {
 		err = c.loadStrict(raw, url, pinsFor(&b.cfg), st.maxAge, now)
 	}
 	c.mu.Lock()
 	prev := c.lastErr
 	if err != nil {
-		c.lastErr = err.Error()
+		if ctx.Err() != nil {
+			c.lastTry = time.Time{} // canceled before answer: allow next caller to retry
+		} else {
+			c.lastErr = err.Error()
+		}
 	} else {
 		c.lastErr = ""
 	}
 	c.mu.Unlock()
-	if err != nil && err.Error() != prev {
+	if err != nil && ctx.Err() == nil && err.Error() != prev {
 		log.Printf("strict_signed_measurements %s: signed list not refreshed from %s: %v (the cached release is still checked against its own window)", st.mode, url, err)
 	}
 }
@@ -471,6 +480,10 @@ func (b *broker) refreshStrictSigned(url string, st *strictSettings, now time.Ti
 // fresh check instead). Every finding is returned, joined, so warn mode
 // shows all of them, not the first.
 func (b *broker) strictCheck(h *hotel, st *strictSettings, reportB64 string, amd map[string]any, res admission, now time.Time) error {
+	return b.strictCheckCtx(context.Background(), h, st, reportB64, amd, res, now)
+}
+
+func (b *broker) strictCheckCtx(ctx context.Context, h *hotel, st *strictSettings, reportB64 string, amd map[string]any, res admission, now time.Time) error {
 	var errs []error
 	report, err := base64.StdEncoding.DecodeString(reportB64)
 	if err != nil {
@@ -479,7 +492,7 @@ func (b *broker) strictCheck(h *hotel, st *strictSettings, reportB64 string, amd
 		errs = append(errs, err)
 	}
 	if url := strings.TrimSpace(b.cfg.SignedMeasurementsURL); url != "" && h.cfg.MinerHotkey == "" {
-		b.refreshStrictSigned(url, st, now)
+		b.refreshStrictSignedCtx(ctx, url, st, now)
 		if err := strictSigned.check(h.cfg.ID, res.measurement, res.chipFull, st.maxAge, now); err != nil {
 			errs = append(errs, err)
 		}
