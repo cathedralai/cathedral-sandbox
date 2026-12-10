@@ -8,11 +8,14 @@ the hotel-list key: the caller passes the pinned approval public key.
 Document (canonical JSON: sorted keys, compact separators, ASCII), schema
 "cathedral.keyhandover.approval/v1", detached Ed25519 signature over the
 canonical bytes:
-  schema, release (int), hotel, chip (128 hex), measurements (list of 96 hex),
-  valid_from, valid_until (YYYY-MM-DDTHH:MM:SSZ).
+  schema, hotel, from_measurements (1 to 16, each 96 hex), to_measurement
+  (96 hex), chip_ids (1 to 4, each 128 hex), release (int), not_before,
+  not_after (YYYY-MM-DDTHH:MM:SSZ).
 
-check_approval returns "ok" or one short reason code. It never logs or
-returns key bytes.
+The signature is checked over doc_bytes itself, and doc_bytes must equal the
+canonical form of the parsed document (exact bytes). check_approval returns
+"ok" or one short reason code, never raises on bad arguments, and never logs
+or returns key bytes.
 """
 
 from __future__ import annotations
@@ -28,7 +31,17 @@ SCHEMA = "cathedral.keyhandover.approval/v1"
 MAX_WINDOW = timedelta(hours=48)  # the one place the window limit lives
 MAX_BYTES = 16 * 1024
 MAX_MEASUREMENTS = 16
-FIELDS = {"schema", "release", "hotel", "chip", "measurements", "valid_from", "valid_until"}
+MAX_CHIPS = 4
+FIELDS = {
+    "schema",
+    "hotel",
+    "from_measurements",
+    "to_measurement",
+    "chip_ids",
+    "release",
+    "not_before",
+    "not_after",
+}
 TIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 CHIP_RE = re.compile(r"^[0-9a-f]{128}$")
 MEASUREMENT_RE = re.compile(r"^[0-9a-f]{96}$")
@@ -88,13 +101,20 @@ def _parse(doc_bytes: bytes) -> dict:
         raise _Invalid
     if not isinstance(doc["hotel"], str) or not HOTEL_RE.fullmatch(doc["hotel"]):
         raise _Invalid
-    if not isinstance(doc["chip"], str) or not CHIP_RE.fullmatch(doc["chip"]):
-        raise _Invalid
-    ms = doc["measurements"]
+    ms = doc["from_measurements"]
     if (
         not isinstance(ms, list)
         or not 1 <= len(ms) <= MAX_MEASUREMENTS
         or not all(isinstance(m, str) and MEASUREMENT_RE.fullmatch(m) for m in ms)
+    ):
+        raise _Invalid
+    if not isinstance(doc["to_measurement"], str) or not MEASUREMENT_RE.fullmatch(doc["to_measurement"]):
+        raise _Invalid
+    chips = doc["chip_ids"]
+    if (
+        not isinstance(chips, list)
+        or not 1 <= len(chips) <= MAX_CHIPS
+        or not all(isinstance(c, str) and CHIP_RE.fullmatch(c) for c in chips)
     ):
         raise _Invalid
     return doc
@@ -105,28 +125,45 @@ def check_approval(
     signature: bytes,
     pinned_pubkey: bytes,
     own_measurement: str,
+    successor_measurement: str,
     own_hotel: str,
     own_chip: str,
     now: datetime,
     watermark: int,
 ) -> str:
-    """Return "ok" or one of: approval_invalid, hotel_mismatch, measurement_unapproved,
-    chip_mismatch, window_invalid, release_stale."""
+    """Return "ok" or one of: approval_invalid, hotel_mismatch, source_unapproved,
+    measurement_unapproved, chip_mismatch, window_invalid, release_stale.
+    Bad arguments return approval_invalid; this function does not raise."""
     try:
+        if (
+            not isinstance(signature, (bytes, bytearray))
+            or len(signature) != 64
+            or not isinstance(pinned_pubkey, (bytes, bytearray))
+            or len(pinned_pubkey) != 32
+            or not all(isinstance(a, str) for a in (own_measurement, successor_measurement, own_hotel, own_chip))
+            or not isinstance(now, datetime)
+            or now.tzinfo is None
+            or now.utcoffset() is None
+            or type(watermark) is not int
+        ):
+            return "approval_invalid"
         doc = _parse(doc_bytes)
-        public = Ed25519PublicKey.from_public_bytes(bytes(pinned_pubkey))
-        public.verify(bytes(signature), canonical(doc))
-        start, end = _time(doc["valid_from"]), _time(doc["valid_until"])
-    except (_Invalid, InvalidSignature, ValueError, TypeError):
+        if bytes(doc_bytes) != canonical(doc):
+            return "approval_invalid"
+        Ed25519PublicKey.from_public_bytes(bytes(pinned_pubkey)).verify(bytes(signature), bytes(doc_bytes))
+        start, end = _time(doc["not_before"]), _time(doc["not_after"])
+        if doc["hotel"] != own_hotel:
+            return "hotel_mismatch"
+        if own_measurement not in doc["from_measurements"]:
+            return "source_unapproved"
+        if successor_measurement != doc["to_measurement"]:
+            return "measurement_unapproved"
+        if own_chip not in doc["chip_ids"]:
+            return "chip_mismatch"
+        if not start < end or end - start > MAX_WINDOW or not start <= now < end:
+            return "window_invalid"
+        if doc["release"] < watermark:
+            return "release_stale"
+        return "ok"
+    except Exception:  # fail closed on anything unexpected
         return "approval_invalid"
-    if doc["hotel"] != own_hotel:
-        return "hotel_mismatch"
-    if own_measurement not in doc["measurements"]:
-        return "measurement_unapproved"
-    if doc["chip"] != own_chip:
-        return "chip_mismatch"
-    if not start < end or end - start > MAX_WINDOW or not start <= now < end:
-        return "window_invalid"
-    if doc["release"] < watermark:
-        return "release_stale"
-    return "ok"
