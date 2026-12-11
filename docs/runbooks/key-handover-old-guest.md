@@ -126,7 +126,7 @@ cwd|root|fd|map`, `pid <n> unreadable`, and step names (`stopped`, `started`, `u
 
 ## 9. Still owed on a real hotel (plan section 6, last paragraph)
 
-Open items. None of these has run anywhere. Spock runs them, first on chi-ur, then on nc-snap-b.
+Open items. None of these has run anywhere. Ops runs them on a test hotel that holds no customer room, chosen at that time.
 - [ ] real SNP key derive
 - [ ] systemd stop order, and the Wants= change in the receipts unit
 - [ ] gVisor rooms holding workspace files
