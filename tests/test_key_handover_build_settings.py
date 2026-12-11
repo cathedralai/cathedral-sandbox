@@ -1,7 +1,7 @@
 """Key handover 2C-2b task 1: the two build settings in build-guest.sh's "key handover flag" block.
 
 Flag off: room.env is byte for byte what it was. Flag on: the approval PUBLIC key (64 hex) and the
-chip firmware floor are both required, checked before the long build, and written to room.env.
+chip firmware floor are both required, checked early (before the base build), and written to room.env.
 """
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ import pytest
 
 KIT = Path(__file__).resolve().parents[1] / "room-kit"
 TEXT = (KIT / "sealed" / "build-guest.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
-PARSE = TEXT[TEXT.index("# >>> key handover flag"):TEXT.index("# <<< key handover flag")]
-APPEND = TEXT[TEXT.index('if [ "$KEY_HANDOVER" = 1 ]'):TEXT.index('if [ -n "$VOLUME_ENV" ]; then')]
+PARSE = TEXT[TEXT.index("# >>> key handover flag (settings check)"):TEXT.index("# <<< key handover flag (settings check)")]
+APPEND = TEXT[TEXT.index('if [ "$KEY_HANDOVER" = 1 ]; then\n  echo "ROOM_KEY_HANDOVER=1"'):TEXT.index('if [ -n "$VOLUME_ENV" ]; then')]
 
 PUBKEY = "0123456789abcdef" * 4
 TCB = "genoa:bl=12,tee=0,snp=30,ucode=88"
@@ -56,10 +56,10 @@ def test_flag_on_missing_pubkey_fails(tmp_path):
     assert p.returncode != 0 and "APPROVAL_PUBKEY" in p.stderr and data == b"A=1\n"
 
 
-@pytest.mark.parametrize("bad", ["ab" * 31, "ab" * 33, "zz" * 32, "ab" * 31 + "a\n", " " + "ab" * 32, "0x" + "ab" * 31])
+@pytest.mark.parametrize("bad", ["ab" * 31, "ab" * 33, "zz" * 32, "AB" * 32, "aB" * 32, "0" * 64, "ab" * 31 + "a\n", " " + "ab" * 32, "0x" + "ab" * 31])
 def test_flag_on_bad_pubkey_fails(tmp_path, bad):
     p, data = run(tmp_path, {**ON, "SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": bad}, "badpub")
-    assert p.returncode != 0 and "64 hex" in p.stderr and data == b"A=1\n"
+    assert p.returncode != 0 and "64 lowercase hex" in p.stderr and data == b"A=1\n"
 
 
 def test_flag_on_missing_min_tcb_fails(tmp_path):
@@ -78,3 +78,27 @@ def test_flag_on_missing_min_tcb_fails(tmp_path):
 def test_flag_on_bad_min_tcb_fails(tmp_path, bad, why):
     p, data = run(tmp_path, {**ON, "SEALED_ROOM_KEY_HANDOVER_MIN_TCB": bad}, "badtcb")
     assert p.returncode != 0 and why in p.stderr and data == b"A=1\n"
+
+
+def test_settings_are_checked_before_the_base_build_text_check():
+    """A TEXT check (build-guest.sh cannot run here without mmdebstrap): the settings block sits before
+    the base build step and before the 'Checked before the long build' snapshot block, and the flag is read once."""
+    check = TEXT.index("# >>> key handover flag (settings check)")
+    assert check < TEXT.index("# >>> pinned snapshot") < TEXT.index("mmdebstrap --variant")
+    assert check < TEXT.index("log \"mmdebstrap")
+    assert TEXT.count("KEY_HANDOVER=${SEALED_ROOM_KEY_HANDOVER:-0}") == 1
+    assert TEXT.index('if [ "$KEY_HANDOVER" = 1 ]; then\n  echo "ROOM_KEY_HANDOVER=1"') > TEXT.index("mmdebstrap --variant")  # appends stay late
+    assert "$KIT" in PARSE and TEXT.index("KIT=$(cd") < check
+
+
+def test_flag_on_missing_setting_stops_before_a_following_long_step(tmp_path):
+    """Behaviour: the early block, followed by a stand-in for the base build, exits before the stand-in runs."""
+    root = tmp_path / "order"
+    root.mkdir()
+    sh = root / "slice.sh"
+    sh.write_text(f'set -euo pipefail\nKIT="{KIT}"\n{PARSE}\ntouch "{root}/base-build-ran"\n', encoding="utf-8", newline="\n")
+    env = {"PATH": "/usr/bin:/bin", "SEALED_ROOM_KEY_HANDOVER": "1", "SEALED_ROOM_KEY_HANDOVER_MIN_TCB": TCB}
+    p = subprocess.run(["/bin/bash", str(sh)], check=False, env=env, capture_output=True, text=True)
+    assert p.returncode != 0 and "APPROVAL_PUBKEY" in p.stderr and not (root / "base-build-ran").exists()
+    p = subprocess.run(["/bin/bash", str(sh)], check=False, env={**env, "SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": PUBKEY}, capture_output=True, text=True)
+    assert p.returncode == 0 and (root / "base-build-ran").exists()
