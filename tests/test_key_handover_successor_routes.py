@@ -82,8 +82,7 @@ def _seal_with_root(key, hotel):
 
 
 def _stop(srv, up):
-    srv.shutdown()
-    up.shutdown()
+    tr.stop_front(srv, up)
 
 
 def _call(srv, path, doc=None, key=BEARER, method="POST", raw=None):

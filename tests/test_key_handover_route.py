@@ -258,6 +258,15 @@ def test_a_failing_log_does_not_change_the_answer():
 # ---- HTTP wiring: room_receipts.py front -------------------------------------------------------
 
 
+def stop_front(srv, up):
+    """Stop a front from _front and its fake upstream. server_close ends the front's health loop and pool scan and
+    frees the listening socket; shutdown alone leaves both running for the rest of the pytest process."""
+    srv.shutdown()
+    srv.server_close()
+    up.shutdown()
+    up.server_close()
+
+
 class _Ledger:
     sealed = True
     binding_sha256 = "ab" * 32
@@ -312,8 +321,7 @@ def test_flag_off_handover_is_an_unknown_path(monkeypatch):
             assert _call(srv) == _call(srv, path="/no/such/path")
             assert _call(srv, key=None) == _call(srv, key=None, path="/no/such/path")
         finally:
-            srv.shutdown()
-            up.shutdown()
+            stop_front(srv, up)
 
 
 def test_flag_on_without_settings_is_503_not_ready(monkeypatch):
@@ -322,8 +330,7 @@ def test_flag_on_without_settings_is_503_not_ready(monkeypatch):
         assert srv.key_handover_route is not None
         assert _call(srv, b"{}") == (503, b'{"error":"handover_not_ready"}')
     finally:
-        srv.shutdown()
-        up.shutdown()
+        stop_front(srv, up)
 
 
 def test_http_auth_first_then_method_then_body(monkeypatch):
@@ -346,8 +353,7 @@ def test_http_auth_first_then_method_then_body(monkeypatch):
         # the challenge route still works beside it
         assert _call(srv, path="/handover/challenge")[0] in (200, 429)
     finally:
-        srv.shutdown()
-        up.shutdown()
+        stop_front(srv, up)
 
 
 def test_http_size_cap_after_auth(monkeypatch):
@@ -357,8 +363,7 @@ def test_http_size_cap_after_auth(monkeypatch):
         assert _call(srv, big, key=None)[0] == 401
         assert _call(srv, big) == (413, b'{"error":"too_large"}')
     finally:
-        srv.shutdown()
-        up.shutdown()
+        stop_front(srv, up)
 
 
 def test_settings_reader_names(monkeypatch):
@@ -386,8 +391,7 @@ def test_settings_reader_names(monkeypatch):
         assert route._ready() is None  # no approval key, no floor: not ready
         assert hr.HandoverRoute(None, rr.key_handover_settings(L(), env))._ready() is not None
     finally:
-        srv.shutdown()
-        up.shutdown()
+        stop_front(srv, up)
 
 
 def _flag_blocks(text, flag_re):

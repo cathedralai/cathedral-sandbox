@@ -167,8 +167,7 @@ def _open(srv):
 
 
 def _stop(srv, up):
-    srv.shutdown()
-    up.shutdown()
+    tr.stop_front(srv, up)
 
 
 CH = "/handover/challenge"

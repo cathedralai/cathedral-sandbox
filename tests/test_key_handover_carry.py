@@ -97,10 +97,8 @@ class World:
         return h.run("carry", str(h.old_env), str(h.new_env), str(h.new_img), str(h.approval), str(h.sig), **e)
 
     def stop(self):
-        for s in (self.hsrv, self.osrv):
-            s.shutdown()
-        for u in (self.hup, self.oup):
-            u.shutdown()
+        tr.stop_front(self.hsrv, self.hup)
+        tr.stop_front(self.osrv, self.oup)
 
     # ---- what every end must look like
     def blob(self):
