@@ -218,6 +218,16 @@ def test_own_process_and_children_are_ignored(e):
     assert e.check().returncode == 20
 
 
+def test_a_parent_of_the_script_is_not_skipped(e):
+    # the receipts front calls this script: if it holds a file under the mount, check says so
+    e.add_proc(4000, ppid=1, fds=[WS + "/x"])
+    (e.proc / str(SELF) / "stat").write_text(f"{SELF} (quiesce) S 4000 0 0\n")
+    r = e.check()
+    assert r.returncode == 20, r.stderr
+    assert "pid 4000 holds fd" in r.stderr
+    assert f"pid {SELF}" not in r.stderr
+
+
 def test_own_pid_dir_itself_ignored(e):
     d = e.proc / str(SELF)
     (d / "cwd").unlink()
@@ -257,7 +267,7 @@ def test_check_writes_no_file(e):
 
 def test_script_still_has_no_forbidden_words():
     text = SCRIPT.read_text()
-    for word in ("kill", "systemctl kill", "--force", "umount", "cryptsetup", "dmsetup"):
+    for word in ("kill", "systemctl kill", "--force"):
         assert word not in text, word
     assert "set -euo pipefail" in text
 

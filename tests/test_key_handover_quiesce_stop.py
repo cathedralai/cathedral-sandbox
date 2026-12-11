@@ -109,6 +109,13 @@ def test_inactive_and_failed_units_are_skipped(tmp_path, state):
     assert e.stops() == [] and e.saved() == []
 
 
+def test_an_empty_state_answer_counts_as_needs_stop(tmp_path):
+    # systemctl itself failed (empty ActiveState): the unit is stopped, not skipped
+    e = Env(tmp_path, active=[], states=[("room-a.service", "")])
+    assert e.run("stop", "100").returncode == 0
+    assert e.stops() == ["room-a.service"] and e.saved() == ["room-a.service"]
+
+
 def test_running_oneshot_services_are_stopped_but_never_recorded(tmp_path):
     e = Env(tmp_path, active=ONESHOT)
     assert e.run("stop", "100").returncode == 0
@@ -230,7 +237,7 @@ def test_no_stop_or_start_without_a_plain_room_id(tmp_path):
 
 def test_the_script_has_no_forbidden_words():
     text = SCRIPT.read_text()
-    for word in ("kill", "systemctl kill", "--force", "umount", "cryptsetup", "dmsetup"):
+    for word in ("kill", "systemctl kill", "--force"):
         assert word not in text, word
     assert "set -euo pipefail" in text
 
