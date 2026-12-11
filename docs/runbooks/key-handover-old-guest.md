@@ -14,6 +14,11 @@ This is the OLD guest's side of a key handover. It does four things, in this ord
 3. stops the room units, checks that nothing touches the disk, closes the volume;
 4. answers 200 with the wrap.
 
+The order inside step 3 is: door, count, stop. The receipts front shuts its door first: while it is shut, every write
+(create, exec, delete) is answered 503 handover_in_progress by the front and never reaches the room API; reads pass.
+Then it waits for the writes already inside, then makes the last room count with the door shut, and only then stops
+the units. Every answer except 200 opens the door again; after 200 it stays shut until the guest restarts.
+
 The switch `ROOM_KEY_HANDOVER` is OFF on every hotel. No hotel can use this before the successor side
 (it opens the disk with the wrap) and the host disk move (detach from old, attach to successor) exist.
 They are not in this branch. This branch also does not add a key slot for the successor: the old key slot is
@@ -59,6 +64,7 @@ Columns: units = room units running? Volume open = the data volume is mounted? F
 |---|---|---|---|---|---|---|
 | 200 | Wrap returned. Volume closed, status `handed_over`. | stopped | no | YES (stays frozen on purpose) | NO: the next call gets 503 handover_not_ready | Hand the wrap to the successor. Host moves the disk. If the wrap is lost or the successor never opens the disk: rows g and h in section 4. |
 | 409 handover_rooms_running | A room container is running (checked before and again after the freeze). Nothing touched. | running | yes | no | yes, after the hotel is empty | Back up and recreate rooms until zero. Then a new nonce. Also see section 6. |
+| 503 handover_in_progress | NOT an answer of the handover route. It is what a caller of the hotel (create, exec, delete or any other write) sees while a handover try holds the door shut. The write never reached the room API. | as before | as before | as before | n/a | The caller retries after a few seconds (the answer has a Retry-After header). After a 200 for the handover the door stays shut on that guest on purpose (it is being handed over); a caller then gets this answer until the guest restarts. A later /handover call on a guest that already answered 200 gets 503 handover_not_ready and does not open the door. |
 | 503 handover_not_ready | The route's settings are missing, or the data volume is not mounted, or the room API is not active, or the docker list could not be read. Nothing touched. | as before | as before | no | yes, once the cause is gone | Check health. If the volume is not mounted or the API is down, the guest is not serving: guest restart (section 5), then a new nonce. |
 | 503 handover_wrap_failed | The key tool, the wrap or the key wipe failed. Nothing touched. | running | yes | no | yes | New nonce. If it repeats, stop and tell engineering. The log has only this one word, not the reason. |
 | 503 handover_quiesce_failed, stage `freeze` | The agent lock could not be taken in 20 s, or the freeze failed. Nothing stopped. | running | yes | no (thawed) | yes | New nonce. |
@@ -100,6 +106,10 @@ Not yet run on a hotel.
 
 When the stage is `broken`: the units stay stopped, the status file says `broken`, and the hook does not try a
 rollback or a reopen. The step is the same guest restart from the host.
+
+The door for writes is OPEN again after a `broken` answer (every answer except 200 opens it). That does not mean the
+hotel serves: the room API unit is stopped, so a write gets 502 `hotel_api_no_answer` from the front, not 503
+`handover_in_progress`. The guest restart is still the step.
 
 For exit 22 the script wrote the status. For answer 125 the script was killed, so the hook writes the status through
 the `mark-broken` verb (one status write, nothing else). If that write failed too, the log line has
