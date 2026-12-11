@@ -1,0 +1,224 @@
+"""Key-handover decision (2C-1). Synthetic AMD chain from tests/snp_floor_support.py; every key is a throwaway."""
+
+from __future__ import annotations
+
+import base64
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "room-kit"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import handover_approval as ha  # noqa: E402
+import handover_challenge as hc  # noqa: E402
+import handover_decide as hd  # noqa: E402
+import snp_floor_support as sf  # noqa: E402
+from cryptography import x509  # noqa: E402
+
+NOW = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+OWN = "ab" * 48
+HOTEL = "fra-1"
+SIGNER = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
+PUB = SIGNER.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+SUCC_KEY = X25519PrivateKey.generate().public_key().public_bytes(
+    serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+NONCE = b"\x07" * 32
+_VCEK = {}
+
+
+def _doc(**over):
+    doc = {"schema": ha.SCHEMA, "hotel": HOTEL, "from_measurements": [OWN], "to_measurement": sf.MEASUREMENT,
+           "chip_ids": [sf.CHIP_ID], "release": 5, "not_before": "2026-12-10T10:00:00Z",
+           "not_after": "2026-12-11T10:00:00Z"}
+    doc.update(over)
+    return doc
+
+
+def _signed(doc=None, signer=SIGNER):
+    data = ha.canonical(doc or _doc())
+    return data, signer.sign(data)
+
+
+def _signed_report(report: bytes):
+    """Sign with one VCEK per (chip, TCB), so boot and fresh reports share one chain."""
+    ark, ask, ask_key = sf.roots()
+    tcb = report[0x180:0x188]
+    if tcb not in _VCEK:
+        key = ec.generate_private_key(ec.SECP384R1())
+        spl = lambda n: bytes([0x02, 0x01, n])  # noqa: E731
+        cert = sf._cert("SEV-VCEK", "SEV-Genoa", key.public_key(), ask_key, 3, [
+            ("1.3.6.1.4.1.3704.1.4", report[0x1A0:0x1E0]),
+            ("1.3.6.1.4.1.3704.1.3.1", spl(tcb[0])), ("1.3.6.1.4.1.3704.1.3.2", spl(tcb[1])),
+            ("1.3.6.1.4.1.3704.1.3.3", spl(tcb[6])), ("1.3.6.1.4.1.3704.1.3.8", spl(tcb[7]))])
+        _VCEK[tcb] = (key, cert)
+    key, cert = _VCEK[tcb]
+    r = bytearray(report)
+    sig_r, sig_s = decode_dss_signature(key.sign(bytes(r[:0x2A0]), ec.ECDSA(hashes.SHA384())))
+    r[0x2A0:0x2A0 + 72] = sig_r.to_bytes(72, "little")
+    r[0x2E8:0x2E8 + 72] = sig_s.to_bytes(72, "little")
+    b64 = lambda c: base64.b64encode(c.public_bytes(serialization.Encoding.DER)).decode()  # noqa: E731
+    return bytes(r), {"vcek": b64(cert), "ask": b64(ask), "ark": b64(ark)}
+
+
+def _report(*, report_data, report_id=b"\x11" * 32, **knobs):
+    r = bytearray(sf.make_report(report_data=report_data, **knobs))
+    r[0x140:0x160] = report_id
+    return _signed_report(bytes(r))
+
+
+class Clock:
+    t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+def _store(clock=None):
+    return hc.ChallengeStore(clock=clock or Clock(), rand=lambda n: NONCE)
+
+
+def _case(*, boot=None, fresh=None, doc=None, signer=SIGNER, key=SUCC_KEY, hotel=HOTEL, chip=sf.CHIP_ID,
+          own=OWN, release=0, now=NOW, nonce_sent=NONCE, store=None, nonce_for_data=NONCE, **fresh_knobs):
+    store = store or _store()
+    store.issue()
+    data, sig = _signed(doc, signer)
+    rd = hc.report_data(HOTEL, SUCC_KEY, nonce_for_data)
+    boot_r, certs = boot or _report(report_data=bytes(64))
+    fresh_r, _ = fresh or _report(report_data=rd, **fresh_knobs)
+    kw = dict(approval_bytes=data, approval_sig=sig, approval_pubkey=PUB, own_measurement=own, hotel=hotel,
+              chip_id=chip, highest_release=release, boot_report=boot_r, fresh_report=fresh_r, certs=certs,
+              successor_pubkey=key, nonce=nonce_sent, store=store, clock=lambda: now,
+              ark_sha256=sf.ark_pin(), min_tcb={"genoa": {"bl": 12, "tee": 0, "snp": 30, "ucode": 88}})
+    return kw, store
+
+
+def _go(**over):
+    kw, store = _case(**{k: v for k, v in over.items() if k not in ("kw",)})
+    return hd.decide(**kw), kw, store
+
+
+def test_happy_path():
+    (code, details), _, store = _go()
+    assert code == "ok" and details["hotel"] == HOTEL and details["release"] == 5
+    assert details["successor_measurement"] == sf.MEASUREMENT
+    assert store.consume(NONCE) == "nonce_unknown"  # spent
+
+
+def _code(**over):
+    return _go(**over)[0][0]
+
+
+def test_nonce_unknown():
+    assert _code(nonce_sent=b"\x08" * 32) == "nonce_unknown"
+
+
+def test_nonce_expired():
+    clock = Clock()
+    store = _store(clock)
+    kw, _ = _case(store=store)
+    clock.t += 61
+    assert hd.decide(**kw)[0] == "nonce_expired"
+
+
+def test_replayed_nonce():
+    (code, _), kw, _ = _go()
+    assert code == "ok"
+    assert hd.decide(**kw)[0] == "nonce_unknown"
+
+
+@pytest.mark.parametrize("over,want", [
+    ({"signer": Ed25519PrivateKey.from_private_bytes(b"\x02" * 32)}, "approval_invalid"),
+    ({"hotel": "other"}, "hotel_mismatch"),
+    ({"own": "cd" * 48}, "source_unapproved"),
+    ({"doc": _doc(not_after="2026-12-10T11:00:00Z")}, "window_invalid"),
+    ({"release": 6}, "release_stale"),
+    ({"doc": _doc(to_measurement="99" * 48)}, "measurement_unapproved"),
+    ({"doc": _doc(chip_ids=["ee" * 64])}, "chip_mismatch"),
+])
+def test_approval_refusals_burn_the_nonce(over, want):
+    (code, _), kw, store = _go(**over)
+    assert code == want
+    assert store.consume(NONCE) == "nonce_unknown"  # a failed check burns the nonce
+
+
+def test_boot_report_on_another_chip_is_chip_mismatch():
+    other = sf.CHIP_ID[:-2] + "00"
+    boot = _report(report_data=bytes(64), chip_id=other)
+    assert _code(boot=boot, doc=_doc(chip_ids=[sf.CHIP_ID, other])) == "chip_mismatch"
+
+
+@pytest.mark.parametrize("knobs", [
+    {"policy": sf.POLICY | (1 << 19)},  # debug
+    {"policy": sf.POLICY | (1 << 18)},  # migration agent
+    {"vmpl": 1},
+    {"tcbs": {n: bytes([11, 0, 0, 0, 0, 0, 30, 88]) for n in sf.TCB_OFFSETS}},  # below the floor
+])
+def test_attestation_invalid(knobs):
+    boot = _report(report_data=bytes(64), **knobs)
+    fresh = _report(report_data=hc.report_data(HOTEL, SUCC_KEY, NONCE), **knobs)
+    assert _code(boot=boot, fresh=fresh) == "attestation_invalid"
+
+
+def test_attestation_invalid_for_another_ark_and_a_tampered_report():
+    (code, reason), kw, _ = _go()
+    assert code == "ok"
+    kw["store"].issue()
+    assert hd.decide(**{**kw, "ark_sha256": "00" * 32})[0] == "attestation_invalid"
+    kw["store"].issue()
+    bad = bytearray(kw["fresh_report"])
+    bad[0x60] ^= 1
+    assert hd.decide(**{**kw, "fresh_report": bytes(bad)})[0] == "attestation_invalid"
+    kw["store"].issue()
+    assert hd.decide(**{**kw, "min_tcb": {}})[0] == "attestation_invalid"  # no floor given: fail closed
+
+
+def test_fresh_report_from_another_measurement_is_attestation_invalid():
+    r = bytearray(sf.make_report(report_data=hc.report_data(HOTEL, SUCC_KEY, NONCE)))
+    r[0x90:0xC0] = bytes.fromhex("77" * 48)
+    r[0x140:0x160] = b"\x11" * 32
+    assert _code(fresh=_signed_report(bytes(r))) == "attestation_invalid"
+
+
+def test_challenge_mismatch_report_data():
+    (code, reason), _, _ = _go(nonce_for_data=b"\x09" * 32)
+    assert (code, reason) == ("challenge_mismatch", "fresh REPORT_DATA is not the challenge value")
+
+
+def test_challenge_mismatch_report_id():
+    fresh = _report(report_data=hc.report_data(HOTEL, SUCC_KEY, NONCE), report_id=b"\x22" * 32)
+    (code, reason), _, _ = _go(fresh=fresh)
+    assert (code, reason) == ("challenge_mismatch", "fresh REPORT_ID differs from the boot report")
+
+
+@pytest.mark.parametrize("key", [bytes(32), b"\x01" + bytes(31), b"\x01" * 31])
+def test_key_invalid(key):
+    rd = hc.report_data(HOTEL, key, NONCE)
+    assert _code(key=key, fresh=_report(report_data=rd)) == "key_invalid"
+
+
+def test_no_secret_in_any_reason():
+    secrets_ = [NONCE.hex(), SUCC_KEY.hex(), PUB.hex(), NONCE.hex().upper()]
+    cases = [{}, {"nonce_sent": b"\x08" * 32}, {"hotel": "x"}, {"release": 9}, {"nonce_for_data": b"\x09" * 32},
+             {"key": bytes(32), "fresh": _report(report_data=hc.report_data(HOTEL, bytes(32), NONCE))}]
+    for over in cases:
+        (code, reason), kw, _ = _go(**over)
+        text = repr(reason)
+        data, sig = kw["approval_bytes"], kw["approval_sig"]
+        assert not any(s in text for s in secrets_ + [sig.hex(), base64.b64encode(sig).decode()])
+
+
+def test_decide_never_raises_on_garbage():
+    (code, _), kw, _ = _go()
+    for bad in (None, 5, "x", b"", object()):
+        kw["store"].issue()
+        out = hd.decide(**{**kw, "fresh_report": bad})
+        assert out[0] in hd.CODES
