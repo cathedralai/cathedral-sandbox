@@ -5929,6 +5929,18 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- routes
     def handle_any(self):
+        gate = getattr(self.server, "handover_gate", None)
+        if gate is None:  # ROOM_KEY_HANDOVER off: no gate object, the request goes straight in
+            return self.handle_any_inner()
+        self.handover_held = False
+        try:
+            return self.handle_any_inner()
+        finally:
+            if self.handover_held:
+                self.handover_held = False
+                gate.leave()  # counted from the gate until the answer is written
+
+    def handle_any_inner(self):
         if self.server.attestation_only:
             # A miner hotel's plain HTTP port (the host's side of the tap): the
             # public attestation only. Nothing else, so no bearer and no room
@@ -6104,6 +6116,15 @@ class Handler(BaseHTTPRequestHandler):
                 # The API behind accepts the internal key the front adds, so the
                 # front is the gate for every call it passes on.
                 return self.reply(401, b'{"error":"unauthorized"}')
+        gate = getattr(self.server, "handover_gate", None)
+        if gate is not None and self.command not in ("GET", "HEAD"):
+            # Key handover door (ROOM_KEY_HANDOVER=1). Every write the front would pass on to the room API (or make
+            # on the caller's behalf: claim, sealed exec and env) comes through here. While the handover holds the
+            # door shut, the front answers and the API never sees the request. Reads pass. The routes above are
+            # answered by the front alone and never reach the room API.
+            if not gate.enter():
+                return self.reply(503, b'{"error":"handover_in_progress"}', {"Retry-After": "5"})
+            self.handover_held = True
         if CLAIM_ROUTE.match(path) and self.command != "POST":
             # Checked before the gate, so an unclaimed room answers a wrong method as every room does.
             return self.reply(405, b'{"error":{"code":"method_not_allowed","message":"method not allowed"}}', {"Allow": "POST"})
@@ -8155,6 +8176,47 @@ KEY_HANDOVER_ROUTE = "/handover"
 KEY_HANDOVER_MAX_BYTES = 256 * 1024
 
 
+class HandoverGate:
+    """The door for writes during a key handover. open: enter() counts a request in, leave() counts it out.
+    closed: enter() refuses. close() never waits; wait_idle(t) waits until the count is 0. Thread safe."""
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._closed = False
+        self._inflight = 0
+
+    def enter(self) -> bool:
+        with self._cv:
+            if self._closed:
+                return False
+            self._inflight += 1
+            return True
+
+    def leave(self) -> None:
+        with self._cv:
+            self._inflight = max(0, self._inflight - 1)
+            self._cv.notify_all()
+
+    def close(self) -> None:
+        with self._cv:
+            self._closed = True
+
+    def open(self) -> None:
+        with self._cv:
+            self._closed = False
+
+    def wait_idle(self, timeout: float) -> bool:
+        with self._cv:
+            return self._cv.wait_for(lambda: self._inflight == 0, max(0.0, timeout))
+
+
+def start_handover_gate(env):
+    """The handover door. None (no object at all) unless ROOM_KEY_HANDOVER=1."""
+    if env.get("ROOM_KEY_HANDOVER", "0") != "1":
+        return None
+    return HandoverGate()
+
+
 def start_key_handover(env):
     """Key handover challenge store. None (module not imported) unless ROOM_KEY_HANDOVER=1."""
     if env.get("ROOM_KEY_HANDOVER", "0") != "1":
@@ -8232,7 +8294,7 @@ def _handover_api_active(env):
     return api_active
 
 
-def build_key_handover_hook(env, volumes):
+def build_key_handover_hook(env, volumes, gate=None):
     """The handover wrap hook, or raises. Imports the three modules after the sys.path line start_volumes uses."""
     if "/opt/pool-room/src" not in sys.path:
         sys.path.insert(0, "/opt/pool-room/src")
@@ -8267,10 +8329,11 @@ def build_key_handover_hook(env, volumes):
         build_wrap=handover_wrap.build_wrap,
         wipe=handover_wrap.wipe,
         log=log,
+        gate=gate,
     )
 
 
-def start_key_handover_route(env, store, ledger, volumes=None):
+def start_key_handover_route(env, store, ledger, volumes=None, gate=None):
     """POST /handover (step 2C-2a/2b). None unless ROOM_KEY_HANDOVER=1 and its modules load. If the wrap hook
     cannot be built, the route still serves and a request that passes every check answers 501."""
     if store is None:
@@ -8282,7 +8345,7 @@ def start_key_handover_route(env, store, ledger, volumes=None):
         return None
     hook = None
     try:
-        hook = build_key_handover_hook(env, volumes)
+        hook = build_key_handover_hook(env, volumes, gate)
     except Exception as exc:  # noqa: BLE001 any part failing leaves the default hook (501)
         print(f"room-receipts: key handover wrap NOT built: {type(exc).__name__}", flush=True)
     else:
@@ -8387,7 +8450,8 @@ def main() -> int:
     volumes = start_volumes(ledger, env)
     data_successor = start_data_successor(env)
     key_handover = start_key_handover(env)
-    key_handover_route = start_key_handover_route(env, key_handover, ledger, volumes)
+    handover_gate = start_handover_gate(env)
+    key_handover_route = start_key_handover_route(env, key_handover, ledger, volumes, handover_gate)
     if room_report_wanted():
         if ledger.sealed:
             ledger.room_reports = RoomReports(env.get("ROOM_ROOM_ATTEST_DIR") or DEFAULT_ROOM_ATTEST_DIR, ledger,
@@ -8412,6 +8476,7 @@ def main() -> int:
         srv.data_successor = data_successor
         srv.key_handover = key_handover
         srv.key_handover_route = key_handover_route
+        srv.handover_gate = handover_gate
         if ledger.room_reports is not None:
             ledger.room_reports.start(srv.api_get)
             print(f"room-receipts: in-room reports on: {ledger.room_reports.root}/<room>/{ROOM_REPORT_SOCKET}",
@@ -8425,6 +8490,7 @@ def main() -> int:
     tls.data_successor = data_successor
     tls.key_handover = key_handover
     tls.key_handover_route = key_handover_route
+    tls.handover_gate = handover_gate
     if ledger.room_reports is not None:
         ledger.room_reports.start(tls.api_get)
     plain = Server((host, int(port)), *args, attestation_only=True)
