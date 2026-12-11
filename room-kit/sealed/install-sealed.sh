@@ -200,12 +200,15 @@ SEALED_CTL=${SEALED_CTL:-$KIT/sealed/sealed-guest-ctl.sh}
 sealed_hotel_locked() { [ -f "${ROOM_DESTDIR:-}/etc/cathedral/restart-lock-$SEALED_NAME.env" ]; }
 sealed_guest_ctl() { "$SEALED_CTL" "$SEALED_NAME" "$1"; }
 sealed_unit() {
-  # $1 = stop | restart | disable-now
+  # $1 = stop | start | restart | disable-now
   if sealed_hotel_locked; then
-    sealed_guest_ctl "$1"
+    # sealed-guest-ctl has no start action; its restart on a stopped unit skips the rooms check and
+    # ends in systemctl start, so start maps to it.
+    if [ "$1" = start ]; then sealed_guest_ctl restart; else sealed_guest_ctl "$1"; fi
   else
     case "$1" in
       stop) systemctl stop "$UNIT" ;;
+      start) systemctl start "$UNIT" ;;
       restart) systemctl restart "$UNIT" ;;
       disable-now) systemctl disable --now "$UNIT" ;;
       *) echo "sealed: sealed_unit: bad action $1" >&2; exit 2 ;;
@@ -247,18 +250,6 @@ refuse_sealed_restart_with_rooms() {
 # LUKS token, not a side file, and never drop or strand workspaces without the
 # operator saying which (docs/SEALED_DATA_VOLUME.md).
 SEALED_DATA_POLICY=0x30000   # must match the policy in launch-guest.sh
-DATA_RESET=0
-DATA_ROLL_OK=0
-data_volume_restore_on_exit() {
-  # A reset roll is reversible until the new build's measurement checks: stop the
-  # guest, discard the fresh empty volume, and put the owner's volume back.
-  if [ "$DATA_RESET" = 1 ] && [ "$DATA_ROLL_OK" = 0 ] && [ -f "$SEALED_DIR/data.raw.prev" ]; then
-    sealed_unit stop 2>/dev/null || true
-    rm -f "$SEALED_DIR/data.raw"
-    mv -f "$SEALED_DIR/data.raw.prev" "$SEALED_DIR/data.raw"
-    log "data volume: roll not confirmed; restored the owner's volume from data.raw.prev"
-  fi
-}
 # Key handover run (HANDOVER_USED=1) that is not confirmed: put the old build back. data.raw is never
 # moved, copied or deleted here (a handover run has no data.raw.prev); the old build opens its slot 0.
 # Set by data_volume_new_build / the checks below; HANDOVER_WHY names what failed (one log line).
@@ -294,19 +285,33 @@ handover_rollback_on_exit() {
   else
     data_volume_handover_blob_clear 2>/dev/null || true
   fi
-  sealed_unit restart >/dev/null 2>&1 || started=0
+  sealed_unit start >/dev/null 2>&1 || started=0
   if [ "$started" = 1 ]; then
     log "data volume: handover NOT confirmed ($HANDOVER_WHY); the old image $(basename "$HANDOVER_OLD_IMG") is current again and the old build was started again (data.raw untouched)"
   else
     log "data volume: handover NOT confirmed ($HANDOVER_WHY); the old image $(basename "$HANDOVER_OLD_IMG") is current again but the old build could NOT be started again: start $UNIT by hand (data.raw untouched)"
   fi
 }
+DATA_RESET=0
+DATA_ROLL_OK=0
+data_volume_restore_on_exit() {
+  # A reset roll is reversible until the new build's measurement checks: stop the
+  # guest, discard the fresh empty volume, and put the owner's volume back.
+  if [ "$DATA_RESET" = 1 ] && [ "$DATA_ROLL_OK" = 0 ] && [ -f "$SEALED_DIR/data.raw.prev" ]; then
+    sealed_unit stop 2>/dev/null || true
+    rm -f "$SEALED_DIR/data.raw"
+    mv -f "$SEALED_DIR/data.raw.prev" "$SEALED_DIR/data.raw"
+    log "data volume: roll not confirmed; restored the owner's volume from data.raw.prev"
+  fi
+  # A handover run is another choice than a reset roll: this does nothing unless HANDOVER_USED=1 and not HANDOVER_OK.
+  handover_rollback_on_exit
+}
 # The owner record goes last, just before the lock is released with this process. With the VM
 # host ledger, its exit step runs before that, after the volume is back.
 if [ -n "${VM_LEDGER_ID:-}" ]; then
-  trap 'data_volume_restore_on_exit; handover_rollback_on_exit; vm_ledger_on_exit; snp_lock_release' EXIT
+  trap 'data_volume_restore_on_exit; vm_ledger_on_exit; snp_lock_release' EXIT
 else
-  trap 'data_volume_restore_on_exit; handover_rollback_on_exit; snp_lock_release' EXIT
+  trap 'data_volume_restore_on_exit; snp_lock_release' EXIT
 fi
 data_volume_launch_id() { # launch id of the build we are about to start: <host_data hex>
   python3 -c 'import hashlib,sys; print(hashlib.sha256((":".join(sys.argv[1:4])).encode()).hexdigest())' \
@@ -473,13 +478,9 @@ else
   # again at the next host start. The previous image is current again.
   log "MEASUREMENT DIFFERS: report $GOT, build $EXPECTED"
   HANDOVER_WHY="the measurement differs"
-  # A handover run keeps the unit enabled: the EXIT trap starts the old build again (all data is still
-  # there). Any other run leaves the unit off as before.
+  # A handover run keeps the unit on and the link to the exit rollback; other runs turn it off.
   [ "$HANDOVER_USED" = 1 ] || sealed_unit disable-now >/dev/null 2>&1 || true
-  # A handover run leaves the link to handover_rollback_on_exit (one place decides).
   [ "$HANDOVER_USED" = 1 ] || { [ -n "$PREV_IMG" ] && [ "$PREV_IMG" != "$IMG" ] && ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"; } || true
-  # The EXIT trap restores the owner's data volume from data.raw.prev (it also
-  # covers the early exits above, which the old manual restore here did not).
   exit 1
 fi
 if [ "${SEALED_MINER:-0}" = 1 ]; then

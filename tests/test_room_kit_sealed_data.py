@@ -1076,7 +1076,7 @@ fi
     (host.bin / "systemctl.real").chmod(0o755)
     sealed = host.tmp / "sealed"
     real.write_text(f"""#!{BASH}
-if [ "${{1:-}}" = restart ]; then
+if [ "${{1:-}}" = restart ] || [ "${{1:-}}" = start ]; then
   basename "$(readlink "{sealed}/images/current")" >> "$FAKE_STATE/links"; stat -c %i "{sealed}/data.raw" >> "$FAKE_STATE/inodes"
 fi
 exec "{host.bin}/systemctl.real" "$@"
@@ -1114,7 +1114,8 @@ def _assert_rolled_back(host: FakeHost, proc, images: Path, why: str) -> None:
     assert Path(os.readlink(images / "current")).name == "20260101T000000Z"         # the old image is current again
     assert "SEALED_HANDOVER_BLOB_FILE" not in (sealed / "sealed.env").read_text()   # blob line gone
     sysd = host.calls("systemctl")
-    assert sysd.count("systemctl.real restart room-sealed-sealed-1.service") == 2, sysd  # new build, then old build
+    assert sysd.count("systemctl.real restart room-sealed-sealed-1.service") == 1, sysd  # the new build
+    assert sysd.count("systemctl.real start room-sealed-sealed-1.service") == 1, sysd    # the rollback starts the old build
     assert "systemctl.real stop room-sealed-sealed-1.service" in sysd
     assert not any("disable" in c and "room-sealed-sealed-1" in c for c in sysd)     # the unit stays enabled
     assert "room-sealed-sealed-1.service" in (host.state / "active-units").read_text().split()
