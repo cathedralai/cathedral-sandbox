@@ -117,7 +117,7 @@ def make_hook(
             _thaw()
             return _fail("budget")
         state["stop"] = True
-        rc = quiesce("stop", (str(int(budget.step(60))),), budget.remaining() + 5)
+        rc = quiesce("stop", (str(max(1, int(budget.step(60)))),), budget.remaining() + 5)
         if rc == 10:  # the script undid its own stops
             _thaw()
             return _fail("stop")
@@ -126,6 +126,7 @@ def make_hook(
 
         if budget.expired():
             return _undo("rollback", "budget", "rollback")
+        state["close_started"] = True  # from here on an exception needs reopen, not rollback
         rc = quiesce("close", (), _CLOSE_S)  # never cut short by the budget once started
         if rc == 20:
             return _undo("rollback", "check", "rollback")
@@ -144,11 +145,11 @@ def make_hook(
         return (200, doc)  # agent stays frozen on purpose
 
     def hook(details, successor_pubkey, nonce):
-        state = {"frozen": False, "stop": False, "closed": False}
+        state = {"frozen": False, "stop": False, "close_started": False, "closed": False}
         try:
             answer = _run(details, successor_pubkey, nonce, state)
         except Exception:
-            if state["closed"]:
+            if state["closed"] or state["close_started"]:
                 _q("reopen", (), _ROLLBACK_S)
             elif state["stop"]:
                 _q("rollback", (), _ROLLBACK_S)

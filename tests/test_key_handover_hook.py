@@ -280,7 +280,30 @@ def test_stop_exception():
 def test_close_exception():
     e = Env({"close": RuntimeError("x")})
     assert e.run() == (500, {"error": "handover_failed"})
-    assert e.calls[-3:] == ["close", "rollback", "thaw"]
+    assert e.calls[-3:] == ["close", "reopen", "thaw"]
+    assert "rollback" not in e.calls
+    assert e.calls.count("thaw") == 1
+
+
+def test_stop_seconds_never_zero():
+    seen = []
+    e = Env()
+    orig = e.quiesce
+
+    def q(sub, args, t):
+        seen.append((sub, args))
+        return orig(sub, args, t)
+
+    e.quiesce = q
+    orig_f = e.freeze
+
+    def f(timeout_s=None):
+        e.clock.t += 119.6  # leaves 0.4 s of the 120 s budget
+        return orig_f(timeout_s)
+
+    e.freeze = f
+    e.run()
+    assert ("stop", ("1",)) in seen
 
 
 def test_doc_build_exception_after_close_ok():
@@ -293,10 +316,10 @@ def test_doc_build_exception_after_close_ok():
 
 
 def test_cleanup_raises_too():
-    e = Env({"close": RuntimeError("x"), "rollback": RuntimeError("y")})
+    e = Env({"close": RuntimeError("x"), "reopen": RuntimeError("y")})
     e.thaw_exc = RuntimeError("z")
     assert e.run() == (500, {"error": "handover_failed"})
-    assert e.calls[-3:] == ["close", "rollback", "thaw"]
+    assert e.calls[-3:] == ["close", "reopen", "thaw"]
 
 
 def test_reopen_and_thaw_raise_after_doc_failure():
