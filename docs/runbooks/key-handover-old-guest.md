@@ -45,7 +45,7 @@ Columns: units = room units running? Volume open = the data volume is mounted? F
 | ... stage `rollback` | Putting units back failed (or a rollback after a failed close failed). | some NOT running | usually yes | no (thawed) | NO | Guest restart (section 5). Rooms are already zero. |
 | ... stage `check` | The quiet check or the unmount failed: something still holds the disk. The volume and the bind were put back. | running (rolled back) | yes | no (thawed) | yes, after you find who holds it | Read the quiesce log lines (unit names, `pid N holds ...`). New nonce. |
 | ... stage `close` | `cryptsetup close` failed (or the exit code was odd and `reopen` worked). The volume was put back. | running (rolled back) | yes | no (thawed) | yes | New nonce. If it repeats, tell engineering. |
-| ... stage `broken` | Put back failed too (script exit 22), or `reopen` failed, or a timed-out script left a child running (answer 125: not proved gone, so the hook did no rollback or reopen). Status file says `broken`. | stopped | maybe not | no (thawed) | NO | Prove the disk is on the old guest only, then restart the guest from the host (section 5). |
+| ... stage `broken` | Put back failed too (script exit 22), or `reopen` failed, or a timed-out script left a child running (answer 125: not proved gone, so the hook did no rollback or reopen). Status file says `broken`; for 125 the hook writes it through `mark-broken`, and if that write failed too the file can be stale (trust the log line, not the file). | stopped | maybe not | no (thawed) | NO | Prove the disk is on the old guest only, then restart the guest from the host (section 5). |
 | 500 handover_failed | An error nobody planned for (inside the hook, or `decide()` did not give a good key and nonce). The hook tried to undo whatever it had done. | unknown | unknown | no | only after you read the health state | Read the health state. `open`: new nonce. `handed_over` or `broken`: guest restart. |
 | 403 {error: code} | `decide()` refused. One of: nonce_unknown, nonce_expired, approval_invalid, hotel_mismatch, source_unapproved, window_invalid, release_stale, measurement_unapproved, chip_mismatch, attestation_invalid, binding_mismatch, statement_invalid, challenge_mismatch, key_invalid. Nothing touched. | running | yes | no | yes | Fix the cause the code names (for example a new signed statement for `release_stale`). New nonce. |
 
@@ -77,6 +77,10 @@ Not yet run on a hotel.
 
 When the stage is `broken`: the units stay stopped, the status file says `broken`, and the hook does not try a
 rollback or a reopen. The step is the same guest restart from the host.
+
+For exit 22 the script wrote the status. For answer 125 the script was killed, so the hook writes the status through
+the `mark-broken` verb (one status write, nothing else). If that write failed too, the log line has
+`mark_broken_failed` and the status file can be stale (it may still say `open`): trust the log line, not the file.
 
 After the restart check, from the host:
 1. the data volume is mounted (status file says `open`, not `handed_over` or `broken`);

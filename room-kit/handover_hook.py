@@ -127,11 +127,20 @@ def make_hook(
     def _fail(stage):
         return hp.QUIESCE_FAILED(stage)
 
+    def _broken_125():
+        """Answer 125 (a killed step may have left a process running): thaw once, ask the script to write status
+        broken (the script did not get to), stage broken. The answer of mark-broken does not change the stage. No
+        rollback and no reopen."""
+        _thaw()
+        if _q("mark-broken", (), 15) != 0:
+            _log("mark_broken_failed")
+        return _fail("broken")
+
     def _undo(name, stage_if_ok, stage_if_bad):
         r = _q(name, (), _ROLLBACK_S)
-        _thaw()
         if r == 125:  # children may still run
-            return _fail("broken")
+            return _broken_125()
+        _thaw()
         return _fail(stage_if_ok if r == 0 else stage_if_bad)
 
     def _run(details, successor_pubkey, nonce, state):
@@ -171,8 +180,7 @@ def make_hook(
             _thaw()
             return _fail("stop")
         if rc == 125:  # children of the script may still run: no rollback
-            _thaw()
-            return _fail("broken")
+            return _broken_125()
         if rc != 0:
             return _undo("rollback", "stop", "rollback")
 
@@ -184,11 +192,15 @@ def make_hook(
             return _undo("rollback", "check", "rollback")
         if rc == 21:
             return _undo("rollback", "close", "rollback")
-        if rc in (22, 125):  # broken (22) or children still running (125): no rollback, no reopen
+        if rc == 125:  # children still running: no rollback, no reopen
+            return _broken_125()
+        if rc == 22:  # the script wrote status broken itself: no rollback, no reopen
             _thaw()
             return _fail("broken")
         if rc != 0:
             r = _q("reopen", (), _ROLLBACK_S)
+            if r == 125:
+                return _broken_125()
             _thaw()
             return _fail("close" if r == 0 else "broken")
         state["closed"] = True

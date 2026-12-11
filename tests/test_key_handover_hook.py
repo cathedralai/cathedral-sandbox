@@ -484,13 +484,13 @@ def test_run_quiesce_escaped_child_gives_125(tmp_path):
 
 def test_close_125_broken_no_reopen():
     e = Env({"close": 125})
-    check_fail(e, e.run(), ["stop", "close", "thaw"], "broken")
+    check_fail(e, e.run(), ["stop", "close", "thaw", "mark-broken"], "broken")
     assert "rollback" not in e.calls and "reopen" not in e.calls
 
 
 def test_stop_125_broken_no_rollback():
     e = Env({"stop": 125})
-    check_fail(e, e.run(), ["stop", "thaw"], "broken")
+    check_fail(e, e.run(), ["stop", "thaw", "mark-broken"], "broken")
     assert "rollback" not in e.calls
 
 
@@ -505,3 +505,44 @@ def test_cleanup_125_is_broken(sub, rcs):
     ans = e.run()
     assert ans == qf("broken")
     assert e.calls.count("thaw") == 1
+
+
+_125_PATHS = [
+    ("stop", {"stop": 125}, ["stop"]),
+    ("close", {"close": 125}, ["stop", "close"]),
+    ("rollback", {"stop": 11, "rollback": 125}, ["stop", "rollback"]),
+    ("rollback_after_close", {"close": 20, "rollback": 125}, ["stop", "close", "rollback"]),
+    ("reopen", {"close": 5, "reopen": 125}, ["stop", "close", "reopen"]),
+]
+
+
+@pytest.mark.parametrize("name,rcs,before", _125_PATHS, ids=[p[0] for p in _125_PATHS])
+def test_125_ends_with_one_mark_broken(name, rcs, before):
+    e = Env(rcs)
+    ans = e.run()
+    assert ans == qf("broken")
+    i = e.calls.index("freeze")
+    assert e.calls[i + 2:] == [*before, "thaw", "mark-broken"]
+    assert e.calls.count("thaw") == 1 and e.calls.count("mark-broken") == 1
+    assert e.calls.count("rollback") == before.count("rollback")
+    assert e.calls.count("reopen") == before.count("reopen")
+    assert e.logs == ["handover_quiesce_failed:broken"]
+
+
+@pytest.mark.parametrize("name,rcs,before", _125_PATHS, ids=[p[0] for p in _125_PATHS])
+@pytest.mark.parametrize("mb", [1, 125, 127, OSError("p")])
+def test_mark_broken_failure_keeps_stage_broken_and_is_not_retried(name, rcs, before, mb):
+    e = Env({**rcs, "mark-broken": mb})
+    ans = e.run()
+    assert ans == qf("broken")
+    assert e.calls.count("mark-broken") == 1
+    assert e.calls.count("thaw") == 1
+    assert e.calls[-1] == "mark-broken"
+    assert e.logs == ["mark_broken_failed", "handover_quiesce_failed:broken"]
+
+
+@pytest.mark.parametrize("rc,rcs", [(22, {"close": 22}), (10, {"stop": 10})])
+def test_exit_22_and_10_do_not_call_mark_broken(rc, rcs):
+    e = Env(rcs)
+    e.run()
+    assert "mark-broken" not in e.calls
