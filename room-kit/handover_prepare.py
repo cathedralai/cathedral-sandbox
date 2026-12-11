@@ -1,6 +1,6 @@
 """Key-handover successor, prepare step (piece 1). Pure logic: no HTTP, no disk, no logging, no wall clock.
 
-Holds ONE pending X25519 private key in memory for 60 s. prepare() makes it (through
+Holds ONE pending X25519 private key in memory for LIFE (300 s). prepare() makes it (through
 handover_successor.make_statement, the only place the receipt key signs) and returns the public parts
 only. take_private() hands the private key over once, for the matching nonce, then forgets it.
 
@@ -24,7 +24,11 @@ import handover_successor
 from cryptography.hazmat.primitives import serialization
 
 NONCE_LEN = 32
-LIFE = 60.0
+# The key must still be there when the old guest's 200 arrives. Worst case from prepare to receive:
+#   nonce life 60 s (handover_challenge) + old guest budget 120 s (handover_hook make_hook budget_seconds)
+#   + close 60 s (handover_hook._CLOSE_S, never cut short) + carry 30 s = 270 s. 300 s covers it.
+# Too short means: old guest closed, wrap nobody can open. A test fails if LIFE < that sum.
+LIFE = 300.0
 
 
 class PrepareError(Exception):

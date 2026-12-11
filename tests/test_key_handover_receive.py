@@ -76,29 +76,29 @@ def test_second_receive_fails_the_key_is_taken_once():
     hr.receive(wrap, NONCE, HOTEL, store, Clock())
     with pytest.raises(hr.ReceiveError) as e:
         hr.receive(wrap, NONCE, HOTEL, store, Clock())
-    assert code(e) == "wrap_unopenable"
+    assert code(e) == "key_unavailable"
 
 
 def test_nothing_prepared_fails_with_the_one_code():
     with pytest.raises(hr.ReceiveError) as e:
         hr.receive({}, NONCE, HOTEL, SpyStore(), Clock())
-    assert code(e) == "wrap_unopenable"
+    assert code(e) == "key_unavailable"
 
 
 def test_expired_key_fails_with_the_one_code():
     store, wrap, _ = setup()
     c = Clock()
-    c.t += 61
+    c.t += hp.LIFE + 1
     with pytest.raises(hr.ReceiveError) as e:
         hr.receive(wrap, NONCE, HOTEL, store, c)
-    assert code(e) == "wrap_unopenable"
+    assert code(e) == "key_unavailable"
 
 
 def test_wrong_nonce_fails_and_the_pending_key_stays():
     store, wrap, _ = setup()
     with pytest.raises(hr.ReceiveError) as e:
         hr.receive(wrap, b"\x09" * 32, HOTEL, store, Clock())
-    assert code(e) == "wrap_unopenable"
+    assert code(e) == "key_unavailable"
     assert bytes(hr.receive(wrap, NONCE, HOTEL, store, Clock())) == VOL
 
 

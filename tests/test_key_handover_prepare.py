@@ -1,4 +1,4 @@
-"""Key-handover successor prepare step: one pending key, 60 s, fake clock. No network, no disk."""
+"""Key-handover successor prepare step: one pending key, 300 s, fake clock. No network, no disk."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "room-kit"))
 
 import handover_challenge as hc
 import handover_decide as hd
+import handover_hook as hk
 import handover_prepare as hp
 
 KEY = Ed25519PrivateKey.from_private_bytes(b"\x05" * 32)
@@ -72,14 +73,21 @@ def test_only_one_pending_key_second_prepare_replaces_the_first():
     assert len(s.take_private(N2, Clock())) == 32
 
 
-def test_life_is_60_seconds_with_a_fake_clock():
+def test_life_covers_nonce_plus_hook_budget_plus_close_plus_carry():
+    import inspect
+
+    budget = inspect.signature(hk.make_hook).parameters["budget_seconds"].default
+    assert hp.LIFE >= inspect.signature(hc.ChallengeStore.__init__).parameters["ttl"].default + budget + hk._CLOSE_S + 30
+
+
+def test_life_is_LIFE_seconds_with_a_fake_clock():
     s = hp.PrepareStore()
     c = Clock()
     prep(s, N1, c)
-    c.t += 59.9
+    c.t += hp.LIFE - 0.1
     assert len(s.take_private(N1, c)) == 32
     prep(s, N1, c)
-    c.t += 60.0
+    c.t += hp.LIFE
     with pytest.raises(hp.PrepareError) as e:
         s.take_private(N1, c)
     assert code(e) == "key_unavailable"
@@ -118,7 +126,7 @@ def test_all_take_failures_look_the_same():
             s.take_private(nonce, c)
         msgs.add((type(e.value), str(e.value)))
     prep(s, N1, c)
-    c.t += 61
+    c.t += hp.LIFE + 1
     with pytest.raises(hp.PrepareError) as e:
         s.take_private(N1, c)
     msgs.add((type(e.value), str(e.value)))

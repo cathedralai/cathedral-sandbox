@@ -5,7 +5,8 @@ old guest sealed with handover_wrap.build_wrap, and returns the volume key as a 
 it and wipes it.
 
 - Every failure is one error type, ReceiveError, with one code word. Its text never holds a key, wrap, nonce
-  or exception text. Codes: wrap_unopenable, package_too_old.
+  or exception text. Codes: wrap_unopenable, key_unavailable, package_too_old.
+  key_unavailable = no pending key (expired, taken, replaced or wrong nonce); every other failure is wrap_unopenable.
 - The private key is wiped on every path (success, failure). Best effort, same rule as handover_wrap.wipe:
   Python may hold other copies (the bytes() passed to the open call, the cryptography object).
 - package_too_old is raised BEFORE the key is taken, so the pending key stays for a retry.
@@ -17,6 +18,7 @@ import hashlib
 import inspect
 import time
 
+import handover_prepare
 from cathedral import snapshot_seal
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -80,6 +82,8 @@ def receive(wrap, nonce, hotel, pending, clock=time.monotonic) -> bytearray:
         if not isinstance(key, bytes) or len(key) != KEY_LEN:
             raise ValueError
         return bytearray(key)
+    except handover_prepare.PrepareError as e:
+        raise ReceiveError("key_unavailable" if e.code == "key_unavailable" else "wrap_unopenable") from None
     except Exception:  # noqa: BLE001 - any failure becomes one code word, no detail
         raise ReceiveError("wrap_unopenable") from None
     finally:
