@@ -242,12 +242,32 @@ data_volume_restore_on_exit() {
     log "data volume: roll not confirmed; restored the owner's volume from data.raw.prev"
   fi
 }
+# Key handover run (HANDOVER_USED=1) that is not confirmed: put the old build back. data.raw is never
+# moved, copied or deleted here (a handover run has no data.raw.prev); the old build opens its slot 0.
+# Set by data_volume_new_build / the checks below; HANDOVER_WHY names what failed (one log line).
+HANDOVER_USED=0
+HANDOVER_OK=0
+HANDOVER_NEW_ID=""
+HANDOVER_WHY="the run ended before the handover was confirmed"
+handover_rollback_on_exit() {
+  [ "$HANDOVER_USED" = 1 ] && [ "$HANDOVER_OK" = 0 ] || return 0
+  local started=1
+  sealed_unit stop 2>/dev/null || true
+  { [ -z "${PREV_IMG:-}" ] || [ "$PREV_IMG" = "${IMG:-}" ] || ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"; } || true
+  data_volume_handover_blob_clear 2>/dev/null || true
+  sealed_unit restart >/dev/null 2>&1 || started=0
+  if [ "$started" = 1 ]; then
+    log "data volume: handover NOT confirmed ($HANDOVER_WHY); the previous image is current again and the old build was started again (data.raw untouched)"
+  else
+    log "data volume: handover NOT confirmed ($HANDOVER_WHY); the previous image is current again but the old build could NOT be started again: start $UNIT by hand (data.raw untouched)"
+  fi
+}
 # The owner record goes last, just before the lock is released with this process. With the VM
 # host ledger, its exit step runs before that, after the volume is back.
 if [ -n "${VM_LEDGER_ID:-}" ]; then
-  trap 'data_volume_restore_on_exit; vm_ledger_on_exit; snp_lock_release' EXIT
+  trap 'data_volume_restore_on_exit; handover_rollback_on_exit; vm_ledger_on_exit; snp_lock_release' EXIT
 else
-  trap 'data_volume_restore_on_exit; snp_lock_release' EXIT
+  trap 'data_volume_restore_on_exit; handover_rollback_on_exit; snp_lock_release' EXIT
 fi
 data_volume_launch_id() { # launch id of the build we are about to start: <host_data hex>
   python3 -c 'import hashlib,sys; print(hashlib.sha256((":".join(sys.argv[1:4])).encode()).hexdigest())' \
@@ -285,7 +305,16 @@ data_volume_handover_blob_clear() {
   { grep -v '^SEALED_HANDOVER_BLOB_FILE=' "$env" || true; } > "$tmp" \
     && chmod --reference="$env" "$tmp" && mv -f "$tmp" "$env" || { rm -f "$tmp"; return 1; }
 }
-HANDOVER_USED=0
+# Confirm step of a handover run: the guest writes its token entry only after it proved its own key, so the
+# volume must now name the new build as an owner. Bounded wait (default 24 x 5 s).
+handover_wait_owner() {
+  local i steps=${SEALED_HANDOVER_OWNER_WAIT_STEPS:-24}
+  for ((i = 0; i <= steps; i++)); do
+    [ "$(data_volume_owner_id "$HANDOVER_NEW_ID")" = "$HANDOVER_NEW_ID" ] && return 0
+    [ "$i" -lt "$steps" ] && sleep "${SEALED_HANDOVER_OWNER_WAIT_SLEEP:-5}"
+  done
+  return 1
+}
 data_volume_new_build() {
   { [ "${SEALED_DATA_GIB:-0}" != 0 ] && [ -f "$SEALED_DIR/data.raw" ]; } || return 0
   local new_hd_b64 new_hd_hex new_id owner_id choice
@@ -333,6 +362,7 @@ data_volume_new_build() {
       data_volume_handover_blob_set "$SEALED_HANDOVER_BLOB_FILE" \
         || { echo "sealed: could not write SEALED_HANDOVER_BLOB_FILE into $SEALED_DIR/sealed.env; nothing else was changed." >&2; exit 1; }
       HANDOVER_USED=1
+      HANDOVER_NEW_ID=$new_id
       rm -f "$SEALED_DIR/data-on-new-build"
       log "data volume: handover; the new build starts on the same data.raw with the handover blob (no reset, no data.raw.prev)"
       ;;
@@ -355,14 +385,21 @@ ATT=$SEALED_DIR/run/attestation.json
 rm -f "$ATT"
 for _ in $(seq 180); do
   if curl -fsS -m 5 -o "$ATT.part" "http://$SEALED_GUEST_IP:18090/room/attestation" 2>/dev/null; then mv "$ATT.part" "$ATT"; break; fi
-  systemctl is-active -q "$UNIT" || { echo "guest stopped; see journalctl -u $UNIT and the serial log" >&2; exit 1; }
+  systemctl is-active -q "$UNIT" || { HANDOVER_WHY="the guest stopped"; echo "guest stopped; see journalctl -u $UNIT and the serial log" >&2; exit 1; }
   sleep 5
 done
-[ -f "$ATT" ] || { echo "no attestation after 15 min; see the serial log" >&2; exit 1; }
+[ -f "$ATT" ] || { HANDOVER_WHY="no attestation after 15 min"; echo "no attestation after 15 min; see the serial log" >&2; exit 1; }
 GOT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["binding"]["measurement"])' "$ATT")
 cp "$ATT" "$IMG/attestation-$(date -u +%Y%m%dT%H%M%SZ).json"
 if [ "$GOT" = "$EXPECTED" ]; then
   log "measurement matches the build: $GOT"
+  # A matching measurement does not prove the rekey worked: a handover run is confirmed only when the
+  # volume also names the new build as an owner. Otherwise the EXIT trap puts the old build back.
+  if [ "$HANDOVER_USED" = 1 ]; then
+    HANDOVER_WHY="the data volume does not name the new build as an owner after the wait"
+    handover_wait_owner || { echo "sealed: handover not confirmed: the data volume does not name the new build as an owner" >&2; exit 1; }
+    HANDOVER_OK=1
+  fi
   # The roll is confirmed: keep the new (empty) data volume and leave the owner's
   # volume as data.raw.prev for the operator to remove once the new build is good.
   DATA_ROLL_OK=1
@@ -389,7 +426,10 @@ else
   # Do not serve a guest the operator cannot vouch for, and do not boot it
   # again at the next host start. The previous image is current again.
   log "MEASUREMENT DIFFERS: report $GOT, build $EXPECTED"
-  sealed_unit disable-now >/dev/null 2>&1 || true
+  HANDOVER_WHY="the measurement differs"
+  # A handover run keeps the unit enabled: the EXIT trap starts the old build again (all data is still
+  # there). Any other run leaves the unit off as before.
+  [ "$HANDOVER_USED" = 1 ] || sealed_unit disable-now >/dev/null 2>&1 || true
   [ -n "$PREV_IMG" ] && [ "$PREV_IMG" != "$IMG" ] && ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"
   # The EXIT trap restores the owner's data volume from data.raw.prev (it also
   # covers the early exits above, which the old manual restore here did not).

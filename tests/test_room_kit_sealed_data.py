@@ -1047,6 +1047,92 @@ def test_handover_choice_is_ignored_when_this_build_already_owns_the_volume(host
     assert (host.tmp / "sealed" / "data-on-new-build").exists()
 
 
+# ---------------------------------------------------------------- key handover (piece 9, second half)
+#
+# Confirm = measurement matches AND the volume names the new build as an owner. Not confirmed = the old
+# build is put back (image link, blob line, unit started again); data.raw is never moved or copied.
+
+def _handover_fakes(host: FakeHost, owner_at: int | None) -> Path:
+    """Fake host cryptsetup/systemctl for a handover run. The data volume's token names the new build as an
+    owner from the *owner_at*-th export on (None = never). Each export records whether sealed.env still had
+    the blob line; each restart records the image link and data.raw's inode."""
+    st = host.state
+    (st / "token.new").write_text(_token({"0": {"launch_id": _OTHER}, "1": {"launch_id": _NEW}}))
+    (host.bin / "cryptsetup").write_text(f"""#!{BASH}
+if [ "$1 $2" = "token export" ]; then
+  d=${{*: -1}}; n=$(cat "$FAKE_STATE/tokcalls" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$FAKE_STATE/tokcalls"
+  if grep -q '^SEALED_HANDOVER_BLOB_FILE=' "$SEALED_ENV_PATH"; then echo 1 >> "$FAKE_STATE/line-seen"; else echo 0 >> "$FAKE_STATE/line-seen"; fi
+  if [ -n "${{FAKE_OWNER_AT:-}}" ] && [ "$n" -ge "$FAKE_OWNER_AT" ]; then cat "$FAKE_STATE/token.new"; else cat "$d.token" 2>/dev/null || exit 1; fi
+fi
+""")
+    (host.bin / "cryptsetup").chmod(0o755)
+    real = host.bin / "systemctl"
+    (host.bin / "systemctl.real").write_text(real.read_text())
+    (host.bin / "systemctl.real").chmod(0o755)
+    sealed = host.tmp / "sealed"
+    real.write_text(f"""#!{BASH}
+if [ "${{1:-}}" = restart ]; then
+  basename "$(readlink "{sealed}/images/current")" >> "$FAKE_STATE/links"; stat -c %i "{sealed}/data.raw" >> "$FAKE_STATE/inodes"
+fi
+exec "{host.bin}/systemctl.real" "$@"
+""")
+    return st
+
+
+def _handover_roll(host: FakeHost, *, owner_at: int | None, **kw):
+    blob = _blob(host)
+    _handover_fakes(host, owner_at)
+    env = {"SEALED_ENV_PATH": str(host.tmp / "sealed" / "sealed.env"), "SEALED_HANDOVER_OWNER_WAIT_STEPS": "3",
+           "SEALED_HANDOVER_OWNER_WAIT_SLEEP": "0", "FAKE_NO_XTRACE": "1"}
+    if owner_at is not None:
+        env["FAKE_OWNER_AT"] = str(owner_at)
+    return _roll_with_env(host, choice="handover", sealed_extra={"SEALED_HANDOVER_BLOB_FILE": str(blob)},
+                          host_cryptsetup=False, **env, **kw)
+
+
+def test_confirmed_handover_clears_the_blob_line_only_after_the_owner_check(host: FakeHost) -> None:
+    proc, images = _handover_roll(host, owner_at=4)       # export 1 = before the choice, 2-3 = not yet, 4 = owner
+    assert proc.returncode == 0, proc.stderr[-3000:] + proc.stdout[-2000:]
+    sealed = host.tmp / "sealed"
+    seen = (host.state / "line-seen").read_text().split()
+    assert seen == ["1", "1", "1", "1"], seen              # the line (kept by this fixture's sealed.env) is there at every check
+    assert "data volume: handover confirmed" in proc.stdout
+    assert "SEALED_HANDOVER_BLOB_FILE" not in (sealed / "sealed.env").read_text()
+    assert Path(os.readlink(images / "current")).name == "20260102T000000Z"
+    assert (host.state / "links").read_text().split() == ["20260102T000000Z"]    # one start only
+    assert (sealed / "data.raw").read_bytes() == OWNER and not (sealed / "data.raw.prev").exists()
+
+
+def _assert_rolled_back(host: FakeHost, proc, images: Path, why: str) -> None:
+    sealed = host.tmp / "sealed"
+    assert proc.returncode == 1
+    assert Path(os.readlink(images / "current")).name == "20260101T000000Z"         # the old image is current again
+    assert "SEALED_HANDOVER_BLOB_FILE" not in (sealed / "sealed.env").read_text()   # blob line gone
+    sysd = host.calls("systemctl")
+    assert sysd.count("systemctl.real restart room-sealed-sealed-1.service") == 2, sysd  # new build, then old build
+    assert "systemctl.real stop room-sealed-sealed-1.service" in sysd
+    assert not any("disable" in c and "room-sealed-sealed-1" in c for c in sysd)     # the unit stays enabled
+    assert "room-sealed-sealed-1.service" in (host.state / "active-units").read_text().split()
+    lines = [ln for ln in proc.stdout.splitlines() if "handover NOT confirmed" in ln]
+    assert len(lines) == 1 and why in lines[0] and "the old build was started again" in lines[0], proc.stdout
+    # data.raw: never moved, copied or deleted (same inode at both starts; same bytes; no .prev)
+    assert len(set((host.state / "inodes").read_text().split())) == 1
+    assert (sealed / "data.raw").read_bytes() == OWNER and not (sealed / "data.raw.prev").exists()
+    assert (host.state / "links").read_text().split() == ["20260102T000000Z", "20260101T000000Z"]
+
+
+def test_handover_owner_check_never_true_rolls_back_to_the_old_build(host: FakeHost) -> None:
+    proc, images = _handover_roll(host, owner_at=None)
+    assert "handover confirmed" not in proc.stdout
+    _assert_rolled_back(host, proc, images, "does not name the new build as an owner")
+
+
+def test_handover_with_a_different_measurement_rolls_back_to_the_old_build(host: FakeHost) -> None:
+    proc, images = _handover_roll(host, owner_at=2, measurement="ee" * 48)
+    assert "MEASUREMENT DIFFERS" in proc.stdout and "handover confirmed" not in proc.stdout
+    _assert_rolled_back(host, proc, images, "the measurement differs")
+
+
 def _tree(root: Path, base: Path) -> dict:
     import re as _re
     out = {}
@@ -1070,6 +1156,8 @@ def _tree(root: Path, base: Path) -> dict:
 ])
 def test_without_a_handover_choice_the_new_script_is_the_old_script(tmp_path: Path, name: str, kwargs: dict) -> None:
     """The script before this change and this one, side by side on the default paths."""
+    # The fixture is the installer BEFORE the handover choice. When install-sealed.sh changes on purpose later,
+    # refresh the fixture the same way (copy the script as it was before that change) or retire this test.
     old_text = (Path(__file__).parent / "fixtures" / "install-sealed-before-handover-choice.sh").read_text()
     results = []
     for label in ("old", "new"):
