@@ -1005,19 +1005,23 @@ def _roll_with_env(host: FakeHost, *, choice: str, sealed_extra: dict, token_lau
 
 def test_handover_with_a_blob_proceeds_and_the_launch_env_has_the_blob(host: FakeHost) -> None:
     blob = _blob(host)
-    real = host.bin / "systemctl"
-    (host.bin / "systemctl.real").write_text(real.read_text())
-    (host.bin / "systemctl.real").chmod(0o755)
-    real.write_text(f"#!{BASH}\n" 'if [ "${1:-}" = restart ]; then cp "$SEALED_ENV_PATH" "$FAKE_STATE/sealed.env.at-restart"; fi\n'
-                    f'exec "{host.bin}/systemctl.real" "$@"\n')
+    # The fake that writes the slot-1 entry (owner from the 2nd export on), so the run is confirmed; the
+    # restart hook below copies the env file at the restart on top of that fake's systemctl.
+    _handover_fakes(host, owner_at=2)
+    wrap = host.bin / "systemctl"
+    lines = wrap.read_text().split("\n", 1)
+    wrap.write_text(lines[0] + "\n" + 'if [ "${1:-}" = restart ]; then cp "$SEALED_ENV_PATH" "$FAKE_STATE/sealed.env.at-restart"; fi\n' + lines[1])
     proc, _ = _roll_with_env(host, choice="handover", sealed_extra={"SEALED_HANDOVER_BLOB_FILE": str(blob)},
-                             SEALED_ENV_PATH=str(host.tmp / "sealed" / "sealed.env"))
-    assert proc.returncode == 0, proc.stderr[-3000:]
+                             host_cryptsetup=False, SEALED_ENV_PATH=str(host.tmp / "sealed" / "sealed.env"),
+                             FAKE_OWNER_AT="2", SEALED_HANDOVER_OWNER_WAIT_STEPS="3", SEALED_HANDOVER_OWNER_WAIT_SLEEP="0",
+                             FAKE_NO_XTRACE="1")
+    assert proc.returncode == 0, proc.stderr[-3000:] + proc.stdout[-2000:]
     sealed = host.tmp / "sealed"
     # Same data.raw, no reset, no prev, choice consumed.
     assert (sealed / "data.raw").read_bytes() == OWNER and not (sealed / "data.raw.prev").exists()
     assert not (sealed / "data-on-new-build").exists()
     assert "systemctl.real restart room-sealed-sealed-1.service" in host.calls("systemctl")
+    assert "data volume: handover confirmed" in proc.stdout
     # At the restart, the file launch-guest.sh sources named the blob (one line, value intact).
     at = host.state / "sealed.env.at-restart"
     out = subprocess.run([BASH, "-c", f'set -e; source "{at}"; printf %s "$SEALED_HANDOVER_BLOB_FILE"'], capture_output=True, text=True)
@@ -1030,8 +1034,9 @@ def test_handover_with_a_blob_proceeds_and_the_launch_env_has_the_blob(host: Fak
     assert (sealed / "sealed.env").stat().st_mode & 0o777 == (host.tmp / "sealed.env").stat().st_mode & 0o777
 
 
-def test_handover_with_an_unconfirmed_measurement_leaves_the_data_and_the_line(host: FakeHost) -> None:
-    # Rollback of a handover is the next task; this one only must not touch data.raw.
+def test_handover_with_an_unconfirmed_measurement_rolls_back_and_leaves_the_data(host: FakeHost) -> None:
+    # The run is rolled back (the old build is started again, see the rollback tests below); here: data.raw
+    # is not moved, replaced or turned into a data.raw.prev.
     blob = _blob(host)
     proc, _ = _roll_with_env(host, choice="handover", sealed_extra={"SEALED_HANDOVER_BLOB_FILE": str(blob)}, measurement="ee" * 48)
     assert proc.returncode == 1 and "MEASUREMENT DIFFERS" in proc.stdout
@@ -1131,6 +1136,112 @@ def test_handover_with_a_different_measurement_rolls_back_to_the_old_build(host:
     proc, images = _handover_roll(host, owner_at=2, measurement="ee" * 48)
     assert "MEASUREMENT DIFFERS" in proc.stdout and "handover confirmed" not in proc.stdout
     _assert_rolled_back(host, proc, images, "the measurement differs")
+
+
+def _plant_old_env(host: FakeHost, text: str) -> None:
+    """Plant sealed.env.before-handover after _roll has laid out the sealed dir (section 4 is not in the slice)."""
+    orig = host.run
+
+    def run(script, *args, env=None):
+        def inner(script_, *a, env=None):
+            sealed = host.tmp / "sealed"
+            (sealed / "sealed.env.before-handover").write_text(text)
+            (sealed / "sealed.env.before-handover").chmod(0o600)
+            return orig(script_, *a, env=env)
+        return inner(script, *args, env=env)
+
+    host.run = run
+
+
+def _record_write_units(host: FakeHost, exit_code: int = 0) -> None:
+    stub = host.kit / "sealed" / "write-units.sh"
+    stub.write_text(f'#!{BASH}\necho "$1 $(cat "$1" | md5sum | cut -c1-32)" >> "{host.state}/write-units-calls"\nexit {exit_code}\n')
+    stub.chmod(0o755)
+
+
+def test_handover_on_a_locked_hotel_is_refused_before_anything_starts(host: FakeHost) -> None:
+    lock_dir = host.root / "etc" / "cathedral"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    (lock_dir / "restart-lock-sealed-1.env").write_text("BROKER_URL=http://127.0.0.1:9\nGUARD_KEY_FILE=/dev/null\n")
+    _record_write_units(host)
+    blob = _blob(host)
+    proc, images = _roll_with_env(host, choice="handover", sealed_extra={"SEALED_HANDOVER_BLOB_FILE": str(blob)}, FAKE_NO_XTRACE="1")
+    sealed = host.tmp / "sealed"
+    assert proc.returncode == 1
+    assert proc.stderr.strip().splitlines()[-1] == "sealed: key handover is not built for a locked hotel yet"
+    assert "handover NOT confirmed" not in proc.stdout                      # no rollback
+    assert not [c for c in host.calls("systemctl") if "restart" in c or "stop" in c]  # nothing started or stopped
+    assert not (host.state / "write-units-calls").exists()
+    assert (sealed / "sealed.env").read_text() == (host.tmp / "sealed.env").read_text()   # as after section 4
+    assert os.readlink(images / "current") == "20260102T000000Z"
+    assert (sealed / "data.raw").read_bytes() == OWNER and (sealed / "data-on-new-build").exists()
+
+
+def test_rollback_puts_the_old_sealed_env_back_and_writes_the_units_again(host: FakeHost) -> None:
+    _record_write_units(host)
+    old_env = 'SEALED_VCPUS="2"\nSEALED_CPU_MODEL="EPYC-Milan"\n# the old settings\n'
+    _plant_old_env(host, old_env)
+    proc, images = _handover_roll(host, owner_at=None)
+    sealed = host.tmp / "sealed"
+    assert proc.returncode == 1
+    assert (sealed / "sealed.env").read_bytes() == old_env.encode()          # byte-equal to the old file, blob line gone
+    assert (sealed / "sealed.env").stat().st_mode & 0o777 == 0o600
+    assert not (sealed / "sealed.env.before-handover").exists()
+    calls = (host.state / "write-units-calls").read_text().splitlines()
+    assert len(calls) == 1 and calls[0].startswith(str(sealed / "sealed.env") + " ")
+    assert Path(os.readlink(images / "current")).name == "20260101T000000Z"
+    assert len(set((host.state / "inodes").read_text().split())) == 1
+    assert (sealed / "data.raw").read_bytes() == OWNER and not (sealed / "data.raw.prev").exists()
+    assert "the old build was started again" in proc.stdout
+
+
+def test_rollback_goes_on_when_write_units_fails_on_the_old_sealed_env(host: FakeHost) -> None:
+    _record_write_units(host, exit_code=1)
+    _plant_old_env(host, 'SEALED_VCPUS="2"\n')
+    proc, _ = _handover_roll(host, owner_at=None)
+    assert proc.returncode == 1
+    assert "write-units.sh failed on the old sealed.env" in proc.stdout
+    assert "the old build was started again" in proc.stdout
+    assert (host.tmp / "sealed" / "sealed.env").read_text() == 'SEALED_VCPUS="2"\n'
+
+
+def test_confirmed_handover_keeps_sealed_env_before_handover_and_names_it(host: FakeHost) -> None:
+    _record_write_units(host)
+    _plant_old_env(host, 'SEALED_VCPUS="2"\n')
+    proc, _ = _handover_roll(host, owner_at=4)
+    sealed = host.tmp / "sealed"
+    assert proc.returncode == 0, proc.stderr[-3000:] + proc.stdout[-2000:]
+    assert (sealed / "sealed.env.before-handover").read_text() == 'SEALED_VCPUS="2"\n'   # not deleted
+    line = [ln for ln in proc.stdout.splitlines() if "handover confirmed" in ln]
+    assert len(line) == 1 and str(sealed / "sealed.env.before-handover") in line[0]
+    assert not (host.state / "write-units-calls").exists()                  # no rollback, no second write
+
+
+def test_section_4_keeps_the_installed_sealed_env_only_for_a_handover_choice(tmp_path: Path) -> None:
+    text = (Path(__file__).resolve().parents[1] / "room-kit" / "sealed" / "install-sealed.sh").read_text()
+    start = text.index("HANDOVER_ENV_COPY=")
+    func = text[start:text.index("# ---------------------------------------------------------------- 1. assess")]
+    assert text.index("\nhandover_save_env\n") < text.index('install -m 0600 "$ENV_FILE" "$SEALED_DIR/sealed.env"')
+    d = tmp_path / "s"
+    d.mkdir()
+    for choice, copied in (("handover", True), ("reset", False), (None, False)):
+        for f in d.iterdir():
+            f.unlink()
+        (d / "sealed.env").write_text("OLD\n")
+        (d / "sealed.env").chmod(0o640)
+        if choice:
+            (d / "data-on-new-build").write_text(choice + "\n")
+        subprocess.run([BASH, "-c", f'set -euo pipefail; SEALED_DIR="{d}"; {func}\nhandover_save_env'], check=True)
+        copy = d / "sealed.env.before-handover"
+        assert copy.exists() is copied
+        if copied:
+            assert copy.read_text() == "OLD\n" and copy.stat().st_mode & 0o777 == 0o640
+    # No installed sealed.env: a stale copy is removed.
+    (d / "sealed.env").unlink()
+    (d / "data-on-new-build").write_text("handover\n")
+    (d / "sealed.env.before-handover").write_text("STALE\n")
+    subprocess.run([BASH, "-c", f'set -euo pipefail; SEALED_DIR="{d}"; {func}\nhandover_save_env'], check=True)
+    assert not (d / "sealed.env.before-handover").exists()
 
 
 def _tree(root: Path, base: Path) -> dict:

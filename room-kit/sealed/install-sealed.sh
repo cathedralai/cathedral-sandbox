@@ -24,6 +24,22 @@ log() { echo "[sealed] $*"; }
 [[ "${SEALED_NAME:-}" =~ ^[a-z0-9][a-z0-9-]{0,58}$ ]] || { echo "SEALED_NAME must match ^[a-z0-9][a-z0-9-]{0,58}$ (59 bytes max)" >&2; exit 1; }
 UNIT=room-sealed-$SEALED_NAME.service
 SNP_MEASURE_VERSION=0.0.12
+# Key handover (piece 9): section 4 writes the new sealed.env (SEALED_VCPUS, SEALED_CPU_MODEL: part of the
+# measurement line) before the choice is read. When the choice file says handover, keep the installed one as
+# sealed.env.before-handover so a rollback puts the old settings back, not only the old image. Read-only
+# look at the choice file; the real decision stays in data_volume_new_build. An older copy is overwritten;
+# with no installed sealed.env a stale copy is removed (it would not belong to this run).
+HANDOVER_ENV_COPY=$SEALED_DIR/sealed.env.before-handover
+handover_save_env() {
+  local choice=""
+  [ -f "$SEALED_DIR/data-on-new-build" ] && choice=$(tr -d ' \r\n' < "$SEALED_DIR/data-on-new-build")
+  [ "$choice" = handover ] || return 0
+  if [ -f "$SEALED_DIR/sealed.env" ]; then
+    cp -p "$SEALED_DIR/sealed.env" "$HANDOVER_ENV_COPY"
+  else
+    rm -f "$HANDOVER_ENV_COPY"
+  fi
+}
 
 # ---------------------------------------------------------------- 1. assess
 [ "$(cat /sys/module/kvm_amd/parameters/sev_snp 2>/dev/null)" = Y ] || { echo "SEV-SNP is not enabled in kvm_amd" >&2; exit 1; }
@@ -169,6 +185,7 @@ if [ "${SEALED_ROOM_IMAGE_CACHE:-0}" = 1 ]; then
     || log "image cache: install FAILED; the hotel still installs and pulls every image as before (see the lines above)"
 fi
 install -m 0644 "$KIT/sealed/guest-constants.sh" "$KIT/sealed/host-lock.sh" -t "$SEALED_DIR/"
+handover_save_env
 # A rerun may pass the installed copy itself.
 [ "$ENV_FILE" -ef "$SEALED_DIR/sealed.env" ] || install -m 0600 "$ENV_FILE" "$SEALED_DIR/sealed.env"
 "$KIT/sealed/write-units.sh" "$SEALED_DIR/sealed.env"
@@ -254,7 +271,16 @@ handover_rollback_on_exit() {
   local started=1
   sealed_unit stop 2>/dev/null || true
   { [ -z "${PREV_IMG:-}" ] || [ "$PREV_IMG" = "${IMG:-}" ] || ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"; } || true
-  data_volume_handover_blob_clear 2>/dev/null || true
+  if [ -f "$HANDOVER_ENV_COPY" ]; then
+    # The old settings (and with them no blob line) come back, and the units are written from them again.
+    # The host scripts (launch-guest.sh, host-net.sh, sealed-guest-ctl.sh) stay the new kit's, as on the
+    # "measurement differs" path.
+    mv -f "$HANDOVER_ENV_COPY" "$SEALED_DIR/sealed.env" || true
+    "$KIT/sealed/write-units.sh" "$SEALED_DIR/sealed.env" >/dev/null 2>&1 \
+      || log "data volume: handover rollback: write-units.sh failed on the old sealed.env; check $UNIT"
+  else
+    data_volume_handover_blob_clear 2>/dev/null || true
+  fi
   sealed_unit restart >/dev/null 2>&1 || started=0
   if [ "$started" = 1 ]; then
     log "data volume: handover NOT confirmed ($HANDOVER_WHY); the previous image is current again and the old build was started again (data.raw untouched)"
@@ -328,6 +354,12 @@ data_volume_new_build() {
   [ -f "$SEALED_DIR/data-on-new-build" ] && choice=$(tr -d ' \r\n' < "$SEALED_DIR/data-on-new-build")
   # handover needs a blob that is a file. Checked here, before launch-guest.sh, which would stop on the
   # same bad name with its own two lines. Any other choice (or none) goes on exactly as before.
+  # Version 1 of the handover is for unlocked hotels only (the host script refuses a locked one at its start).
+  # Nothing has run yet (HANDOVER_USED is 0), so this exit starts no rollback.
+  if [ "$choice" = handover ] && sealed_hotel_locked; then
+    echo "sealed: key handover is not built for a locked hotel yet" >&2
+    exit 1
+  fi
   if [ "$choice" = handover ] && { [ -z "${SEALED_HANDOVER_BLOB_FILE:-}" ] || [ ! -f "$SEALED_HANDOVER_BLOB_FILE" ]; }; then
     echo "sealed: choice handover needs SEALED_HANDOVER_BLOB_FILE to name an existing file; nothing was changed." >&2
     exit 1
@@ -405,7 +437,7 @@ if [ "$GOT" = "$EXPECTED" ]; then
   DATA_ROLL_OK=1
   # A handover's blob line is for this one boot; a later start must not read it again.
   if [ "$HANDOVER_USED" = 1 ]; then
-    data_volume_handover_blob_clear && log "data volume: handover confirmed; SEALED_HANDOVER_BLOB_FILE removed from sealed.env" \
+    data_volume_handover_blob_clear && log "data volume: handover confirmed; SEALED_HANDOVER_BLOB_FILE removed from sealed.env$([ -f "$HANDOVER_ENV_COPY" ] && echo "; the old settings stay in $HANDOVER_ENV_COPY")" \
       || log "data volume: handover confirmed, but SEALED_HANDOVER_BLOB_FILE could not be removed from $SEALED_DIR/sealed.env; remove that line"
   fi
   [ "$DATA_RESET" = 1 ] && log "data volume: reset confirmed; the previous owner's volume is kept at $SEALED_DIR/data.raw.prev (remove it when the new build is vouched for)"
