@@ -1357,3 +1357,41 @@ def test_the_installer_adds_cryptsetup_to_the_host_packages_when_a_data_volume_i
     text = (SEALED / "install-sealed.sh").read_text()
     assert '[ "${SEALED_DATA_GIB:-0}" = 0 ] || command -v cryptsetup' in text and "need+=(cryptsetup-bin)" in text
     assert text.index("need+=(cryptsetup-bin)") < text.index('apt-get install -y -q')
+
+
+# ---------------------------------------------------------------- key handover: the rollback knows the old image
+#
+# A caller (roll.sh apply, the host script) links images/current to the NEW image before the installer runs,
+# so PREV_IMG equals IMG. The old image then comes from run/booted-image (launch-guest.sh writes it).
+
+def _plant_booted_image(host: FakeHost, name: str | None) -> None:
+    orig = host.run
+
+    def run(script, *args, env=None):
+        run_dir = host.tmp / "sealed" / "run"
+        if name is not None:
+            (run_dir / "booted-image").symlink_to(host.tmp / "sealed" / "images" / name)
+        return orig(script, *args, env=env)
+
+    host.run = run
+
+
+def test_handover_rollback_uses_the_booted_image_when_the_caller_flipped_current_first(host: FakeHost) -> None:
+    _plant_booted_image(host, "20260101T000000Z")
+    new_img = str(host.tmp / "sealed" / "images" / "20260102T000000Z")
+    proc, images = _handover_roll(host, owner_at=None, SLICE_PREV_IMG=new_img)     # PREV_IMG == IMG
+    assert Path(os.readlink(images / "current")).name == "20260101T000000Z"         # the OLD image is current again
+    assert (host.state / "links").read_text().split() == ["20260102T000000Z", "20260101T000000Z"]   # then started
+    lines = [ln for ln in proc.stdout.splitlines() if "handover NOT confirmed" in ln]
+    assert len(lines) == 1 and "20260101T000000Z" in lines[0] and "the old build was started again" in lines[0], proc.stdout
+
+
+def test_handover_with_no_known_old_image_exits_1_and_starts_nothing(host: FakeHost) -> None:
+    new_img = str(host.tmp / "sealed" / "images" / "20260102T000000Z")
+    proc, images = _handover_roll(host, owner_at=2, SLICE_PREV_IMG=new_img)        # no booted-image, PREV_IMG == IMG
+    assert proc.returncode == 1
+    assert proc.stderr.strip().splitlines()[-1] == "key handover: cannot tell the old build's image; nothing was started"
+    assert "handover NOT confirmed" not in proc.stdout                              # no rollback
+    assert not [c for c in host.calls("systemctl") if "restart" in c or "stop" in c]
+    sealed = host.tmp / "sealed"
+    assert (sealed / "data.raw").read_bytes() == OWNER and (sealed / "data-on-new-build").exists()

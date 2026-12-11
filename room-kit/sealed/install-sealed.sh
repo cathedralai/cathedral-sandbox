@@ -265,12 +265,25 @@ data_volume_restore_on_exit() {
 HANDOVER_USED=0
 HANDOVER_OK=0
 HANDOVER_NEW_ID=""
+HANDOVER_OLD_IMG=""   # the image the old build runs; set before HANDOVER_USED=1 (the rollback links it back)
 HANDOVER_WHY="the run ended before the handover was confirmed"
+# The rollback must know the old image. A caller (roll.sh apply, the host script) may have linked
+# images/current to the new image already, so PREV_IMG can equal IMG. The unit's own run folder names
+# the image the running guest booted (launch-guest.sh writes run/booted-image); another guest with its own
+# SEALED_RUN_DIR never overwrites it. Fallback: PREV_IMG when it differs from IMG. Called before HANDOVER_USED=1.
+handover_find_old_img() {
+  HANDOVER_OLD_IMG=$(readlink -f "$SEALED_DIR/run/booted-image" 2>/dev/null || true)
+  { [ -n "$HANDOVER_OLD_IMG" ] && [ -d "$HANDOVER_OLD_IMG" ]; } || HANDOVER_OLD_IMG=$(readlink -f "${PREV_IMG:-}" 2>/dev/null || true)
+  if [ -z "$HANDOVER_OLD_IMG" ] || [ ! -d "$HANDOVER_OLD_IMG" ] || [ "$HANDOVER_OLD_IMG" = "$(readlink -f "$IMG")" ]; then
+    echo "key handover: cannot tell the old build's image; nothing was started" >&2
+    return 1
+  fi
+}
 handover_rollback_on_exit() {
   [ "$HANDOVER_USED" = 1 ] && [ "$HANDOVER_OK" = 0 ] || return 0
   local started=1
   sealed_unit stop 2>/dev/null || true
-  { [ -z "${PREV_IMG:-}" ] || [ "$PREV_IMG" = "${IMG:-}" ] || ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"; } || true
+  ln -sfn "$HANDOVER_OLD_IMG" "$SEALED_DIR/images/current" || true
   if [ -f "$HANDOVER_ENV_COPY" ]; then
     # The old settings (and with them no blob line) come back, and the units are written from them again.
     # The host scripts (launch-guest.sh, host-net.sh, sealed-guest-ctl.sh) stay the new kit's, as on the
@@ -283,9 +296,9 @@ handover_rollback_on_exit() {
   fi
   sealed_unit restart >/dev/null 2>&1 || started=0
   if [ "$started" = 1 ]; then
-    log "data volume: handover NOT confirmed ($HANDOVER_WHY); the previous image is current again and the old build was started again (data.raw untouched)"
+    log "data volume: handover NOT confirmed ($HANDOVER_WHY); the old image $(basename "$HANDOVER_OLD_IMG") is current again and the old build was started again (data.raw untouched)"
   else
-    log "data volume: handover NOT confirmed ($HANDOVER_WHY); the previous image is current again but the old build could NOT be started again: start $UNIT by hand (data.raw untouched)"
+    log "data volume: handover NOT confirmed ($HANDOVER_WHY); the old image $(basename "$HANDOVER_OLD_IMG") is current again but the old build could NOT be started again: start $UNIT by hand (data.raw untouched)"
   fi
 }
 # The owner record goes last, just before the lock is released with this process. With the VM
@@ -364,6 +377,7 @@ data_volume_new_build() {
     echo "sealed: choice handover needs SEALED_HANDOVER_BLOB_FILE to name an existing file; nothing was changed." >&2
     exit 1
   fi
+  [ "$choice" != handover ] || handover_find_old_img || exit 1
   new_hd_b64=$(LAUNCH_PRINT_HOST_DATA=1 "$SEALED_DIR/launch-guest.sh" "$SEALED_DIR/sealed.env") \
     || { echo "sealed: could not compute the new build's HOST_DATA (launch-guest.sh)" >&2; exit 1; }
   new_hd_hex=$(python3 -c 'import base64,sys;print(base64.b64decode(sys.argv[1]).hex())' "$new_hd_b64")
@@ -462,7 +476,8 @@ else
   # A handover run keeps the unit enabled: the EXIT trap starts the old build again (all data is still
   # there). Any other run leaves the unit off as before.
   [ "$HANDOVER_USED" = 1 ] || sealed_unit disable-now >/dev/null 2>&1 || true
-  [ -n "$PREV_IMG" ] && [ "$PREV_IMG" != "$IMG" ] && ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"
+  # A handover run leaves the link to handover_rollback_on_exit (one place decides).
+  [ "$HANDOVER_USED" = 1 ] || { [ -n "$PREV_IMG" ] && [ "$PREV_IMG" != "$IMG" ] && ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"; } || true
   # The EXIT trap restores the owner's data volume from data.raw.prev (it also
   # covers the early exits above, which the old manual restore here did not).
   exit 1
