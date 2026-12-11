@@ -6066,14 +6066,13 @@ class Handler(BaseHTTPRequestHandler):
         if challenges is not None and path == KEY_HANDOVER_CHALLENGE_ROUTE:
             # Key handover step 2B (SEALED_ROOM_KEY_HANDOVER=1). Same bearer gate as /room/health and
             # /room/receipts. Off: this branch is never reached, the path falls through like any unknown one.
-            if self.command != "POST":
-                return self.reply(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
             if not self.authorized():
                 return self.reply(401, b'{"error":"unauthorized"}')
+            if self.command != "POST":
+                return self.reply(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
             nonce = challenges.issue(strict=True)
             if nonce is None:
-                return self.reply(429, canonical({"error": {"code": "challenge_limit",
-                                                          "message": "too many open challenges; retry later"}}))
+                return self.reply(429, b'{"error":"challenge_limit"}')
             return self.reply(200, canonical({"nonce": nonce.hex(), "ttl": int(challenges.ttl)}))
         if path == "/room/escape-plant-key":
             return self.handle_escape_plant_key(ledger)

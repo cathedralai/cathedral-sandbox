@@ -220,10 +220,10 @@ def _front(monkeypatch, env):
     return rr, srv, up
 
 
-def _post(srv, path, key=b"k" * 32):
+def _post(srv, path, key=b"k" * 32, method="POST"):
     c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
     h = {"Authorization": "Bearer " + key.decode()} if key else {}
-    c.request("POST", path, b"", h)
+    c.request(method, path, b"" if method == "POST" else None, h)
     r = c.getresponse()
     return r.status, r.read()
 
@@ -249,6 +249,9 @@ def test_flag_on_issue_auth_and_429_no_secret_in_logs(monkeypatch, capsys, caplo
     try:
         assert _post(srv, "/handover/challenge", key=None)[0] == 401
         assert _post(srv, "/handover/challenge", key=b"x" * 32)[0] == 401
+        # 401 comes before 405, like /room/health
+        assert _post(srv, "/handover/challenge", key=None, method="GET")[0] == 401
+        assert _post(srv, "/handover/challenge", method="GET")[0] == 405
         nonces = []
         for _ in range(4):
             status, body = _post(srv, "/handover/challenge")
@@ -256,7 +259,7 @@ def test_flag_on_issue_auth_and_429_no_secret_in_logs(monkeypatch, capsys, caplo
             assert status == 200 and len(bytes.fromhex(doc["nonce"])) == 32 and doc["ttl"] == 60
             nonces.append(doc["nonce"])
         status, body = _post(srv, "/handover/challenge")
-        assert status == 429 and json.loads(body)["error"]["code"] == "challenge_limit"
+        assert status == 429 and body == b'{"error":"challenge_limit"}'
         assert not any(n in body.decode() for n in nonces)
         seen = capsys.readouterr()
         logs = seen.out + seen.err + caplog.text
