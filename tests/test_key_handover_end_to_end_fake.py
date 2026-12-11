@@ -117,7 +117,7 @@ def test_full_run_from_check_to_done(w):
     r, rec, blob, modes = drive(w)       # the dry run `check` is the first stage of `run` (stage word "checked")
     s = seen(w, r)
     assert s["rc"] == 0, r.stdout + r.stderr
-    assert [x for x in re.findall(r"run: stage (\S+) at", r.stdout)] == ["checked", "h-up", "carried", "o-stopped", "proof", "flipped", "installing"]
+    assert [x for x in re.findall(r"run: stage (\S+) at", r.stdout)] == ["checked", "h-up", "carried", "o-stopped", "proof", "flipped", "installing", "confirm"]   # `done` is never written: the folder is gone at exit 0
     assert s["current"] == "new" and not s["started"] and not s["state_folder"]
     assert "key handover: done." in r.stdout and "run: confirmed" in r.stdout
     assert not w.blob().exists()
@@ -174,7 +174,7 @@ def test_d_confirm_finds_the_old_measurement_is_exit_3(w):
     r, rec, blob, _ = drive(w, "wrongm")
     s = seen(w, r)
     assert s["rc"] == 3, r.stdout + r.stderr
-    assert s["stage"] == "installing" and not s["state_folder"]
+    assert s["stage"] == "confirm" and not s["state_folder"]
     assert s["current"] == str(w.h.old_img) and s["started"]
     assert "does not give the new measurement" in r.stderr
     tr.way_back_done(w, r)
@@ -186,7 +186,7 @@ def test_e_confirm_finds_two_holders_is_exit_3(w):
     r, rec, blob, _ = drive(w, "twoholders")
     s = seen(w, r)
     assert s["rc"] == 3, r.stdout + r.stderr
-    assert s["stage"] == "installing" and not s["state_folder"]
+    assert s["stage"] == "confirm" and not s["state_folder"]
     assert s["current"] == str(w.h.old_img) and s["started"]
     assert "2 processes hold data.raw" in r.stderr
     tr.way_back_done(w, r)

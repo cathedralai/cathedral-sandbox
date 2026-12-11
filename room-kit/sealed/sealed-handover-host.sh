@@ -602,7 +602,7 @@ cmd_carry() {
 
 # ---------------------------------------------------------------- run: the way back, the stop of O, the proof (part c1)
 # State folder $SDIR/handover-run (0700): old-image, old-measurement, sealed.env (copy of the installed one, 0600), stage
-# (one word: checked, h-up, carried, o-stopped, proof, flipped, installing, done). Removed at exit 0, at exit 1 and after
+# (one word: checked, h-up, carried, o-stopped, proof, flipped, installing, confirm; `done` is only printed, the folder is gone by then). Removed at exit 0, at exit 1 and after
 # a confirmed way back. `check` refuses when it exists. Exit codes of `run`: 0 done; 1 refused, nothing changed on O;
 # 3 no handover, the old guest was restarted by this script and its old measurement is confirmed; 4 OPERATOR NEEDED.
 WRITE_UNITS=${HANDOVER_WRITE_UNITS:-$KIT/sealed/write-units.sh}
@@ -796,6 +796,7 @@ run_install() {
     run_way_back "$env" "the installer exited $rc"
   fi
   # Confirm before any cleanup: the new guest gives the NEW measurement, and exactly ONE process holds data.raw.
+  run_stage confirm   # `done` is never written: the state folder is removed at exit 0, so it could not be read
   guest_ip=$(envval "$env" SEALED_GUEST_IP); body=$RUN_DIR/n-attestation.json
   while [ "$i" -lt "$H_STEPS" ]; do
     if curl -sS --fail --max-time "$HTTP_TIMEOUT" --connect-timeout 5 -o "$body" "http://$guest_ip:18090/room/attestation" 2>/dev/null; then

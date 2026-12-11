@@ -111,12 +111,13 @@ start `key handover:`) go to stderr. Keep both.
 | `o-stopped` | The old guest's unit is stopped and no process holds `data.raw`. | Same. The unit is inactive. |
 | `proof` | The evidence line is in the system log (tag `cathedral-key-handover`). The LUKS header copy follows. | Plus `handover-run/luks-header` (600) once the copy is done. |
 | `flipped` | The new image is in `$SDIR/images/` (copied there if it was missing), the choice file is written, `images/current` points to the new image. | Plus `$SDIR/data-on-new-build` (text `handover`). |
-| `installing` | The installer runs as a child with the host lock. This is the last word written. | Plus `handover-run/installer.log`. The installer replaces the installed `sealed.env` with the new one. |
-| `confirm` | Not a stage word in the stage file. The script waits for the new guest's attestation to give the new measurement and exactly one holder. | Same as `installing`. Printed line: `run: confirmed: ...` |
-| `done` | Not a stage word in the stage file. Printed line: `key handover: done. ...` | Blob, header copy, choice file and state folder removed. |
+| `installing` | The installer runs as a child with the host lock. `confirm` follows when it exits 0. | Plus `handover-run/installer.log`. The installer replaces the installed `sealed.env` with the new one. |
+| `confirm` | Written just before the script waits for the new guest's attestation to give the new measurement and exactly one holder. This is the last word written. | Same as `installing`. Printed line when it passes: `run: confirmed: ...` |
+| `done` | Printed only (`key handover: done. ...`), never written: the state folder is removed at exit 0, so it cannot be read from disk. | Blob, header copy, choice file and state folder removed. |
 
-`confirm` and `done` are named in the plan that `check` prints, but `run` never writes them as stage words. During
-confirm the stage file still says `installing`.
+`done` is named in the plan that `check` prints, but `run` does not write it as a stage word. If confirm fails, the run takes
+the way back (exit 3 or 4); the last stage word printed is `confirm`. With exit 4 the state folder stays and its `stage` file says
+`installing` or `confirm`, whichever was reached.
 
 ## 5. The exit codes
 
