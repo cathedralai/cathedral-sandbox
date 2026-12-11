@@ -8544,6 +8544,7 @@ class KeyHandoverSuccessor:
                    "statement_sig": b64(got.signature), "binding": b64(canonical(ledger.binding)),
                    "boot_report": b64(ledger.report), "fresh_report": fresh["report_b64"], "certs": certs}
         except Exception:  # noqa: BLE001
+            self.store.discard(nonce)  # no answer went out: do not hold the one slot (first wins) for nothing
             return self._fail("prepare_failed")
         return 200, out
 

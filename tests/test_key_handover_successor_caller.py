@@ -163,9 +163,9 @@ def test_bearer_path_unchanged_and_credential_fields_are_ignored(monkeypatch):
     try:
         assert sr._prepare(srv)[0] == 200  # bearer, no credential
         cred = _cred()
-        assert sr._call(srv, "/handover/prepare", raw=_body(cred, nonce=sr.NONCE2.hex()))[0] == 200  # both
+        assert sr._call(srv, "/handover/prepare", raw=_body(cred, nonce=sr.NONCE2.hex()))[0] == 409  # both pass; the slot is taken (first wins)
         assert sr._call(srv, "/handover/prepare", raw=_body(cred, nonce=sr.NONCE2.hex(), extra=1))[0] == 400
-        assert sr._call(srv, "/handover/prepare", raw=b'{"nonce":"%s","approval":1}' % sr.NONCE.hex().encode())[0] == 200
+        assert sr._call(srv, "/handover/prepare", raw=b'{"nonce":"%s","approval":1}' % sr.NONCE.hex().encode())[0] == 409
         assert sr._call(srv, "/handover/prepare", {"nonce": sr.NONCE.hex()}, key=b"x" * 32)[0] == 401  # wrong bearer
         assert sr._call(srv, "/handover/prepare", raw=_body(cred), )[0] == 400  # no nonce: refused by the route
     finally:

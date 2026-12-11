@@ -283,14 +283,14 @@ def test_expired_key_is_410(monkeypatch):
         _stop(srv, up)
 
 
-def test_second_prepare_replaces_the_first(monkeypatch):
+def test_second_prepare_is_409_busy_and_the_first_key_still_receives(monkeypatch):
     rr, srv, up = _serve(monkeypatch, ON)
     try:
         first = _json(_prepare(srv, NONCE))
-        second = _json(_prepare(srv, NONCE2))
-        assert first["successor_pubkey"] != second["successor_pubkey"]
-        assert _receive(srv, _wrap_for(first, NONCE), NONCE)[0] == 410
-        assert _receive(srv, _wrap_for(second, NONCE2), NONCE2)[0] == 200
+        busy = _prepare(srv, NONCE2)
+        assert busy[0] == 409 and b"handover_busy" in busy[1]
+        assert _receive(srv, _wrap_for(first, NONCE), NONCE)[0] == 200
+        assert _prepare(srv, NONCE2)[0] == 200        # the slot is free again after the receive
     finally:
         _stop(srv, up)
 
@@ -375,6 +375,8 @@ def test_attest_failure_is_500_prepare_failed_without_detail(monkeypatch, capsys
         got = _prepare(srv)
         assert got == (500, b'{"error":"prepare_failed"}', None)
         assert b"SECRET" not in got[1] and "SECRET" not in "".join(srv.lines)
+        ledger.fail_attest = False
+        assert _prepare(srv, NONCE2)[0] == 200   # the failed prepare did not hold the one slot
     finally:
         _stop(srv, up)
 

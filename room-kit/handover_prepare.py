@@ -32,7 +32,7 @@ LIFE = 300.0
 
 
 class PrepareError(Exception):
-    """Only a code word: bad_nonce, bad_hotel, hotel_mismatch, prepare_failed, key_unavailable."""
+    """Only a code word: bad_nonce, bad_hotel, hotel_mismatch, prepare_failed, key_unavailable, handover_busy."""
 
     def __init__(self, code: str):
         super().__init__(code)
@@ -109,9 +109,20 @@ class PrepareStore:
             raise PrepareError("prepare_failed") from None
         with self._lock:
             now = clock()
-            self._drop()  # one pending key: the older one is replaced
+            if self._priv is not None and now >= self._exp:
+                self._drop()
+            if self._priv is not None:
+                _wipe(raw)  # first wins: a pending, unexpired key is never replaced (a copy of an approval cannot swap it)
+                raise PrepareError("handover_busy")
             self._nonce, self._priv, self._exp = nonce, raw, now + self._life
             return Prepared(pub, sig, rd, self._exp)
+
+    def discard(self, nonce) -> None:
+        """Drops the pending key when the nonce matches (a prepare whose answer could not be built). Never raises."""
+        with self._lock:
+            if self._priv is not None and isinstance(nonce, (bytes, bytearray)) and self._nonce is not None \
+                    and hmac.compare_digest(self._nonce, bytes(nonce)):
+                self._drop()
 
     def take_private(self, nonce, clock=time.monotonic) -> bytearray:
         """The 32 raw private key bytes, once, for the matching nonce. The caller wipes the bytearray."""

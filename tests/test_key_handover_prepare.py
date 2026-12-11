@@ -62,15 +62,39 @@ def test_private_key_matches_the_public_key():
     assert pub == p.x25519_pub
 
 
-def test_only_one_pending_key_second_prepare_replaces_the_first():
+def test_first_wins_second_prepare_is_busy_and_the_first_key_still_works():
     s = hp.PrepareStore()
-    a = prep(s, N1)
-    b = prep(s, N2)
-    assert a.x25519_pub != b.x25519_pub
+    c = Clock()
+    prep(s, N1, c)
+    for nonce in (N2, N1):
+        with pytest.raises(hp.PrepareError) as e:
+            prep(s, nonce, c)
+        assert code(e) == "handover_busy"
+    assert len(s.take_private(N1, c)) == 32          # the first key is untouched
     with pytest.raises(hp.PrepareError) as e:
-        s.take_private(N1, Clock())
+        s.take_private(N2, c)
     assert code(e) == "key_unavailable"
-    assert len(s.take_private(N2, Clock())) == 32
+
+
+def test_after_expiry_or_take_a_new_prepare_works():
+    s = hp.PrepareStore()
+    c = Clock()
+    prep(s, N1, c)
+    c.t += hp.LIFE
+    prep(s, N2, c)
+    assert len(s.take_private(N2, c)) == 32
+    prep(s, N1, c)                                    # taken: the slot is free again
+
+
+def test_discard_frees_the_slot_only_for_its_own_nonce():
+    s = hp.PrepareStore()
+    c = Clock()
+    prep(s, N1, c)
+    s.discard(N2)
+    with pytest.raises(hp.PrepareError):
+        prep(s, N2, c)
+    s.discard(N1)
+    prep(s, N2, c)
 
 
 def test_life_covers_nonce_plus_hook_budget_plus_close_plus_carry():
@@ -125,6 +149,7 @@ def test_all_take_failures_look_the_same():
         with pytest.raises(hp.PrepareError) as e:
             s.take_private(nonce, c)
         msgs.add((type(e.value), str(e.value)))
+    s.discard(N1)
     prep(s, N1, c)
     c.t += hp.LIFE + 1
     with pytest.raises(hp.PrepareError) as e:
@@ -137,8 +162,9 @@ def test_taken_and_replaced_keys_are_wiped():
     s = hp.PrepareStore()
     prep(s, N1)
     first = s._priv
-    prep(s, N2)
+    s.discard(N1)
     assert set(first) == {0}
+    prep(s, N2)
     out = s.take_private(N2, Clock())
     assert any(out)  # handed over live; the caller wipes it
     hp._wipe(out)
