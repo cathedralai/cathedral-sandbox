@@ -11,10 +11,12 @@ call log. Only the commands DockerGuestProvider uses are modelled.
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
 import os
 import stat
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -698,6 +700,30 @@ sys.exit(main(sys.argv[1:]))
 '''
 
 
+def _write_state_atomic(state_path: Path, state: dict[str, Any]) -> None:
+    """Write the state file so a reader sees the old file or the new one, never an empty one.
+
+    write_text truncates first; a reader that lands in that gap gets "" and
+    json.loads fails. Same pattern as the script: temp file, then os.replace.
+    """
+    tmp = Path(f"{state_path}.tmp-{os.getpid()}-{threading.get_ident()}")
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, state_path)
+
+
+def _rmw(method):
+    """Hold the script's ``<state>.lock`` flock across a read-modify-write, so a
+    script write and a test write cannot lose each other's change."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with open(f"{self.state_path}.lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class FakeDocker:
     def __init__(self, state_path: Path) -> None:
         self.state_path = state_path
@@ -706,13 +732,15 @@ class FakeDocker:
         return json.loads(self.state_path.read_text())
 
     def _save(self, state: dict[str, Any]) -> None:
-        self.state_path.write_text(json.dumps(state))
+        _write_state_atomic(self.state_path, state)
 
+    @_rmw
     def set(self, **behaviour: Any) -> None:
         state = self._load()
         state["behaviour"].update(behaviour)
         self._save(state)
 
+    @_rmw
     def add_image(self, ref: str, *, image_id: str | None = None, alias_of: str | None = None) -> None:
         state = self._load()
         if ref not in state["images"]:
@@ -723,6 +751,7 @@ class FakeDocker:
             state.setdefault("behaviour", {}).setdefault("image_aliases", {})[ref] = alias_of
         self._save(state)
 
+    @_rmw
     def forget_images(self) -> None:
         """A guest restart: the guest's images are gone, the host cache store stays."""
         state = self._load()
@@ -730,11 +759,13 @@ class FakeDocker:
         state["calls"] = []
         self._save(state)
 
+    @_rmw
     def set_image_id(self, ref: str, image_id: str) -> None:
         state = self._load()
         state.setdefault("behaviour", {}).setdefault("image_ids", {})[ref] = image_id
         self._save(state)
 
+    @_rmw
     def set_image_config(
         self,
         ref: str,
@@ -753,17 +784,20 @@ class FakeDocker:
             behaviour.setdefault("image_digests", {})[ref] = [repo_digest]
         self._save(state)
 
+    @_rmw
     def add_container(self, cid: str, *, name: str, labels: dict[str, str]) -> None:
         state = self._load()
         state["containers"][cid] = {"name": name, "labels": labels, "status": "running", "argv": []}
         self._save(state)
 
+    @_rmw
     def set_container(self, cid: str, **fields: Any) -> None:
         """Change a container as the daemon would see it (status, exit_code, oom_killed)."""
         state = self._load()
         state["containers"][cid].update(fields)
         self._save(state)
 
+    @_rmw
     def add_log(self, cid: str, stream: str, text: str, ns: int) -> None:
         """Append one entrypoint log line (AB#419) as the daemon would keep it."""
         state = self._load()
@@ -793,6 +827,7 @@ class FakeDocker:
     def calls(self) -> list[list[str]]:
         return self._load()["calls"]
 
+    @_rmw
     def mark(self, name: str) -> None:
         """Put a marker in the call log, so a test can order its own steps (for example a tar) among docker calls."""
         state = self._load()
@@ -878,7 +913,7 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
             fcntl.flock(lock, fcntl.LOCK_EX)
             state = json.loads(state_path.read_text())
             state.setdefault("registry_calls", []).append([image, registry_auth["username"] if registry_auth else ""])
-            state_path.write_text(json.dumps(state))
+            _write_state_atomic(state_path, state)
         rule = state["behaviour"].get("registry", {}).get(image)
         if rule is None:
             return True
@@ -903,7 +938,7 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
             if not behaviour.get("hub_down"):
                 digest = (behaviour.get("hub_digests") or {}).get(image) or fake_hub_digest(image)
                 behaviour.setdefault("hub_pins", {}).setdefault(digest, image)
-            state_path.write_text(json.dumps(state))
+            _write_state_atomic(state_path, state)
         if digest is None:
             raise SandboxOpError(
                 "image_pull_failed", 502, f"could not resolve {image} at registry-1.docker.io: URLError",
