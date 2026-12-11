@@ -17,8 +17,8 @@
 # `check` starts no guest, stops no guest, and writes nothing outside a temp folder it makes itself.
 # Parts b (the carry) and c (stop the old guest, proof, installer, cleanup) come later and start with
 # handover_check, the same function.
-# The carry's seams: HANDOVER_O_URL (default http://<old guest IP>:18090; a miner hotel's plain port serves the
-# attestation only, so the real run needs an https URL: part c), HANDOVER_O_TIMEOUT (/handover, default 200 s),
+# The carry's seams: HANDOVER_O_URL and HANDOVER_H_URL (replace the base URL of the old guest / of H; the curl options
+# of guest_endpoint stay), HANDOVER_O_TIMEOUT (/handover, default 200 s),
 # HANDOVER_NONCE_LIFE (default 60 s) and HANDOVER_NONCE_MARGIN (default 5 s).
 # Test seams (as in the kit): ROOM_DESTDIR (fake root for /etc), HANDOVER_PROC (default /proc),
 # HANDOVER_LAUNCH_GUEST and HANDOVER_HOST_NET (default: the kit's scripts), HANDOVER_H_STEPS and
@@ -191,6 +191,8 @@ handover_check_approval() {
   body=$TMP/attestation.json
   curl -sS --fail --max-time "$HTTP_TIMEOUT" --connect-timeout 5 -o "$body" "http://$guest_ip:18090/room/attestation" 2>/dev/null \
     || refuse "the old guest did not answer /room/attestation on http://$guest_ip:18090 (within ${HTTP_TIMEOUT}s)"
+  guest_endpoint "$body" "$guest_ip" "$OLD_ENV"
+  O_URL=$EP_URL; O_OPTS=("${EP_OPTS[@]}"); O_DESC=$EP_DESC; O_PIN8=$EP_PIN8
   # REPORT_ID, measurement and chip come from the old guest's boot report (report_b64), the same
   # fields the guest itself checks: REPORT_ID 0x140..0x160, measurement 0x90..0xC0, chip 0x1A0..0x1E0.
   # shellcheck disable=SC2016
@@ -271,6 +273,40 @@ except Exception:
     sys.exit(1)' "$1" 2>/dev/null
 }
 
+# spki_pin_b64 <attestation json>: the base64 of the 32 bytes of binding.tls_spki_sha256 (64 lower-case hex), else exit 1.
+spki_pin_b64() {
+  python3 -I -c '
+import base64, json, re, sys
+try:
+    h = json.load(open(sys.argv[1]))["binding"]["tls_spki_sha256"]
+    if not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{64}", h):
+        raise ValueError
+    print(base64.b64encode(bytes.fromhex(h)).decode())
+except Exception:
+    sys.exit(1)' "$1" 2>/dev/null
+}
+
+# guest_endpoint <plain attestation json> <guest IP> <env file>: sets EP_URL, EP_OPTS (curl options), EP_DESC, EP_PIN8 for one guest.
+# The host is a carrier and is not trusted for secrecy (both guests check each other's reports); the pin only makes sure
+# this script talks to the guest whose attestation it read.
+# Config hotel (SEALED_MINER not 1): plain http, port 18090. Miner hotel: https on SEALED_MINER_TLS_PORT (default 18443),
+# pinned to the attestation's binding.tls_spki_sha256 (curl: -k --pinnedpubkey sha256//<base64>).
+guest_endpoint() {
+  local att=$1 ip=$2 env=$3 port pin helptext
+  EP_OPTS=(); EP_PIN8=""
+  if [ "$(envval "$env" SEALED_MINER)" != 1 ]; then
+    EP_URL=http://$ip:18090; EP_DESC="plain 18090"; return 0
+  fi
+  helptext=$({ curl --help all; curl --help; } 2>/dev/null || true)   # a variable, not a pipe: grep -q would end the pipe early (pipefail)
+  [[ "$helptext" == *--pinnedpubkey* ]] \
+    || refuse "this is a miner hotel and this curl has no --pinnedpubkey support: the guest cannot be pinned (install a newer curl)"
+  port=$(envval "$env" SEALED_MINER_TLS_PORT); port=${port:-18443}
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -le 65535 ] || refuse "SEALED_MINER_TLS_PORT '$port' is not a TCP port"
+  pin=$(spki_pin_b64 "$att") || refuse "the attestation of $ip has no usable binding.tls_spki_sha256 (64 lower-case hex): the guest cannot be pinned"
+  EP_PIN8=$(python3 -I -c 'import base64,sys; print(base64.b64decode(sys.argv[1]).hex()[:8])' "$pin")
+  EP_URL=https://$ip:$port; EP_OPTS=(-k --pinnedpubkey "sha256//$pin"); EP_DESC="https $port, pinned"
+}
+
 # h_is_ours <pid>: the pid is still the process this run started (H's launch or H's QEMU).
 h_is_ours() {
   local cl
@@ -307,6 +343,8 @@ h_start() {
       hm=$(report_measurement "$body") || h_fail "H answered but its attestation has no usable report"
       [ "$hm" = "$NEW_M" ] || h_fail "H's measurement $hm is not the staged image's expected-measurement $NEW_M"
       H_MEASUREMENT=$hm
+      guest_endpoint "$body" "$H_GUEST_IP" "$NEW_ENV"
+      H_URL=${HANDOVER_H_URL:-$EP_URL}; H_OPTS=("${EP_OPTS[@]}"); H_DESC=$EP_DESC
       return 0
     fi
     i=$((i + 1)); sleep "$H_STEP"
@@ -365,6 +403,7 @@ cmd_h_test() {
 # So the good path is at most 120 + 60 = 180 s; the limit is 180 + 20 s of slack = 200 s. A failure that rolls back
 # (_ROLLBACK_S 800) can take longer: the client then times out, which is exit 3 here (the right answer: unknown).
 O_TIMEOUT=${HANDOVER_O_TIMEOUT:-200}
+MAX_BODY=60000     # bytes of the /handover body; over it the carry stops before the call (exit 1)
 NONCE_LIFE=${HANDOVER_NONCE_LIFE:-60}      # handover_challenge.ChallengeStore ttl
 NONCE_MARGIN=${HANDOVER_NONCE_MARGIN:-5}   # the time /handover needs to arrive and be checked
 RUNBOOK="docs/runbooks/key-handover-old-guest.md section 5 (guest restart)"
@@ -419,12 +458,12 @@ except Exception:
 '
 cpy() { python3 -I -c "$CARRY_PY" "$@"; }
 
-# post <url> <body file> <answer file> <timeout s>: sets HTTP (the status, 000 = no answer) and CURL_RC. Prints nothing.
+# post <url> <body file> <answer file> <timeout s> [curl option ...]: sets HTTP (the status, 000 = no answer) and CURL_RC. Prints nothing.
 # The body is read from the file by curl; nothing of it is in argv. The answer goes to a file.
 post() {
   CURL_RC=0
   HTTP=$(curl -sS --max-time "$4" --connect-timeout 5 -o "$3" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
-         --data-binary "@$2" "$1" 2>/dev/null) || CURL_RC=$?
+         "${@:5}" --data-binary "@$2" "$1" 2>/dev/null) || CURL_RC=$?
   [[ "$HTTP" =~ ^[0-9]{3}$ ]] || HTTP=000
 }
 # word <answer file>: the error code word of an answer, or "no_answer_body".
@@ -441,20 +480,20 @@ carry_fail3() { carry_end; echo "key handover: $1; the old guest may be or is qu
 # carry <approval file> <signature file>: after handover_check and h_start. Ends with BLOB_FILE on the host and H stopped
 # (exit 0 by return), or one clear line and nothing left behind (exit 1 or 3). No retry anywhere.
 carry() {
-  local approval=$1 sig=$2 o_url h_url t0 nonce w
-  o_url=${HANDOVER_O_URL:-http://$(envval "$OLD_ENV" SEALED_GUEST_IP):18090}
-  h_url=http://$H_GUEST_IP:18090
+  local approval=$1 sig=$2 o_url h_url t0 nonce w size; local -a o_opts h_opts
+  o_url=${HANDOVER_O_URL:-$O_URL}; o_opts=("${O_OPTS[@]}")
+  h_url=$H_URL; h_opts=("${H_OPTS[@]}")
   trap 'carry_fail1 "interrupted before the old guest was asked for the handover"' INT TERM
   # 1. O: the nonce. The clock for the nonce's life starts before the call (the nonce is born inside it).
   t0=$(now_ms)
   cpy challenge "$approval" "$sig" "$TMP/b-challenge.json" || carry_fail1 "cannot build the challenge request"
-  post "$o_url/handover/challenge" "$TMP/b-challenge.json" "$TMP/a-challenge.json" 15
+  post "$o_url/handover/challenge" "$TMP/b-challenge.json" "$TMP/a-challenge.json" 15 "${o_opts[@]}"
   [ "$HTTP" = 200 ] || carry_fail1 "the old guest refused or did not answer the challenge (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-challenge.json"))"
   nonce=$(cpy nonce "$TMP/a-challenge.json") || carry_fail1 "the old guest's challenge answer has no usable nonce"
   echo "carry: challenge HTTP 200"
   # 2. H: the successor's fields.
   cpy prepare "$nonce" "$approval" "$sig" "$TMP/b-prepare.json" || carry_fail1 "cannot build the prepare request"
-  post "$h_url/handover/prepare" "$TMP/b-prepare.json" "$TMP/a-prepare.json" 15
+  post "$h_url/handover/prepare" "$TMP/b-prepare.json" "$TMP/a-prepare.json" 15 "${h_opts[@]}"
   [ "$HTTP" = 200 ] || carry_fail1 "H's prepare failed (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-prepare.json"))"
   echo "carry: prepare HTTP 200"
   # The nonce lives NONCE_LIFE s. Stop BEFORE /handover when too little of it is left: no call, so nothing changed on O.
@@ -463,8 +502,11 @@ carry() {
   fi
   # 3. O: the handover. From the first byte sent, the old guest may be quiesced.
   cpy handover "$approval" "$sig" "$TMP/a-prepare.json" "$TMP/b-handover.json" || carry_fail1 "cannot build the handover request (a field of H's prepare answer is missing)"
+  size=$(wc -c < "$TMP/b-handover.json" | tr -d ' ')
+  echo "carry: handover body $size bytes"
+  [ "$size" -le "$MAX_BODY" ] || carry_fail1 "the /handover body is $size bytes, over the $MAX_BODY limit; /handover was not called"
   trap 'carry_fail3 "interrupted while the old guest was handing over"' INT TERM
-  post "$o_url/handover" "$TMP/b-handover.json" "$TMP/a-handover.json" "$O_TIMEOUT"
+  post "$o_url/handover" "$TMP/b-handover.json" "$TMP/a-handover.json" "$O_TIMEOUT" "${o_opts[@]}"
   if [ "$HTTP" = 000 ]; then
     carry_fail3 "the old guest gave no answer to /handover within ${O_TIMEOUT}s (curl $CURL_RC)"
   elif [ "$HTTP" != 200 ]; then
@@ -479,7 +521,7 @@ carry() {
   echo "carry: handover HTTP 200"
   # 4. H: the blob.
   cpy receive "$nonce" "$TMP/a-handover.json" "$approval" "$sig" "$TMP/b-receive.json" || carry_fail3 "the old guest answered 200 but its answer has no usable wrap"
-  post "$h_url/handover/receive" "$TMP/b-receive.json" "$TMP/a-receive.json" 30
+  post "$h_url/handover/receive" "$TMP/b-receive.json" "$TMP/a-receive.json" 30 "${h_opts[@]}"
   [ "$HTTP" = 200 ] || carry_fail3 "H's receive failed after the old guest's 200 (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-receive.json"))"
   echo "carry: receive HTTP 200"
   BLOB_PART=$BLOB_FILE.part.$$
@@ -505,9 +547,9 @@ cmd_h_boot_test() {
   h_start
   echo "H measurement: $H_MEASUREMENT"
   printf '{}' > "$TMP/b-empty.json"
-  post "http://$H_GUEST_IP:18090/handover/prepare" "$TMP/b-empty.json" "$TMP/a-empty.json" 15
-  [ "$HTTP" != 000 ] || h_fail "H's front gave no HTTP answer to /handover/prepare (curl $CURL_RC)"
-  echo "H front answered /handover/prepare: HTTP $HTTP"
+  post "$H_URL/handover/prepare" "$TMP/b-empty.json" "$TMP/a-empty.json" 15 "${H_OPTS[@]}"
+  [ "$HTTP" != 000 ] || h_fail "H's front gave no HTTP answer to /handover/prepare (curl $CURL_RC; reached by: $H_DESC)"
+  echo "H front answered /handover/prepare: HTTP $HTTP ($H_DESC)"
   h_stop || refuse "H was started and answered, but the stop was not clean (see above)"
   echo "H stopped, link down, folder removed. No approval was sent; the old guest was not called; data.raw was not touched."
 }
@@ -536,6 +578,7 @@ key handover: dry run passed. Nothing was started, stopped or written.
   H folder:            $H_DIR
   H memory, scratch:   $H_MEM_GIB GiB, $H_SCRATCH_GIB GiB (MemAvailable on the host: $((AVAIL_KB / 1024 / 1024)) GiB)
   H tap, host, guest:  $H_TAP, $H_HOST_IP, $H_GUEST_IP (MAC $H_MAC)
+  old guest reached by: $O_DESC${O_PIN8:+ (pin $O_PIN8...)}
   blob will be:        $BLOB_FILE
   SNP slot:            $SLOT_NOTE
 EOF

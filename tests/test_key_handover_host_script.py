@@ -362,6 +362,11 @@ def test_plan_says_the_snp_slot_is_not_checked(h):
 @pytest.mark.parametrize("miner", ["0", "1"])
 def test_h_keeps_the_hotels_own_miner_value_and_the_env_is_a_flat_file(h, miner):
     h.new_env.write_text(h.new_env.read_text() + f"SEALED_MINER={miner}\n")
+    if miner == "1":   # a miner hotel's H is pinned (guest_endpoint): its attestation names the pin and this curl can pin
+        for f in (h.attest, h.attest_h):
+            f.write_text(json.dumps({**json.loads(f.read_text()), "binding": {"tls_spki_sha256": "ab" * 32}}))
+        shutil.copy(h.bin / "curl", h.bin / "curl-fake")
+        (h.bin / "curl").write_text('#!/bin/bash\n[ "$1" != --help ] || { echo "  --pinnedpubkey <hashes>"; exit 0; }\nexec "$(dirname "$0")/curl-fake" "$@"\n')
     r = h.htest()
     assert r.returncode == 0, r.stderr
     launch = (h.logs / "launch.log").read_text()
