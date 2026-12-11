@@ -147,9 +147,10 @@ do_stop() {
       fi
       log "stopped $u"
     fi
-    # The room API is down, so no room can start now, and the room docker is still up (it stops last). A room made
-    # after the hook's last check was ended by the stop above. Any room, or a list that cannot be read, undoes the
-    # stops and exits 13. Runs even when the API unit was already stopped. The log has a count, never an id.
+    # The room API is down, so no new room can start now, and the room docker is still up (it stops last). A room
+    # made after the hook's last check is still running: this stop did not end it (the room API unit has its own
+    # cgroup, KillMode=mixed; room containers live under the room docker unit). Any room, or a list that cannot be
+    # read, undoes the stops and exits 13; after the rollback the room API is back and the room still runs. Runs even when the API unit was already stopped. The log has a count, never an id.
     if [ "$u" = "$ROOM_ID.service" ]; then
       rc=0; out=$(timeout 30 docker -H "unix://$ROOM_DOCKER_SOCK" ps -q 2>/dev/null) || rc=$?
       if [ "$rc" != 0 ]; then

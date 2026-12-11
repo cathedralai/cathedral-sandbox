@@ -37,7 +37,7 @@ Columns: units = room units running? Volume open = the data volume is mounted? F
 |---|---|---|---|---|---|---|
 | 200 | Wrap returned. Volume closed, status `handed_over`. | stopped | no | YES (stays frozen on purpose) | NO: the next call gets 503 handover_not_ready | Hand the wrap to the successor. Host moves the disk. If the wrap is lost or the successor never opens the disk: rows g and h in section 4. |
 | 409 handover_rooms_running | A room container is running (checked before and again after the freeze). Nothing touched. | running | yes | no | yes, after the hotel is empty | Back up and recreate rooms until zero. Then a new nonce. Also see section 6. |
-| 409 handover_rooms_running, after the stop | A room was made after the freeze check, or the room list could not be read, in the moment right after the room API stopped and before the room docker stopped (the stop script checks it, exit 13; the stop ended that room). The script put the units back itself. No wrap, no close. | running (put back) | yes | no (thawed) | yes, after the hotel is empty | New nonce. If a customer room was ended, tell Toby. If the put back failed (script exit 11): stage `rollback`, guest restart. |
+| 409 handover_rooms_running, after the stop | A room was made after the freeze check, or the room list could not be read, in the moment right after the room API stopped and before the room docker stopped (the stop script checks it, exit 13). The room still runs: the stop did not end it. The room API was down for the seconds of the stop and is back after the rollback. The script put the units back itself. No wrap, no close. | running (put back) | yes | no (thawed) | yes, after the hotel is empty | Nothing to do on the hotel. Try the handover again when the hotel is empty, with a new nonce. If the put back failed (script exit 11): stage `rollback`, guest restart. |
 | 503 handover_not_ready | The route's settings are missing, or the data volume is not mounted, or the room API is not active, or the docker list could not be read. Nothing touched. | as before | as before | no | yes, once the cause is gone | Check health. If the volume is not mounted or the API is down, the guest is not serving: guest restart (section 5), then a new nonce. |
 | 503 handover_wrap_failed | The key tool, the wrap or the key wipe failed. Nothing touched. | running | yes | no | yes | New nonce. If it repeats, stop and tell engineering. The log has only this one word, not the reason. |
 | 503 handover_quiesce_failed, stage `freeze` | The agent lock could not be taken in 20 s, or the freeze failed. Nothing stopped. | running | yes | no (thawed) | yes | New nonce. |
@@ -95,6 +95,7 @@ Not yet run on a hotel.
 
 The health unit starts short probe containers on the room docker (`docker run --rm`, a few seconds each).
 If one is running when the route looks, the route sees a container and answers 409. Step: try again with a NEW nonce.
+The same probe can trip the second check inside the quiesce stop (exit 13, answer 409). The step is the same: try again with a NEW nonce.
 Not yet run on a hotel: this is read from the code, nobody has seen it.
 
 ## 7. Row i: the front restarts after a close
