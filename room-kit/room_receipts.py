@@ -6062,6 +6062,19 @@ class Handler(BaseHTTPRequestHandler):
             # Option A key handover (SEALED_DATA_HANDOVER): off → 501 handover_off.
             status, out = successor.handle(path, self.command, body, self.authorized())
             return self.reply(status, canonical(out))
+        challenges = getattr(self.server, "key_handover", None)
+        if challenges is not None and path == KEY_HANDOVER_CHALLENGE_ROUTE:
+            # Key handover step 2B (SEALED_ROOM_KEY_HANDOVER=1). Same bearer gate as /room/health and
+            # /room/receipts. Off: this branch is never reached, the path falls through like any unknown one.
+            if self.command != "POST":
+                return self.reply(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
+            if not self.authorized():
+                return self.reply(401, b'{"error":"unauthorized"}')
+            nonce = challenges.issue(strict=True)
+            if nonce is None:
+                return self.reply(429, canonical({"error": {"code": "challenge_limit",
+                                                          "message": "too many open challenges; retry later"}}))
+            return self.reply(200, canonical({"nonce": nonce.hex(), "ttl": int(challenges.ttl)}))
         if path == "/room/escape-plant-key":
             return self.handle_escape_plant_key(ledger)
         if path == "/room/escape-nonce":
@@ -8122,6 +8135,18 @@ def start_volumes(ledger, env):
     return volumes
 
 
+KEY_HANDOVER_CHALLENGE_ROUTE = "/handover/challenge"
+
+
+def start_key_handover(env):
+    """Key handover challenge store. None (module not imported) unless ROOM_KEY_HANDOVER=1."""
+    if env.get("ROOM_KEY_HANDOVER", "0") != "1":
+        return None
+    import handover_challenge  # installed beside this file; only imported when the flag is on
+    print("room-receipts: key handover challenge route on", flush=True)
+    return handover_challenge.ChallengeStore()
+
+
 def start_data_successor(env):
     """Option A disk-key handover routes. Always attached; answers 501 until SEALED_DATA_HANDOVER=1."""
     if "/opt/pool-room/src" not in sys.path:
@@ -8218,6 +8243,7 @@ def main() -> int:
             print(f"room-receipts: guest ingress NOT serving: {exc}", flush=True)
     volumes = start_volumes(ledger, env)
     data_successor = start_data_successor(env)
+    key_handover = start_key_handover(env)
     if room_report_wanted():
         if ledger.sealed:
             ledger.room_reports = RoomReports(env.get("ROOM_ROOM_ATTEST_DIR") or DEFAULT_ROOM_ATTEST_DIR, ledger,
@@ -8240,6 +8266,7 @@ def main() -> int:
         srv = Server((host, int(port)), *args, look_seconds=look or None, **reaper)
         srv.volumes = volumes
         srv.data_successor = data_successor
+        srv.key_handover = key_handover
         if ledger.room_reports is not None:
             ledger.room_reports.start(srv.api_get)
             print(f"room-receipts: in-room reports on: {ledger.room_reports.root}/<room>/{ROOM_REPORT_SOCKET}",
@@ -8251,6 +8278,7 @@ def main() -> int:
                     **reaper)
     tls.volumes = volumes
     tls.data_successor = data_successor
+    tls.key_handover = key_handover
     if ledger.room_reports is not None:
         ledger.room_reports.start(tls.api_get)
     plain = Server((host, int(port)), *args, attestation_only=True)

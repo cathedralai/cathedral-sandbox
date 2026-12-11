@@ -129,3 +129,162 @@ def test_report_data_length_prefix_collision():
 def test_domain_is_not_a_068_domain():
     assert hc.DOMAIN == b"cathedral.keyhandover.challenge/v1"
     assert b"reseal" not in hc.DOMAIN
+
+
+# ---------------------------------------------------------------- 2B: lock, route, flag
+
+import http.client
+import json
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+KIT = ROOT / "room-kit"
+
+
+def test_consume_same_nonce_from_8_threads_exactly_one_ok():
+    s = hc.ChallengeStore()
+    n = s.issue()
+    out, barrier = [], threading.Barrier(8)
+
+    def work():
+        barrier.wait()
+        out.append(s.consume(n))
+
+    ts = [threading.Thread(target=work) for _ in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert out.count("ok") == 1 and out.count("nonce_unknown") == 7
+
+
+def test_issue_from_8_threads_never_over_max_open():
+    s = hc.ChallengeStore(max_open=4)
+    barrier = threading.Barrier(8)
+    seen = []
+
+    def work():
+        barrier.wait()
+        for _ in range(50):
+            s.issue()
+            seen.append(len(s._open))
+
+    ts = [threading.Thread(target=work) for _ in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert max(seen) <= 4 and len(s._open) <= 4
+
+
+def test_strict_issue_returns_none_when_full():
+    s, _ = _store(max_open=2)
+    assert s.issue(strict=True) and s.issue(strict=True)
+    assert s.issue(strict=True) is None
+    assert s.ttl == 60.0
+
+
+class _Up(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = b'{"error":{"code":"not_found"}}'
+        self.send_response(404)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class _Ledger:
+    sealed = True
+    binding_sha256 = "ab" * 32
+    chain: list = []
+    lock = threading.Lock()
+    owner_key = None
+    bootstrap_sha256 = None
+
+
+def _front(monkeypatch, env):
+    monkeypatch.syspath_prepend(str(KIT))
+    monkeypatch.delitem(sys.modules, "handover_challenge", raising=False)
+    spec = importlib.util.spec_from_file_location("kit_room_receipts_2b", KIT / "room_receipts.py")
+    rr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rr)
+    monkeypatch.setattr(rr.Server, "sev_log", lambda self: ["SEV-SNP"])
+    up = ThreadingHTTPServer(("127.0.0.1", 0), _Up)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    srv = rr.Server(("127.0.0.1", 0), _Ledger(), 1, up.server_address[1], b"k" * 32, "/nonexistent.sock")
+    srv.key_handover = rr.start_key_handover(env)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return rr, srv, up
+
+
+def _post(srv, path, key=b"k" * 32):
+    c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+    h = {"Authorization": "Bearer " + key.decode()} if key else {}
+    c.request("POST", path, b"", h)
+    r = c.getresponse()
+    return r.status, r.read()
+
+
+def test_flag_off_route_is_unknown_and_module_not_imported(monkeypatch):
+    for env in ({}, {"ROOM_KEY_HANDOVER": "0"}):
+        rr, srv, up = _front(monkeypatch, env)
+        try:
+            assert srv.key_handover is None
+            assert "handover_challenge" not in sys.modules
+            status_a, body_a = _post(srv, "/handover/challenge")
+            status_b, body_b = _post(srv, "/no/such/path")
+            # The fake ledger cannot sign, so both answer alike (502 here, 404 on a real front): what counts
+            # is that the route is treated exactly like an unknown path and issues nothing.
+            assert (status_a, body_a) == (status_b, body_b) and status_a != 200 and b"nonce" not in body_a
+        finally:
+            srv.shutdown()
+            up.shutdown()
+
+
+def test_flag_on_issue_auth_and_429_no_secret_in_logs(monkeypatch, capsys, caplog):
+    rr, srv, up = _front(monkeypatch, {"ROOM_KEY_HANDOVER": "1"})
+    try:
+        assert _post(srv, "/handover/challenge", key=None)[0] == 401
+        assert _post(srv, "/handover/challenge", key=b"x" * 32)[0] == 401
+        nonces = []
+        for _ in range(4):
+            status, body = _post(srv, "/handover/challenge")
+            doc = json.loads(body)
+            assert status == 200 and len(bytes.fromhex(doc["nonce"])) == 32 and doc["ttl"] == 60
+            nonces.append(doc["nonce"])
+        status, body = _post(srv, "/handover/challenge")
+        assert status == 429 and json.loads(body)["error"]["code"] == "challenge_limit"
+        assert not any(n in body.decode() for n in nonces)
+        seen = capsys.readouterr()
+        logs = seen.out + seen.err + caplog.text
+        assert not any(n in logs for n in nonces)
+    finally:
+        srv.shutdown()
+        up.shutdown()
+
+
+def test_room_env_byte_for_byte_with_flag_off(tmp_path):
+    text = (KIT / "sealed" / "build-guest.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+    parse = text[text.index("# >>> key handover flag") : text.index("# <<< key handover flag")]
+    append = text[text.index('if [ "$KEY_HANDOVER" = 1 ]') : text.index('if [ -n "$VOLUME_ENV" ]; then')]
+
+    def run(env, name):
+        root = tmp_path / name
+        (root / "opt" / "room-kit").mkdir(parents=True)
+        (root / "opt" / "room-kit" / "room.env").write_text("A=1\n", encoding="utf-8")
+        sh = root / "slice.sh"
+        sh.write_text(f'set -euo pipefail\nR="{root}"\n{parse}\n{append}\n', encoding="utf-8", newline="\n")
+        p = subprocess.run(["/bin/bash", str(sh)], env={"PATH": "/usr/bin:/bin", **env}, capture_output=True, text=True)
+        return p, (root / "opt" / "room-kit" / "room.env").read_bytes()
+
+    for i, env in enumerate(({}, {"SEALED_ROOM_KEY_HANDOVER": "0"})):
+        p, data = run(env, f"off{i}")
+        assert p.returncode == 0 and data == b"A=1\n"
+    p, data = run({"SEALED_ROOM_KEY_HANDOVER": "1"}, "on")
+    assert p.returncode == 0 and data == b"A=1\nROOM_KEY_HANDOVER=1\n"
+    p, data = run({"SEALED_ROOM_KEY_HANDOVER": "yes"}, "bad")
+    assert p.returncode != 0 and data == b"A=1\n"
+    assert 'ROOM_KEY_HANDOVER' in (KIT / "install.sh").read_text(encoding="utf-8")
