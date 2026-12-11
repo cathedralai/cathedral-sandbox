@@ -31,6 +31,9 @@ the only one, and the code on this branch never removes it.
   empty the hotel for you: it answers 409 if any room container is running.
 - The request carries a statement signed with the approval key. Fred holds that key. The guest holds only the public half
   (build setting `ROOM_KEY_HANDOVER_APPROVAL_PUBKEY`). Ops never has the private half.
+- The approval (schema `cathedral.keyhandover.approval/v2`) names the hotel, the old build(s), the new build, the chip(s),
+  a release number, a time window, and `from_report_id`: the SNP REPORT_ID of the one launch of the old guest that may
+  hand over. A restart of the old guest is a new launch, so it needs a new approval. A v1 approval is refused.
 - Every try needs a NEW nonce. A nonce is used up when the route checks it.
 
 ## 3. Every answer of the route, and the state after it
@@ -53,7 +56,8 @@ Columns: units = room units running? Volume open = the data volume is mounted? F
 | ... stage `close` | `cryptsetup close` failed (or the exit code was odd and `reopen` worked). The volume was put back. | running (rolled back) | yes | no (thawed) | yes | New nonce. If it repeats, tell engineering. |
 | ... stage `broken` | Put back failed too (script exit 22), or `reopen` failed, or a timed-out script left a child running (answer 125: not proved gone, so the hook did no rollback or reopen). Status file says `broken`; for 125 the hook writes it through `mark-broken`, and if that write failed too the file can be stale (trust the log line, not the file). | stopped | maybe not | no (thawed) | NO | Prove the disk is on the old guest only, then restart the guest from the host (section 5). |
 | 500 handover_failed | An error nobody planned for (inside the hook, or `decide()` did not give a good key and nonce). The hook tried to undo whatever it had done; if that undo answered 125 (a killed step may have left a process running), the hook wrote the status file as `broken` through `mark-broken`, and the log line has `handover_failed` plus `mark_broken_failed` if that write failed too. | unknown | unknown | no | only after you read the health state | Read the health state. `open`: new nonce. `handed_over` or `broken`: guest restart. |
-| 403 {error: code} | `decide()` refused. One of: nonce_unknown, nonce_expired, approval_invalid, hotel_mismatch, source_unapproved, window_invalid, release_stale, measurement_unapproved, chip_mismatch, attestation_invalid, binding_mismatch, statement_invalid, challenge_mismatch, key_invalid. Nothing touched. | running | yes | no | yes | Fix the cause the code names (for example a new signed statement for `release_stale`). New nonce. |
+| 403 {error: code} | `decide()` refused. One of: nonce_unknown, nonce_expired, approval_invalid, hotel_mismatch, source_unapproved, boot_mismatch, window_invalid, release_stale, measurement_unapproved, chip_mismatch, attestation_invalid, binding_mismatch, statement_invalid, challenge_mismatch, key_invalid. Nothing touched. | running | yes | no | yes | Fix the cause the code names (for example a new signed statement for `release_stale`). New nonce. |
+| 403 {error: boot_mismatch} | The approval names another launch of the old guest (its `from_report_id` is not this guest's REPORT_ID). Nothing touched. | running | yes | no | yes, with a new approval | Read the old guest's current REPORT_ID from its attestation and have a new approval signed for it. A restart of the old guest changes the REPORT_ID. New nonce. |
 
 Other answers from the same route, nothing touched: 409 handover_busy (one handover at a time), 400 bad_request,
 413 too_large, 501 handover_wrap_not_built (the hook did not load: the route serves but cannot wrap).
@@ -83,6 +87,10 @@ Not yet run on a hotel.
 
 When the stage is `broken`: the units stay stopped, the status file says `broken`, and the hook does not try a
 rollback or a reopen. The step is the same guest restart from the host.
+
+The door for writes is OPEN again after a `broken` answer (every answer except 200 opens it). That does not mean the
+hotel serves: the room API unit is stopped, so a write gets 502 `hotel_api_no_answer` from the front, not 503
+`handover_in_progress`. The guest restart is still the step.
 
 For exit 22 the script wrote the status. For answer 125 the script was killed, so the hook writes the status through
 the `mark-broken` verb (one status write, nothing else). If that write failed too, the log line has
@@ -124,7 +132,7 @@ One word per event. The hook writes `room-receipts: key handover: <word>` (`hand
 
 The route writes `room-receipts: handover <word>` (`handover_route.py`):
 - `handover_busy`, `handover_not_ready`, `too_large`, `bad_request`, `handover_failed`
-- the 14 refusal words of `decide()` (section 3)
+- the 15 refusal words of `decide()` (section 3)
 - on any hook answer that is not 200, the answer's own error word (without the stage)
 
 A failure therefore writes two lines: one from the hook, one from the route. That is by design.
