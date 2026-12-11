@@ -227,6 +227,7 @@ def test_prepare_answer_passes_the_old_sides_decide_and_receive_gives_the_old_ke
             base64.b64decode(answer["fresh_report"]), answer["certs"], pub, bytes.fromhex(answer["nonce"]),
             store, lambda: td.NOW, ark_sha256=td.sf.ark_pin(),
             min_tcb={"genoa": {"bl": 12, "tee": 0, "snp": 30, "ucode": 88}},
+            own_report_id=td.OWN_REPORT_ID,
             binding_bytes=base64.b64decode(answer["binding"]), statement_sig=base64.b64decode(answer["statement_sig"]))
         assert code == "ok", details
         # the old guest wraps its key (build_wrap), the carrier passes the wrap on, the successor seals it
