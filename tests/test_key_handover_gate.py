@@ -223,7 +223,7 @@ def test_precheck_answers_never_close_the_door():
         e = th.Env(**kw)
         gate, ans = run(e)
         assert ans[0] in (409, 503)
-        assert "gate_close" not in e.calls and not gate.closed
+        assert e.calls.count("gate_close") == 0 and e.calls.count("gate_open") == 0 and not gate.closed
 
 
 def test_wrap_failure_never_closes_the_door():
@@ -231,7 +231,41 @@ def test_wrap_failure_never_closes_the_door():
     e.derive_exc = RuntimeError("x")
     gate, ans = run(e)
     assert ans == (503, {"error": "handover_wrap_failed"})
-    assert "gate_close" not in e.calls and not gate.closed
+    assert e.calls.count("gate_close") == 0 and e.calls.count("gate_open") == 0 and not gate.closed
+
+
+def test_a_second_call_after_a_200_leaves_the_door_shut():
+    e = th.Env()
+    gate = RecGate(e.calls)
+    hook = e.hook(gate=gate)
+    assert hook(th.DETAILS, th.SUCC, th.NONCE)[0] == 200
+    assert gate.closed
+    e.mounted = False  # after the handover the data volume is gone: precheck answers 503
+    e.calls.clear()
+    assert hook(th.DETAILS, th.SUCC, th.NONCE) == (503, {"error": "handover_not_ready"})
+    assert gate.closed
+    assert e.calls.count("gate_open") == 0 and e.calls.count("gate_close") == 0
+
+
+def test_a_second_call_that_finds_rooms_at_precheck_leaves_the_door_shut():
+    e = th.Env()
+    gate = RecGate(e.calls)
+    hook = e.hook(gate=gate)
+    assert hook(th.DETAILS, th.SUCC, th.NONCE)[0] == 200
+    e.rooms = [True]
+    e.calls.clear()
+    assert hook(th.DETAILS, th.SUCC, th.NONCE) == (409, {"error": "handover_rooms_running"})
+    assert gate.closed and e.calls.count("gate_open") == 0 and e.calls.count("gate_close") == 0
+
+
+def test_an_exception_inside_gate_close_still_opens_the_door():
+    e = th.Env()
+    gate = RecGate(e.calls)
+    real = gate.close
+    gate.close = lambda: (real(), (_ for _ in ()).throw(RuntimeError("x")))[1]
+    ans = e.run(gate=gate)
+    assert ans == (500, {"error": "handover_failed"})
+    assert e.calls.count("gate_open") == 1 and not gate.closed
 
 
 def test_requests_not_gone_in_time_opens_the_door_and_answers_not_ready():

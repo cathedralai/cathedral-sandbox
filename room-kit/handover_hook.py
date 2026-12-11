@@ -170,7 +170,8 @@ def make_hook(
         if gate is not None:
             # The door for creates (room_receipts.HandoverGate). Shut before the last room count, and the requests
             # already inside are waited for: a create that got in first is counted by freeze_checked below. Every
-            # answer that is not 200 opens it again (see hook()).
+            # answer that is not 200 opens it again, but only for a call that shut it (state["door"], see hook()).
+            state["door"] = True  # set BEFORE close(): an exception inside close() still ends with open()
             gate.close()
             if not gate.wait_idle(budget.step(_GATE_WAIT_S)):
                 return hp.NOT_READY
@@ -220,7 +221,7 @@ def make_hook(
         return (200, doc)  # agent stays frozen on purpose
 
     def hook(details, successor_pubkey, nonce):
-        state = {"frozen": False, "stop": False, "close_started": False, "closed": False}
+        state = {"frozen": False, "stop": False, "close_started": False, "closed": False, "door": False}
         try:
             answer = _run(details, successor_pubkey, nonce, state)
         except Exception:
@@ -236,7 +237,7 @@ def make_hook(
                 _thaw()
             answer = (500, {"error": "handover_failed"})
         status, doc = answer
-        if status != 200 and gate is not None:
+        if status != 200 and gate is not None and state["door"]:  # a call that never shut the door never opens it
             try:  # after any rollback or reopen above; the API is back (or down for good) when the door opens
                 gate.open()
             except Exception:
