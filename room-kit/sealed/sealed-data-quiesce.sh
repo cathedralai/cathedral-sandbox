@@ -55,6 +55,13 @@ if [ -z "${ROOM_DATA_DIR:-}" ] && [ -r "$ROOM_ENV" ]; then
   ROOM_DATA_DIR=${ROOM_DATA_DIR#\"}; ROOM_DATA_DIR=${ROOM_DATA_DIR%\"}
 fi
 ROOM_DATA_DIR=${ROOM_DATA_DIR:-}
+# ROOM_WORKSPACES: room-data.sh makes the workspaces bind only when room.env has exactly 1 (room-data.sh line 29).
+# Read from the file only (never from the environment, never sourced). reopen expects the bind only when it is 1.
+ROOM_WORKSPACES=
+if [ -r "$ROOM_ENV" ]; then
+  ROOM_WORKSPACES=$(sed -n 's/^ROOM_WORKSPACES=\(.*\)$/\1/p' "$ROOM_ENV" | head -n 1)
+  ROOM_WORKSPACES=${ROOM_WORKSPACES#\"}; ROOM_WORKSPACES=${ROOM_WORKSPACES%\"}
+fi
 SEALED_DATA_SH=${QUIESCE_SEALED_DATA_SH:-/usr/local/sbin/sealed-data.sh}      # as guest-boot.sh calls it
 ROOM_DATA_SH=${QUIESCE_ROOM_DATA_SH:-/opt/pool-room/bin/room-data.sh}         # as install.sh writes the unit
 STATUS=${SEALED_DATA_STATUS:-/run/sealed-data.status}                         # same variable and default as sealed-data.sh
@@ -293,7 +300,8 @@ do_reopen() {
   ws=${ROOM_DATA_DIR%/}/workspaces
   BIND_UNDONE=0; DATA_UNDONE=0
   if is_mnt "$mnt"; then was_mounted=1; else DATA_UNDONE=1; fi
-  is_mnt "$ws" || BIND_UNDONE=1
+  # the bind exists only when room.env has ROOM_WORKSPACES=1; otherwise its absence is normal, not a failure
+  if [ "$ROOM_WORKSPACES" = 1 ]; then is_mnt "$ws" || BIND_UNDONE=1; fi
   if [ "$DATA_UNDONE" = 1 ] || [ "$BIND_UNDONE" = 1 ]; then
     put_back || put_back_failed
   fi

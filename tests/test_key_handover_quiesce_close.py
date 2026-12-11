@@ -419,6 +419,11 @@ FAKE_SYSTEMCTL_START_FAILS = FAKE_SYSTEMCTL.replace('[ "$1" = show ]', '[ "$1" =
 FAKE_SEALED_WRITES = FAKE_SEALED_SH.replace(f'echo "{SEALED}" >> "$FAKE_MOUNTS"', f'echo "{SEALED}" >> "$FAKE_MOUNTS"\necho \'{{"state": "open", "persistent": true, "key_id": "abc123", "detail": "by sealed-data.sh"}}\' > "$SEALED_DATA_STATUS"')
 
 
+def with_bind(e: Env, line="ROOM_WORKSPACES=1"):
+    """room.env says the install makes the workspaces bind, so reopen expects it."""
+    e.room_env.write_text(f"ROOM_ID=room-a\n{line}\n")
+
+
 def starts(e: Env) -> list[str]:
     return [c.split()[-1] for c in e.calls() if c.startswith("systemctl start ")]
 
@@ -430,6 +435,7 @@ def after_close(e: Env, units=BOOT):
 
 
 def test_reopen_after_full_close_puts_back_then_starts_in_boot_order(e):
+    with_bind(e)
     (e.bin / "sealed-data-fake.sh").write_text(FAKE_SEALED_WRITES)   # the real sealed-data.sh writes the status
     after_close(e, list(reversed(BOOT)))
     r = e.run("reopen")
@@ -479,6 +485,7 @@ def test_reopen_already_mounted_leaves_other_status_alone(e):
 
 
 def test_reopen_only_bind_missing_runs_room_data_only(e):
+    with_bind(e)
     e.mounts.write_text(f"{SEALED}\n")
     e.status.write_text(json.dumps({"state": "broken", "persistent": False, "key_id": "abc123", "detail": BIND_BROKEN}))
     e.state.write_text(BOOT[0] + "\n")
@@ -496,6 +503,7 @@ def test_reopen_only_bind_missing_runs_room_data_only(e):
     ("put_room_nomount", [SEALED], BIND_BROKEN, [PUT_SEALED, "ROOM"]),
 ])
 def test_reopen_failing_part_exit_22_broken_and_no_unit_start(e, fail, mounts, detail, scripts):
+    with_bind(e)
     after_close(e)
     r = e.run("reopen", fail=[fail])
     assert r.returncode == 22
@@ -508,6 +516,7 @@ def test_reopen_failing_part_exit_22_broken_and_no_unit_start(e, fail, mounts, d
 
 
 def test_reopen_bind_failure_alone_gives_22(e):
+    with_bind(e)
     e.mounts.write_text(f"{SEALED}\n")
     e.state.write_text(BOOT[0] + "\n")
     r = e.run("reopen", fail=["put_room"])
@@ -545,8 +554,62 @@ def test_reopen_never_stops_unmounts_or_closes(e):
 
 @pytest.mark.parametrize("kw", [{}, {"fail": ["put_sealed"]}, {"fail": ["put_room"]}])
 def test_reopen_no_path_in_any_log_line(e, kw):
+    with_bind(e)
     after_close(e)
     r = e.run("reopen", **kw)
     for token in ("/secret", "ACME", "/srv", "/run", "/etc", e.tmp.name, "[sealed-data]"):
         assert token not in r.stderr, (token, r.stderr)
     assert r.stdout == ""
+
+
+# ---------------------------------------------------------------- task 6b: the bind is expected only with ROOM_WORKSPACES=1
+
+@pytest.mark.parametrize("line", [None, "ROOM_WORKSPACES=0", "ROOM_WORKSPACES=", 'ROOM_WORKSPACES="0"', "ROOM_WORKSPACES=2", "ROOM_WORKSPACES=true"])
+def test_reopen_without_bind_flag_never_calls_room_data_and_is_not_broken(e, line):
+    if line:
+        with_bind(e, line)
+    (e.bin / "sealed-data-fake.sh").write_text(FAKE_SEALED_WRITES)
+    after_close(e)
+    e.mounts.write_text("")          # volume closed, no bind
+    r = e.run("reopen", fail=["put_room"])      # would fail if it were called
+    assert r.returncode == 0, r.stderr
+    scripts = [c for c in e.calls() if c.startswith(("sealed-data.sh", "room-data.sh"))]
+    assert scripts == [PUT_SEALED]
+    assert starts(e) == BOOT and not e.state.exists()
+    assert e.doc()["state"] == "open"
+
+
+def test_reopen_without_bind_flag_and_volume_mounted_calls_no_script(e):
+    e.mounts.write_text(f"{SEALED}\n")
+    e.state.write_text(BOOT[0] + "\n")
+    r = e.run("reopen", fail=["put_room"])
+    assert r.returncode == 0, r.stderr
+    assert not any(c.startswith(("sealed-data.sh", "room-data.sh")) for c in e.calls())
+    assert starts(e) == [BOOT[0]]
+
+
+@pytest.mark.parametrize("line", ["ROOM_WORKSPACES=1", 'ROOM_WORKSPACES="1"'])
+def test_reopen_with_bind_flag_expects_the_bind_ok_path(e, line):
+    with_bind(e, line)
+    e.mounts.write_text(f"{SEALED}\n")
+    e.state.write_text(BOOT[0] + "\n")
+    r = e.run("reopen")
+    assert r.returncode == 0, r.stderr
+    assert [c for c in e.calls() if c.startswith(("sealed-data.sh", "room-data.sh"))] == [put_room(e)]
+    assert e.mounted() == [SEALED, WS]
+
+
+@pytest.mark.parametrize("line", ["ROOM_WORKSPACES=1", 'ROOM_WORKSPACES="1"'])
+def test_reopen_with_bind_flag_expects_the_bind_failure_gives_22(e, line):
+    with_bind(e, line)
+    e.mounts.write_text(f"{SEALED}\n")
+    e.state.write_text(BOOT[0] + "\n")
+    r = e.run("reopen", fail=["put_room"])
+    assert r.returncode == 22 and starts(e) == [] and e.doc()["detail"] == BIND_BROKEN
+
+
+def test_reopen_reads_the_bind_flag_from_the_file_not_the_environment(e):
+    e.mounts.write_text(f"{SEALED}\n")
+    e.state.write_text(BOOT[0] + "\n")
+    r = e.run("reopen", ROOM_WORKSPACES="1", fail=["put_room"])
+    assert r.returncode == 0 and not any(c.startswith("room-data.sh") for c in e.calls())
