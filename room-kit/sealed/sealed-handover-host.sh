@@ -5,9 +5,21 @@
 #                                     the dry run: every refusal, one line each, exit 1; all good: the plan, exit 0
 #   h-test <the same 5 arguments>     check, then start H (the successor guest) alone, read its measurement, stop it,
 #                                     remove its folder. Never calls the old guest's handover routes, never touches data.raw.
+#   h-boot-test <installed sealed.env> <new sealed.env> <staged image dir>
+#                                     only H's own checks, the host lock, H's start, the measurement compare, ONE
+#                                     POST /handover/prepare with an empty JSON body (any HTTP answer = H's front is up;
+#                                     the status is printed), then H stopped. No approval, no call to the old guest.
+#   carry <the same 5 arguments>      check, h_start, then the carry (function `carry`): challenge on O, prepare on H,
+#                                     /handover on O, receive on H, the blob file written, H stopped.
+#                                     Exit 0 = blob file on the host and H stopped. Exit 1 = nothing changed on the old
+#                                     guest. Exit 3 = the old guest may be or is quiesced: it needs a guest restart
+#                                     (runbook key-handover-old-guest.md section 5); this script does NOT restart it.
 # `check` starts no guest, stops no guest, and writes nothing outside a temp folder it makes itself.
 # Parts b (the carry) and c (stop the old guest, proof, installer, cleanup) come later and start with
 # handover_check, the same function.
+# The carry's seams: HANDOVER_O_URL (default http://<old guest IP>:18090; a miner hotel's plain port serves the
+# attestation only, so the real run needs an https URL: part c), HANDOVER_O_TIMEOUT (/handover, default 200 s),
+# HANDOVER_NONCE_LIFE (default 60 s) and HANDOVER_NONCE_MARGIN (default 5 s).
 # Test seams (as in the kit): ROOM_DESTDIR (fake root for /etc), HANDOVER_PROC (default /proc),
 # HANDOVER_LAUNCH_GUEST and HANDOVER_HOST_NET (default: the kit's scripts), HANDOVER_H_STEPS and
 # HANDOVER_H_STEP (the wait for H: default 36 steps of 5 s = 180 s), HANDOVER_MEMINFO (default $PROC/meminfo).
@@ -32,10 +44,11 @@ HOST_NET=${HANDOVER_HOST_NET:-$KIT/sealed/host-net.sh}
 H_STEPS=${HANDOVER_H_STEPS:-36}
 H_STEP=${HANDOVER_H_STEP:-5}
 H_MADE=0; H_NET=0; H_PID=""
+BLOB_PART=""   # the half-written blob (temp name) of this run; removed on every exit path
 
 refuse() { echo "key handover: $*" >&2; exit 1; }
 # Only what this run made: H (its pid, its link, its folder) and its own temp folder.
-cleanup() { h_stop || true; [ -z "$TMP" ] || rm -rf -- "$TMP"; snp_lock_release; }
+cleanup() { h_stop || true; [ -z "$BLOB_PART" ] || rm -f -- "$BLOB_PART"; [ -z "$TMP" ] || rm -rf -- "$TMP"; snp_lock_release; }
 trap cleanup EXIT
 
 # envval <env file> <VAR>: the value of one named setting after sourcing the env file and the
@@ -139,6 +152,27 @@ handover_check() {
   handover_check_h
   # 9. SNP slot: the kit has no read-only check that fits (see the status file); none is written here.
   SLOT_NOTE="not checked; a full host makes H's start fail before the old guest is asked anything"
+}
+
+# H's own checks only (h-boot-test): root and tools, the two envs, the staged image, H's folder, then handover_check_h.
+# No approval, no unit check, no call to the old guest. Sets what h_start needs (HOTEL OLD_ENV NEW_ENV SDIR NEW_IMG NEW_M H_DIR TMP).
+handover_check_h_only() {
+  OLD_ENV=$1; NEW_ENV=$2; local staged=$3 t
+  [ "$(id -u)" = 0 ] || refuse "must run as root"
+  for t in curl python3 cryptsetup flock; do command -v "$t" >/dev/null 2>&1 || refuse "needed tool missing: $t"; done
+  for t in "$OLD_ENV" "$NEW_ENV"; do [ -r "$t" ] || refuse "cannot read $t"; done
+  HOTEL=$(envval "$OLD_ENV" SEALED_NAME)
+  [[ "$HOTEL" =~ ^[a-z0-9][a-z0-9-]{0,58}$ ]] || refuse "SEALED_NAME in the installed sealed.env is missing or not valid"
+  SDIR=$(envval "$OLD_ENV" SEALED_DIR)
+  [ -n "$SDIR" ] || refuse "SEALED_DIR is not set in the installed sealed.env"
+  [ -d "$staged" ] || refuse "staged image dir is missing: $staged"
+  NEW_IMG=$(readlink -f "$staged")
+  [ -s "$NEW_IMG/expected-measurement" ] || refuse "staged image has no expected-measurement: $NEW_IMG"
+  NEW_M=$(tr -d ' \r\n' < "$NEW_IMG/expected-measurement")
+  H_DIR=$SDIR/handover-h
+  [ ! -e "$H_DIR" ] || refuse "H folder $H_DIR exists from an earlier run; the operator decides (nothing was deleted)"
+  TMP=$(mktemp -d "${TMPDIR:-/tmp}/handover-check.XXXXXX")
+  handover_check_h
 }
 
 handover_check_approval() {
@@ -324,6 +358,171 @@ cmd_h_test() {
   echo "H stopped, link down, folder removed. The old guest was not called; data.raw was not touched."
 }
 
+# ---------------------------------------------------------------- the carry (piece 10, part b2)
+# Time limit for POST /handover on O. Read from the old guest's code (room-kit/handover_hook.py, room_receipts.py):
+# hp.Budget(120) covers the key wrap (20 s), the wait for requests already inside (_GATE_WAIT_S 20), the freeze (20)
+# and the stop (60, never over the budget's rest); the close then gets _CLOSE_S 60 and is not cut by the budget.
+# So the good path is at most 120 + 60 = 180 s; the limit is 180 + 20 s of slack = 200 s. A failure that rolls back
+# (_ROLLBACK_S 800) can take longer: the client then times out, which is exit 3 here (the right answer: unknown).
+O_TIMEOUT=${HANDOVER_O_TIMEOUT:-200}
+NONCE_LIFE=${HANDOVER_NONCE_LIFE:-60}      # handover_challenge.ChallengeStore ttl
+NONCE_MARGIN=${HANDOVER_NONCE_MARGIN:-5}   # the time /handover needs to arrive and be checked
+RUNBOOK="docs/runbooks/key-handover-old-guest.md section 5 (guest restart)"
+
+# The one python helper for bodies and answers. Never prints a body, a nonce or a blob: stdout is only a code word or
+# nothing. Files are 0600 (umask 077). Modes: challenge | prepare | handover | receive | nonce | wrap | blob | err.
+CARRY_PY='
+import base64, binascii, json, os, re, sys
+mode, a = sys.argv[1], sys.argv[2:]
+def rd(p):
+    with open(p, "rb") as f: return f.read()
+def doc(p):
+    d = json.loads(rd(p).decode("utf-8"))
+    if not isinstance(d, dict): raise ValueError
+    return d
+def put(p, obj):
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f: f.write(json.dumps(obj, separators=(",", ":")).encode())
+def cred(ap, sg):
+    return {"approval": base64.b64encode(rd(ap)).decode(), "approval_sig": base64.b64encode(rd(sg)).decode()}
+try:
+    if mode == "challenge":
+        put(a[2], cred(a[0], a[1]))
+    elif mode == "nonce":
+        n = doc(a[0])["nonce"]
+        if not re.fullmatch(r"[0-9a-f]{64}", n): raise ValueError
+        print(n, end="")
+    elif mode == "prepare":
+        put(a[3], {"nonce": a[0], **cred(a[1], a[2])})
+    elif mode == "handover":   # the fields POST /handover takes (handover_route.FIELDS + OPTIONAL_FIELDS)
+        d = doc(a[2]); out = cred(a[0], a[1])
+        for k in ("boot_report", "fresh_report", "certs", "successor_pubkey", "nonce", "binding", "statement_sig"):
+            if k not in d: print("missing_field"); sys.exit(1)
+            out[k] = d[k]
+        put(a[3], out)
+    elif mode == "receive":
+        w = doc(a[1]).get("wrap")
+        if not isinstance(w, dict) or not w: print("no_wrap"); sys.exit(1)
+        put(a[4], {"nonce": a[0], "wrap": w, **cred(a[2], a[3])})
+    elif mode == "blob":       # base64 text of the 97-byte blob, exactly what blob-open reads
+        b = doc(a[0])["blob"]
+        if len(base64.b64decode(b, validate=True)) != 97: raise ValueError
+        fd = os.open(a[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f: f.write(b.encode("ascii") + b"\n")
+    elif mode == "err":        # the error code word (and the stage word), nothing else
+        d = doc(a[0]); e = d.get("error"); st = d.get("stage")
+        ok = lambda v: isinstance(v, str) and re.fullmatch(r"[a-z0-9_]{1,40}", v)
+        print((e if ok(e) else "unknown") + (":" + st if ok(st) else ""), end="")
+except SystemExit: raise
+except Exception:
+    print("bad_answer" if mode in ("nonce", "err", "blob") else "build_failed"); sys.exit(1)
+'
+cpy() { python3 -I -c "$CARRY_PY" "$@"; }
+
+# post <url> <body file> <answer file> <timeout s>: sets HTTP (the status, 000 = no answer) and CURL_RC. Prints nothing.
+# The body is read from the file by curl; nothing of it is in argv. The answer goes to a file.
+post() {
+  CURL_RC=0
+  HTTP=$(curl -sS --max-time "$4" --connect-timeout 5 -o "$3" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+         --data-binary "@$2" "$1" 2>/dev/null) || CURL_RC=$?
+  [[ "$HTTP" =~ ^[0-9]{3}$ ]] || HTTP=000
+}
+# word <answer file>: the error code word of an answer, or "no_answer_body".
+word() { local w; w=$(cpy err "$1" 2>/dev/null) || w=""; echo "${w:-no_answer_body}"; }
+now_ms() { date +%s%3N; }
+
+# carry_end: H stopped and removed, the half-written blob removed. Safe to call twice.
+carry_end() { h_stop || echo "key handover: H did not stop cleanly (see above); its link and folder are left for the operator" >&2; [ -z "$BLOB_PART" ] || rm -f -- "$BLOB_PART"; BLOB_PART=""; }
+# exit 1: nothing changed on the old guest.
+carry_fail1() { carry_end; echo "key handover: $1; nothing changed on the old guest ($HOTEL); H stopped and removed" >&2; exit 1; }
+# exit 3: the old guest may be or is quiesced.
+carry_fail3() { carry_end; echo "key handover: $1; the old guest may be or is quiesced: restart unit room-sealed-$HOTEL.service as in $RUNBOOK; this script did not restart it; H stopped and removed" >&2; exit 3; }
+
+# carry <approval file> <signature file>: after handover_check and h_start. Ends with BLOB_FILE on the host and H stopped
+# (exit 0 by return), or one clear line and nothing left behind (exit 1 or 3). No retry anywhere.
+carry() {
+  local approval=$1 sig=$2 o_url h_url t0 nonce w
+  o_url=${HANDOVER_O_URL:-http://$(envval "$OLD_ENV" SEALED_GUEST_IP):18090}
+  h_url=http://$H_GUEST_IP:18090
+  trap 'carry_fail1 "interrupted before the old guest was asked for the handover"' INT TERM
+  # 1. O: the nonce. The clock for the nonce's life starts before the call (the nonce is born inside it).
+  t0=$(now_ms)
+  cpy challenge "$approval" "$sig" "$TMP/b-challenge.json" || carry_fail1 "cannot build the challenge request"
+  post "$o_url/handover/challenge" "$TMP/b-challenge.json" "$TMP/a-challenge.json" 15
+  [ "$HTTP" = 200 ] || carry_fail1 "the old guest refused or did not answer the challenge (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-challenge.json"))"
+  nonce=$(cpy nonce "$TMP/a-challenge.json") || carry_fail1 "the old guest's challenge answer has no usable nonce"
+  echo "carry: challenge HTTP 200"
+  # 2. H: the successor's fields.
+  cpy prepare "$nonce" "$approval" "$sig" "$TMP/b-prepare.json" || carry_fail1 "cannot build the prepare request"
+  post "$h_url/handover/prepare" "$TMP/b-prepare.json" "$TMP/a-prepare.json" 15
+  [ "$HTTP" = 200 ] || carry_fail1 "H's prepare failed (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-prepare.json"))"
+  echo "carry: prepare HTTP 200"
+  # The nonce lives NONCE_LIFE s. Stop BEFORE /handover when too little of it is left: no call, so nothing changed on O.
+  if [ $(( $(now_ms) - t0 )) -ge $(( (NONCE_LIFE - NONCE_MARGIN) * 1000 )) ]; then
+    carry_fail1 "prepare took too long: the nonce (life ${NONCE_LIFE}s) is too old to send to the old guest; /handover was not called"
+  fi
+  # 3. O: the handover. From the first byte sent, the old guest may be quiesced.
+  cpy handover "$approval" "$sig" "$TMP/a-prepare.json" "$TMP/b-handover.json" || carry_fail1 "cannot build the handover request (a field of H's prepare answer is missing)"
+  trap 'carry_fail3 "interrupted while the old guest was handing over"' INT TERM
+  post "$o_url/handover" "$TMP/b-handover.json" "$TMP/a-handover.json" "$O_TIMEOUT"
+  if [ "$HTTP" = 000 ]; then
+    carry_fail3 "the old guest gave no answer to /handover within ${O_TIMEOUT}s (curl $CURL_RC)"
+  elif [ "$HTTP" != 200 ]; then
+    w=$(word "$TMP/a-handover.json")
+    case "$HTTP:$w" in
+      4??:*) carry_fail1 "the old guest refused /handover (HTTP $HTTP, $w); every answer except 200 opens its door for writes again (handover_hook.py hook(), the gate.open() line)" ;;
+      501:*|503:handover_not_ready|503:handover_wrap_failed)
+             carry_fail1 "the old guest could not start the handover (HTTP $HTTP, $w); it stopped nothing" ;;
+      *)     carry_fail3 "the old guest answered /handover HTTP $HTTP, $w" ;;
+    esac
+  fi
+  echo "carry: handover HTTP 200"
+  # 4. H: the blob.
+  cpy receive "$nonce" "$TMP/a-handover.json" "$approval" "$sig" "$TMP/b-receive.json" || carry_fail3 "the old guest answered 200 but its answer has no usable wrap"
+  post "$h_url/handover/receive" "$TMP/b-receive.json" "$TMP/a-receive.json" 30
+  [ "$HTTP" = 200 ] || carry_fail3 "H's receive failed after the old guest's 200 (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-receive.json"))"
+  echo "carry: receive HTTP 200"
+  BLOB_PART=$BLOB_FILE.part.$$
+  rm -f -- "$BLOB_PART"
+  if ! cpy blob "$TMP/a-receive.json" "$BLOB_PART" || ! mv -f -- "$BLOB_PART" "$BLOB_FILE"; then
+    carry_fail3 "the blob could not be written to $BLOB_FILE"
+  fi
+  BLOB_PART=""
+  # 5. H stopped. The blob is complete and stays even if the stop is not clean.
+  trap - INT TERM
+  h_stop || carry_fail3 "the blob is written ($BLOB_FILE) but H did not stop cleanly"
+  echo "carry: done. blob file $BLOB_FILE (0600), H stopped and removed. The old guest is quiesced; this script did not restart it."
+}
+
+# POST one empty JSON body to H's /handover/prepare: only the HTTP status is printed (any answer = H's front is up).
+cmd_h_boot_test() {
+  [ "$#" = 3 ] || refuse "usage: h-boot-test <installed sealed.env> <new sealed.env> <staged image dir>"
+  [ -r "$1" ] || refuse "cannot read $1"
+  snp_lock_take sealed-handover-host h-boot-test "$(envval "$1" SEALED_NAME)" - - || refuse "the host lock was not taken: nothing was started"
+  handover_check_h_only "$@"
+  trap 'h_stop; exit 130' INT
+  trap 'h_stop; exit 143' TERM
+  h_start
+  echo "H measurement: $H_MEASUREMENT"
+  printf '{}' > "$TMP/b-empty.json"
+  post "http://$H_GUEST_IP:18090/handover/prepare" "$TMP/b-empty.json" "$TMP/a-empty.json" 15
+  [ "$HTTP" != 000 ] || h_fail "H's front gave no HTTP answer to /handover/prepare (curl $CURL_RC)"
+  echo "H front answered /handover/prepare: HTTP $HTTP"
+  h_stop || refuse "H was started and answered, but the stop was not clean (see above)"
+  echo "H stopped, link down, folder removed. No approval was sent; the old guest was not called; data.raw was not touched."
+}
+
+cmd_carry() {
+  [ "$#" = 5 ] || refuse "usage: carry <installed sealed.env> <new sealed.env> <staged image dir> <approval file> <signature file>"
+  [ -r "$1" ] || refuse "cannot read $1"
+  snp_lock_take sealed-handover-host carry "$(envval "$1" SEALED_NAME)" - - || refuse "the host lock was not taken: nothing was started"
+  handover_check "$@"
+  trap 'h_stop; exit 130' INT
+  trap 'h_stop; exit 143' TERM
+  h_start
+  carry "$4" "$5"
+}
+
 cmd_check() {
   handover_check "$@"
   cat <<EOF
@@ -346,5 +545,7 @@ case "${1:-}" in
 attached) shift; cmd_attached "$@" ;;
 check) shift; cmd_check "$@" ;;
 h-test) shift; cmd_h_test "$@" ;;
-*) echo "usage: sealed-handover-host.sh attached <sealed.env> | check|h-test <installed env> <new env> <staged image dir> <approval> <signature>" >&2; exit 1 ;;
+h-boot-test) shift; cmd_h_boot_test "$@" ;;
+carry) shift; cmd_carry "$@" ;;
+*) echo "usage: sealed-handover-host.sh attached <sealed.env> | h-boot-test <installed env> <new env> <staged image dir> | check|h-test|carry <installed env> <new env> <staged image dir> <approval> <signature>" >&2; exit 1 ;;
 esac
