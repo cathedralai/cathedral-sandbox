@@ -56,6 +56,7 @@ seg={"type":"crypt","offset":"16777216","size":"dynamic","encryption":"aes-xts-p
 if i: seg["integrity"]=json.loads(i)
 json.dump({"keyslots":{"0":{"type":"luks2","key_size":k,"area":{"encryption":"aes-xts-plain64"}}},"segments":{"0":seg},"tokens":{}}, open(sys.argv[1],"w"))' "$H" "$ksize" "$integ" ;;
   open)
+    [ -z "${FAKE_OPEN_CODE:-}" ] || exit "$FAKE_OPEN_CODE"   # another failure than a bad passphrase
     grep -qx "$(hexof "$keyfile")" "$SL" 2>/dev/null || exit 2
     [ "$test" = 1 ] && exit 0
     python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["segments"]["0"]
@@ -308,6 +309,7 @@ def test_row_e_add_prove_token_verify_mount_in_this_order_and_slot_0_is_kept(rig
     assert (rig.state / "addkey-oldkey-mode").read_text().strip() == "600"
     # slot 0 kept, slot 1 is the own key; no kill and no remove anywhere
     assert rig.slots() == [OLD, NEW]
+    assert "key handover: own key slot added" in st["detail"], st["detail"]   # the host script reads this later
     assert not any(w in " ".join(calls) for w in ("luksKillSlot", "luksRemoveKey", "luksChangeKey", "luksErase", "luksFormat"))
     # token: slot 0 and fs as they were, slot 1 written
     tok = rig.token()
@@ -456,7 +458,120 @@ def test_the_blob_file_name_is_one_variable_set_in_guest_boot_and_read_only_behi
     assert boot.count("export SEALED_DATA_HANDOVER_BLOB_FILE=") == 1
     assert "handover-blob" not in data and data.count("SEALED_DATA_HANDOVER_BLOB_FILE") == 1
     # the branch is reached only with the flag on
-    assert 'if [ "$HANDOVER" = 1 ] && have_blob; then' in data and data.count("handover_rekey\n") == 1
+    assert 'if [ "$HANDOVER" = 1 ] && [ "$rc" = 2 ] && have_blob; then' in data and data.count("handover_rekey\n") == 1
     # nothing that removes a slot
     for word in ("luksKillSlot", "luksRemoveKey", "luksChangeKey", "luksErase"):
         assert not re.search(rf"^[^#\n]*{word}", data, re.M), word
+
+
+# ---- repair 1: the rekey branch runs only for a bad passphrase (cryptsetup exit 2)
+@pytest.mark.parametrize("code", ["1", "3", "4", "5", "255"])
+def test_any_open_failure_but_exit_2_is_locked_as_today_and_the_blob_is_not_read(rig: Rig, code: str) -> None:
+    rig.volume_with(OLD)
+    before = rig.snapshot()
+    proc, st = rig.boot(key=NEW, FAKE_OPEN_CODE=code)
+    assert proc.returncode == 0 and st["state"] == "locked" and st["persistent"] is False
+    assert st["detail"].endswith(f"(cryptsetup exit {code}); left untouched"), st["detail"]
+    assert not rig.calls("keytool blob-open") and not rig.calls("cryptsetup luksAddKey")
+    assert not [c for c in rig.calls() if "--test-passphrase" in c]
+    assert not (rig.state / "blob-seen").exists()
+    assert rig.snapshot() == before
+    rig.assert_clean()
+
+
+# ---- repair 2: the token must not stay without this build's slot entry (flag on, own key opened, normal path)
+def _token_without_own_entry(rig: Rig) -> None:
+    """A rekey that stopped at the token step: slot 1 is on the volume, the token only knows slot 0."""
+    rig.volume_with(OLD)
+    proc, st = rig.boot(key=NEW, FAKE_TOKEN_IMPORT_FAILS="1")
+    assert st["state"] == "locked" and "rekey_token_failed" in st["detail"]
+    assert rig.slots() == [OLD, NEW] and set(rig.token()["slots"]) == {"0"}
+
+
+@pytest.mark.parametrize("blob", [BLOB, None])
+def test_token_repair_adds_the_missing_entry_at_the_next_free_slot_and_stays_open(rig: Rig, blob: str | None) -> None:
+    _token_without_own_entry(rig)
+    proc, st = rig.boot(key=NEW, blob=blob)
+    assert proc.returncode == 0 and st["state"] == "open" and st["persistent"] is True, proc.stderr
+    tok = rig.token()
+    assert tok["fs"] == "xfs" and set(tok["slots"]) == {"0", "1"}
+    assert tok["slots"]["1"]["key_id"] == "id-" + NEW[:8] and tok["slots"]["0"]["key_id"] == "id-" + OLD[:8]
+    assert len(rig.calls("cryptsetup token import")) == 1
+    assert not rig.calls("keytool blob-open") and not rig.calls("cryptsetup luksAddKey"), "the blob is not used by the repair"
+    assert "own key slot added" not in st["detail"]   # that sentence is for a rekey in this boot
+    assert rig.slots() == [OLD, NEW]
+    rig.assert_clean()
+
+
+def test_token_repair_takes_the_next_free_number_not_one(rig: Rig) -> None:
+    _token_without_own_entry(rig)
+    tok = rig.token()
+    tok["slots"]["1"] = {"measurement": "x", "policy": "x", "host_data": "x", "key_id": "id-other", "launch_id": "x"}
+    (rig.state / "token").write_text(json.dumps(tok))
+    proc, st = rig.boot(key=NEW)
+    assert st["state"] == "open"
+    tok = rig.token()
+    assert set(tok["slots"]) == {"0", "1", "2"}
+    assert tok["slots"]["1"]["key_id"] == "id-other" and tok["slots"]["2"]["key_id"] == "id-" + NEW[:8]
+    rig.assert_clean()
+
+
+def test_token_repair_failure_does_not_lock_and_the_next_boot_repairs(rig: Rig) -> None:
+    _token_without_own_entry(rig)
+    proc, st = rig.boot(key=NEW, FAKE_TOKEN_IMPORT_FAILS="1")
+    assert proc.returncode == 0 and st["state"] == "open" and st["persistent"] is True
+    assert "token_repair_failed" in proc.stderr + proc.stdout
+    assert "token_repair_failed" not in st["detail"] and rig.calls("mount -t xfs")
+    assert set(rig.token()["slots"]) == {"0"}
+    rig.assert_clean()
+    proc, st = rig.boot(key=NEW)
+    assert st["state"] == "open" and set(rig.token()["slots"]) == {"0", "1"}
+    rig.assert_clean()
+
+
+@pytest.mark.parametrize("mode", [None, "data"])
+def test_token_repair_is_a_noop_when_the_entry_is_there(rig: Rig, mode: str | None) -> None:
+    rig.volume_with(OLD, integrity=mode)
+    proc, st = rig.boot(key=NEW, integrity=mode)   # a good rekey: the entry is written
+    assert st["state"] == "open"
+    before = rig.snapshot()
+    proc, st = rig.boot(key=NEW, integrity=mode)
+    assert st["state"] == "open" and not rig.calls("cryptsetup token import") and not rig.calls("cryptsetup luksAddKey")
+    assert len(rig.calls("cryptsetup luksHeaderBackup")) == (1 if mode else 0), "no renewal of the header copy"
+    assert rig.snapshot() == before
+    # a volume the own key made itself has the entry from the start
+    rig.dev.write_bytes(bytes(1 << 16))
+    for f in ("slots", "token", "header.json"):
+        (rig.state / f).unlink(missing_ok=True)
+    rig.volume_with(NEW, integrity=mode)
+    token_before = (rig.state / "token").read_text()
+    proc, st = rig.boot(key=NEW, integrity=mode)
+    assert st["state"] == "open" and not rig.calls("cryptsetup token import")
+    assert (rig.state / "token").read_text() == token_before
+    rig.assert_clean()
+
+
+def test_token_repair_renews_the_header_copy_with_the_integrity_layout(rig: Rig) -> None:
+    rig.volume_with(OLD, integrity="data")
+    proc, st = rig.boot(key=NEW, integrity="data", FAKE_TOKEN_IMPORT_FAILS="1")
+    assert "rekey_token_failed" in st["detail"]
+    proc, st = rig.boot(key=NEW, integrity="data")
+    assert st["state"] == "open" and set(rig.token()["slots"]) == {"0", "1"}
+    calls = rig.norm_calls()
+    imp = next(i for i, c in enumerate(calls) if c.startswith("cryptsetup token import"))
+    backups = [i for i, c in enumerate(calls) if c.startswith("cryptsetup luksHeaderBackup")]
+    assert len(backups) == 2 and backups[0] < imp < backups[1]
+    rig.assert_clean()
+
+
+def test_token_repair_flag_off_is_todays_call_list(rig: Rig) -> None:
+    _token_without_own_entry(rig)
+    # flag off: today's open boot. The token is read once (the file system check), never to repair, never written.
+    proc, st = rig.boot(key=NEW, flag=False, blob=None)
+    assert st["state"] == "open"
+    assert rig.calls("cryptsetup token export") == [f"cryptsetup token export --token-id 0 {rig.dev}"]
+    assert not rig.calls("cryptsetup token import") and set(rig.token()["slots"]) == {"0"}
+    assert "key handover" not in proc.stdout + proc.stderr
+    # flag on, same disk: the repair reads the token once more and writes it once
+    proc, st = rig.boot(key=NEW, flag=True, blob=None)
+    assert len(rig.calls("cryptsetup token export")) == 2 and len(rig.calls("cryptsetup token import")) == 1

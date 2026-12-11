@@ -91,6 +91,7 @@ export DM_DISABLE_UDEV=1
 
 KEY_ID=""
 KEYFILE=""
+REKEYED=0  # handover only: 1 after a good rekey in this boot (the status detail says so)
 OLDKEY=""  # handover only: the old volume key, in a file on /run (tmpfs), removed on every exit path
 HDRDIR=""  # integrity on: the private /run directory that holds the header copy
 HDR=""     # integrity on: the header copy every LUKS read and the open use; off: empty (the disk, as before)
@@ -272,16 +273,23 @@ handover_locked() { # handover_locked <reason word> <changed 0|1>
   fi
   exit 0
 }
-add_token_slot_1() { # the token (id 0) gets slot "1" for this build; slot "0" and fs stay as they are
-  local tok new
+add_token_slot() { # the token (id 0) gets an entry for THIS build (this KEY_ID) at the next free slot number; others and fs stay
+  # Exit 0: added. 2: an entry with this KEY_ID is there already (nothing written). 3: the token is not ours (type, fs xfs,
+  # a slots map): nothing written. 1: the token could not be read or written.
+  local tok new rc=0
   tok=$(cryptsetup token export --token-id 0 "${HDR:-$DEV}" 2>/dev/null) || return 1
   new=$(python3 -c 'import json,sys
 t,m,p,h,k,lid=sys.argv[2:]
 d=json.loads(sys.argv[1])
-if d.get("type")!=t or d.get("fs")!="xfs" or not isinstance(d.get("slots"),dict): sys.exit(1)
-d["slots"]["1"]={"measurement": m, "policy": p, "host_data": h, "key_id": k, "launch_id": lid}
-print(json.dumps(d))' "$tok" "$TOKEN_TYPE" "$MEASUREMENT" "$POLICY" "$HOST_DATA_HEX" "$KEY_ID" "$LAUNCH_ID") || return 1
-  printf '%s' "$new" | cryptsetup token import --token-id 0 --token-replace --json-file - "$DEV"
+if d.get("type")!=t or d.get("fs")!="xfs" or not isinstance(d.get("slots"),dict): sys.exit(3)
+s=d["slots"]
+if any(isinstance(v,dict) and v.get("key_id")==k for v in s.values()): sys.exit(2)
+n=0
+while str(n) in s: n+=1
+s[str(n)]={"measurement": m, "policy": p, "host_data": h, "key_id": k, "launch_id": lid}
+print(json.dumps(d))' "$tok" "$TOKEN_TYPE" "$MEASUREMENT" "$POLICY" "$HOST_DATA_HEX" "$KEY_ID" "$LAUNCH_ID") || rc=$?
+  [ "$rc" = 0 ] || return "$rc"
+  printf '%s' "$new" | cryptsetup token import --token-id 0 --token-replace --json-file - "$DEV" || return 1
 }
 handover_rekey() {
   local rc=0
@@ -307,9 +315,12 @@ handover_rekey() {
   rc=0
   cryptsetup open --test-passphrase --type luks2 "${HDR_ARGS[@]}" --key-file "$KEYFILE" --keyfile-size 32 "$DEV" || rc=$?
   [ "$rc" = 0 ] || handover_locked rekey_proof_failed 1
-  add_token_slot_1 || handover_locked rekey_token_failed 1
+  rc=0
+  add_token_slot || rc=$?
+  { [ "$rc" = 0 ] || [ "$rc" = 2 ]; } || handover_locked rekey_token_failed 1
   snapshot_header || handover_locked rekey_header_copy_failed 1
   mapfile -d '' HDR_ARGS < <(open_args)
+  REKEYED=1
   log "key handover: own key slot added and proven"
 }
 
@@ -329,7 +340,8 @@ if [ ! -e "$MAP" ]; then
     mapfile -d '' HDR_ARGS < <(open_args)
     cryptsetup open --type luks2 "${HDR_ARGS[@]}" --key-file "$KEYFILE" --keyfile-size 32 "$DEV" "$NAME" || rc=$?
     if [ "$rc" != 0 ]; then
-      if [ "$HANDOVER" = 1 ] && have_blob; then
+      # The rekey branch only for a bad passphrase (cryptsetup exit 2). Any other code: locked as today, no blob read.
+      if [ "$HANDOVER" = 1 ] && [ "$rc" = 2 ] && have_blob; then
         handover_rekey
         rc=0
         cryptsetup open --type luks2 "${HDR_ARGS[@]}" --key-file "$KEYFILE" --keyfile-size 32 "$DEV" "$NAME" || rc=$?
@@ -380,6 +392,19 @@ if [ -e "$MAP" ] && ! verify_header; then
   close_untouched tampered "the opened volume is not our $LAYOUT / ${SECTOR}-byte / 512-bit layout; the LUKS2 header was changed on the host (null-cipher attack?); closed, left untouched"
 fi
 
+# Key handover, token repair: a volume the own key opens but whose token has no entry for this build (a rekey that
+# stopped at the token step) gets the entry now. Never locks: a failure is one reason word in the log, status stays open.
+# Only with the measured flag, only on the normal path (not a new volume, not the boot that just rekeyed).
+if [ "$HANDOVER" = 1 ] && [ "$CREATED_HERE" = 0 ] && [ "$REKEYED" = 0 ] && [ -e "$MAP" ]; then
+  rc=0
+  add_token_slot || rc=$?
+  if [ "$rc" = 0 ]; then
+    if snapshot_header; then mapfile -d '' HDR_ARGS < <(open_args); else log "key handover: token_repair_failed"; fi
+  elif [ "$rc" = 1 ]; then
+    log "key handover: token_repair_failed"
+  fi
+fi
+
 # mkfs runs only in the boot that created this volume (CREATED_HERE). A volume
 # from an earlier boot with no xfs token is never formatted, whatever blkid says:
 # the token lives in the host-held LUKS header, so a lost token plus a damaged
@@ -408,4 +433,6 @@ if ! mountpoint -q "$MNT"; then
   fi
 fi
 install -d -m 0700 "$MNT/workspaces" "$MNT/hotel"
-status "$STATE" "LUKS2 volume mounted at $MNT ($(df -B1 --output=size "$MNT" | tail -1 | tr -d ' ') bytes)"
+NOTE=""
+[ "$REKEYED" = 0 ] || NOTE="; key handover: own key slot added"
+status "$STATE" "LUKS2 volume mounted at $MNT ($(df -B1 --output=size "$MNT" | tail -1 | tr -d ' ') bytes)$NOTE"
