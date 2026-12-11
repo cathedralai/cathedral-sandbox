@@ -311,7 +311,13 @@ class VolumeAgent:
             if self._frozen:
                 return True
             paused = self.timer.pause() if self.timer is not None else False
-            if not self._lock.acquire(timeout=timeout_s):
+            try:
+                got = self._lock.acquire(timeout=timeout_s)
+            except BaseException:
+                if paused:
+                    self.timer.resume()
+                raise
+            if not got:
                 if paused:
                     self.timer.resume()
                 return False

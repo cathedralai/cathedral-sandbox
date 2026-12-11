@@ -55,6 +55,10 @@ def freeze_checked(agent, containers, budget):
     try:
         frozen = agent.freeze(timeout_s=budget.step(20))
     except Exception:
+        try:
+            agent.thaw()  # no-op when not frozen; leaves the agent usable
+        except Exception:
+            pass
         return QUIESCE_FAILED("freeze")
     if not frozen:
         return QUIESCE_FAILED("freeze")

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
@@ -152,6 +151,18 @@ def test_freeze_timeout_short_budget_timer_running(agent):
 def test_freeze_exception_is_freeze_failed(agent):
     agent.freeze = lambda timeout_s=20: _boom()
     assert hp.freeze_checked(agent, lambda: [], hp.Budget(120)) == hp.QUIESCE_FAILED("freeze")
+
+
+def test_freeze_exception_leaves_agent_usable(agent):
+    timer = va.CommitTimer(agent, 3600)
+    agent.timer = timer
+    agent.freeze = lambda timeout_s=20: _boom()
+    assert hp.freeze_checked(agent, lambda: [], hp.Budget(120)) == hp.QUIESCE_FAILED("freeze")
+    assert not timer._paused.is_set()
+    assert agent._frozen is False
+    assert agent._lock.acquire(timeout=1)  # lock is free: attach would work
+    agent._lock.release()
+    assert agent._attach(None, None) == {"ok": 1}
 
 
 def test_race_room_lands_between_checks_ends_thawed(agent):

@@ -9,12 +9,17 @@ Flag off: byte for byte equal to the golden. Flag on: the golden plus exactly tw
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_room_kit_installer_behaviour import FakeHost, KIT  # noqa: E402
+from test_room_kit_installer_behaviour import BASH, FakeHost, KIT  # noqa: E402
+
+import pytest  # noqa: E402
+
+pytestmark = pytest.mark.skipif(BASH is None or shutil.which("bzip2") is None, reason="needs bash 4+ and bzip2")
 
 GOLDEN = Path(__file__).resolve().parent / "golden"
 PUBKEY = "ab" * 32

@@ -54,6 +54,24 @@ def test_freeze_timeout_when_another_holder_has_lock_restarts_timer(agent):
     agent.thaw()
 
 
+def test_freeze_lock_acquire_raises_resumes_timer_and_later_freeze_works(agent):
+    timer = _timer(agent)
+    real = agent._lock
+
+    class Boom:
+        def acquire(self, timeout=-1):
+            raise RuntimeError("acquire failed")
+
+    agent._lock = Boom()
+    with pytest.raises(RuntimeError):
+        agent.freeze(1)
+    assert not timer._paused.is_set()
+    assert agent._frozen is False
+    agent._lock = real
+    assert agent.freeze(1) is True
+    agent.thaw()
+
+
 def test_freeze_timeout_keeps_a_timer_paused_by_someone_else(agent):
     timer = _timer(agent)
     timer.pause()
