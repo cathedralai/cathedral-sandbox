@@ -62,6 +62,10 @@ class Rig:
         (fakes / "systemctl").write_text("#!/bin/sh\n[ \"$1\" = show ] && echo inactive\nexit 0\n")
         (fakes / "systemctl").chmod(0o755)
         self.fakes = fakes
+        # the guest build installs it 0755, build-guest.sh:493; the repo file is 0644. put_back runs it directly.
+        self.sealed_data_sh = tmp_path / "sealed-data.sh"
+        shutil.copyfile(SEALED / "sealed-data.sh", self.sealed_data_sh)
+        self.sealed_data_sh.chmod(0o755)
         self.room_env = tmp_path / "quiesce-room.env"
         self.room_env.write_text(
             'ROOM_ID="room-sealed"\n'
@@ -74,7 +78,7 @@ class Rig:
                 "SEALED_DATA_STATUS": str(self.status_file), "SEALED_DATA_KEYTOOL": str(self.tmp / "keytool"),
                 "SEALED_DATA_RUNDIR": str(self.run), "SEALED_DATA_ROOM_ENV": str(self.tmp / "room.env"),
                 "QUIESCE_ROOM_ENV": str(self.room_env), "QUIESCE_STATE_FILE": str(self.tmp / "quiesce.units"),
-                "QUIESCE_SEALED_DATA_SH": str(SEALED / "sealed-data.sh"), "QUIESCE_ROOM_DATA_SH": str(ROOM_DATA_SH)}
+                "QUIESCE_SEALED_DATA_SH": str(self.sealed_data_sh), "QUIESCE_ROOM_DATA_SH": str(ROOM_DATA_SH)}
 
     def quiesce(self, verb: str) -> subprocess.CompletedProcess:
         # udev may still probe the device for a moment after a mount (blkid); the script does not retry its open count

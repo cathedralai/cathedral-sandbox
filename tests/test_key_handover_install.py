@@ -20,7 +20,7 @@ from test_room_kit_installer_behaviour import BASH, FakeHost, KIT  # noqa: E402
 import pytest  # noqa: E402
 
 NEEDS_BASH = pytest.mark.skipif(BASH is None or shutil.which("bzip2") is None, reason="needs bash 4+ and bzip2")
-TEXT_ONLY = {"test_the_change_is_only_inside_the_marked_block", "test_receipts_env_block_is_inside_a_flag_block_after_the_unit_is_created"}  # read install.sh only; run without bzip2
+TEXT_ONLY = {"test_the_change_is_only_inside_the_marked_block", "test_receipts_env_block_is_inside_a_flag_block_after_the_unit_is_created", "test_sealed_data_scripts_are_installed_with_the_run_bit"}  # read install.sh only; run without bzip2
 
 GOLDEN = Path(__file__).resolve().parent / "golden"
 PUBKEY = "ab" * 32
@@ -90,6 +90,13 @@ def test_the_change_is_only_inside_the_marked_block():
     # the only other touch is the one variable in the receipts unit line
     assert text.count("$RECEIPTS_API_DEP=$ROOM_ID.service") == 1
     assert text.count("RECEIPTS_API_DEP") == 3
+
+
+def test_sealed_data_scripts_are_installed_with_the_run_bit():
+    # guest-boot.sh and the quiesce put_back run these directly: mode 0644 would fail with rc=126
+    build = (KIT / "sealed" / "build-guest.sh").read_text()
+    assert 'install -m 0755 "$KIT/sealed/sealed-data.sh" ' in build
+    assert 'install -m 0755 "$KIT/sealed/sealed-data-quiesce.sh" ' in (KIT / "install.sh").read_text()
 
 
 QUIESCE = "sealed-data-quiesce.sh"
