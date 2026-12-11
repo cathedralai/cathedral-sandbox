@@ -9,10 +9,10 @@
     "virtio_net"
   ],
   "executables": {
-    "init": "4b44c99b2303ca8a8f25b0632af5041cf1887ee28841dd0288f15f149074fb1b",
-    "usr/lib/cathedral/cathedral-storage": "5841e83e021fba320b3c5fb906c3ff8e0eb16b9bfec26b3b0a8335f469ee7ed9",
-    "usr/lib/cathedral/cathedral-vm": "7c7aa39c23f9f223ad928bb9e3a5e8e91f1a352521eb895ea69329956aff4006",
-    "usr/lib/cathedral/cathedral-vm-attest": "ddd9be933eb3286a5b08d62f9b84ff1f50e9a56f2209bc80189bcfd1b42a09fc",
+    "init": "71f8bf285466b6eb3dbfcdf58fefacf25c94d8e627a5060f550ebf510132aa10",
+    "usr/lib/cathedral/cathedral-storage": "29ad778411ca4d2df64eaacd8ced5c64835a30b0c69c0b0cf55cc1abedf6946d",
+    "usr/lib/cathedral/cathedral-vm": "79eb0259784f5bd96fb6e06cbdf9d0080055fca1b186fa051ea45c1f67904ebc",
+    "usr/lib/cathedral/cathedral-vm-attest": "867a7c3649a0a6e07f7fc3dd3013b27b90eab5253c39bc2060fec5a96bd884c9",
     "usr/lib/cathedral/cryptsetup": "462da7294fa26fb594f033e8b3e3c4630538003f80e3264f12d4bc19661717cc",
     "usr/lib/cathedral/mke2fs": "099686e23e99441c59d1183075c11375eaed91e13e5c8d151df94ceb20f716f6",
     "usr/lib/cathedral/resize2fs": "994c957157bf5497f0cf4cc0602932e5111277fe9a148f99ba82f64990bf5268",
@@ -1063,5 +1063,5 @@
     "usr/lib/cathedral/mke2fs",
     "usr/lib/cathedral/resize2fs"
   ],
-  "status": "unpinned"
+  "status": "pinned"
 }
