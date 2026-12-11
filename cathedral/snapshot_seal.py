@@ -333,15 +333,20 @@ def _x25519_wrap_aad(
     target_binding_sha256: str,
     snapshot_id: str,
     ephemeral_public_b64: str,
+    purpose: str | None = None,
 ) -> bytes:
-    return canonical({
+    doc = {
         "schema": X25519_WRAP_SCHEMA,
         "source_hotel": source_hotel,
         "target_hotel": target_hotel,
         "target_binding_sha256": target_binding_sha256,
         "snapshot_id": snapshot_id,
         "ephemeral_public_b64": ephemeral_public_b64,
-    })
+    }
+    if purpose is not None:
+        # Only a purposed wrap carries the label; absent keeps the historic AAD bytes for every snapshot caller.
+        doc["purpose"] = purpose
+    return canonical(doc)
 
 
 def _decode_x25519_pub(public_b64: str) -> X25519PublicKey:
@@ -364,8 +369,13 @@ def seal_dek_x25519(
     target_hotel: str,
     snapshot_id: str,
     target_binding_sha256: str = "",
+    purpose: str | None = None,
 ) -> dict[str, str]:
-    """Seal *dek* to a target hotel's attested X25519 public key (AB#897 cross-hotel re-seal)."""
+    """Seal *dek* to a target hotel's attested X25519 public key (AB#897 cross-hotel re-seal).
+
+    *purpose* (optional) is bound into the AAD: the wrap only opens when the opener passes the same label.
+    None keeps the original AAD and wrap bytes.
+    """
     if not isinstance(dek, bytes) or len(dek) != KEY_BYTES:
         raise SnapshotSealError("bad_key")
     if not HOTEL_RE.fullmatch(source_hotel) or not HOTEL_RE.fullmatch(target_hotel):
@@ -374,6 +384,8 @@ def seal_dek_x25519(
         raise SnapshotSealError("bad_snapshot_id")
     if not isinstance(target_binding_sha256, str) or not SHA256_RE.fullmatch(target_binding_sha256):
         raise SnapshotSealError("bad_binding")
+    if purpose is not None and (not isinstance(purpose, str) or not purpose):
+        raise SnapshotSealError("bad_purpose")
     recipient = _decode_x25519_pub(recipient_public_b64)
     eph = X25519PrivateKey.generate()
     try:
@@ -389,6 +401,7 @@ def seal_dek_x25519(
         target_binding_sha256=target_binding_sha256,
         snapshot_id=snapshot_id,
         ephemeral_public_b64=eph_pub_b64,
+        purpose=purpose,
     )
     info = X25519_WRAP_INFO + b"\0" + hashlib.sha256(aad).digest()
     wk = HKDF(algorithm=hashes.SHA256(), length=KEY_BYTES, salt=None, info=info).derive(shared)
@@ -413,8 +426,12 @@ def open_dek_x25519(
     target_hotel: str,
     snapshot_id: str,
     target_binding_sha256: str = "",
+    purpose: str | None = None,
 ) -> bytes:
-    """Open a cross-hotel X25519 DEK wrap, verifying hotel, snapshot and binding AAD."""
+    """Open a cross-hotel X25519 DEK wrap, verifying hotel, snapshot and binding AAD.
+
+    *purpose* must equal the label the wrap was sealed with (None for an unlabelled wrap), else it fails.
+    """
     if not isinstance(wrap, Mapping) or wrap.get("schema") != X25519_WRAP_SCHEMA:
         raise SnapshotSealError("wrap_does_not_open")
     if not isinstance(private_raw, bytes) or len(private_raw) != KEY_BYTES:
@@ -445,6 +462,7 @@ def open_dek_x25519(
             target_binding_sha256=wrap_binding,
             snapshot_id=snapshot_id,
             ephemeral_public_b64=eph_pub_b64,
+            purpose=purpose,
         )
         info = X25519_WRAP_INFO + b"\0" + hashlib.sha256(aad).digest()
         wk = HKDF(algorithm=hashes.SHA256(), length=KEY_BYTES, salt=None, info=info).derive(shared)

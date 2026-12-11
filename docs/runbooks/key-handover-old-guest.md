@@ -1,0 +1,141 @@
+# Key handover: the OLD guest's side (runbook for ops)
+
+Status: written from the code on branch `feature/key-handover-quiesce`. Nothing here has run on a real hotel.
+Every step marked "not yet run on a hotel" is what the code says should happen, not something anybody saw.
+
+Words used: the OLD guest is the guest that holds the data disk today. The SUCCESSOR is the guest that
+should get the key. A "try" is one call to the handover route.
+
+## 1. What it is
+
+This is the OLD guest's side of a key handover. It does four things, in this order:
+1. checks the signed approval and the successor's proof (`decide()`);
+2. derives the data key, wraps it to the successor's key, and wipes its own copy;
+3. stops the room units, checks that nothing touches the disk, closes the volume;
+4. answers 200 with the wrap.
+
+The switch `ROOM_KEY_HANDOVER` is OFF on every hotel. No hotel can use this before the successor side
+(it opens the disk with the wrap) and the host disk move (detach from old, attach to successor) exist.
+They are not in this branch. This branch also does not add a key slot for the successor: the old key slot is
+the only one, and the code on this branch never removes it.
+
+## 2. Before the call (ops)
+
+- The hotel is closed to new orders.
+- The hotel has ZERO rooms. Back up and recreate every room first, as in every hotel update. The route does not
+  empty the hotel for you: it answers 409 if any room container is running.
+- The request carries a statement signed with the approval key. Fred holds that key. The guest holds only the public half
+  (build setting `ROOM_KEY_HANDOVER_APPROVAL_PUBKEY`). Ops never has the private half.
+- Every try needs a NEW nonce. A nonce is used up when the route checks it.
+
+## 3. Every answer of the route, and the state after it
+
+Columns: units = room units running? Volume open = the data volume is mounted? Frozen = the volume agent is frozen
+(it cannot commit)? New try = may ops try again, with a NEW nonce?
+
+| Answer | What happened | Units | Volume open | Frozen | New try | What ops does |
+|---|---|---|---|---|---|---|
+| 200 | Wrap returned. Volume closed, status `handed_over`. | stopped | no | YES (stays frozen on purpose) | NO: the next call gets 503 handover_not_ready | Hand the wrap to the successor. Host moves the disk. If the wrap is lost or the successor never opens the disk: rows g and h in section 4. |
+| 409 handover_rooms_running | A room container is running (checked before and again after the freeze). Nothing touched. | running | yes | no | yes, after the hotel is empty | Back up and recreate rooms until zero. Then a new nonce. Also see section 6. |
+| 503 handover_not_ready | The route's settings are missing, or the data volume is not mounted, or the room API is not active, or the docker list could not be read. Nothing touched. | as before | as before | no | yes, once the cause is gone | Check health. If the volume is not mounted or the API is down, the guest is not serving: guest restart (section 5), then a new nonce. |
+| 503 handover_wrap_failed | The key tool, the wrap or the key wipe failed. Nothing touched. | running | yes | no | yes | New nonce. If it repeats, stop and tell engineering. The log has only this one word, not the reason. |
+| 503 handover_quiesce_failed, stage `freeze` | The agent lock could not be taken in 20 s, or the freeze failed. Nothing stopped. | running | yes | no (thawed) | yes | New nonce. |
+| ... stage `budget` | The 120 s budget ran out. If units were already stopped they were started again. | running | yes | no (thawed) | yes | New nonce; if it repeats, look at why stops are slow. |
+| ... stage `stop` | A unit would not stop. The units that were stopped were started again. | running | yes | no (thawed) | yes | New nonce. |
+| ... stage `rollback` | Putting units back failed (or a rollback after a failed close failed). | some NOT running | usually yes | no (thawed) | NO | Guest restart (section 5). Rooms are already zero. |
+| ... stage `check` | The quiet check or the unmount failed: something still holds the disk. The volume and the bind were put back. | running (rolled back) | yes | no (thawed) | yes, after you find who holds it | Read the quiesce log lines (unit names, `pid N holds ...`). New nonce. |
+| ... stage `close` | `cryptsetup close` failed (or the exit code was odd and `reopen` worked). The volume was put back. | running (rolled back) | yes | no (thawed) | yes | New nonce. If it repeats, tell engineering. |
+| ... stage `broken` | Put back failed too (script exit 22), or `reopen` failed. Status file says `broken`. | stopped | maybe not | no (thawed) | NO | Section 5. |
+| 500 handover_failed | An error nobody planned for (inside the hook, or `decide()` did not give a good key and nonce). The hook tried to undo whatever it had done. | unknown | unknown | no | only after you read the health state | Read the health state. `open`: new nonce. `handed_over` or `broken`: guest restart. |
+| 403 {error: code} | `decide()` refused. One of: nonce_unknown, nonce_expired, approval_invalid, hotel_mismatch, source_unapproved, window_invalid, release_stale, measurement_unapproved, chip_mismatch, attestation_invalid, binding_mismatch, statement_invalid, challenge_mismatch, key_invalid. Nothing touched. | running | yes | no | yes | Fix the cause the code names (for example a new signed statement for `release_stale`). New nonce. |
+
+Other answers from the same route, nothing touched: 409 handover_busy (one handover at a time), 400 bad_request,
+413 too_large, 501 handover_wrap_not_built (the hook did not load: the route serves but cannot wrap).
+
+Not yet run on a hotel: every row.
+
+## 4. Rows g and h: the wrap left, the disk did not move
+
+A sealed guest has no shell for ops. So `sealed-data-quiesce.sh reopen` is NOT a step an operator can type.
+`reopen` is used in one place: by the hook itself, after a failed `close`, before any 200 has left the guest.
+Nothing runs `reopen` after a 200. No automatic reopen, ever.
+
+The ops step for g and h is: restart the guest from the host. The boot runs `sealed-data.sh`, which opens the volume
+with the same key (derived from the chip and the measurement) and mounts it. The old key slot stays: the code on
+this branch has no step that removes or changes a key slot.
+
+- Row g: the 200 was lost on the wire. The old guest is closed. The successor never got the wrap.
+  Before the restart, confirm on the host that the disk is still attached to the old guest only.
+- Row h: the successor got the wrap and never opened the disk. FIRST prove two things on the host:
+  (1) the successor is dead (not running, not able to open the disk), and (2) the host has the disk attached to the
+  old guest only. Two guests on one disk destroy it. If you cannot prove both, do not restart. Ask Fred.
+
+After the restart, do the checks in section 5. Then the hotel needs a new approval and a new nonce for any new try.
+Not yet run on a hotel.
+
+## 5. Stage `broken` (exit 22) and guest restart
+
+When the stage is `broken`: the units stay stopped, the status file says `broken`, and the hook does not try a
+rollback or a reopen. The step is the same guest restart from the host.
+
+After the restart check, from the host:
+1. the data volume is mounted (status file says `open`, not `handed_over` or `broken`);
+2. the room API unit is active;
+3. health answers ok;
+4. the receipts front is up (it starts a fresh release watermark, see section 7).
+
+Not yet run on a hotel.
+
+## 6. 409 handover_rooms_running on an empty hotel
+
+The health unit starts short probe containers on the room docker (`docker run --rm`, a few seconds each).
+If one is running when the route looks, the route sees a container and answers 409. Step: try again with a NEW nonce.
+Not yet run on a hotel: this is read from the code, nobody has seen it.
+
+## 7. Row i: the front restarts after a close
+
+If the receipts front restarts after the volume was closed, systemd starts it again, but the room API and room docker
+stay stopped and the volume stays closed. The highest release seen is kept only in RAM, so it is lost too.
+Step: guest restart (section 5). Not yet run on a hotel.
+
+## 8. What is never in a log, and the words that are
+
+Never in a log or an answer: the key, any part of the wrap or its ciphertext, the shared secret, the nonce, the
+successor's key, the approval or its signature, report or certificate bytes, paths, file names, command lines, or
+the text of an exception. The tests scan the captured log of every failure case for these bytes.
+
+One word per event. The hook writes `room-receipts: key handover: <word>` (`handover_hook.py`):
+- `handover_ok`
+- `handover_not_ready`
+- `handover_rooms_running`
+- `handover_wrap_failed`
+- `handover_quiesce_failed:<stage>`, stage one of freeze, budget, stop, rollback, check, close, broken
+- `handover_failed`
+
+The route writes `room-receipts: handover <word>` (`handover_route.py`):
+- `handover_busy`, `handover_not_ready`, `too_large`, `bad_request`, `handover_failed`
+- the 14 refusal words of `decide()` (section 3)
+- on any hook answer that is not 200, the answer's own error word (without the stage)
+
+A failure therefore writes two lines: one from the hook, one from the route. That is by design.
+At start the front writes `key handover route on (wrap built)`, `key handover wrap NOT built: <exception type>` or
+`key handover route NOT serving: <exception type>` (the type name only).
+The quiesce script writes to the same journal: unit names with their state or exit code, `pid <n> holds
+cwd|root|fd|map`, `pid <n> unreadable`, and step names (`stopped`, `started`, `unmounted`, `closed`, `handed_over`,
+`put back: ...`).
+
+## 9. Still owed on a real hotel (plan section 6, last paragraph)
+
+Open items. None of these has run anywhere. Ops runs them on a test hotel that holds no customer room, chosen at that time.
+- [ ] real SNP key derive
+- [ ] systemd stop order, and the Wants= change in the receipts unit
+- [ ] gVisor rooms holding workspace files
+- [ ] the host detaches the disk
+- [ ] the successor opens the disk
+- [ ] kill the successor half way, then restart the old guest (rows g and h)
+- [ ] host reboot half way
+- [ ] room create and fork timing with the flag off
+
+Also open, from the branch itself: the CI job `key-handover-quiesce-root` (real loop device, LUKS, xfs, as root) has
+never run; it runs only in CI. The health-probe 409 of section 6 and the stage names of section 3 under real systemd
+have not been seen on a hotel.

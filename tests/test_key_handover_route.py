@@ -377,13 +377,37 @@ def test_settings_reader_names(monkeypatch):
         up.shutdown()
 
 
+def _flag_blocks(text, flag_re):
+    """(start, end) of every top-level `if [ "${FLAG:-0}" = 1 ]; then` ... `\\nfi\\n` block."""
+    import re
+    return [(m.start(), text.index("\nfi\n", m.start()) + 4)
+            for m in re.finditer(r'^if \[ "\$\{' + flag_re + r':-0\}" = 1 \]; then$', text, re.M)]
+
+
+def _occurrences(text, name):
+    out, i = [], text.find(name)
+    while i != -1:
+        out.append(i)
+        i = text.find(name, i + 1)
+    return out
+
+
 def test_install_sh_installs_the_route_modules_only_when_the_flag_is_on():
     text = (KIT / "install.sh").read_text(encoding="utf-8")
-    block = text[text.index('if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]'):]
-    block = block[: block.index("\nfi\n")]
+    mine = _flag_blocks(text, "ROOM_KEY_HANDOVER")
+    anyflag = _flag_blocks(text, "ROOM_[A-Z_]+")
+    assert len(mine) >= 2  # the short ROOM_KEYS block and the install block
+    inside = lambda pos, blocks: any(a <= pos < b for a, b in blocks)  # noqa: E731
     for name in ("handover_challenge.py", "handover_approval.py", "handover_decide.py", "handover_route.py",
-                 "verify_receipts.py"):
-        assert name in block
+                 "handover_precheck.py", "handover_wrap.py", "handover_hook.py"):
+        hits = _occurrences(text, name)
+        assert any(inside(h, mine) for h in hits), name
+        assert all(inside(h, mine) for h in hits), name  # nowhere outside the flag blocks
+    # verify_receipts.py is shared with the VM signer and the attested reseal: it must be in a handover block,
+    # and every other mention must still sit behind some flag (never installed unconditionally).
+    hits = _occurrences(text, "verify_receipts.py")
+    assert any(inside(h, mine) for h in hits)
+    assert all(inside(h, anyflag) for h in hits)
 
 
 # ---- HOLD point 1, part 2a: the binding and the statement signature ride in the request
@@ -457,3 +481,49 @@ def test_statement_for_another_nonce_is_refused():
 def test_statement_signed_by_another_key_is_refused():
     route, doc, _, _ = _build(stmt_signer=td.OTHER)
     assert _send(route, doc) == (403, {"error": "statement_invalid"})
+
+
+# 2C-2b task 7a: the hook gets only what decide() proved
+K1, N1 = b"\x11" * 32, b"\x22" * 32
+
+
+def _stub_route(details_extra, hook):
+    route, doc, lines, kw = _build(hook=hook)
+    base = {"hotel": kw["hotel"], "release": 5}
+    route._decide = lambda *a, **k: ("ok", {**base, **details_extra})
+    return route, doc, lines, kw
+
+
+def test_hook_gets_the_key_and_nonce_decide_returned_not_the_body_copy():
+    calls = []
+    route, doc, lines, kw = _stub_route(
+        {"successor_pubkey": K1, "nonce": N1}, lambda d, k, n: calls.append((k, n)) or (200, {}))
+    assert doc["successor_pubkey"] != K1.hex() and doc["nonce"] != N1.hex()  # the body holds K2, N2
+    assert _send(route, doc)[0] == 200
+    assert calls == [(K1, N1)]
+    assert route.highest_release == 5
+
+
+@pytest.mark.parametrize("bad", [
+    {}, {"nonce": N1}, {"successor_pubkey": K1},
+    {"successor_pubkey": b"\x11" * 31, "nonce": N1},
+    {"successor_pubkey": K1, "nonce": b"\x22" * 33},
+    {"successor_pubkey": K1.hex(), "nonce": N1},
+    {"successor_pubkey": K1, "nonce": N1.hex()},
+    {"successor_pubkey": None, "nonce": N1},
+])
+def test_details_without_a_good_key_or_nonce_is_500_and_the_hook_is_not_called(bad):
+    calls = []
+    route, doc, lines, _ = _stub_route(bad, lambda *a: calls.append(a) or (200, {}))
+    assert _send(route, doc) == (500, {"error": "handover_failed"})
+    assert calls == [] and route.highest_release == 0
+    assert lines == ["room-receipts: handover handover_failed"]
+
+
+def test_real_decide_details_carry_the_bytes_that_were_sent():
+    seen = []
+    route, doc, _, kw = _build(hook=lambda d, k, n: seen.append((d, k, n)) or (200, {}))
+    assert _send(route, doc)[0] == 200
+    d, k, n = seen[0]
+    assert d["successor_pubkey"] == k == bytes.fromhex(doc["successor_pubkey"])
+    assert d["nonce"] == n == bytes.fromhex(doc["nonce"])

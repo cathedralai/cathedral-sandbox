@@ -124,6 +124,24 @@ log "assess: $ROOM_ETC/machine.json"
 
 # Resolved copy of the config (values only, no comments) for units and health.
 ROOM_KEYS="CATHEDRAL_HOTEL_TENANCY ROOM_ALLOW_TUN ROOM_TLS ROOM_REGISTRY_MIRRORS ROOM_ID ROOM_HOSTNAME ROOM_ACME_EMAIL ROOM_CUSTOMER ROOM_REGION API_PROFILE ROOM_API_PORT ROOM_HEALTH_PORT ROOM_PUBLIC_PORT ROOM_DATA_DIR ROOM_DATA_DEVICE ROOM_DATA_IMG ROOM_DATA_SIZE_GB ROOM_IMAGE_GC ROOM_IMAGE_GC_HIGH_PCT ROOM_IMAGE_GC_LOW_PCT ROOM_IMAGE_GC_MIN_IDLE_MIN ROOM_IMAGE_PIN_MAX_PCT ROOM_HEALTH_RESOURCES ROOM_BRIDGE ROOM_BRIDGE_CIDR ROOM_DNS ROOM_RUNSC_FLAGS ROOM_ALLOW_DIND ROOM_DIND_STRICT_IMAGES ROOM_DIND_IMAGE_ALLOWLIST ROOM_CREATES_PER_MINUTE ROOM_GC_PARALLELISM ROOM_DIND_DOCKERD_ARGS ROOM_DIND_ENV ROOM_BRIDGE_PORT_CAP ROOM_NETS ROOM_NETS_POOL ROOM_NET_SIZE ROOM_NET_BRIDGE_PREFIX SHAPE_VCPU SHAPE_MEM_GIB SHAPE_DISK_GIB RESERVE_RAM_PCT RESERVE_THREADS DISK_MAX_FILL_PCT CPU_OVERCOMMIT MEM_OVERCOMMIT DISK_OVERCOMMIT ROOM_MAX_SLOTS ROOM_QUOTA_VCPU ROOM_RECEIPTS ROOM_RECEIPTS_LISTEN ROOM_HOTEL_NAME ROOM_EGRESS ROOM_WORKSPACES ROOM_SECRETS_PERSIST ROOM_SECRETS_RUNTIME ROOM_SECRETS_PER_OWNER ROOM_ESCAPE ROOM_ESCAPE_ALLOW_PLAINTEXT ROOM_SEALED_SECRETS ROOM_IN_ROOM_ATTEST ROOM_SEALED_EXEC ROOM_GUEST_INGRESS ROOM_WORKSPACES_SOURCE ROOM_VOLUMES ROOM_VOLUME_REGISTRY_URL ROOM_VOLUME_GATEWAY_URL ROOM_VOLUME_REGISTRY_KEYS ROOM_VOLUME_COMMIT_SECONDS ROOM_EGRESS_IDLE_TIMEOUT_SECONDS ROOM_EGRESS_DNS_UDP_MAX ROOM_EGRESS_DNS_UDP_PER_ROOM ROOM_EGRESS_DNS_TCP_MAX ROOM_EGRESS_DNS_TCP_PER_ROOM ROOM_EGRESS_DNS_TCP_READ_TIMEOUT_SECONDS ROOM_EGRESS_DNS_QUERY_TIMEOUT_SECONDS ROOM_SNAPSHOTS_PERSIST ROOM_SNAPSHOT_OFFLOAD ROOM_SNAPSHOT_S3_HOST ROOM_SNAPSHOT_ATTESTED_RESEAL ROOM_SNAPSHOT_MIN_TCB ROOM_KEY_HANDOVER"
+# >>> key handover flag (install.sh)
+# Flag on only: two more settings reach room.env, and the receipts unit Wants= (not Requires=) the room API,
+# so stopping the room API for a handover does not stop the receipts front that runs the handover.
+# Flag off: nothing here changes; the key list and the unit text stay as they were.
+RECEIPTS_API_DEP=Requires
+if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then
+  ROOM_KEYS="$ROOM_KEYS ROOM_KEY_HANDOVER_APPROVAL_PUBKEY ROOM_KEY_HANDOVER_MIN_TCB"
+  RECEIPTS_API_DEP=Wants
+  # These three values are written into the receipts unit below (Environment= lines): check them now, before
+  # anything is installed. Same floor character set as build-guest.sh; no quote, backslash or percent sign.
+  [[ "${ROOM_KEY_HANDOVER_APPROVAL_PUBKEY:-}" =~ ^[0-9a-f]{64}$ ]] && ! [[ "${ROOM_KEY_HANDOVER_APPROVAL_PUBKEY:-}" =~ ^0{64}$ ]] \
+    || { echo "ROOM_KEY_HANDOVER_APPROVAL_PUBKEY must be exactly 64 lowercase hex characters, not all zeros" >&2; exit 1; }
+  _kh_tcb_re='^[A-Za-z0-9:,=;_-]+([[:space:]]+[A-Za-z0-9:,=;_-]+)*$'
+  [[ "${ROOM_KEY_HANDOVER_MIN_TCB:-}" =~ $_kh_tcb_re ]] \
+    || { echo "ROOM_KEY_HANDOVER_MIN_TCB must be set and use only [A-Za-z0-9:,=;_-] and spaces" >&2; exit 1; }
+  [[ "$ROOM_ID" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "ROOM_ID must use only [A-Za-z0-9_.-] when ROOM_KEY_HANDOVER=1" >&2; exit 1; }
+fi
+# <<< key handover flag (install.sh)
 write_room_env() {
   for k in $ROOM_KEYS; do printf '%s="%s"\n' "$k" "${!k:-}"; done > "$ROOM_ETC/room.env"
   chmod 0644 "$ROOM_ETC/room.env"
@@ -245,8 +263,15 @@ fi
 if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then
   # Key handover challenge (step 2B). Off: not installed, so the image stays as measured.
   install -m 0644 "$KIT/handover_challenge.py" "$ROOM_OPT/bin/handover_challenge.py"
+  # Key handover quiesce (step 2C-2b): stop and restore the room units. Off: not installed.
+  install -m 0755 "$KIT/sealed/sealed-data-quiesce.sh" "$ROOM_OPT/bin/sealed-data-quiesce.sh"
+  install -m 0644 "$KIT/sealed/handover_quiet_scan.py" "$ROOM_OPT/bin/handover_quiet_scan.py"   # check runs it, found beside the script
   # Key handover route (step 2C-2a): the decision, the approval check, the route and the AMD verifier they use.
   for f in handover_approval.py handover_decide.py handover_route.py verify_receipts.py; do
+    install -m 0644 "$KIT/$f" "$ROOM_OPT/bin/$f"
+  done
+  # Key handover wrap hook (step 2C-2b task 9): the precheck, the key wrap and the sequence that runs them.
+  for f in handover_precheck.py handover_wrap.py handover_hook.py; do
     install -m 0644 "$KIT/$f" "$ROOM_OPT/bin/$f"
   done
 fi
@@ -650,7 +675,7 @@ if [ "$ROOM_RECEIPTS" = 1 ]; then
 cat > "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
 [Unit]
 Description=Pool room $ROOM_ID signed receipts and attestation
-Requires=$ROOM_ID.service
+$RECEIPTS_API_DEP=$ROOM_ID.service
 After=$ROOM_ID.service $ROOM_ID-health.service
 [Service]
 Environment=ROOM_RECEIPTS_LISTEN=$ROOM_RECEIPTS_LISTEN ROOM_HOTEL_NAME=$ROOM_HOTEL_NAME ROOM_API_PORT=$ROOM_API_PORT ROOM_HEALTH_PORT=$ROOM_HEALTH_PORT ROOM_DOCKER_SOCK=$SOCK ROOM_API_KEY_PATH=$ROOM_ETC/api.key ROOM_RECEIPTS_DIR=/run/room-receipts ROOM_ESCAPE=${ROOM_ESCAPE:-0} ROOM_ESCAPE_ALLOW_PLAINTEXT=${ROOM_ESCAPE_ALLOW_PLAINTEXT:-0}
@@ -710,6 +735,16 @@ EOF
 [ -z "${ROOM_SNAPSHOT_MIN_TCB:-}" ] || echo "Environment=\"ROOM_SNAPSHOT_MIN_TCB=$ROOM_SNAPSHOT_MIN_TCB\"" >> "$UNIT_DIR/$ROOM_ID-receipts.service"
 fi
 fi
+# >>> key handover receipts env (install.sh)
+if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then
+# Key handover (step 2C-2b): the receipts front reads these from its own unit environment (it has no
+# EnvironmentFile). Values were checked at the top of this file. Off: the unit is as before.
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=ROOM_KEY_HANDOVER=1 ROOM_ID=$ROOM_ID ROOM_KEY_HANDOVER_APPROVAL_PUBKEY=$ROOM_KEY_HANDOVER_APPROVAL_PUBKEY
+EOF
+echo "Environment=\"ROOM_KEY_HANDOVER_MIN_TCB=$ROOM_KEY_HANDOVER_MIN_TCB\"" >> "$UNIT_DIR/$ROOM_ID-receipts.service"
+fi
+# <<< key handover receipts env (install.sh)
 if [ "${ROOM_VOLUMES:-0}" = 1 ]; then
 # Synced volumes (AB#789): the front runs the guest volume agent (pinned restic) against
 # the API registry and the storage gateway; restore checks the chain against these
