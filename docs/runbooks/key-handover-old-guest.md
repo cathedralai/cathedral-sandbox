@@ -88,6 +88,10 @@ Not yet run on a hotel.
 When the stage is `broken`: the units stay stopped, the status file says `broken`, and the hook does not try a
 rollback or a reopen. The step is the same guest restart from the host.
 
+The door for writes is OPEN again after a `broken` answer (every answer except 200 opens it). That does not mean the
+hotel serves: the room API unit is stopped, so a write gets 502 `hotel_api_no_answer` from the front, not 503
+`handover_in_progress`. The guest restart is still the step.
+
 For exit 22 the script wrote the status. For answer 125 the script was killed, so the hook writes the status through
 the `mark-broken` verb (one status write, nothing else). If that write failed too, the log line has
 `mark_broken_failed` and the status file can be stale (it may still say `open`): trust the log line, not the file.
