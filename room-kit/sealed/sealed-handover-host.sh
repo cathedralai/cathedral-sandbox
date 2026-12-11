@@ -14,6 +14,8 @@
 #                                     Exit 0 = blob file on the host and H stopped. Exit 1 = nothing changed on the old
 #                                     guest. Exit 3 = the old guest may be or is quiesced: it needs a guest restart
 #                                     (runbook key-handover-old-guest.md section 5); this script does NOT restart it.
+#   run <the same 5 arguments>        (part c1) check, state folder, H, carry, stop O, proof, then the way back; see below.
+#   restore <installed sealed.env>    the way back alone, from the state folder $SDIR/handover-run.
 # `check` starts no guest, stops no guest, and writes nothing outside a temp folder it makes itself.
 # Parts b (the carry) and c (stop the old guest, proof, installer, cleanup) come later and start with
 # handover_check, the same function.
@@ -48,7 +50,7 @@ BLOB_PART=""   # the half-written blob (temp name) of this run; removed on every
 
 refuse() { echo "key handover: $*" >&2; exit 1; }
 # Only what this run made: H (its pid, its link, its folder) and its own temp folder.
-cleanup() { h_stop || true; [ -z "$BLOB_PART" ] || rm -f -- "$BLOB_PART"; [ -z "$TMP" ] || rm -rf -- "$TMP"; snp_lock_release; }
+cleanup() { h_stop || true; [ "${RUN_STATE_DROP:-0}" != 1 ] || run_state_remove; [ -z "$BLOB_PART" ] || rm -f -- "$BLOB_PART"; [ -z "$TMP" ] || rm -rf -- "$TMP"; snp_lock_release; }
 trap cleanup EXIT
 
 # envval <env file> <VAR>: the value of one named setting after sourcing the env file and the
@@ -64,6 +66,7 @@ cmd_attached() {
   local env=${1:-}
   [ -n "$env" ] && [ -r "$env" ] || { echo "usage: sealed-handover-host.sh attached <installed sealed.env>" >&2; return 1; }
   local dir data lock p fd t n=0 unreadable=0 ino
+  local PROC=${HANDOVER_ATTACHED_PROC:-$PROC}   # test seam: the scan of `run` may read a small fake /proc (H's start time needs the real one)
   dir=$(envval "$env" SEALED_DIR)
   [ -n "$dir" ] || { echo "attached: SEALED_DIR is not set in $env" >&2; return 1; }
   data=$dir/data.raw
@@ -145,6 +148,8 @@ handover_check() {
   [ ! -e "$BLOB_FILE" ] || refuse "blob file $BLOB_FILE exists from an earlier run; the operator decides (nothing was deleted)"
   [ -z "$(envval "$OLD_ENV" SEALED_HANDOVER_BLOB_FILE)" ] || refuse "the installed sealed.env names SEALED_HANDOVER_BLOB_FILE from an earlier run; the operator decides"
   [ ! -e "$H_DIR" ] || refuse "H folder $H_DIR exists from an earlier run; the operator decides (nothing was deleted)"
+  RUN_DIR=$SDIR/handover-run
+  [ ! -e "$RUN_DIR" ] || refuse "state folder $RUN_DIR exists from an earlier run: run 'sealed-handover-host.sh restore <installed sealed.env>' first (nothing was deleted)"
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/handover-check.XXXXXX")
   # 7. the approval, offline, by the kit's own checker
   handover_check_approval "$approval" "$sig"
@@ -490,9 +495,15 @@ now_ms() { date +%s%3N; }
 # carry_end: H stopped and removed, the half-written blob removed. Safe to call twice.
 carry_end() { h_stop || echo "key handover: H did not stop cleanly (see above); its link and folder are left for the operator" >&2; [ -z "$BLOB_PART" ] || rm -f -- "$BLOB_PART"; BLOB_PART=""; }
 # exit 1: nothing changed on the old guest.
-carry_fail1() { carry_end; echo "key handover: $1; nothing changed on the old guest ($HOTEL); H stopped and removed" >&2; exit 1; }
+# CARRY_RETURN=1 (the `run` command): the fail functions RETURN 1 or 3 and every call in carry() is followed by `|| return $?`.
+CARRY_RETURN=0; O_SENT=0
+carry_fail1() { carry_end; echo "key handover: $1; nothing changed on the old guest ($HOTEL); H stopped and removed" >&2; [ "$CARRY_RETURN" = 1 ] && return 1; exit 1; }
 # exit 3: the old guest may be or is quiesced.
-carry_fail3() { carry_end; echo "key handover: $1; the old guest may be or is quiesced: restart unit room-sealed-$HOTEL.service as in $RUNBOOK; this script did not restart it; H stopped and removed" >&2; exit 3; }
+carry_fail3() {
+  carry_end
+  if [ "$CARRY_RETURN" = 1 ]; then echo "key handover: $1; the old guest may be or is quiesced: this script restarts it now; H stopped and removed" >&2; return 3; fi
+  echo "key handover: $1; the old guest may be or is quiesced: restart unit room-sealed-$HOTEL.service as in $RUNBOOK; this script did not restart it; H stopped and removed" >&2; exit 3
+}
 
 # carry <approval file> <signature file>: after handover_check and h_start. Ends with BLOB_FILE on the host and H stopped
 # (exit 0 by return), or one clear line and nothing left behind (exit 1 or 3). No retry anywhere.
@@ -500,57 +511,59 @@ carry() {
   local approval=$1 sig=$2 o_url h_url t0 nonce w size; local -a o_opts h_opts
   o_url=${HANDOVER_O_URL:-$O_URL}; o_opts=("${O_OPTS[@]}")
   h_url=$H_URL; h_opts=("${H_OPTS[@]}")
-  trap 'carry_fail1 "interrupted before the old guest was asked for the handover"' INT TERM
+  [ "$CARRY_RETURN" = 1 ] || trap 'carry_fail1 "interrupted before the old guest was asked for the handover"' INT TERM
   # 1. O: the nonce. The clock for the nonce's life starts before the call (the nonce is born inside it).
   t0=$(now_ms)
-  cpy challenge "$approval" "$sig" "$TMP/b-challenge.json" || carry_fail1 "cannot build the challenge request"
+  cpy challenge "$approval" "$sig" "$TMP/b-challenge.json" || carry_fail1 "cannot build the challenge request" || return $?
   post "$o_url/handover/challenge" "$TMP/b-challenge.json" "$TMP/a-challenge.json" 15 "${o_opts[@]}"
-  [ "$HTTP" = 200 ] || carry_fail1 "the old guest refused or did not answer the challenge (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-challenge.json"))"
-  nonce=$(cpy nonce "$TMP/a-challenge.json") || carry_fail1 "the old guest's challenge answer has no usable nonce"
+  [ "$HTTP" = 200 ] || carry_fail1 "the old guest refused or did not answer the challenge (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-challenge.json"))" || return $?
+  nonce=$(cpy nonce "$TMP/a-challenge.json") || carry_fail1 "the old guest's challenge answer has no usable nonce" || return $?
   echo "carry: challenge HTTP 200"
   # 2. H: the successor's fields.
-  cpy prepare "$nonce" "$approval" "$sig" "$TMP/b-prepare.json" || carry_fail1 "cannot build the prepare request"
+  cpy prepare "$nonce" "$approval" "$sig" "$TMP/b-prepare.json" || carry_fail1 "cannot build the prepare request" || return $?
   post "$h_url/handover/prepare" "$TMP/b-prepare.json" "$TMP/a-prepare.json" 15 "${h_opts[@]}"
-  [ "$HTTP" = 200 ] || carry_fail1 "H's prepare failed (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-prepare.json"))"
+  [ "$HTTP" = 200 ] || carry_fail1 "H's prepare failed (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-prepare.json"))" || return $?
   echo "carry: prepare HTTP 200"
   # The nonce lives NONCE_LIFE s. Stop BEFORE /handover when too little of it is left: no call, so nothing changed on O.
   if [ $(( $(now_ms) - t0 )) -ge $(( (NONCE_LIFE - NONCE_MARGIN) * 1000 )) ]; then
-    carry_fail1 "prepare took too long: the nonce (life ${NONCE_LIFE}s) is too old to send to the old guest; /handover was not called"
+    carry_fail1 "prepare took too long: the nonce (life ${NONCE_LIFE}s) is too old to send to the old guest; /handover was not called" || return $?
   fi
   # 3. O: the handover. From the first byte sent, the old guest may be quiesced.
-  cpy handover "$approval" "$sig" "$TMP/a-prepare.json" "$TMP/b-handover.json" || carry_fail1 "cannot build the handover request (a field of H's prepare answer is missing)"
+  cpy handover "$approval" "$sig" "$TMP/a-prepare.json" "$TMP/b-handover.json" || carry_fail1 "cannot build the handover request (a field of H's prepare answer is missing)" || return $?
   size=$(wc -c < "$TMP/b-handover.json" | tr -d ' ')
   echo "carry: handover body $size bytes"
-  [ "$size" -le "$MAX_BODY" ] || carry_fail1 "the /handover body is $size bytes, over the $MAX_BODY limit; /handover was not called"
-  trap 'carry_fail3 "interrupted while the old guest was handing over"' INT TERM
+  [ "$size" -le "$MAX_BODY" ] || carry_fail1 "the /handover body is $size bytes, over the $MAX_BODY limit; /handover was not called" || return $?
+  [ "$CARRY_RETURN" = 1 ] || trap 'carry_fail3 "interrupted while the old guest was handing over"' INT TERM
+  O_SENT=1   # from the first byte sent the old guest may be quiesced (run's signal handler reads this)
   post "$o_url/handover" "$TMP/b-handover.json" "$TMP/a-handover.json" "$O_TIMEOUT" "${o_opts[@]}"
   if [ "$HTTP" = 000 ]; then
-    carry_fail3 "the old guest gave no answer to /handover within ${O_TIMEOUT}s (curl $CURL_RC)"
+    carry_fail3 "the old guest gave no answer to /handover within ${O_TIMEOUT}s (curl $CURL_RC)" || return $?
   elif [ "$HTTP" != 200 ]; then
     w=$(word "$TMP/a-handover.json")
     case "$HTTP:$w" in
-      4??:*) carry_fail1 "the old guest refused /handover (HTTP $HTTP, $w); every answer except 200 opens its door for writes again (handover_hook.py hook(), the gate.open() line)" ;;
+      4??:*) carry_fail1 "the old guest refused /handover (HTTP $HTTP, $w); every answer except 200 opens its door for writes again (handover_hook.py hook(), the gate.open() line)" || return $? ;;
       501:*|503:handover_not_ready|503:handover_wrap_failed)
-             carry_fail1 "the old guest could not start the handover (HTTP $HTTP, $w); it stopped nothing" ;;
-      *)     carry_fail3 "the old guest answered /handover HTTP $HTTP, $w" ;;
+             carry_fail1 "the old guest could not start the handover (HTTP $HTTP, $w); it stopped nothing" || return $? ;;
+      *)     carry_fail3 "the old guest answered /handover HTTP $HTTP, $w" || return $? ;;
     esac
   fi
   echo "carry: handover HTTP 200"
   # 4. H: the blob.
-  cpy receive "$nonce" "$TMP/a-handover.json" "$approval" "$sig" "$TMP/b-receive.json" || carry_fail3 "the old guest answered 200 but its answer has no usable wrap"
+  cpy receive "$nonce" "$TMP/a-handover.json" "$approval" "$sig" "$TMP/b-receive.json" || carry_fail3 "the old guest answered 200 but its answer has no usable wrap" || return $?
   post "$h_url/handover/receive" "$TMP/b-receive.json" "$TMP/a-receive.json" 30 "${h_opts[@]}"
-  [ "$HTTP" = 200 ] || carry_fail3 "H's receive failed after the old guest's 200 (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-receive.json"))"
+  [ "$HTTP" = 200 ] || carry_fail3 "H's receive failed after the old guest's 200 (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-receive.json"))" || return $?
   echo "carry: receive HTTP 200"
   BLOB_PART=$BLOB_FILE.part.$$
   rm -f -- "$BLOB_PART"
   if ! cpy blob "$TMP/a-receive.json" "$BLOB_PART" || ! mv -f -- "$BLOB_PART" "$BLOB_FILE"; then
-    carry_fail3 "the blob could not be written to $BLOB_FILE"
+    carry_fail3 "the blob could not be written to $BLOB_FILE" || return $?
   fi
   BLOB_PART=""
   # 5. H stopped. The blob is complete and stays even if the stop is not clean.
-  trap - INT TERM
-  h_stop || carry_fail3 "the blob is written ($BLOB_FILE) but H did not stop cleanly"
-  echo "carry: done. blob file $BLOB_FILE (0600), H stopped and removed. The old guest is quiesced; this script did not restart it."
+  [ "$CARRY_RETURN" = 1 ] || trap - INT TERM
+  h_stop || carry_fail3 "the blob is written ($BLOB_FILE) but H did not stop cleanly" || return $?
+  echo "carry: done. blob file $BLOB_FILE (0600), H stopped and removed. The old guest is quiesced$([ "$CARRY_RETURN" = 1 ] || echo "; this script did not restart it")."
+  return 0
 }
 
 # POST one empty JSON body to H's /handover/prepare: only the HTTP status is printed (any answer = H's front is up).
@@ -582,6 +595,148 @@ cmd_carry() {
   carry "$4" "$5"
 }
 
+# ---------------------------------------------------------------- run: the way back, the stop of O, the proof (part c1)
+# State folder $SDIR/handover-run (0700): old-image, old-measurement, sealed.env (copy of the installed one, 0600), stage
+# (one word: checked, h-up, carried, o-stopped, proof, flipped, installing, done). Removed at exit 0, at exit 1 and after
+# a confirmed way back. `check` refuses when it exists. Exit codes of `run`: 0 done; 1 refused, nothing changed on O;
+# 3 no handover, the old guest was restarted by this script and its old measurement is confirmed; 4 OPERATOR NEEDED.
+WRITE_UNITS=${HANDOVER_WRITE_UNITS:-$KIT/sealed/write-units.sh}
+STOP_STEPS=${HANDOVER_STOP_STEPS:-60}; STOP_STEP=${HANDOVER_STOP_STEP:-2}      # O's stop: 60 x 2 s = 120 s
+RUN_DIR=""; RESTORE_RESULT=""; RUN_STATE_DROP=0   # 1: the EXIT trap removes the state folder (before O was ever asked)
+run_stage() { printf '%s\n' "$1" > "$RUN_DIR/stage"; }
+run_state_remove() { case "$RUN_DIR" in */handover-run) rm -rf -- "$RUN_DIR" ;; esac; }
+
+# restore_old <installed sealed.env>: idempotent, safe when nothing was changed. Needs RUN_DIR (the saved old values).
+# Sets RESTORE_RESULT to restored | not-restored.
+restore_old() {
+  local env=$1 old_img old_m saved sdir hotel unit guest_ip i=0 body hm
+  saved=$RUN_DIR/sealed.env
+  old_img=$(cat "$RUN_DIR/old-image"); old_m=$(cat "$RUN_DIR/old-measurement")
+  sdir=$(envval "$saved" SEALED_DIR); hotel=$(envval "$saved" SEALED_NAME); guest_ip=$(envval "$saved" SEALED_GUEST_IP)
+  unit=room-sealed-$hotel.service
+  RESTORE_RESULT=not-restored
+  echo "key handover: the way back: H stopped, old image linked, old settings and units, then the old guest" >&2
+  # 1. H stopped (the pid of this run; after a host reboot only its leftover link and folder).
+  if [ -z "$H_PID" ] && [ "$H_MADE" = 0 ] && [ -d "$sdir/handover-h" ]; then
+    H_DIR=$sdir/handover-h; H_MADE=1; H_NET=1; H_TAP=$(envval "$sdir/handover-h/sealed.env" SEALED_TAP)
+  fi
+  h_stop || echo "key handover: H did not stop cleanly (see above)" >&2
+  # 2. the old image is current again
+  ln -sfn "$old_img" "$sdir/images/current" || echo "key handover: cannot link $sdir/images/current to the old image" >&2
+  # 3. the old settings, and the units from them as the installer does
+  if ! cmp -s "$saved" "$env"; then
+    install -m 0600 "$saved" "$env.restore.$$" && mv -f -- "$env.restore.$$" "$env" \
+      || echo "key handover: cannot put the old sealed.env back at $env" >&2
+    "$WRITE_UNITS" "$env" >/dev/null 2>&1 || echo "key handover: write-units.sh failed on the old sealed.env; check $unit" >&2
+  fi
+  # 4. no blob, no choice
+  rm -f -- "$sdir/handover-blob" "$sdir"/handover-blob.part.* "$sdir/data-on-new-build"
+  # 5. the old guest: start when the unit is inactive, restart when it runs a quiesced guest
+  if systemctl is-active -q "$unit"; then systemctl restart "$unit" || echo "key handover: restart of $unit failed" >&2
+  else systemctl start "$unit" || echo "key handover: start of $unit failed" >&2; fi
+  # 6. the old measurement, bounded
+  body=$RUN_DIR/o-attestation.json
+  while [ "$i" -lt "$H_STEPS" ]; do
+    if curl -sS --fail --max-time "$HTTP_TIMEOUT" --connect-timeout 5 -o "$body" "http://$guest_ip:18090/room/attestation" 2>/dev/null; then
+      hm=$(report_measurement "$body") || hm=""
+      rm -f -- "$body"
+      if [ "$hm" = "$old_m" ]; then RESTORE_RESULT=restored; break; fi
+    fi
+    i=$((i + 1)); sleep "$H_STEP"
+  done
+  [ "$RESTORE_RESULT" = restored ] || rm -f -- "$body"
+  echo "key handover: restore: $RESTORE_RESULT"
+}
+
+run_operator_line() { echo "key handover: OPERATOR NEEDED: unit room-sealed-$HOTEL.service, old image $(cat "$RUN_DIR/old-image"), state folder $RUN_DIR, runbook $RUNBOOK" >&2; }
+
+# run_way_back <installed sealed.env> <why>: restore_old, then exit 3 (confirmed) or 4 (operator needed). Never returns.
+run_way_back() {
+  restore_old "$1"
+  if [ "$RESTORE_RESULT" = restored ]; then
+    run_state_remove
+    echo "key handover: $2; the old guest was restarted and its old measurement is confirmed (customers saw one guest restart)" >&2
+    exit 3
+  fi
+  run_operator_line
+  exit 4
+}
+
+# INT or TERM: before O's first byte of /handover: H stopped, state removed, exit 1. After it: the way back.
+run_signal() {
+  trap '' INT TERM
+  if [ "$O_SENT" = 1 ]; then run_way_back "$OLD_ENV" "interrupted after the old guest was asked to hand over"; fi
+  h_stop || true; run_state_remove
+  echo "key handover: interrupted before the old guest was asked; nothing changed on it" >&2
+  exit 1
+}
+
+cmd_restore() {
+  [ "$#" = 1 ] || refuse "usage: restore <installed sealed.env>"
+  [ -r "$1" ] || refuse "cannot read $1"
+  [ "$(id -u)" = 0 ] || refuse "must run as root"
+  local sdir; sdir=$(envval "$1" SEALED_DIR)
+  [ -n "$sdir" ] || refuse "SEALED_DIR is not set in $1"
+  RUN_DIR=$sdir/handover-run
+  [ -d "$RUN_DIR" ] && [ -r "$RUN_DIR/old-image" ] && [ -r "$RUN_DIR/old-measurement" ] && [ -r "$RUN_DIR/sealed.env" ] \
+    || refuse "no state folder $RUN_DIR: there is nothing to restore"
+  snp_lock_take sealed-handover-host restore "$(envval "$RUN_DIR/sealed.env" SEALED_NAME)" - - || refuse "the host lock was not taken"
+  OLD_ENV=$1; HOTEL=$(envval "$RUN_DIR/sealed.env" SEALED_NAME)
+  trap '' INT TERM
+  restore_old "$1"
+  if [ "$RESTORE_RESULT" = restored ]; then run_state_remove; echo "key handover: the old guest runs again and its old measurement is confirmed; state folder removed"; exit 0; fi
+  run_operator_line
+  exit 4
+}
+
+# run <5 args>: check, lock, state folder, H, carry, stop O, proof (this task: ends with the way back; part c2 is not built).
+cmd_run() {
+  [ "$#" = 5 ] || refuse "usage: run <installed sealed.env> <new sealed.env> <staged image dir> <approval file> <signature file>"
+  [ -r "$1" ] || refuse "cannot read $1"
+  snp_lock_take sealed-handover-host run "$(envval "$1" SEALED_NAME)" - - || refuse "the host lock was not taken: nothing was started"
+  handover_check "$@"
+  [ -r "$OLD_IMG/expected-measurement" ] && [ -n "$OLD_IMG" ] || refuse "the old image name cannot be read"
+  mkdir -m 0700 "$RUN_DIR" || refuse "cannot make the state folder $RUN_DIR"
+  printf '%s\n' "$OLD_IMG" > "$RUN_DIR/old-image"; printf '%s\n' "$OLD_M" > "$RUN_DIR/old-measurement"
+  RUN_STATE_DROP=1
+  install -m 0600 "$1" "$RUN_DIR/sealed.env"
+  run_stage checked
+  trap 'run_signal' INT TERM
+  h_start
+  RUN_STATE_DROP=0
+  run_stage h-up
+  CARRY_RETURN=1
+  local rc=0 i=0 out holders
+  carry "$4" "$5" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) run_state_remove; exit 1 ;;
+    *) run_way_back "$1" "no handover" ;;
+  esac
+  run_stage carried
+  # O's unit stopped on purpose (no Restart=, no mask); the flock of piece 8 refuses a second launch.
+  systemctl stop "room-sealed-$HOTEL.service" || run_way_back "$1" "the old guest's unit would not stop"
+  while [ "$i" -lt "$STOP_STEPS" ]; do
+    out=$(cmd_attached "$1" 2>/dev/null) || out=""
+    holders=$(printf '%s\n' "$out" | sed -n 's/^processes with data.raw open: //p')
+    if [ "$holders" = 0 ] && ! systemctl is-active -q "room-sealed-$HOTEL.service"; then break; fi
+    i=$((i + 1)); sleep "$STOP_STEP"
+  done
+  [ "$i" -lt "$STOP_STEPS" ] || run_way_back "$1" "the old guest did not stop in time or a process still holds data.raw"
+  run_stage o-stopped
+  logger -t cathedral-key-handover "hotel $HOTEL old image $(basename "$OLD_IMG"): no holder of data.raw, unit stopped, $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    || echo "key handover: logger failed; the evidence line was not written" >&2
+  run_stage proof
+  # The LUKS header copy: the same call the guest uses (sealed-data.sh snapshot_header). Its size is what cryptsetup writes;
+  # sealed-data.sh luksFormat sets no --offset and no --luks2-metadata-size, so it is the LUKS2 default.
+  cryptsetup luksHeaderBackup "$SDIR/data.raw" --header-backup-file "$RUN_DIR/luks-header" \
+    || run_way_back "$1" "the LUKS header copy failed"
+  chmod 0600 "$RUN_DIR/luks-header"
+  echo "run: LUKS header copy $(stat -c %s "$RUN_DIR/luks-header") bytes, mode $(stat -c %a "$RUN_DIR/luks-header") ($RUN_DIR/luks-header)"
+  echo "run: part c2 is not built" >&2
+  run_way_back "$1" "part c2 is not built"
+}
+
 cmd_check() {
   handover_check "$@"
   cat <<EOF
@@ -607,5 +762,7 @@ check) shift; cmd_check "$@" ;;
 h-test) shift; cmd_h_test "$@" ;;
 h-boot-test) shift; cmd_h_boot_test "$@" ;;
 carry) shift; cmd_carry "$@" ;;
-*) echo "usage: sealed-handover-host.sh attached <sealed.env> | h-boot-test <installed env> <new env> <staged image dir> | check|h-test|carry <installed env> <new env> <staged image dir> <approval> <signature>" >&2; exit 1 ;;
+run) shift; cmd_run "$@" ;;
+restore) shift; cmd_restore "$@" ;;
+*) echo "usage: sealed-handover-host.sh attached <sealed.env> | h-boot-test <installed env> <new env> <staged image dir> | check|h-test|carry|run <installed env> <new env> <staged image dir> <approval> <signature>" >&2; exit 1 ;;
 esac
