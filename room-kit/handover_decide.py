@@ -9,7 +9,9 @@ calls decide() after the successor sends its proof. It returns ("ok", details) o
                       (consume burns the nonce on any outcome, so a later failure
                       needs a new challenge)
   b. approval         handover_approval.check_approval: approval_invalid,
-                      hotel_mismatch, source_unapproved, window_invalid, release_stale
+                      hotel_mismatch, source_unapproved, boot_mismatch (the approval's
+                      from_report_id is not this guest's own launch REPORT_ID, own_report_id),
+                      window_invalid, release_stale
   c. successor        boot report measurement is the approved to_measurement
                       (measurement_unapproved); its chip is this guest's chip and is
                       in the approval (chip_mismatch)
@@ -58,8 +60,8 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 REPORT_ID = slice(0x140, 0x160)
 CODES = (
     "nonce_unknown", "nonce_expired", "approval_invalid", "hotel_mismatch", "source_unapproved",
-    "window_invalid", "release_stale", "measurement_unapproved", "chip_mismatch",
-    "attestation_invalid", "binding_mismatch", "statement_invalid", "challenge_mismatch", "key_invalid",
+    "boot_mismatch", "window_invalid", "release_stale", "measurement_unapproved",
+    "chip_mismatch", "attestation_invalid", "binding_mismatch", "statement_invalid", "challenge_mismatch", "key_invalid",
 )
 BINDING_SCHEMA = "cathedral_sealed_hotel_binding_v1"  # room_receipts.BINDING_SCHEMA
 STATEMENT_DOMAIN = b"cathedral-key-handover-v1\0"
@@ -154,6 +156,7 @@ def decide(
     *,
     ark_sha256,
     min_tcb: dict,
+    own_report_id: str,
     binding_bytes=None,
     statement_sig=None,
 ):
@@ -174,7 +177,7 @@ def decide(
         succ_measure = boot_rep["measurement"]
         verdict = handover_approval.check_approval(
             approval_bytes, approval_sig, approval_pubkey, own_measurement, succ_measure,
-            hotel, chip_id, clock(), highest_release,
+            hotel, chip_id, clock(), highest_release, own_report_id,
         )
         if verdict != "ok":
             return verdict, "approval refused"

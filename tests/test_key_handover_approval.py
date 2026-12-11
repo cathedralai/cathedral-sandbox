@@ -23,6 +23,7 @@ MEASURE = "ab" * 48
 NEW = "99" * 48
 CHIP = "cd" * 64
 HOTEL = "fra-1"
+REPORT_ID = "5a" * 32
 
 
 def _raw_public(key: Ed25519PrivateKey) -> bytes:
@@ -34,6 +35,7 @@ def _doc(**over) -> dict:
         "schema": ha.SCHEMA,
         "hotel": HOTEL,
         "from_measurements": [MEASURE, "ef" * 48],
+        "from_report_id": REPORT_ID,
         "to_measurement": NEW,
         "chip_ids": [CHIP, "ee" * 64],
         "release": 5,
@@ -60,9 +62,10 @@ def _check(
     chip=CHIP,
     now=NOW,
     watermark=5,
+    report_id=REPORT_ID,
 ):
     return ha.check_approval(
-        data, sig, _raw_public(key), measurement, successor, hotel, chip, now, watermark
+        data, sig, _raw_public(key), measurement, successor, hotel, chip, now, watermark, report_id
     )
 
 
@@ -163,12 +166,84 @@ def test_wrong_length_signature_refused(key):
 def test_bad_arguments_fail_closed(key):
     data, sig = _sign(_doc(), key)
     pub = _raw_public(key)
+    rid = REPORT_ID
     assert (
-        ha.check_approval(data, sig, pub[:-1], MEASURE, NEW, HOTEL, CHIP, NOW, 5)
+        ha.check_approval(data, sig, pub[:-1], MEASURE, NEW, HOTEL, CHIP, NOW, 5, rid)
         == "approval_invalid"
     )
     assert (
-        ha.check_approval(data, sig, pub, MEASURE, NEW, HOTEL, CHIP, NOW, "5") == "approval_invalid"
+        ha.check_approval(data, sig, pub, MEASURE, NEW, HOTEL, CHIP, NOW, "5", rid)
+        == "approval_invalid"
     )
-    assert ha.check_approval(data, sig, pub, None, NEW, HOTEL, CHIP, NOW, 5) == "approval_invalid"
-    assert ha.check_approval(data, sig, pub, MEASURE, NEW, HOTEL, 7, NOW, 5) == "approval_invalid"
+    assert (
+        ha.check_approval(data, sig, pub, None, NEW, HOTEL, CHIP, NOW, 5, rid) == "approval_invalid"
+    )
+    assert (
+        ha.check_approval(data, sig, pub, MEASURE, NEW, HOTEL, 7, NOW, 5, rid) == "approval_invalid"
+    )
+    assert (
+        ha.check_approval(data, sig, pub, MEASURE, NEW, HOTEL, CHIP, NOW, 5, None)
+        == "approval_invalid"
+    )
+    assert (
+        ha.check_approval(data, sig, pub, MEASURE, NEW, HOTEL, CHIP, NOW, 5, b"5a" * 32)
+        == "approval_invalid"
+    )
+
+
+def test_v2_document_names_the_launch(key):
+    assert ha.SCHEMA == "cathedral.keyhandover.approval/v2"
+    data, sig = _sign(_doc(), key)
+    assert _check(data, sig, key, report_id=REPORT_ID) == "ok"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["5a" * 31, "5a" * 33, "5A" * 32, "00" * 32, "", "zz" * 32, 5, None, ["5a" * 32], bytes(32)],
+)
+def test_bad_from_report_id_is_invalid(key, bad):
+    if isinstance(bad, bytes):
+        bad = bad.hex()  # json cannot hold bytes; this is the all-zero string again
+    data, sig = _sign(_doc(from_report_id=bad), key)
+    assert _check(data, sig, key) == "approval_invalid"
+
+
+def test_missing_from_report_id_is_invalid(key):
+    doc = _doc()
+    del doc["from_report_id"]
+    data, sig = _sign(doc, key)
+    assert _check(data, sig, key) == "approval_invalid"
+
+
+def test_v1_document_is_refused(key):
+    doc = _doc(schema="cathedral.keyhandover.approval/v1")
+    data, sig = _sign(doc, key)
+    assert _check(data, sig, key) == "approval_invalid"
+    del doc["from_report_id"]  # a real v1 document: old schema, no launch field
+    data, sig = _sign(doc, key)
+    assert _check(data, sig, key) == "approval_invalid"
+
+
+def test_boot_mismatch(key):
+    data, sig = _sign(_doc(), key)
+    assert _check(data, sig, key, report_id="6b" * 32) == "boot_mismatch"
+    assert _check(data, sig, key, report_id="5A" * 32) == "boot_mismatch"  # no case folding
+
+
+def test_boot_mismatch_comes_after_the_other_identity_checks_and_before_window_and_release(key):
+    data, sig = _sign(_doc(), key)
+    other = "6b" * 32
+    assert _check(data, sig, key, report_id=other, hotel="chi-1") == "hotel_mismatch"
+    assert _check(data, sig, key, report_id=other, measurement="11" * 48) == "source_unapproved"
+    assert _check(data, sig, key, report_id=other, successor="11" * 48) == "measurement_unapproved"
+    assert _check(data, sig, key, report_id=other, chip="22" * 64) == "chip_mismatch"
+    late = NOW + timedelta(days=1)
+    assert _check(data, sig, key, report_id=other, now=late) == "boot_mismatch"
+    assert _check(data, sig, key, report_id=other, watermark=9) == "boot_mismatch"
+
+
+def test_bad_signature_beats_boot_mismatch(key):
+    data, sig = _sign(_doc(), key)
+    bad = sig[:-1] + bytes([sig[-1] ^ 1])
+    assert _check(data, sig, key, report_id="6b" * 32) == "boot_mismatch"
+    assert _check(data, bad, key, report_id="6b" * 32) == "approval_invalid"

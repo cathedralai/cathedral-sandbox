@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 KIT = Path(__file__).resolve().parents[1] / "room-kit"
 SIGN, VERIFY = KIT / "sign_handover_approval.py", KIT / "verify_handover_approval.py"
 M, NEW, CHIP, HOTEL = "ab" * 48, "99" * 48, "cd" * 64, "fra-1"
+RID = "5a" * 32
 
 
 def run(script, *args):
@@ -36,15 +37,15 @@ def env(tmp_path):
 
 def sign_args(d, *extra, after="2026-12-11T10:00:00Z"):
     return [
-        "--hotel", HOTEL, "--from-measurement", M, "--to-measurement", NEW, "--chip", CHIP,
+        "--hotel", HOTEL, "--from-measurement", M, "--from-report-id", RID, "--to-measurement", NEW, "--chip", CHIP,
         "--release", 5, "--not-before", "2026-12-10T10:00:00Z", "--not-after", after,
         "--public-key", d / "pub", "--out-doc", d / "doc", "--out-sig", d / "sig", *extra,
     ]  # fmt: skip
 
 
-def verify(d, hotel=HOTEL):
+def verify(d, hotel=HOTEL, rid=RID):
     return run(VERIFY, d / "doc", d / "sig", d / "pub", "--hotel", hotel, "--own-measurement", M,
-               "--successor-measurement", NEW, "--chip", CHIP, "--now", "2026-12-10T12:00:00Z",
+               "--own-report-id", rid, "--successor-measurement", NEW, "--chip", CHIP, "--now", "2026-12-10T12:00:00Z",
                "--watermark", 5)  # fmt: skip
 
 
@@ -90,3 +91,16 @@ def test_checker_wrong_hotel(env):
     run(SIGN, *sign_args(env, "--test-key-file", env / "seed", "--i-know-this-is-a-test-key"))
     v = verify(env, hotel="other-1")
     assert v.returncode != 0 and v.stdout.strip() == b"hotel_mismatch"
+
+
+def test_checker_other_launch_is_boot_mismatch(env):
+    run(SIGN, *sign_args(env, "--test-key-file", env / "seed", "--i-know-this-is-a-test-key"))
+    v = verify(env, rid="6b" * 32)
+    assert v.returncode != 0 and v.stdout.strip() == b"boot_mismatch"
+
+
+def test_signer_refuses_a_bad_report_id(env):
+    args = sign_args(env, "--test-key-file", env / "seed", "--i-know-this-is-a-test-key")
+    args[args.index(RID)] = "00" * 32
+    r = run(SIGN, *args)
+    assert r.returncode != 0 and not (env / "doc").exists()

@@ -6,8 +6,9 @@ Not wired into room_receipts.py or install.sh yet (task 9).
 make_hook(...) returns hook(details, successor_pubkey, nonce) -> (status, doc). The hook NEVER raises. Its answers
 and its log carry only code words: no key, wrap part, nonce, successor key, path or exception text.
 
-Sequence: budget; precheck; derive key + wrap + wipe key (before anything is stopped); checked freeze; quiesce
-"stop"; quiesce "close"; answer.
+Sequence: budget; precheck; derive key + wrap + wipe key (before anything is stopped); shut the door for creates
+(gate, if given) and wait for requests already inside; checked freeze (the last room count, door shut); quiesce
+"stop"; quiesce "close"; answer. Every answer except 200 opens the door again; after 200 it stays shut.
 
 ON SUCCESS THE AGENT IS NOT THAWED. The volume is closed, so nothing may commit; the agent stays frozen.
 Every failure path thaws exactly once.
@@ -26,6 +27,7 @@ import handover_precheck as hp
 SCHEMA = "cathedral.key-handover/v1"  # no existing constant in the handover files or spec 129
 _ROLLBACK_S = 800
 _CLOSE_S = 60
+_GATE_WAIT_S = 20
 
 
 def _pipe_closed(rfd, deadline):
@@ -100,6 +102,7 @@ def make_hook(
     build_wrap,
     wipe,
     log=None,
+    gate=None,
     budget_seconds=120,
     clock=time.monotonic,
 ):
@@ -164,6 +167,15 @@ def make_hook(
         if wrap is None:
             return (503, {"error": "handover_wrap_failed"})
 
+        if gate is not None:
+            # The door for creates (room_receipts.HandoverGate). Shut before the last room count, and the requests
+            # already inside are waited for: a create that got in first is counted by freeze_checked below. Every
+            # answer that is not 200 opens it again, but only for a call that shut it (state["door"], see hook()).
+            state["door"] = True  # set BEFORE close(): an exception inside close() still ends with open()
+            gate.close()
+            if not gate.wait_idle(budget.step(_GATE_WAIT_S)):
+                return hp.NOT_READY
+
         state["frozen"] = True  # freeze_checked thaws itself on every answer it returns
         early = hp.freeze_checked(agent, containers, budget)
         if early is not None:
@@ -209,7 +221,7 @@ def make_hook(
         return (200, doc)  # agent stays frozen on purpose
 
     def hook(details, successor_pubkey, nonce):
-        state = {"frozen": False, "stop": False, "close_started": False, "closed": False}
+        state = {"frozen": False, "stop": False, "close_started": False, "closed": False, "door": False}
         try:
             answer = _run(details, successor_pubkey, nonce, state)
         except Exception:
@@ -225,6 +237,11 @@ def make_hook(
                 _thaw()
             answer = (500, {"error": "handover_failed"})
         status, doc = answer
+        if status != 200 and gate is not None and state["door"]:  # a call that never shut the door never opens it
+            try:  # after any rollback or reopen above; the API is back (or down for good) when the door opens
+                gate.open()
+            except Exception:
+                pass
         if status == 200:
             _log("handover_ok")
         else:

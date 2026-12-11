@@ -27,6 +27,7 @@ import verify_receipts as vr  # noqa: E402
 
 NOW = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
 OWN = "ab" * 48
+OWN_REPORT_ID = "5a" * 32
 HOTEL = "fra-1"
 SIGNER = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
 PUB = SIGNER.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
@@ -51,7 +52,8 @@ _VCEK = {}
 
 
 def _doc(**over):
-    doc = {"schema": ha.SCHEMA, "hotel": HOTEL, "from_measurements": [OWN], "to_measurement": sf.MEASUREMENT,
+    doc = {"schema": ha.SCHEMA, "hotel": HOTEL, "from_measurements": [OWN], "from_report_id": OWN_REPORT_ID,
+           "to_measurement": sf.MEASUREMENT,
            "chip_ids": [sf.CHIP_ID], "release": 5, "not_before": "2026-12-10T10:00:00Z",
            "not_after": "2026-12-11T10:00:00Z"}
     doc.update(over)
@@ -102,7 +104,7 @@ def _store(clock=None):
 
 
 def _case(*, boot=None, fresh=None, doc=None, signer=SIGNER, key=SUCC_KEY, hotel=HOTEL, chip=sf.CHIP_ID,
-          own=OWN, release=0, now=NOW, nonce_sent=NONCE, store=None, nonce_for_data=NONCE,
+          own=OWN, own_report_id=OWN_REPORT_ID, release=0, now=NOW, nonce_sent=NONCE, store=None, nonce_for_data=NONCE,
           binding=None, stmt_signer=RECEIPT, stmt=None, **fresh_knobs):
     store = store or _store()
     store.issue()
@@ -116,7 +118,7 @@ def _case(*, boot=None, fresh=None, doc=None, signer=SIGNER, key=SUCC_KEY, hotel
               chip_id=chip, highest_release=release, boot_report=boot_r, fresh_report=fresh_r, certs=certs,
               successor_pubkey=key, nonce=nonce_sent, store=store, clock=lambda: now,
               ark_sha256=sf.ark_pin(), min_tcb={"genoa": {"bl": 12, "tee": 0, "snp": 30, "ucode": 88}},
-              binding_bytes=binding, statement_sig=stmt_signer.sign(stmt))
+              own_report_id=own_report_id, binding_bytes=binding, statement_sig=stmt_signer.sign(stmt))
     return kw, store
 
 
@@ -158,6 +160,8 @@ def test_replayed_nonce():
     ({"signer": Ed25519PrivateKey.from_private_bytes(b"\x02" * 32)}, "approval_invalid"),
     ({"hotel": "other"}, "hotel_mismatch"),
     ({"own": "cd" * 48}, "source_unapproved"),
+    ({"own_report_id": "6b" * 32}, "boot_mismatch"),
+    ({"doc": _doc(from_report_id="6b" * 32)}, "boot_mismatch"),
     ({"doc": _doc(not_after="2026-12-10T11:00:00Z")}, "window_invalid"),
     ({"release": 6}, "release_stale"),
     ({"doc": _doc(to_measurement="99" * 48)}, "measurement_unapproved"),
@@ -167,6 +171,13 @@ def test_approval_refusals_burn_the_nonce(over, want):
     (code, _), kw, store = _go(**over)
     assert code == want
     assert store.consume(NONCE) == "nonce_unknown"  # a failed check burns the nonce
+
+
+def test_boot_mismatch_stops_before_the_attestation_checks():
+    # a fresh report that would fail the chain (debug policy) is never looked at: boot_mismatch is the verdict
+    boot = _report(report_data=_boot_rd(_binding()), policy=sf.POLICY | (1 << 19))
+    fresh = _report(report_data=hc.report_data(HOTEL, SUCC_KEY, NONCE), policy=sf.POLICY | (1 << 19))
+    assert _code(boot=boot, fresh=fresh, own_report_id="6b" * 32) == "boot_mismatch"
 
 
 def test_boot_report_on_another_chip_is_chip_mismatch():

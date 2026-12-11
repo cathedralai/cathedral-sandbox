@@ -26,6 +26,7 @@ room_receipts.py reads each one:
   own_measurement  ledger.binding["measurement"]  (this boot's SNP report)
   hotel            ledger.hotel                    (ROOM_HOTEL_NAME)
   chip_id          ledger.binding["chip_id"]       (this boot's SNP report)
+  own_report_id    ledger.launch_report_id()       (64 hex REPORT_ID of this guest's launch)
   ark_sha256       room_receipts.PINNED_AMD_ARK_SHA256 (code, measured)
   min_tcb          env ROOM_KEY_HANDOVER_MIN_TCB   (measured room.env, verify_receipts.parse_min_tcb)
 
@@ -47,7 +48,10 @@ MAX_BINDING = 8 * 1024
 OPTIONAL_FIELDS = ("binding", "statement_sig")
 FIELDS = ("approval", "approval_sig", "boot_report", "fresh_report", "certs", "successor_pubkey", "nonce")
 CERT_FIELDS = ("vcek", "ask", "ark")
-SETTINGS = ("approval_pubkey", "own_measurement", "hotel", "chip_id", "ark_sha256", "min_tcb")
+SETTINGS = (
+    "approval_pubkey", "own_measurement", "hotel", "chip_id", "own_report_id", "ark_sha256", "min_tcb",
+)
+REPORT_ID_LEN = 64
 
 BAD_REQUEST = (400, {"error": "bad_request"})
 NOT_READY = (503, {"error": "handover_not_ready"})
@@ -155,7 +159,10 @@ class HandoverRoute:
             if not got.get(name):
                 return None
         if len(got["approval_pubkey"]) != 32 or not all(
-                isinstance(got[n], str) for n in ("own_measurement", "hotel", "chip_id")):
+                isinstance(got[n], str) for n in ("own_measurement", "hotel", "chip_id", "own_report_id")):
+            return None
+        rid = got["own_report_id"]
+        if len(rid) != REPORT_ID_LEN or any(c not in "0123456789abcdef" for c in rid) or not rid.strip("0"):
             return None
         return got
 
@@ -190,7 +197,7 @@ class HandoverRoute:
             settings["own_measurement"], settings["hotel"], settings["chip_id"], self.highest_release,
             req["boot_report"], req["fresh_report"], req["certs"], req["successor_pubkey"], req["nonce"],
             self.store, self._clock, ark_sha256=settings["ark_sha256"], min_tcb=settings["min_tcb"],
-            binding_bytes=req["binding"], statement_sig=req["statement_sig"],
+            own_report_id=settings["own_report_id"], binding_bytes=req["binding"], statement_sig=req["statement_sig"],
         )
         if code != "ok":
             self._line(code)  # the code only; decide()'s reason text stays out of the log and the answer
