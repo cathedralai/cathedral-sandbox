@@ -20,6 +20,13 @@ calls decide() after the successor sends its proof. It returns ("ok", details) o
   e. challenge        fresh REPORT_DATA equals handover_challenge.report_data(hotel,
                       successor key, nonce), fresh REPORT_ID equals the boot report's
                       (challenge_mismatch)
+  e2. successor key   trusted ONLY through the boot binding, never through the fresh report (the
+                      successor's POST /room/attest signs any caller-chosen 64 bytes). The boot
+                      report's REPORT_DATA must be sha256(binding) + 32 zero bytes, the shape
+                      /room/attest refuses (binding_mismatch). The binding's receipt key (ed25519)
+                      must verify the statement signature over
+                      STATEMENT_DOMAIN + hotel + 0x00 + nonce + successor x25519 key
+                      (statement_invalid). The wrap target is the key inside that statement.
   f. successor key    32 bytes, not low order (key_invalid)
 
 Reused from verify_receipts.py: parse_report, product, sealed_policy_problem,
@@ -39,19 +46,57 @@ from __future__ import annotations
 
 import base64
 import hmac
+import json
 from datetime import UTC, datetime
 
 import handover_approval
 import handover_challenge
 import verify_receipts as vr
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
 REPORT_ID = slice(0x140, 0x160)
 CODES = (
     "nonce_unknown", "nonce_expired", "approval_invalid", "hotel_mismatch", "source_unapproved",
     "window_invalid", "release_stale", "measurement_unapproved", "chip_mismatch",
-    "attestation_invalid", "challenge_mismatch", "key_invalid",
+    "attestation_invalid", "binding_mismatch", "statement_invalid", "challenge_mismatch", "key_invalid",
 )
+BINDING_SCHEMA = "cathedral_sealed_hotel_binding_v1"  # room_receipts.BINDING_SCHEMA
+STATEMENT_DOMAIN = b"cathedral-key-handover-v1\0"
+
+
+def statement_bytes(hotel: str, nonce: bytes, successor_pubkey: bytes) -> bytes:
+    """The exact bytes the successor's receipt key signs. Receipts are signed canonical JSON ("{"),
+    so the receipt key never signs anything that starts with STATEMENT_DOMAIN except this."""
+    return STATEMENT_DOMAIN + hotel.encode() + b"\0" + bytes(nonce) + bytes(successor_pubkey)
+
+
+def _binding_check(binding_bytes, boot_rep: dict, hotel: str):
+    """Boot REPORT_DATA == sha256(binding) + 32 zeros (the same formula as vr.verify_attestation).
+    Returns the binding's ed25519 receipt public key, or None."""
+    if not isinstance(binding_bytes, (bytes, bytearray)):
+        return None
+    raw = bytes(binding_bytes)
+    try:
+        binding = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    # Canonical form only, and a sealed hotel binding only: a /room/attest escape-claims head
+    # (sha256(domain || claims) + zeros) cannot parse as one.
+    if not isinstance(binding, dict) or vr.canonical(binding) != raw or binding.get("schema") != BINDING_SCHEMA:
+        return None
+    if not hmac.compare_digest(boot_rep["report_data"], bytes.fromhex(vr.sha(raw)) + bytes(32)):
+        return None
+    if binding.get("hotel") != hotel or binding.get("measurement") != boot_rep["measurement"] \
+            or binding.get("chip_id") != boot_rep["chip_id"].hex():
+        return None
+    try:
+        pub = base64.b64decode(binding.get("receipt_key_ed25519_b64"), validate=True)
+        if len(pub) != 32:
+            return None
+        return Ed25519PublicKey.from_public_bytes(pub)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _report_bytes(raw) -> bytes:
@@ -109,6 +154,8 @@ def decide(
     *,
     ark_sha256,
     min_tcb: dict,
+    binding_bytes=None,
+    statement_sig=None,
 ):
     """Return ("ok", details) or (code, reason). Never raises. certs: base64 DER vcek, ask, ark."""
     try:
@@ -143,15 +190,25 @@ def decide(
             return "attestation_invalid", "attestation check failed"
         if fresh_rep["measurement"] != succ_measure or fresh_rep["chip_id"] != boot_rep["chip_id"]:
             return "attestation_invalid", "fresh report is not from the boot report's guest"
+        # f (before e0, so the statement is only over a valid key). The key the wrap will go to.
+        if _low_order(successor_pubkey):
+            return "key_invalid", "successor key is not a valid X25519 key"
+        # e0. The successor key is trusted only through the boot binding and the statement it signed.
+        receipt_key = _binding_check(binding_bytes, boot_rep, hotel)
+        if receipt_key is None:
+            return "binding_mismatch", "boot REPORT_DATA does not commit to the binding"
+        try:
+            if len(nonce) != 32 or len(successor_pubkey) != 32 or len(statement_sig) != 64:
+                raise ValueError
+            receipt_key.verify(bytes(statement_sig), statement_bytes(hotel, nonce, successor_pubkey))
+        except Exception:  # noqa: BLE001
+            return "statement_invalid", "successor statement signature refused"
         # e. The challenge: REPORT_DATA binds hotel, successor key and nonce; REPORT_ID ties fresh to boot.
         want = handover_challenge.report_data(hotel, bytes(successor_pubkey), nonce)
         if not hmac.compare_digest(fresh_rep["report_data"], want):
             return "challenge_mismatch", "fresh REPORT_DATA is not the challenge value"
         if not hmac.compare_digest(fresh[REPORT_ID], boot[REPORT_ID]):
             return "challenge_mismatch", "fresh REPORT_ID differs from the boot report"
-        # f. The key the wrap will go to.
-        if _low_order(successor_pubkey):
-            return "key_invalid", "successor key is not a valid X25519 key"
         return "ok", {"hotel": hotel, "successor_measurement": succ_measure,
                       "release": _release(approval_bytes)}
     except Exception:  # noqa: BLE001 - fail closed

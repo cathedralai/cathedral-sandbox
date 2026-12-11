@@ -33,6 +33,20 @@ PUB = SIGNER.public_key().public_bytes(serialization.Encoding.Raw, serialization
 SUCC_KEY = X25519PrivateKey.generate().public_key().public_bytes(
     serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 NONCE = b"\x07" * 32
+RECEIPT = Ed25519PrivateKey.from_private_bytes(b"\x05" * 32)  # the successor's receipt key (in its binding)
+OTHER = Ed25519PrivateKey.from_private_bytes(b"\x06" * 32)
+
+
+def _binding(hotel=HOTEL, receipt=RECEIPT, **over):
+    pub = receipt.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    doc = {"schema": hd.BINDING_SCHEMA, "hotel": hotel, "measurement": sf.MEASUREMENT, "chip_id": sf.CHIP_ID,
+           "receipt_key_ed25519_b64": base64.b64encode(pub).decode()}
+    doc.update(over)
+    return vr.canonical(doc)
+
+
+def _boot_rd(binding):
+    return bytes.fromhex(vr.sha(binding)) + bytes(32)
 _VCEK = {}
 
 
@@ -88,17 +102,21 @@ def _store(clock=None):
 
 
 def _case(*, boot=None, fresh=None, doc=None, signer=SIGNER, key=SUCC_KEY, hotel=HOTEL, chip=sf.CHIP_ID,
-          own=OWN, release=0, now=NOW, nonce_sent=NONCE, store=None, nonce_for_data=NONCE, **fresh_knobs):
+          own=OWN, release=0, now=NOW, nonce_sent=NONCE, store=None, nonce_for_data=NONCE,
+          binding=None, stmt_signer=RECEIPT, stmt=None, **fresh_knobs):
     store = store or _store()
     store.issue()
     data, sig = _signed(doc, signer)
     rd = hc.report_data(HOTEL, SUCC_KEY, nonce_for_data)
-    boot_r, certs = boot or _report(report_data=bytes(64))
+    binding = binding or _binding()
+    boot_r, certs = boot or _report(report_data=_boot_rd(binding))
+    stmt = hd.statement_bytes(HOTEL, NONCE, key) if stmt is None else stmt
     fresh_r, _ = fresh or _report(report_data=rd, **fresh_knobs)
     kw = dict(approval_bytes=data, approval_sig=sig, approval_pubkey=PUB, own_measurement=own, hotel=hotel,
               chip_id=chip, highest_release=release, boot_report=boot_r, fresh_report=fresh_r, certs=certs,
               successor_pubkey=key, nonce=nonce_sent, store=store, clock=lambda: now,
-              ark_sha256=sf.ark_pin(), min_tcb={"genoa": {"bl": 12, "tee": 0, "snp": 30, "ucode": 88}})
+              ark_sha256=sf.ark_pin(), min_tcb={"genoa": {"bl": 12, "tee": 0, "snp": 30, "ucode": 88}},
+              binding_bytes=binding, statement_sig=stmt_signer.sign(stmt))
     return kw, store
 
 
@@ -153,7 +171,7 @@ def test_approval_refusals_burn_the_nonce(over, want):
 
 def test_boot_report_on_another_chip_is_chip_mismatch():
     other = sf.CHIP_ID[:-2] + "00"
-    boot = _report(report_data=bytes(64), chip_id=other)
+    boot = _report(report_data=_boot_rd(_binding(chip_id=other)), chip_id=other)
     assert _code(boot=boot, doc=_doc(chip_ids=[sf.CHIP_ID, other])) == "chip_mismatch"
 
 
@@ -164,7 +182,7 @@ def test_boot_report_on_another_chip_is_chip_mismatch():
     {"tcbs": {n: bytes([11, 0, 0, 0, 0, 0, 30, 88]) for n in sf.TCB_OFFSETS}},  # below the floor
 ])
 def test_attestation_invalid(knobs):
-    boot = _report(report_data=bytes(64), **knobs)
+    boot = _report(report_data=_boot_rd(_binding()), **knobs)
     fresh = _report(report_data=hc.report_data(HOTEL, SUCC_KEY, NONCE), **knobs)
     assert _code(boot=boot, fresh=fresh) == "attestation_invalid"
 
@@ -239,3 +257,91 @@ def test_missing_certs_never_touch_the_network(monkeypatch, mutate):
     kw["certs"] = mutate(kw["certs"])
     code, reason = hd.decide(**kw)
     assert code == "attestation_invalid" and reason == "certificates missing"
+
+
+# ---- the successor key is trusted only through the boot binding and its signed statement (HOLD point 1)
+
+def _x(n=None):
+    return X25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+def test_boot_report_is_a_real_binding_not_zeros():
+    assert _code(boot=_report(report_data=bytes(64))) == "binding_mismatch"  # the old shape of these tests
+
+
+def test_room_attest_style_report_without_a_statement_is_refused():
+    # The bearer holder gets a real report from the approved successor over the right 64 bytes for THEIR
+    # key (what /room/attest signs). Without the successor's receipt key there is no valid statement.
+    mine = _x()
+    fresh = _report(report_data=hc.report_data(HOTEL, mine, NONCE))
+    kw, _ = _case(key=mine, fresh=fresh)
+    kw["statement_sig"] = OTHER.sign(hd.statement_bytes(HOTEL, NONCE, mine))  # attacker's own key
+    assert hd.decide(**kw)[0] == "statement_invalid"
+    kw, _ = _case(key=mine, fresh=fresh)
+    kw["statement_sig"] = None
+    assert hd.decide(**kw)[0] == "statement_invalid"
+    kw, _ = _case(key=mine, fresh=fresh)
+    kw["statement_sig"] = RECEIPT.sign(hd.statement_bytes(HOTEL, NONCE, SUCC_KEY))  # statement for another key
+    assert hd.decide(**kw)[0] == "statement_invalid"
+
+
+def test_statement_signed_by_another_key():
+    assert _code(stmt_signer=OTHER) == "statement_invalid"
+
+
+@pytest.mark.parametrize("stmt", [
+    hd.statement_bytes(HOTEL, b"\x09" * 32, SUCC_KEY),  # another nonce
+    hd.statement_bytes("other", NONCE, SUCC_KEY),  # another hotel
+    hd.statement_bytes(HOTEL, NONCE, _x()),  # another pubkey
+    b"cathedral-key-handover-v1\0" + HOTEL.encode() + NONCE + SUCC_KEY,  # no separator
+    b"",
+])
+def test_statement_for_other_fields_is_refused(stmt):
+    assert _code(stmt=stmt) == "statement_invalid"
+
+
+def test_missing_or_short_statement_sig():
+    for bad in (None, b"", b"\x00" * 63, "x", 5):
+        kw, _ = _case()
+        kw["statement_sig"] = bad
+        assert hd.decide(**kw)[0] == "statement_invalid"
+    kw, _ = _case()
+    kw.pop("statement_sig"), kw.pop("binding_bytes")
+    assert hd.decide(**kw)[0] == "binding_mismatch"  # old callers fail closed
+
+
+def test_boot_report_data_must_match_the_binding():
+    assert _code(boot=_report(report_data=_boot_rd(_binding(hotel="x")))) == "binding_mismatch"
+    assert _code(boot=_report(report_data=_boot_rd(_binding())[:32] + b"\x01" * 32)) == "binding_mismatch"
+    assert _code(boot=_report(report_data=bytes(64))) == "binding_mismatch"
+
+
+@pytest.mark.parametrize("make", [
+    lambda: _binding(schema="cathedral_hotel_binding_v1"),
+    lambda: _binding(hotel="other"),
+    lambda: _binding(measurement="77" * 48),
+    lambda: _binding(chip_id="ee" * 64),
+    lambda: _binding(receipt_key_ed25519_b64="AAAA"),
+    lambda: _binding(receipt_key_ed25519_b64=None),
+    lambda: b'{"schema": "cathedral_sealed_hotel_binding_v1"}',  # not canonical
+    lambda: b"not json",
+])
+def test_bad_bindings_are_binding_mismatch(make):
+    b = make()
+    assert _code(binding=b, boot=_report(report_data=_boot_rd(b))) == "binding_mismatch"
+
+
+def test_escape_claims_head_is_not_a_binding():
+    # /room/attest can sign sha256(ESCAPE_CLAIMS_DOMAIN || claims) + zeros. As "binding bytes" those
+    # are not JSON, so such a report never passes as a boot report.
+    pre = b"cathedral-challenge-receipt-v1/claims\0" + _binding()
+    assert _code(binding=pre, boot=_report(report_data=_boot_rd(pre))) == "binding_mismatch"
+
+
+def test_successor_key_comes_from_the_verified_statement_only():
+    other = _x()
+    fresh = _report(report_data=hc.report_data(HOTEL, other, NONCE))
+    # the statement is for SUCC_KEY; the request names another key: refused, never wrapped to `other`
+    kw, _ = _case(key=other, fresh=fresh, stmt=hd.statement_bytes(HOTEL, NONCE, SUCC_KEY))
+    assert hd.decide(**kw)[0] == "statement_invalid"
