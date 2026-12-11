@@ -753,6 +753,14 @@ INSTALL_GREP="expected measurement|measurement matches|MEASUREMENT DIFFERS|no at
 # run_installer_cmdline: the installer's command line, for the plan and for the run (one place).
 run_installer_cmdline() { echo "cd $INSTALL_KIT && SEALED_SKIP_BUILD=1 SEALED_RESTART_WITH_ROOMS=1 SEALED_HANDOVER_BLOB_FILE=$BLOB_FILE ./install.sh --sealed $(readlink -f "$NEW_ENV")"; }
 
+# blob_forms: the blob (base64 text), the base64 of that text and the hex of the bytes, one per line (none when there is no blob).
+# Used only as a pattern list: an installer line that carries the blob is never shown and never kept (task 57, found by a test).
+blob_forms() {
+  local t; [ -s "$BLOB_FILE" ] || return 0
+  t=$(tr -d ' \r\n' < "$BLOB_FILE"); [ -n "$t" ] || return 0
+  { printf '%s\n' "$t"; printf '%s' "$t" | base64 -w0; echo; printf '%s' "$t" | base64 -d 2>/dev/null | od -An -tx1 -v | tr -d ' \n'; echo; } | sed '/^$/d'
+}
+
 # run_install <installed sealed.env>: image, choice, flip, installer (a child, fd 9 open), confirm, cleanup. Exit 0, 3 or 4.
 run_install() {
   local env=$1 name new_env i=0 hm="" body holders out ilog rc=0 guest_ip
@@ -777,6 +785,10 @@ run_install() {
   # The installer is a CHILD: fd 9 (the host lock) stays open, CATHEDRAL_SNP_LOCK_FD and _OWNER are exported by snp_lock_take.
   # SEALED_RESTART_WITH_ROOMS=1 is given here only: after O's 200 and O's stop (the proof), never earlier.
   ( cd "$INSTALL_KIT" && SEALED_SKIP_BUILD=1 SEALED_RESTART_WITH_ROOMS=1 SEALED_HANDOVER_BLOB_FILE="$BLOB_FILE" ./install.sh --sealed "$new_env" ) > "$ilog" 2>&1 || rc=$?
+  # Lines that hold the blob (in any of the three shapes) are dropped from the log first: it is printed and may be kept.
+  local frc=0; grep -vF -f <(blob_forms) -- "$ilog" > "$ilog.clean" || frc=$?
+  [ "$frc" -le 1 ] || echo "key handover: the installer log could not be filtered; it is not shown" > "$ilog.clean"
+  mv -f -- "$ilog.clean" "$ilog"
   grep -E "$INSTALL_GREP" "$ilog" | cut -c1-200 || true
   echo "run: installer exit $rc at ${SECONDS}s"
   if [ "$rc" != 0 ]; then
