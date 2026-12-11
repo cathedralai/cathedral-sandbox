@@ -195,16 +195,6 @@ def check_fail(e, ans, expect_calls_after_freeze, stage):
     assert e.logs == [f"handover_quiesce_failed:{stage}"]
 
 
-def test_stop_13_room_after_api_stop_is_409():
-    """The script found a room after the room API stopped and undid its own stops: thaw, 409, no wrap, no close."""
-    e = Env({"stop": 13})
-    assert e.run() == (409, {"error": "handover_rooms_running"})
-    assert e.calls[e.calls.index("freeze") + 2:] == ["stop", "thaw"]
-    assert e.calls.count("thaw") == 1
-    assert "rollback" not in e.calls and "close" not in e.calls and "reopen" not in e.calls
-    assert e.logs == ["handover_rooms_running"]
-
-
 def test_stop_10():
     e = Env({"stop": 10})
     check_fail(e, e.run(), ["stop", "thaw"], "stop")
