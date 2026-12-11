@@ -760,7 +760,12 @@ run_install() {
   ilog=$RUN_DIR/installer.log
   # The slow part first: the image copy (as ops/roll/roll.sh host_install does), the choice file the installer reads.
   if [ ! -d "$SDIR/images/$name" ]; then
-    cp -a "$NEW_IMG" "$SDIR/images/" || run_way_back "$env" "the new image could not be copied to $SDIR/images/$name"
+    # Copy under a part name, then rename: a failed copy never leaves a half folder under the final name.
+    local part="$SDIR/images/.$name.part.$$"
+    if ! cp -a "$NEW_IMG" "$part" || ! mv -T -- "$part" "$SDIR/images/$name"; then
+      rm -rf -- "$part"
+      run_way_back "$env" "the new image could not be copied to $SDIR/images/$name"
+    fi
   fi
   [ "$(tr -d ' \r\n' < "$SDIR/images/$name/expected-measurement" 2>/dev/null)" = "$NEW_M" ] \
     || run_way_back "$env" "$SDIR/images/$name has not the new measurement"
