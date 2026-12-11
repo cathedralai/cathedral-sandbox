@@ -210,7 +210,8 @@ def decide(
         if not hmac.compare_digest(fresh[REPORT_ID], boot[REPORT_ID]):
             return "challenge_mismatch", "fresh REPORT_ID differs from the boot report"
         return "ok", {"hotel": hotel, "successor_measurement": succ_measure,
-                      "release": _release(approval_bytes)}
+                      "release": _release(approval_bytes),
+                      "successor_pubkey": bytes(successor_pubkey), "nonce": bytes(nonce)}
     except Exception:  # noqa: BLE001 - fail closed
         return "attestation_invalid", "handover check failed"
 

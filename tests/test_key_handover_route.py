@@ -457,3 +457,49 @@ def test_statement_for_another_nonce_is_refused():
 def test_statement_signed_by_another_key_is_refused():
     route, doc, _, _ = _build(stmt_signer=td.OTHER)
     assert _send(route, doc) == (403, {"error": "statement_invalid"})
+
+
+# 2C-2b task 7a: the hook gets only what decide() proved
+K1, N1 = b"\x11" * 32, b"\x22" * 32
+
+
+def _stub_route(details_extra, hook):
+    route, doc, lines, kw = _build(hook=hook)
+    base = {"hotel": kw["hotel"], "release": 5}
+    route._decide = lambda *a, **k: ("ok", {**base, **details_extra})
+    return route, doc, lines, kw
+
+
+def test_hook_gets_the_key_and_nonce_decide_returned_not_the_body_copy():
+    calls = []
+    route, doc, lines, kw = _stub_route(
+        {"successor_pubkey": K1, "nonce": N1}, lambda d, k, n: calls.append((k, n)) or (200, {}))
+    assert doc["successor_pubkey"] != K1.hex() and doc["nonce"] != N1.hex()  # the body holds K2, N2
+    assert _send(route, doc)[0] == 200
+    assert calls == [(K1, N1)]
+    assert route.highest_release == 5
+
+
+@pytest.mark.parametrize("bad", [
+    {}, {"nonce": N1}, {"successor_pubkey": K1},
+    {"successor_pubkey": b"\x11" * 31, "nonce": N1},
+    {"successor_pubkey": K1, "nonce": b"\x22" * 33},
+    {"successor_pubkey": K1.hex(), "nonce": N1},
+    {"successor_pubkey": K1, "nonce": N1.hex()},
+    {"successor_pubkey": None, "nonce": N1},
+])
+def test_details_without_a_good_key_or_nonce_is_500_and_the_hook_is_not_called(bad):
+    calls = []
+    route, doc, lines, _ = _stub_route(bad, lambda *a: calls.append(a) or (200, {}))
+    assert _send(route, doc) == (500, {"error": "handover_failed"})
+    assert calls == [] and route.highest_release == 0
+    assert lines == ["room-receipts: handover handover_failed"]
+
+
+def test_real_decide_details_carry_the_bytes_that_were_sent():
+    seen = []
+    route, doc, _, kw = _build(hook=lambda d, k, n: seen.append((d, k, n)) or (200, {}))
+    assert _send(route, doc)[0] == 200
+    d, k, n = seen[0]
+    assert d["successor_pubkey"] == k == bytes.fromhex(doc["successor_pubkey"])
+    assert d["nonce"] == n == bytes.fromhex(doc["nonce"])

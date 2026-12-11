@@ -195,7 +195,13 @@ class HandoverRoute:
         if code != "ok":
             self._line(code)  # the code only; decide()'s reason text stays out of the log and the answer
             return 403, {"error": code}
-        status, doc = self._hook(details, req["successor_pubkey"], req["nonce"])
+        # the wrap target is only what decide() proved, never the request's own copy
+        key = details.get("successor_pubkey") if isinstance(details, dict) else None
+        nonce = details.get("nonce") if isinstance(details, dict) else None
+        if not all(isinstance(v, bytes) and len(v) == 32 for v in (key, nonce)):
+            self._line("handover_failed")
+            return FAILED
+        status, doc = self._hook(details, key, nonce)
         if status == 200:
             self.highest_release = max(self.highest_release, details["release"])
         else:

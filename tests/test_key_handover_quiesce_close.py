@@ -381,7 +381,7 @@ def test_no_log_line_holds_a_path(tmp_path, kw, integrity):
 def test_no_path_in_the_not_quiet_lines(e):
     e.add_proc(100, 1, cwd=SEALED + "/ACME")
     r = e.close()
-    assert "ACME" not in r.stderr and all("/" not in l for l in r.stderr.splitlines())
+    assert "ACME" not in r.stderr and all("/" not in ln for ln in r.stderr.splitlines())
 
 
 def test_script_has_no_lazy_force_or_kill_words():
