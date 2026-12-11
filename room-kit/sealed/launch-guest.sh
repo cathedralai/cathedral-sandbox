@@ -83,10 +83,12 @@ if [ "${LAUNCH_PRINT_HOST_DATA:-0}" = 1 ]; then printf '%s\n' "$HOST_DATA"; exit
 # file; it holds ciphertext only. The size is fixed when the file is made.
 DATA_DRIVE=()
 # The successor guest H never gets the data disk, whatever SEALED_DATA_GIB says.
-if [ "${SEALED_DATA_GIB:-0}" != 0 ] && [ "$HANDOVER_MODE" != successor ]; then
+if [ "${SEALED_DATA_GIB:-0}" != 0 ]; then
+  if [ "$HANDOVER_MODE" != successor ]; then
   [ -f "$SEALED_DIR/data.raw" ] || truncate -s "${SEALED_DATA_GIB}G" "$SEALED_DIR/data.raw"
   DATA_DRIVE=(-drive "if=none,id=data,format=raw,file=$SEALED_DIR/data.raw,cache=none,aio=io_uring"
               -device "virtio-blk-pci,drive=data,serial=sealed-data,disable-legacy=on,iommu_platform=true")
+  fi
 fi
 # One QEMU per data.raw, made mechanical: a non-blocking flock on data.raw.lock, taken before
 # QEMU starts. The fd stays open through exec, so QEMU holds the lock for its whole life and
