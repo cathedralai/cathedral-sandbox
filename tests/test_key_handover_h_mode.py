@@ -253,3 +253,40 @@ def test_install_h_mode_needs_the_receipts_front(tmp_path) -> None:
     host = FakeHost(tmp_path)
     proc = host.install(str(host.room_env(**ON, ROOM_RECEIPTS="0")), env=H_ENV)
     assert proc.returncode != 0 and "needs ROOM_RECEIPTS=1" in proc.stderr
+
+
+SUCCESSOR_MODULES = ("handover_prepare.py", "handover_receive.py", "handover_successor.py")
+
+
+@needs_host
+def test_install_h_mode_installs_the_successor_modules_beside_room_receipts_and_they_import(tmp_path) -> None:
+    """room_receipts.py imports handover_prepare and handover_receive "installed beside this file". A guest
+    without them printed "successor routes NOT serving" and every real handover failed at prepare."""
+    host = FakeHost(tmp_path)
+    proc = host.install(str(host.room_env(**ON)), env=H_ENV)
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-3000:]
+    bin_dir = host.root / "opt" / "pool-room" / "bin"
+    for name in SUCCESSOR_MODULES:
+        f = bin_dir / name
+        assert f.is_file(), name
+        assert f.stat().st_mode & 0o777 == 0o644, name
+        assert f.read_bytes() == (KIT / name).read_bytes(), name
+    # The guest's path when room_receipts.py runs: its own folder first, then /opt/pool-room/src (the pinned
+    # cathedral package; here the repo checkout stands in for it) and the venv's cryptography (the test python).
+    code = ("import sys; sys.path[:0] = [sys.argv[1], sys.argv[2]]; "
+            "import handover_prepare, handover_receive; "
+            "print(handover_prepare.__file__, handover_receive.__file__)")
+    out = subprocess.run([sys.executable, "-c", code, str(bin_dir), str(KIT.parent)], capture_output=True, text=True,
+                         check=False, cwd=tmp_path)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert str(bin_dir) in out.stdout and str(KIT) not in out.stdout.replace(str(bin_dir), "")
+
+
+@needs_host
+def test_install_flag_off_installs_none_of_the_successor_modules(tmp_path) -> None:
+    for env in ({}, H_ENV):
+        host = FakeHost(tmp_path / ("h" if env else "n"))
+        proc = host.install(str(host.room_env()), env=env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr[-3000:]
+        for name in SUCCESSOR_MODULES:
+            assert not (host.root / "opt" / "pool-room" / "bin" / name).exists(), name

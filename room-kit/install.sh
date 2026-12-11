@@ -284,6 +284,11 @@ if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then
   for f in handover_precheck.py handover_wrap.py handover_hook.py; do
     install -m 0644 "$KIT/$f" "$ROOM_OPT/bin/$f"
   done
+  # Key handover successor routes (H mode): room_receipts.py imports these beside itself. cathedral.snapshot_seal
+  # comes from $ROOM_OPT/src (the pinned tarball) and cryptography from the venv; neither is installed here.
+  for f in handover_prepare.py handover_receive.py handover_successor.py; do
+    install -m 0644 "$KIT/$f" "$ROOM_OPT/bin/$f"
+  done
 fi
 
 # ---------------------------------------------------------------- 5. Caddy (pinned, sha512)
