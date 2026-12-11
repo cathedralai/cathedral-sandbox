@@ -60,6 +60,9 @@ if grep -qx 'ROOM_KEY_HANDOVER=1' /opt/room-kit/room.env && [ -r "$HANDOVER_MODE
   H_MODE=1
   log "handover successor (H mode): no data volume, only the receipts front"
 fi
+# Key handover blob (successor rekey, sealed-data.sh handover_rekey): the fw_cfg file the host fills while a blob exists.
+# The name is set here once; sealed-data.sh reads the file only with the measured ROOM_KEY_HANDOVER=1.
+export SEALED_DATA_HANDOVER_BLOB_FILE=/sys/firmware/qemu_fw_cfg/by_name/opt/cathedral/handover-blob/raw
 
 DEV=/dev/disk/by-id/virtio-sealed-scratch
 for _ in $(seq 60); do [ -b "$DEV" ] && break; sleep 1; done

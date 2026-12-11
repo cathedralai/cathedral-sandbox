@@ -20,7 +20,9 @@
 #   new       the disk was blank (every byte zero): made a volume now
 #   open      the volume opened: workspaces persist across restarts of this build
 #   locked    a volume is there but no key slot opens with this build's key
-#             (another build, another machine, another HOST_DATA): left untouched
+#             (another build, another machine, another HOST_DATA): left untouched.
+#             With the measured ROOM_KEY_HANDOVER=1 and a handover blob the detail
+#             may end in a reason word (see handover_rekey below).
 #   tampered  the volume opened but its header is not our layout, or it holds a
 #             file system with no cathedral token: closed, left untouched
 #   broken    the disk holds data that is not a LUKS2 volume (not all zero, for example
@@ -69,6 +71,12 @@ MIN_CRYPTSETUP=2.8.1   # 2.8.1+ refuses null ciphers on key slots (not on data s
 ROOM_ENV=${SEALED_DATA_ROOM_ENV:-/opt/room-kit/room.env}  # measured; the tests point this at a file
 INTEGRITY=0
 grep -qxE 'ROOM_DISK_INTEGRITY=(data|all)' "$ROOM_ENV" 2>/dev/null && INTEGRITY=1
+# Key handover, successor side (the rekey branch, handover_rekey below). Exists ONLY with the measured
+# ROOM_KEY_HANDOVER=1; with it off nothing below that names HANDOVER or BLOB_FILE is ever reached.
+# BLOB_FILE is the fw_cfg file the host fills (guest-boot.sh exports its name once); empty = no blob.
+HANDOVER=0
+grep -qx 'ROOM_KEY_HANDOVER=1' "$ROOM_ENV" 2>/dev/null && HANDOVER=1
+BLOB_FILE=${SEALED_DATA_HANDOVER_BLOB_FILE:-}
 if [ "$INTEGRITY" = 1 ]; then
   # LUKS2 authenticated mode: the volume key is the 512-bit XTS key plus a 256-bit HMAC key.
   KEY_SIZE=96
@@ -83,6 +91,7 @@ export DM_DISABLE_UDEV=1
 
 KEY_ID=""
 KEYFILE=""
+OLDKEY=""  # handover only: the old volume key, in a file on /run (tmpfs), removed on every exit path
 HDRDIR=""  # integrity on: the private /run directory that holds the header copy
 HDR=""     # integrity on: the header copy every LUKS read and the open use; off: empty (the disk, as before)
 STATUS_SET=0
@@ -97,6 +106,7 @@ print(json.dumps(doc, sort_keys=True))' \
 on_exit() {
   local rc=$?
   [ -z "$KEYFILE" ] || rm -f "$KEYFILE"
+  [ -z "$OLDKEY" ] || rm -f "$OLDKEY"
   [ -z "$HDRDIR" ] || rm -rf "$HDRDIR"
   if [ "$rc" != 0 ] && [ "$STATUS_SET" = 0 ]; then status error "a step failed (exit $rc); see [sealed-data] in the serial log"; fi
 }
@@ -248,6 +258,61 @@ snapshot_header() { # integrity on: copy the on-disk header into guest memory; H
 }
 open_args() { [ -z "$HDR" ] || printf '%s\0' --header "$HDR"; }
 
+# ---- key handover, successor side. Called ONLY where the own key failed to open an existing volume, with
+# ROOM_KEY_HANDOVER=1 and a blob present. Every failure ends the script: status locked, exit 0, and a reason word in the
+# detail (no key, no blob, no path in any line). Slot 0 is KEPT: no luksKillSlot and no luksRemoveKey anywhere.
+have_blob() { # a readable, non-empty blob file (fw_cfg); an empty or missing one is "no blob"
+  [ -n "$BLOB_FILE" ] && [ -r "$BLOB_FILE" ] && [ -n "$(head -c 1 "$BLOB_FILE" 2>/dev/null | od -An -tx1 | tr -d ' \n')" ]
+}
+handover_locked() { # handover_locked <reason word> <changed 0|1>
+  if [ "$2" = 1 ]; then
+    status locked "a LUKS2 volume is on the data disk but no key slot opens with this build's key; key handover: $1; the old key slot is kept and still opens it"
+  else
+    status locked "a LUKS2 volume is on the data disk but no key slot opens with this build's key; key handover: $1; left untouched"
+  fi
+  exit 0
+}
+add_token_slot_1() { # the token (id 0) gets slot "1" for this build; slot "0" and fs stay as they are
+  local tok new
+  tok=$(cryptsetup token export --token-id 0 "${HDR:-$DEV}" 2>/dev/null) || return 1
+  new=$(python3 -c 'import json,sys
+t,m,p,h,k,lid=sys.argv[2:]
+d=json.loads(sys.argv[1])
+if d.get("type")!=t or d.get("fs")!="xfs" or not isinstance(d.get("slots"),dict): sys.exit(1)
+d["slots"]["1"]={"measurement": m, "policy": p, "host_data": h, "key_id": k, "launch_id": lid}
+print(json.dumps(d))' "$tok" "$TOKEN_TYPE" "$MEASUREMENT" "$POLICY" "$HOST_DATA_HEX" "$KEY_ID" "$LAUNCH_ID") || return 1
+  printf '%s' "$new" | cryptsetup token import --token-id 0 --token-replace --json-file - "$DEV"
+}
+handover_rekey() {
+  local rc=0
+  OLDKEY=$(mktemp "$RUNDIR/sealed-data.old.XXXXXX")  # same tmpfs as KEYFILE, mode 0600; the exit trap removes it
+  # (c) the blob (stdin) opens to the old volume key (stdout, 32 raw bytes, into the file)
+  "$KEYTOOL" blob-open "${ROOM_HOTEL_NAME:-}" < "$BLOB_FILE" > "$OLDKEY" 2>/dev/null || rc=$?
+  [ "$rc" = 0 ] || handover_locked blob_open_failed 0
+  [ "$(wc -c < "$OLDKEY" | tr -d ' ')" = 32 ] || handover_locked blob_bad_length 0
+  # (d) the opened key must open the volume, on the header copy where there is one. No pass, no write.
+  rc=0
+  cryptsetup open --test-passphrase --type luks2 "${HDR_ARGS[@]}" --key-file "$OLDKEY" --keyfile-size 32 "$DEV" || rc=$?
+  [ "$rc" = 0 ] || handover_locked old_key_rejected 0
+  # (e) own key as the SECOND slot, the old key authorizes. It goes to the real header ($DEV, as the custom
+  # guest's addKey does); with the integrity layout the copy in guest memory is then taken again.
+  rc=0
+  cryptsetup luksAddKey --batch-mode --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --hash sha256 \
+    --key-file "$OLDKEY" --keyfile-size 32 --new-keyfile-size 32 "$DEV" "$KEYFILE" || rc=$?
+  rm -f "$OLDKEY"; OLDKEY=""   # not needed any more; the trap would also remove it
+  [ "$rc" = 0 ] || handover_locked rekey_add_failed 1
+  snapshot_header || handover_locked rekey_header_copy_failed 1
+  mapfile -d '' HDR_ARGS < <(open_args)
+  # PROVE the own key, on the header the guest will use. (f) a failed proof ends the branch: no second try.
+  rc=0
+  cryptsetup open --test-passphrase --type luks2 "${HDR_ARGS[@]}" --key-file "$KEYFILE" --keyfile-size 32 "$DEV" || rc=$?
+  [ "$rc" = 0 ] || handover_locked rekey_proof_failed 1
+  add_token_slot_1 || handover_locked rekey_token_failed 1
+  snapshot_header || handover_locked rekey_header_copy_failed 1
+  mapfile -d '' HDR_ARGS < <(open_args)
+  log "key handover: own key slot added and proven"
+}
+
 STATE=open
 CREATED_HERE=0  # 1 only in the boot that proved the disk blank, ran luksFormat and opened the new volume
 if [ ! -e "$MAP" ]; then
@@ -264,8 +329,15 @@ if [ ! -e "$MAP" ]; then
     mapfile -d '' HDR_ARGS < <(open_args)
     cryptsetup open --type luks2 "${HDR_ARGS[@]}" --key-file "$KEYFILE" --keyfile-size 32 "$DEV" "$NAME" || rc=$?
     if [ "$rc" != 0 ]; then
-      status locked "a LUKS2 volume is on the data disk but no key slot opens with this build's key (cryptsetup exit $rc); left untouched"
-      exit 0
+      if [ "$HANDOVER" = 1 ] && have_blob; then
+        handover_rekey
+        rc=0
+        cryptsetup open --type luks2 "${HDR_ARGS[@]}" --key-file "$KEYFILE" --keyfile-size 32 "$DEV" "$NAME" || rc=$?
+        [ "$rc" = 0 ] || handover_locked rekey_open_failed 1
+      else
+        status locked "a LUKS2 volume is on the data disk but no key slot opens with this build's key (cryptsetup exit $rc); left untouched"
+        exit 0
+      fi
     fi
   else
     # Format only on positive evidence of a blank disk. Not LUKS and not all zero (for example a
