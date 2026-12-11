@@ -8183,9 +8183,85 @@ def key_handover_settings(ledger, env):
     return read
 
 
-def start_key_handover_route(env, store, ledger):
-    """POST /handover (step 2C-2a). None unless ROOM_KEY_HANDOVER=1 and its modules load. The wrap hook is
-    not built yet, so a request that passes every check answers 501 handover_wrap_not_built."""
+class _NoVolumeAgent:
+    """Stand-in when ROOM_VOLUMES is off: no attached volume and no commit timer, so the room container list
+    is the whole rooms check."""
+
+    def freeze(self, timeout_s=20):
+        return True
+
+    def thaw(self):
+        return None
+
+    def has_rooms(self, containers):
+        return bool(containers())
+
+
+def _handover_containers(env):
+    """Zero-argument callable: ids of the RUNNING containers of the ROOM docker (never the host docker).
+    Any error RAISES; it never returns an empty list for a failure (precheck turns a raise into 503)."""
+    sock = env.get("ROOM_DOCKER_SOCK", "/run/pool-room/docker.sock")
+
+    def containers():
+        r = subprocess.run(["docker", "-H", "unix://" + sock, "ps", "-q", "--no-trunc"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError("docker_ps_failed")
+        return r.stdout.split()
+    return containers
+
+
+def _handover_data_mounted(env):
+    mnt = env.get("SEALED_DATA_MNT", "/srv/sealed-data")
+    return lambda: os.path.ismount(mnt)
+
+
+def _handover_api_active(env):
+    room_id = env.get("ROOM_ID", "")
+
+    def api_active():
+        if not room_id or re.search(r"[^A-Za-z0-9_.-]", room_id):  # the quiesce script's own rule
+            return False
+        try:
+            r = subprocess.run(["systemctl", "show", "-p", "ActiveState", "--value", room_id + ".service"],
+                               capture_output=True, text=True, timeout=10)
+        except (subprocess.SubprocessError, OSError):
+            return False
+        return r.returncode == 0 and r.stdout.strip() == "active"
+    return api_active
+
+
+def build_key_handover_hook(env, volumes):
+    """The handover wrap hook, or raises. Imports the three modules after the sys.path line start_volumes uses."""
+    if "/opt/pool-room/src" not in sys.path:
+        sys.path.insert(0, "/opt/pool-room/src")
+    import handover_hook  # installed beside this file; only imported when the flag is on
+    import handover_precheck  # noqa: F401 the hook imports it too; a missing file fails here, in one place
+    import handover_wrap
+    agent = volumes.agent if volumes is not None else _NoVolumeAgent()
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sealed-data-quiesce.sh")
+    if not os.path.isfile(script):
+        script = "/opt/pool-room/bin/sealed-data-quiesce.sh"
+
+    def log(code):
+        print(f"room-receipts: key handover: {code}", flush=True)  # a code word only
+
+    return handover_hook.make_hook(
+        agent=agent,
+        containers=_handover_containers(env),
+        data_mounted=_handover_data_mounted(env),
+        api_active=_handover_api_active(env),
+        quiesce=lambda sub, args, t: handover_hook.run_quiesce(script, sub, args, t),
+        derive_key=handover_wrap.derive_key,
+        build_wrap=handover_wrap.build_wrap,
+        wipe=handover_wrap.wipe,
+        log=log,
+    )
+
+
+def start_key_handover_route(env, store, ledger, volumes=None):
+    """POST /handover (step 2C-2a/2b). None unless ROOM_KEY_HANDOVER=1 and its modules load. If the wrap hook
+    cannot be built, the route still serves and a request that passes every check answers 501."""
     if store is None:
         return None
     try:
@@ -8193,8 +8269,14 @@ def start_key_handover_route(env, store, ledger):
     except Exception as exc:  # noqa: BLE001 the challenge route and the hotel keep serving
         print(f"room-receipts: key handover route NOT serving: {type(exc).__name__}", flush=True)
         return None
-    print("room-receipts: key handover route on (wrap not built)", flush=True)
-    return handover_route.HandoverRoute(store, key_handover_settings(ledger, env))
+    hook = None
+    try:
+        hook = build_key_handover_hook(env, volumes)
+    except Exception as exc:  # noqa: BLE001 any part failing leaves the default hook (501)
+        print(f"room-receipts: key handover wrap NOT built: {type(exc).__name__}", flush=True)
+    else:
+        print("room-receipts: key handover route on (wrap built)", flush=True)
+    return handover_route.HandoverRoute(store, key_handover_settings(ledger, env), hook=hook)
 
 
 def start_data_successor(env):
@@ -8294,7 +8376,7 @@ def main() -> int:
     volumes = start_volumes(ledger, env)
     data_successor = start_data_successor(env)
     key_handover = start_key_handover(env)
-    key_handover_route = start_key_handover_route(env, key_handover, ledger)
+    key_handover_route = start_key_handover_route(env, key_handover, ledger, volumes)
     if room_report_wanted():
         if ledger.sealed:
             ledger.room_reports = RoomReports(env.get("ROOM_ROOM_ATTEST_DIR") or DEFAULT_ROOM_ATTEST_DIR, ledger,

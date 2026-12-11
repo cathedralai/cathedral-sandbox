@@ -262,6 +262,10 @@ if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then
   for f in handover_approval.py handover_decide.py handover_route.py verify_receipts.py; do
     install -m 0644 "$KIT/$f" "$ROOM_OPT/bin/$f"
   done
+  # Key handover wrap hook (step 2C-2b task 9): the precheck, the key wrap and the sequence that runs them.
+  for f in handover_precheck.py handover_wrap.py handover_hook.py; do
+    install -m 0644 "$KIT/$f" "$ROOM_OPT/bin/$f"
+  done
 fi
 
 # ---------------------------------------------------------------- 5. Caddy (pinned, sha512)

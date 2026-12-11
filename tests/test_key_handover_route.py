@@ -398,7 +398,8 @@ def test_install_sh_installs_the_route_modules_only_when_the_flag_is_on():
     anyflag = _flag_blocks(text, "ROOM_[A-Z_]+")
     assert len(mine) >= 2  # the short ROOM_KEYS block and the install block
     inside = lambda pos, blocks: any(a <= pos < b for a, b in blocks)  # noqa: E731
-    for name in ("handover_challenge.py", "handover_approval.py", "handover_decide.py", "handover_route.py"):
+    for name in ("handover_challenge.py", "handover_approval.py", "handover_decide.py", "handover_route.py",
+                 "handover_precheck.py", "handover_wrap.py", "handover_hook.py"):
         hits = _occurrences(text, name)
         assert any(inside(h, mine) for h in hits), name
         assert all(inside(h, mine) for h in hits), name  # nowhere outside the flag blocks
