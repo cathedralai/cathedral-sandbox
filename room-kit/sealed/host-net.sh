@@ -44,6 +44,9 @@ BROKER_PORT=${BROKER_PORT:-443}
 # Host image cache (SEALED_ROOM_IMAGE_CACHE=1, image-cache.sh): the guest may open TCP to the cache
 # address (guest-constants.sh) on the cache ports, and to nothing else on this host.
 IMAGE_CACHE=${SEALED_ROOM_IMAGE_CACHE:-0}
+# Key handover successor guest H (SEALED_HANDOVER_MODE=successor): the link only. No miner public port,
+# no ingress, no image cache rule, no DNAT and so no DNAT lock, whatever the rest of sealed.env says.
+if [ "${SEALED_HANDOVER_MODE:-}" = successor ]; then MINER=0; INGRESS=0; IMAGE_CACHE=0; fi
 CACHE_PORTS=$(for e in ${SEALED_IMAGE_CACHE_PORTS:-}; do printf '%s,' "${e#*=}"; done); CACHE_PORTS=${CACHE_PORTS%,}
 BROKER_HOST=$(sed -nE 's#^https://([^/:]+)(:[0-9]{1,5})?/?$#\1#p' <<< "${SEALED_INGRESS_BROKER_URL:-}")
 # The broker's IPv4 addresses that belong to this host (empty when the broker is elsewhere).

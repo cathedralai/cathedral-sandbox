@@ -3,10 +3,14 @@
 #   attached <installed sealed.env>   who holds data.raw (read only)
 #   check <installed sealed.env> <new sealed.env> <staged image dir> <approval file> <signature file>
 #                                     the dry run: every refusal, one line each, exit 1; all good: the plan, exit 0
-# This part starts no guest, stops no guest, and writes nothing outside a temp folder it makes itself.
+#   h-test <the same 5 arguments>     check, then start H (the successor guest) alone, read its measurement, stop it,
+#                                     remove its folder. Never calls the old guest's handover routes, never touches data.raw.
+# `check` starts no guest, stops no guest, and writes nothing outside a temp folder it makes itself.
 # Parts b (the carry) and c (stop the old guest, proof, installer, cleanup) come later and start with
 # handover_check, the same function.
-# Test seams (as in the kit): ROOM_DESTDIR (fake root for /etc), HANDOVER_PROC (default /proc).
+# Test seams (as in the kit): ROOM_DESTDIR (fake root for /etc), HANDOVER_PROC (default /proc),
+# HANDOVER_LAUNCH_GUEST and HANDOVER_HOST_NET (default: the kit's scripts), HANDOVER_H_STEPS and
+# HANDOVER_H_STEP (the wait for H: default 36 steps of 5 s = 180 s).
 set -euo pipefail
 umask 077
 KIT=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,9 +18,15 @@ PROC=${HANDOVER_PROC:-/proc}
 ETC_CATHEDRAL=${ROOM_DESTDIR:-}/etc/cathedral
 HTTP_TIMEOUT=10
 TMP=""
+LAUNCH_GUEST=${HANDOVER_LAUNCH_GUEST:-$KIT/sealed/launch-guest.sh}
+HOST_NET=${HANDOVER_HOST_NET:-$KIT/sealed/host-net.sh}
+H_STEPS=${HANDOVER_H_STEPS:-36}
+H_STEP=${HANDOVER_H_STEP:-5}
+H_MADE=0; H_NET=0; H_PID=""
 
 refuse() { echo "key handover: $*" >&2; exit 1; }
-cleanup() { [ -z "$TMP" ] || rm -rf -- "$TMP"; }   # only the folder this run made
+# Only what this run made: H (its pid, its link, its folder) and its own temp folder.
+cleanup() { h_stop || true; [ -z "$TMP" ] || rm -rf -- "$TMP"; }
 trap cleanup EXIT
 
 # envval <env file> <VAR>: the value of one named setting after sourcing the env file and the
@@ -119,13 +129,20 @@ handover_check() {
   # 8. H's values
   handover_check_h
   # 9. SNP slot: the kit has no read-only check that fits (see the status file); none is written here.
-  SLOT_NOTE="not checked (the kit has no read-only SNP slot check; Spock decides)"
+  SLOT_NOTE="not checked; a full host makes H's start fail before the old guest is asked anything"
 }
 
 handover_check_approval() {
   local approval=$1 sig=$2 pub guest_ip body rid chip m verdict now
   pub=$(envval "$OLD_ENV" SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY)
   [[ "$pub" =~ ^[0-9a-f]{64}$ ]] || refuse "SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY is missing or not 64 hex in the installed sealed.env: the pinned approval key cannot be read"
+  [ "$(envval "$NEW_ENV" SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY)" = "$pub" ] \
+    || refuse "the new build pins another approval key: H would refuse this approval"
+  # The checker needs the python module cryptography: the hotel's own venv (install-sealed.sh) when it has it, else python3.
+  local py=python3
+  if [ -x "$SDIR/venv/bin/python" ] && "$SDIR/venv/bin/python" -c 'import cryptography' >/dev/null 2>&1; then py=$SDIR/venv/bin/python; fi
+  "$py" -c 'import cryptography' >/dev/null 2>&1 \
+    || refuse "the approval checker cannot start: the python module cryptography is missing (tried $py)"
   guest_ip=$(envval "$OLD_ENV" SEALED_GUEST_IP)
   [ -n "$guest_ip" ] || refuse "the old guest's IP (SEALED_GUEST_IP) cannot be read"
   body=$TMP/attestation.json
@@ -143,9 +160,12 @@ try:
     print(r[0x140:0x160].hex(), r[0x90:0xC0].hex(), r[0x1A0:0x1E0].hex())
 except Exception:
     sys.exit(1)' "$body") || refuse "the old guest's attestation has no usable report (REPORT_ID, measurement or chip cannot be read)"
+  # The running guest must be the booted image: its live measurement equals that image's expected-measurement.
+  local booted_m; booted_m=$(tr -d ' \r\n' < "$OLD_IMG/expected-measurement")
+  [ "$m" = "$booted_m" ] || refuse "the old guest's live measurement $m is not the booted image's expected-measurement $booted_m"
   printf '%s' "$pub" | python3 -I -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' > "$TMP/approval.pub"
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  verdict=$(PYTHONDONTWRITEBYTECODE=1 python3 "$KIT/verify_handover_approval.py" "$approval" "$sig" "$TMP/approval.pub" \
+  verdict=$(PYTHONDONTWRITEBYTECODE=1 "$py" "$KIT/verify_handover_approval.py" "$approval" "$sig" "$TMP/approval.pub" \
       --hotel "$HOTEL" --own-measurement "$m" --own-report-id "$rid" --successor-measurement "$NEW_M" \
       --chip "$chip" --now "$now" --watermark 0 2>/dev/null) || true
   [ "$verdict" = ok ] || refuse "the approval does not verify offline: ${verdict:-no answer from the checker}"
@@ -169,18 +189,105 @@ handover_check_h() {
   ! ip link show "$H_TAP" >/dev/null 2>&1 || refuse "a link named $H_TAP already exists on this host (H's tap)"
   # H's own sealed.env text, in the temp folder only, and the kit's own clash check on it.
   {
-    printf 'source %q\n' "$NEW_ENV"   # the new settings first; H's own lines below win
-    printf 'SEALED_DIR=%q\n' "$H_DIR"
+    cat "$NEW_ENV"; printf '\n'   # the new settings first; H's own lines below win
+    printf 'SEALED_DIR=%q\nSEALED_RUN_DIR=%q\nSEALED_SCRATCH_FILE=%q\n' "$H_DIR" "$H_DIR/run" "$H_DIR/scratch.raw"
     printf 'SEALED_NAME=%q\n' "$H_NAME"
     printf 'SEALED_HOTEL_NAME=%q\n' "$HOTEL"
     printf 'SEALED_HANDOVER_MODE=successor\n'
     printf 'SEALED_DATA_GIB=0\n'
     printf 'SEALED_TAP=%q\nSEALED_HOST_IP=%q\nSEALED_GUEST_IP=%q\nSEALED_GUEST_MAC=%q\n' "$H_TAP" "$H_HOST_IP" "$H_GUEST_IP" "$H_MAC"
-    # H takes no public port and no cache: no DNAT, so the clash check takes no host lock file.
-    printf 'SEALED_MINER=0\nSEALED_GUEST_INGRESS=0\nSEALED_ROOM_IMAGE_CACHE=0\nunset SEALED_HANDOVER_BLOB_FILE\n'
+    # H takes no public port and no cache: host-net.sh in successor mode opens the link only (no DNAT, no lock file).
+    printf 'SEALED_GUEST_INGRESS=0\nSEALED_ROOM_IMAGE_CACHE=0\nunset SEALED_HANDOVER_BLOB_FILE\n'
   } > "$TMP/h.env"
-  "$KIT/sealed/host-net.sh" clash "$TMP/h.env" >"$TMP/clash.out" 2>&1 \
+  "$HOST_NET" clash "$TMP/h.env" >"$TMP/clash.out" 2>&1 \
     || refuse "H's link clashes with another guest or link: $(tr '\n' ' ' < "$TMP/clash.out" | cut -c1-300)"
+}
+
+# ---------------------------------------------------------------- H: start, stop, h-test
+# report_measurement <attestation json>: the measurement (hex) from the boot report, else nothing.
+report_measurement() {
+  python3 -I -c '
+import base64, json, sys
+try:
+    r = base64.b64decode(json.load(open(sys.argv[1]))["report_b64"], validate=True)
+    if len(r) < 0xC0:
+        raise ValueError
+    print(r[0x90:0xC0].hex())
+except Exception:
+    sys.exit(1)' "$1" 2>/dev/null
+}
+
+# h_is_ours <pid>: the pid is still the process this run started (H's launch or H's QEMU).
+h_is_ours() {
+  local cl
+  [ -n "${1:-}" ] && [ -r "$PROC/$1/cmdline" ] || return 1
+  cl=$(tr '\0' ' ' < "$PROC/$1/cmdline" 2>/dev/null) || return 1
+  [[ "$cl" == *"sealed-$H_NAME "* || "$cl" == *"$H_DIR/sealed.env"* ]]
+}
+
+# h_start: after handover_check. Any failure after the folder was made stops and cleans up (EXIT trap or here).
+h_start() {
+  local i=0 body hm
+  mkdir -m 0700 "$H_DIR" 2>/dev/null || refuse "cannot make the H folder $H_DIR"
+  H_MADE=1
+  mkdir -m 0700 "$H_DIR/images" "$H_DIR/run"
+  ln -s "$NEW_IMG" "$H_DIR/images/current"
+  install -m 0600 "$TMP/h.env" "$H_DIR/sealed.env"
+  H_NET=1
+  "$HOST_NET" up "$H_DIR/sealed.env" || { h_stop; refuse "H's link could not be brought up (host-net.sh up)"; }
+  setsid "$LAUNCH_GUEST" "$H_DIR/sealed.env" >"$H_DIR/run/launch.log" 2>&1 < /dev/null &
+  H_PID=$!
+  body=$TMP/h-attestation.json
+  while [ "$i" -lt "$H_STEPS" ]; do
+    h_is_ours "$H_PID" || { h_stop; refuse "H's launch ended before it answered (see $H_DIR/run/launch.log; the folder is removed)"; }
+    if curl -sS --fail --max-time "$HTTP_TIMEOUT" --connect-timeout 5 -o "$body" "http://$H_GUEST_IP:18090/room/attestation" 2>/dev/null; then
+      hm=$(report_measurement "$body") || { h_stop; refuse "H answered but its attestation has no usable report"; }
+      [ "$hm" = "$NEW_M" ] || { h_stop; refuse "H's measurement $hm is not the staged image's expected-measurement $NEW_M"; }
+      H_MEASUREMENT=$hm
+      return 0
+    fi
+    i=$((i + 1)); sleep "$H_STEP"
+  done
+  h_stop
+  refuse "H did not answer /room/attestation on http://$H_GUEST_IP:18090 ($H_STEPS tries)"
+}
+
+# h_stop: only the pid this run started, then the link, then the folder this run made. Safe to call twice.
+h_stop() {
+  local i rc=0
+  if [ -n "$H_PID" ]; then
+    local sig; for sig in TERM KILL; do
+      h_is_ours "$H_PID" || break
+      kill -"$sig" "$H_PID" 2>/dev/null || true
+      for i in $(seq 40); do h_is_ours "$H_PID" || break; sleep 0.25; done
+    done
+    wait "$H_PID" 2>/dev/null || true
+    if h_is_ours "$H_PID"; then
+      echo "key handover: H (pid $H_PID) did not stop; its link and folder are left for the operator" >&2
+      return 1
+    fi
+    H_PID=""
+  fi
+  if [ "$H_NET" = 1 ]; then
+    "$HOST_NET" down "$H_DIR/sealed.env" || { echo "key handover: host-net.sh down failed for H; check the link $H_TAP" >&2; rc=1; }
+    H_NET=0
+  fi
+  if [ "$H_MADE" = 1 ]; then
+    case "$H_DIR" in */handover-h) rm -rf -- "$H_DIR" ;; *) echo "key handover: not removing $H_DIR (not a handover-h path)" >&2; rc=1 ;; esac
+    H_MADE=0
+  fi
+  return $rc
+}
+
+cmd_h_test() {
+  handover_check "$@"
+  trap 'h_stop; exit 130' INT
+  trap 'h_stop; exit 143' TERM
+  h_start
+  echo "H measurement: $H_MEASUREMENT"
+  echo "H mode front answered"
+  h_stop || refuse "H was started and answered, but the stop was not clean (see above)"
+  echo "H stopped, link down, folder removed. The old guest was not called; data.raw was not touched."
 }
 
 cmd_check() {
@@ -203,5 +310,6 @@ EOF
 case "${1:-}" in
 attached) shift; cmd_attached "$@" ;;
 check) shift; cmd_check "$@" ;;
-*) echo "usage: sealed-handover-host.sh attached <sealed.env> | check <installed env> <new env> <staged image dir> <approval> <signature>" >&2; exit 1 ;;
+h-test) shift; cmd_h_test "$@" ;;
+*) echo "usage: sealed-handover-host.sh attached <sealed.env> | check|h-test <installed env> <new env> <staged image dir> <approval> <signature>" >&2; exit 1 ;;
 esac

@@ -35,9 +35,25 @@ FAKES = {
     "systemctl": '#!/bin/bash\n[ -z "${FAKE_UNIT_DOWN:-}" ]\n',
     "cryptsetup": "#!/bin/bash\nexit 0\n",
     "ip": '#!/bin/bash\nif [ "$1" = link ]; then case " ${FAKE_LINKS:-} " in *" $3 "*) exit 0;; esac; exit 1; fi\nexit 0\n',
-    "curl": ('#!/bin/bash\n[ -z "${FAKE_CURL_FAIL:-}" ] || exit 22\n'
-             'while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done\ncp "$FAKE_ATTEST" "$out"\n'),
+    "curl": ('#!/bin/bash\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; url=$1; shift; done\n'
+             'case "$url" in *10.215.0.6*) [ -z "${FAKE_CURL_FAIL_H:-}" ] || exit 22; cp "$FAKE_ATTEST_H" "$out"; exit 0;; esac\n'
+             '[ -z "${FAKE_CURL_FAIL:-}" ] || exit 22\ncp "$FAKE_ATTEST" "$out"\n'),
 }
+
+
+# H's fake launch: records what it was given, then lives until killed (bash, so its command line names the env).
+LAUNCH = """#!/bin/bash
+( source "$1"; echo "miner=${SEALED_MINER:-unset} mode=${SEALED_HANDOVER_MODE:-} dir=$SEALED_DIR" ) >> "$FAKE_LAUNCHLOG"
+readlink "$(dirname "$1")/images/current" >> "$FAKE_LAUNCHLOG"
+stat -c '%a' "$(dirname "$1")" "$1" >> "$FAKE_LAUNCHLOG"
+echo $$ > "$FAKE_LAUNCHLOG.pid"
+trap 'exit 0' TERM
+while :; do sleep 0.1; done
+"""
+NET = """#!/bin/bash
+[ "$1" = clash ] && exit 0
+echo "$1 $(basename "$(dirname "$2")")" >> "$FAKE_NETLOG"
+"""
 
 
 def listing(root: Path) -> list[tuple[str, int, int]]:
@@ -64,23 +80,36 @@ class Host:
         (self.sdir / "run").mkdir()
         (self.sdir / "run" / "booted-image").symlink_to(self.old_img)
         (self.sdir / "data.raw").write_bytes(b"x")
-        report = bytearray(0x4A0)
-        report[0x90:0xC0] = bytes.fromhex(OLD_M)
-        report[0x140:0x160] = bytes.fromhex(RID)
-        report[0x1A0:0x1E0] = bytes.fromhex(CHIP)
-        self.attest = self.root / "attest.json"
-        self.attest.write_text(json.dumps({"report_b64": base64.b64encode(bytes(report)).decode()}))
+        self.attest = self.write_report("attest.json", OLD_M)
+        self.attest_h = self.write_report("attest-h.json", NEW_M)
+        self.logs = tmp / "logs"          # outside the compared tree
+        self.logs.mkdir()
         self.pub = Ed25519PrivateKey.from_private_bytes(SEED).public_key().public_bytes_raw().hex()
         self.old_env = self.write_env("old.env", SEALED_NAME="hotel", SEALED_DIR=self.sdir, SEALED_DATA_GIB=1,
                                       SEALED_ROOM_KEY_HANDOVER=1, SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY=self.pub,
                                       SEALED_TAP="tap-a", SEALED_HOST_IP="10.215.0.1", SEALED_GUEST_IP="10.215.0.2",
                                       SEALED_GUEST_MAC="52:54:00:5e:a1:ed")
         self.new_env = self.write_env("new.env", SEALED_NAME="hotel", SEALED_DIR=self.sdir, SEALED_ROOM_KEY_HANDOVER=1,
-                                      SEALED_HANDOVER_TAP="tap-h", SEALED_HANDOVER_HOST_IP="10.215.0.5",
+                                      SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY=self.pub, SEALED_HANDOVER_TAP="tap-h", SEALED_HANDOVER_HOST_IP="10.215.0.5",
                                       SEALED_HANDOVER_GUEST_IP="10.215.0.6", SEALED_HANDOVER_GUEST_MAC="52:54:00:5e:a1:ee")
         self.approval, self.sig = self.sign()
+        self.fake_launch = tmp / "fake-launch.sh"
+        self.fake_launch.write_text(LAUNCH)
+        self.fake_net = tmp / "fake-host-net.sh"
+        self.fake_net.write_text(NET)
+        for f in (self.fake_launch, self.fake_net):
+            f.chmod(0o755)
         (self.root / "etc" / "cathedral").mkdir(parents=True)
         (self.root / "etc" / "systemd" / "system").mkdir(parents=True)
+
+    def write_report(self, name: str, measurement: str) -> Path:
+        report = bytearray(0x4A0)
+        report[0x90:0xC0] = bytes.fromhex(measurement)
+        report[0x140:0x160] = bytes.fromhex(RID)
+        report[0x1A0:0x1E0] = bytes.fromhex(CHIP)
+        f = self.root / name
+        f.write_text(json.dumps({"report_b64": base64.b64encode(bytes(report)).decode()}))
+        return f
 
     def write_env(self, name: str, **v) -> Path:
         f = self.root / name
@@ -101,11 +130,17 @@ class Host:
 
     def run(self, *args, **env):
         e = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "ROOM_DESTDIR": str(self.root),
-             "TMPDIR": str(self.tmpdir), "FAKE_ATTEST": str(self.attest), **{k: str(v) for k, v in env.items()}}
+             "TMPDIR": str(self.tmpdir), "FAKE_ATTEST": str(self.attest), "FAKE_ATTEST_H": str(self.attest_h),
+             "FAKE_NETLOG": str(self.logs / "net.log"), "FAKE_LAUNCHLOG": str(self.logs / "launch.log"),
+             "HANDOVER_H_STEPS": "3", "HANDOVER_H_STEP": "0.2", **{k: str(v) for k, v in env.items()}}
         return subprocess.run([BASH, str(SCRIPT), *args], capture_output=True, text=True, env=e, timeout=60)
 
     def check(self, **env):
         return self.run("check", str(self.old_env), str(self.new_env), str(self.new_img), str(self.approval), str(self.sig), **env)
+
+    def htest(self, **env):
+        return self.run("h-test", str(self.old_env), str(self.new_env), str(self.new_img), str(self.approval), str(self.sig),
+                        HANDOVER_LAUNCH_GUEST=self.fake_launch, HANDOVER_HOST_NET=self.fake_net, **env)
 
     def refused(self, line: str, **env):
         before = listing(self.root)
@@ -266,3 +301,140 @@ def test_attached_reads_a_fake_proc(h, tmp_path):
     assert r.returncode == 0 and "flock file: free" in r.stdout
     r = h.run("attached", str(h.old_env), HANDOVER_PROC=tmp_path / "nope")
     assert r.returncode == 1
+
+
+# ---- the repairs to check
+
+def test_pinned_key_in_the_new_env_must_be_the_same(h):
+    h.new_env.write_text(h.new_env.read_text().replace(h.pub, "ab" * 32))
+    h.refused("the new build pins another approval key: H would refuse this approval")
+
+
+def test_live_measurement_must_equal_the_booted_images(h):
+    (h.old_img / "expected-measurement").write_text("f6" * 48 + "\n")
+    before = listing(h.root)
+    r = h.check()
+    assert r.returncode == 1 and OLD_M in r.stderr and "f6" * 48 in r.stderr and r.stderr.count("\n") == 1, r.stderr
+    assert listing(h.root) == before
+
+
+def test_checker_that_cannot_start_says_so(h):
+    (h.bin / "python3").write_text('#!/bin/bash\n[ "$1" = -c ] && [ "$2" = "import cryptography" ] && exit 1\nexec %s "$@"\n' % sys.executable)
+    (h.bin / "python3").chmod(0o755)
+    h.refused("the approval checker cannot start: the python module cryptography is missing")
+
+
+def test_the_hotels_own_venv_python_is_used_when_it_can_import(h):
+    (h.bin / "python3").write_text('#!/bin/bash\n[ "$1" = -c ] && [ "$2" = "import cryptography" ] && exit 1\nexec %s "$@"\n' % sys.executable)
+    (h.bin / "python3").chmod(0o755)
+    venv = h.sdir / "venv" / "bin"
+    venv.mkdir(parents=True)
+    (venv / "python").symlink_to(sys.executable)
+    r = h.check()
+    assert r.returncode == 0, r.stderr
+
+
+def test_plan_says_the_snp_slot_is_not_checked(h):
+    assert "SNP slot: not checked; a full host makes H's start fail before the old guest is asked anything" in " ".join(h.check().stdout.split())
+
+
+# ---- H's env, launch and net
+
+@pytest.mark.parametrize("miner", ["0", "1"])
+def test_h_keeps_the_hotels_own_miner_value_and_the_env_is_a_flat_file(h, miner):
+    h.new_env.write_text(h.new_env.read_text() + f"SEALED_MINER={miner}\n")
+    r = h.htest()
+    assert r.returncode == 0, r.stderr
+    launch = (h.logs / "launch.log").read_text()
+    assert f"miner={miner} mode=successor dir={h.sdir / 'handover-h'}" in launch
+
+
+NETFAKES = {
+    "iptables": '#!/bin/bash\necho "iptables $*" >> "$FAKE_IPLOG"\n[ "$1" = -N ] && exit 1\nexit 0\n',
+    "ip": '#!/bin/bash\necho "ip $*" >> "$FAKE_IPLOG"\nexit 0\n',
+    "sysctl": "#!/bin/bash\nexit 0\n",
+}
+
+
+@pytest.mark.parametrize("miner", ["0", "1"])
+def test_host_net_in_successor_mode_opens_the_link_only(h, tmp_path, miner):
+    nb = tmp_path / "netbin"
+    nb.mkdir()
+    for n, t in NETFAKES.items():
+        (nb / n).write_text(t)
+        (nb / n).chmod(0o755)
+    env = h.write_env("hnet.env", SEALED_NAME="hotel-h", SEALED_TAP="tap-h", SEALED_HOST_IP="10.215.0.5",
+                      SEALED_GUEST_IP="10.215.0.6", SEALED_GUEST_MAC="52:54:00:5e:a1:ee", SEALED_MINER=miner,
+                      SEALED_MINER_PUBLIC_PORT=9443, SEALED_GUEST_INGRESS=1, SEALED_ROOM_IMAGE_CACHE=1,
+                      SEALED_HANDOVER_MODE="successor")
+    e = {**os.environ, "PATH": f"{nb}:{os.environ['PATH']}", "FAKE_IPLOG": str(h.logs / "ip.log"),
+         "ROOM_DESTDIR": str(h.root), "SEALED_IPV6_CONF_DIR": str(tmp_path / "no-v6")}
+    for action in ("up", "down"):
+        r = subprocess.run([BASH, str(KIT / "sealed" / "host-net.sh"), action, str(env)], capture_output=True, text=True, env=e, timeout=30)
+        assert r.returncode == 0, r.stderr
+    log = (h.logs / "ip.log").read_text()
+    assert "MASQUERADE" in log and "tap-h" in log                    # the link itself is there
+    for bad in ("DNAT", "9443", "8443", "5101", "5102", "10.215.255.254", "--dport 443"):
+        assert bad not in log, bad
+    assert not (h.root / "run" / "lock" / "sealed-hotel-dnat.lock").exists()   # no DNAT lock taken
+
+
+# ---- h-test
+
+def files_only(root: Path) -> list[tuple[str, int, int]]:
+    return sorted((str(p.relative_to(root)), p.lstat().st_size, p.lstat().st_mtime_ns) for p in root.rglob("*") if not p.is_dir())
+
+
+def test_h_test_on_a_good_fake_leaves_the_hotel_as_it_was(h):
+    before, names = files_only(h.root), sorted(str(p.relative_to(h.root)) for p in h.root.rglob("*"))
+    r = h.htest()
+    assert r.returncode == 0, r.stderr
+    assert f"H measurement: {NEW_M}" in r.stdout and "H mode front answered" in r.stdout
+    launch = (h.logs / "launch.log").read_text().splitlines()
+    assert launch[1] == str(h.new_img)                               # images/current is the staged image
+    assert launch[2:4] == ["700", "600"]                             # folder 0700, env 0600
+    assert (h.logs / "net.log").read_text().split() == ["up", "handover-h", "down", "handover-h"]
+    pid = int((h.logs / "launch.log.pid").read_text())
+    assert not Path(f"/proc/{pid}").exists() or Path(f"/proc/{pid}/cmdline").read_bytes() == b""
+    assert not (h.sdir / "handover-h").exists()
+    assert files_only(h.root) == before and list(h.tmpdir.iterdir()) == []
+    assert sorted(str(p.relative_to(h.root)) for p in h.root.rglob("*")) == names   # the same tree; only a dir's mtime moved
+
+
+def test_h_never_answers_is_stopped_and_cleaned(h):
+    before = files_only(h.root)
+    r = h.htest(FAKE_CURL_FAIL_H=1)
+    assert r.returncode == 1 and "H did not answer" in r.stderr, r.stderr
+    assert (h.logs / "net.log").read_text().split() == ["up", "handover-h", "down", "handover-h"]
+    assert not (h.sdir / "handover-h").exists() and files_only(h.root) == before and list(h.tmpdir.iterdir()) == []
+
+
+def test_h_measurement_differs_is_stopped_and_cleaned(h):
+    h.attest_h = h.write_report("attest-h.json", "e5" * 48)
+    before = files_only(h.root)
+    r = h.htest()
+    assert r.returncode == 1 and "H's measurement" in r.stderr and NEW_M in r.stderr, r.stderr
+    assert (h.logs / "net.log").read_text().split() == ["up", "handover-h", "down", "handover-h"]
+    assert not (h.sdir / "handover-h").exists() and files_only(h.root) == before
+
+
+def test_h_stop_twice_is_safe_and_stops_only_its_own_pid(h, tmp_path):
+    # Source the script's functions in a shell: start a fake H, stop it twice, and check an unrelated process lives.
+    other = subprocess.Popen(["sleep", "30"])
+    try:
+        script = f"""
+        set -e
+        source <(sed -n '/^# report_measurement/,/^cmd_h_test/p' {SCRIPT} | sed '$d')
+        PROC=/proc; H_NAME=hotel-h; H_DIR={tmp_path}/handover-h; H_NET=0; H_MADE=1; HOST_NET=/bin/true
+        mkdir "$H_DIR"; echo x > "$H_DIR/sealed.env"
+        bash -c 'while :; do sleep 0.1; done' "$H_DIR/sealed.env" & H_PID=$!
+        sleep 0.3
+        h_stop; h_stop
+        [ ! -e "$H_DIR" ]
+        """
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
