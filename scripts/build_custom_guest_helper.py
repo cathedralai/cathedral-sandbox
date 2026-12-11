@@ -25,7 +25,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "room-kit"))
 from custom_guest_initrd import static_elf
 
-GO_VERSION = "go1.26.11"
+GO_VERSION = "go1.26.12"
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 

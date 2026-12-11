@@ -133,7 +133,7 @@ install the new asset. Only then does the validator see exit `3`.
 
 ## Release controls and limits
 
-The tag-only release workflow uses Go 1.26.9, two separate empty build caches,
+The tag-only release workflow uses Go 1.26.12, two separate empty build caches,
 and fixed static-build flags. The builds must be byte-identical and match the
 workflow's `EXPECTED_SHA256`, which is the digest in "Next release" above. The
 workflow publishes exactly the binary and checksum, then downloads both

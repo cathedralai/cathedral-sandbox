@@ -159,7 +159,7 @@ jobs:
         run: |
           sudo -n dpkg -i "$RUNNER_TEMP"/inputs/host/mmdebstrap_1.5.7-3_all.deb
           mkdir "$RUNNER_TEMP/go-root" "$RUNNER_TEMP/pylib" "$RUNNER_TEMP/lane"
-          tar -xzf "$RUNNER_TEMP/inputs/go/go1.26.11.linux-amd64.tar.gz" -C "$RUNNER_TEMP/go-root"
+          tar -xzf "$RUNNER_TEMP/inputs/go/go1.26.12.linux-amd64.tar.gz" -C "$RUNNER_TEMP/go-root"
           echo "$RUNNER_TEMP/go-root/go/bin" >> "$GITHUB_PATH"
           /usr/bin/python3 -I -m zipfile -e "$RUNNER_TEMP"/inputs/python/zstandard-0.25.0-*.whl "$RUNNER_TEMP/pylib"
           dpkg-deb -x "$RUNNER_TEMP/inputs/ovmf/ovmf-amdsev_2025.11-3ubuntu7.3_all.deb" "$RUNNER_TEMP/ovmf"
@@ -376,7 +376,7 @@ jobs:
             sleep $((attempt * 30))
           done
           mkdir "$RUNNER_TEMP/go-root" "$RUNNER_TEMP/check"
-          tar -xzf "$RUNNER_TEMP/inputs/go/go1.26.11.linux-amd64.tar.gz" -C "$RUNNER_TEMP/go-root"
+          tar -xzf "$RUNNER_TEMP/inputs/go/go1.26.12.linux-amd64.tar.gz" -C "$RUNNER_TEMP/go-root"
           (cd room-kit/custom-guest && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
             "$RUNNER_TEMP/go-root/go/bin/go" test -c -trimpath -o "$RUNNER_TEMP/check/vm-initrd-check" ./cmd/cathedral-vm-init)
           # The check binary first, uncompressed, then the published initrd: the kernel unpacks both

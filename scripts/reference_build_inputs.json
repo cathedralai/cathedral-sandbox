@@ -33,10 +33,10 @@
       "sha256": "6d81369284ba3fd094f635fe6b9f8dfc71baaca36c1f758fe62244839e25ecf0",
       "url": "http://archive.ubuntu.com/ubuntu/pool/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-3_amd64.deb"
     },
-    "go1.26.11.linux-amd64.tar.gz": {
+    "go1.26.12.linux-amd64.tar.gz": {
       "group": "go",
-      "sha256": "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec",
-      "url": "https://go.dev/dl/go1.26.11.linux-amd64.tar.gz"
+      "sha256": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+      "url": "https://go.dev/dl/go1.26.12.linux-amd64.tar.gz"
     },
     "zstandard-0.25.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl": {
       "group": "python",

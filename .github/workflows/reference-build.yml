@@ -118,7 +118,7 @@ jobs:
       - name: Pinned Go and python-zstandard, toolchain record
         run: |
           mkdir "$RUNNER_TEMP/go-root" "$RUNNER_TEMP/pylib" "$RUNNER_TEMP/out"
-          tar -xzf "$RUNNER_TEMP/inputs/go/go1.26.11.linux-amd64.tar.gz" -C "$RUNNER_TEMP/go-root"
+          tar -xzf "$RUNNER_TEMP/inputs/go/go1.26.12.linux-amd64.tar.gz" -C "$RUNNER_TEMP/go-root"
           echo "GO_BIN=$RUNNER_TEMP/go-root/go/bin/go" >> "$GITHUB_ENV"
           /usr/bin/python3 -I -m zipfile -e "$RUNNER_TEMP"/inputs/python/zstandard-0.25.0-*.whl "$RUNNER_TEMP/pylib"
           {
@@ -214,7 +214,7 @@ jobs:
           sudo -n apt-get update -q
           sudo -n apt-get install -y -q --no-install-recommends qemu-system-x86 cpio
           mkdir "$RUNNER_TEMP/go-root" "$RUNNER_TEMP/check"
-          tar -xzf "$RUNNER_TEMP/inputs/go/go1.26.11.linux-amd64.tar.gz" -C "$RUNNER_TEMP/go-root"
+          tar -xzf "$RUNNER_TEMP/inputs/go/go1.26.12.linux-amd64.tar.gz" -C "$RUNNER_TEMP/go-root"
           (cd room-kit/custom-guest && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local GOFLAGS=-mod=readonly \
             "$RUNNER_TEMP/go-root/go/bin/go" test -c -trimpath -o "$RUNNER_TEMP/check/handoff-check" ./internal/bootstate)
           # The check binary first, uncompressed, then the reference initrd: the kernel unpacks both
