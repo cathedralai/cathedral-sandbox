@@ -151,17 +151,9 @@ class Flow:
         return self.env.status.read_text()
 
 
-# one scrub record per case, filled by the tests, checked by the last test
-SCRUB = {}
-
-
 @pytest.fixture
 def f(tmp_path, monkeypatch, capfd):
     return Flow(tmp_path, monkeypatch, capfd)
-
-
-def record(name, f):
-    SCRUB[name] = {"flow": f, "ans": f.ans, "err": f.err, "out": f.out, "logs": list(f.logs), "calls": f.calls()}
 
 
 def stage(code, st):
@@ -189,7 +181,7 @@ def test_1_success(f):
         doc["wrap"], f.priv, source_hotel="fra-1", target_hotel="fra-1", snapshot_id="snap_" + NONCE.hex(),
         target_binding_sha256=hashlib.sha256(f.pub).hexdigest(), purpose="cathedral-key-handover-v1")
     assert got == KEY
-    record("1", f)
+    scrub(f)
 
 
 # ---------------------------------------------------------------- 2 row a
@@ -199,7 +191,7 @@ def test_2_row_a_key_tool_fails(f):
     assert f.go() == (503, {"error": "handover_wrap_failed"})
     assert f.touched() == [] and f.stops() == [] and "freeze" not in f.agent.calls and f.thaws() == 0
     assert f.status_bytes() == qc.OPEN_BYTES and f.logs == ["handover_wrap_failed"]
-    record("2", f)
+    scrub(f)
 
 
 # ---------------------------------------------------------------- 3 row b
@@ -211,7 +203,7 @@ def test_3_row_b_freeze_false(f):
     assert f.agent.calls == ["has_rooms", "freeze"]
     assert f.thaws() == 0                                        # observed: freeze_checked does not thaw on False
     assert f.logs == ["handover_quiesce_failed:freeze"]
-    record("3", f)
+    scrub(f)
 
 
 # ---------------------------------------------------------------- 4 row c
@@ -225,7 +217,7 @@ def test_4_row_c_a_stop_fails(f):
     assert not [c for c in f.calls() if c.startswith(("umount", "cryptsetup"))]
     assert f.thaws() == 1 and not f.env.state.exists() and f.status_bytes() == qc.OPEN_BYTES
     assert f.logs == ["handover_quiesce_failed:stop"]
-    record("4", f)
+    scrub(f)
 
 
 # ---------------------------------------------------------------- 5 row d
@@ -238,7 +230,7 @@ def test_5_row_d_a_process_holds_a_file(f):
     assert not [c for c in f.calls() if c.startswith(("umount", "cryptsetup"))] and f.env.mounted() == [SEALED, WS]
     assert f.starts() == [u for u in BOOT if u not in ONESHOT]
     assert f.thaws() == 1 and f.status_bytes() == qc.OPEN_BYTES
-    record("5", f)
+    scrub(f)
 
 
 # ---------------------------------------------------------------- 6 row d2
@@ -252,7 +244,7 @@ def test_6_row_d2_data_umount_fails(f):
     assert sorted(f.env.mounted()) == sorted([SEALED, WS])      # bind is back
     assert f.starts() == [u for u in BOOT if u not in ONESHOT] and f.thaws() == 1
     assert f.status_bytes() == qc.OPEN_BYTES
-    record("6", f)
+    scrub(f)
 
 
 # ---------------------------------------------------------------- 7 row e
@@ -267,7 +259,7 @@ def test_7_row_e_close_fails_put_back_ok(f):
     assert sorted(f.env.mounted()) == sorted([SEALED, WS])
     assert f.starts() == [u for u in BOOT if u not in ONESHOT] and f.thaws() == 1
     assert json.loads(f.status_bytes())["state"] != "handed_over" and f.status_bytes() == qc.OPEN_BYTES
-    record("7", f)
+    scrub(f)
 
 
 # ---------------------------------------------------------------- 8 row f
@@ -279,7 +271,7 @@ def test_8_row_f_close_fails_and_put_back_fails(f):
     assert f.starts() == [] and f.thaws() == 1
     assert f.env.state.exists()                                  # no rollback: the state file stays
     assert f.logs == ["handover_quiesce_failed:broken"]
-    record("8", f)
+    scrub(f)
 
 
 # ---------------------------------------------------------------- 9 rooms
@@ -289,7 +281,7 @@ def test_9_rooms_running(f):
     assert f.go() == (409, {"error": "handover_rooms_running"})
     assert f.calls() == [] and f.agent.calls == ["has_rooms"] and f.status_bytes() == qc.OPEN_BYTES
     assert f.logs == ["handover_rooms_running"]
-    record("9", f)
+    scrub(f)
 
 
 # ---------------------------------------------------------------- 10 not ready
@@ -298,7 +290,7 @@ def test_10_not_ready(f):
     assert f.go(mounted=False) == (503, {"error": "handover_not_ready"})
     assert f.calls() == [] and f.agent.calls == [] and f.status_bytes() == qc.OPEN_BYTES
     assert f.logs == ["handover_not_ready"]
-    record("10", f)
+    scrub(f)
 
 
 # ---------------------------------------------------------------- 11 budget
@@ -308,57 +300,67 @@ def test_11_budget(f):
     assert f.go() == stage("handover_quiesce_failed", "budget")
     assert f.stops() == [] and f.touched() == [] and f.thaws() == 1 and f.status_bytes() == qc.OPEN_BYTES
     assert f.logs == ["handover_quiesce_failed:budget"]
-    record("11", f)
+    scrub(f)
 
 
-# ---------------------------------------------------------------- 12 log scrub over 1 to 11
+# ---------------------------------------------------------------- log scrub, called last in every case
 
 def _forbidden(f):
-    wrap = SCRUB["1"]["ans"][1]["wrap"]
-    pub = f.pub
+    """what must appear nowhere: this flow's key, nonce, successor key, and the wrap's secret parts outside the wrap object"""
     b64 = lambda b: base64.b64encode(b).decode()
     b64u = lambda b: base64.urlsafe_b64encode(b).decode()
-    return {
+    pub = f.pub
+    bad = {
         "key raw": KEY.decode("latin-1"), "key hex": KEY.hex(), "key b64": b64(KEY), "key b64u": b64u(KEY),
         "key b64 nopad": b64(KEY).rstrip("="),
         "nonce hex": NONCE.hex(), "nonce b64": b64(NONCE),
         "successor hex": pub.hex(), "successor b64": b64(pub), "successor b64u": b64u(pub),
-        "wrap ciphertext": wrap["ciphertext"], "wrap nonce": wrap["nonce"], "wrap ephemeral": wrap["ephemeral_public_b64"],
         "child output marker": LEAK, "Traceback": "Traceback",
     }
+    if f.ans[0] == 200:
+        wrap = f.ans[1]["wrap"]
+        bad.update({"wrap ciphertext": wrap["ciphertext"], "wrap nonce": wrap["nonce"],
+                    "wrap ephemeral": wrap["ephemeral_public_b64"]})
+    return bad
 
 
-def test_12_log_scrub():
-    assert set(SCRUB) == {str(i) for i in range(1, 12)}, "run the whole file: the scrub reads cases 1 to 11"
-    f1 = SCRUB["1"]["flow"]
-    bad = _forbidden(f1)
-    mount_paths = [SEALED, DATA]
+def scrub_hits(f):
+    bad = _forbidden(f)
+    places = {"hook log": "\n".join(f.logs), "script stdout": f.out, "script stderr": f.err,
+              "fake binary log": "\n".join(f.calls())}
+    if f.ans[0] != 200:
+        places["answer"] = json.dumps(f.ans[1])
+    else:
+        doc = dict(f.ans[1])
+        wrap = doc.pop("wrap")
+        assert set(wrap) == {"schema", "source_hotel", "target_hotel", "target_binding_sha256", "ephemeral_public_b64",
+                             "nonce", "ciphertext"}
+        assert set(doc) == {"schema", "hotel", "release"}
+        places["answer (outside wrap)"] = json.dumps(doc)
+        places["answer (wrap values)"] = json.dumps({k: v for k, v in wrap.items() if k not in
+                                                     ("ephemeral_public_b64", "nonce", "ciphertext")})
     hits = []
-    for name, rec in SCRUB.items():
-        non200 = rec["ans"][0] != 200
-        places = {"hook log": "\n".join(rec["logs"]), "script stdout": rec["out"], "script stderr": rec["err"],
-                  "fake binary log": "\n".join(rec["calls"])}
-        if non200:
-            places["answer"] = json.dumps(rec["ans"][1])
-        else:
-            doc = dict(rec["ans"][1])
-            wrap = doc.pop("wrap")
-            assert set(wrap) == {"schema", "source_hotel", "target_hotel", "target_binding_sha256", "ephemeral_public_b64",
-                                 "nonce", "ciphertext"}
-            assert set(doc) == {"schema", "hotel", "release"}
-            places["answer (outside wrap)"] = json.dumps(doc)
-            places["answer (wrap values)"] = json.dumps({k: v for k, v in wrap.items() if k not in
-                                                         ("ephemeral_public_b64", "nonce", "ciphertext")})
-        for where, text in places.items():
-            for what, needle in bad.items():
-                if where == "answer (wrap values)" or where == "answer (outside wrap)":
-                    if what.startswith("wrap"):
-                        continue
-                if needle in text:
-                    hits.append((name, where, what))
-            # the fake binaries' own call log has to name the mounts it works on; every other place must not
-            if where != "fake binary log":
-                for p in mount_paths:
-                    if p in text:
-                        hits.append((name, where, "mount path"))
-    assert hits == []
+    for where, text in places.items():
+        for what, needle in bad.items():
+            if where.startswith("answer (") and what.startswith("wrap"):
+                continue
+            if needle in text:
+                hits.append((where, what))
+        # the fake binaries' own call log has to name the mounts it works on; every other place must not
+        if where != "fake binary log":
+            hits += [(where, "mount path") for p in (SEALED, DATA) if p in text]
+    return hits
+
+
+def scrub(f):
+    assert scrub_hits(f) == []
+
+
+def test_scrub_bites(f):
+    f.go(mounted=False)                                          # a clean case: no hit
+    assert scrub_hits(f) == []
+    f.logs.append("key=" + KEY.hex())
+    assert ("hook log", "key hex") in scrub_hits(f)
+    f.logs.pop()
+    f.err = f.err + f"\nfailed on {SEALED}"
+    assert ("script stderr", "mount path") in scrub_hits(f)

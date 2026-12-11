@@ -69,10 +69,12 @@ def test_flag_on_adds_exactly_two_keys_and_changes_exactly_one_unit_line(tmp_pat
     assert got["etc/room.env"] == before["etc/room.env"] + f'ROOM_KEY_HANDOVER_APPROVAL_PUBKEY="{PUBKEY}"\nROOM_KEY_HANDOVER_MIN_TCB="{TCB}"\n'
     # receipts unit: the one dependency line differs, plus the two Environment lines the front reads (task 9b)
     old, new = before[RECEIPTS].splitlines(), got[RECEIPTS].splitlines()
-    assert new[:len(old)] != old and len(new) == len(old) + 2
-    diffs = [(a, b) for a, b in zip(old, new) if a != b]
-    assert diffs == [("Requires=room-a.service", "Wants=room-a.service")]
-    assert [ln for ln in new if ln not in old] == ["Wants=room-a.service"] + ENV_LINES
+    i = new.index(ENV_LINES[0])
+    assert new[i:i + 2] == ENV_LINES                                  # both lines, next to each other, in this order
+    assert i < next(n for n, ln in enumerate(new) if ln.startswith("ExecStart="))
+    rest = new[:i] + new[i + 2:]
+    assert len(rest) == len(old)
+    assert [(a, b) for a, b in zip(old, rest) if a != b] == [("Requires=room-a.service", "Wants=room-a.service")]
 
 
 def test_flag_on_room_api_unit_and_others_still_require_their_deps(tmp_path):
@@ -139,12 +141,17 @@ def test_flag_off_receipts_unit_has_no_handover_text_and_no_room_id(tmp_path):
 
 
 def test_flag_on_refuses_a_bad_min_tcb_pubkey_or_room_id(tmp_path):
-    for bad in ({"ROOM_KEY_HANDOVER_MIN_TCB": 'genoa:bl=1"; x'}, {"ROOM_KEY_HANDOVER_MIN_TCB": "genoa:bl=1%h"},
-                {"ROOM_KEY_HANDOVER_MIN_TCB": ""}, {"ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": "AB" * 32},
-                {"ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": "00" * 32}):
-        host = FakeHost(tmp_path / str(abs(hash(str(bad)))))
+    cases = [({"ROOM_KEY_HANDOVER_MIN_TCB": "genoa:bl=1|x"}, "ROOM_KEY_HANDOVER_MIN_TCB"),
+             ({"ROOM_KEY_HANDOVER_MIN_TCB": "genoa:bl=1%h"}, "ROOM_KEY_HANDOVER_MIN_TCB"),
+             ({"ROOM_KEY_HANDOVER_MIN_TCB": ""}, "ROOM_KEY_HANDOVER_MIN_TCB"),
+             ({"ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": "AB" * 32}, "ROOM_KEY_HANDOVER_APPROVAL_PUBKEY"),
+             ({"ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": "00" * 32}, "ROOM_KEY_HANDOVER_APPROVAL_PUBKEY"),
+             ({"ROOM_ID": "room/a"}, "ROOM_ID")]
+    for n, (bad, name) in enumerate(cases):
+        host = FakeHost(tmp_path / f"case{n}")
         proc = host.install(str(host.room_env(**{**ON, **bad})))
         assert proc.returncode != 0, bad
+        assert name in proc.stderr, (bad, proc.stderr[-500:])
 
 
 def test_receipts_env_block_is_inside_a_flag_block_after_the_unit_is_created():
