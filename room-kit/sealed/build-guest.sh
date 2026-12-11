@@ -649,7 +649,7 @@ if [ "${SNAPSHOT_ATTESTED_RESEAL:-0}" = 1 ]; then
 fi
 
 # Key handover challenge route (2B; settings checked early, see 'key handover flag (settings check)'): appended only when on, so an off build writes room.env byte for byte.
-if [ "$KEY_HANDOVER" = 1 ]; then
+if [ "${KEY_HANDOVER:-0}" = 1 ]; then
   echo "ROOM_KEY_HANDOVER=1" >> "$R/opt/room-kit/room.env"
   echo "ROOM_KEY_HANDOVER_APPROVAL_PUBKEY=$KEY_HANDOVER_APPROVAL_PUBKEY" >> "$R/opt/room-kit/room.env"
   echo "ROOM_KEY_HANDOVER_MIN_TCB=\"$KEY_HANDOVER_MIN_TCB\"" >> "$R/opt/room-kit/room.env"

@@ -13,7 +13,7 @@ import pytest
 KIT = Path(__file__).resolve().parents[1] / "room-kit"
 TEXT = (KIT / "sealed" / "build-guest.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
 PARSE = TEXT[TEXT.index("# >>> key handover flag (settings check)"):TEXT.index("# <<< key handover flag (settings check)")]
-APPEND = TEXT[TEXT.index('if [ "$KEY_HANDOVER" = 1 ]; then\n  echo "ROOM_KEY_HANDOVER=1"'):TEXT.index('if [ -n "$VOLUME_ENV" ]; then')]
+APPEND = TEXT[TEXT.index('if [ "${KEY_HANDOVER:-0}" = 1 ]; then\n  echo "ROOM_KEY_HANDOVER=1"'):TEXT.index('if [ -n "$VOLUME_ENV" ]; then')]
 
 PUBKEY = "0123456789abcdef" * 4
 TCB = "genoa:bl=12,tee=0,snp=30,ucode=88"
@@ -87,7 +87,7 @@ def test_settings_are_checked_before_the_base_build_text_check():
     assert check < TEXT.index("# >>> pinned snapshot") < TEXT.index("mmdebstrap --variant")
     assert check < TEXT.index("log \"mmdebstrap")
     assert TEXT.count("KEY_HANDOVER=${SEALED_ROOM_KEY_HANDOVER:-0}") == 1
-    assert TEXT.index('if [ "$KEY_HANDOVER" = 1 ]; then\n  echo "ROOM_KEY_HANDOVER=1"') > TEXT.index("mmdebstrap --variant")  # appends stay late
+    assert TEXT.index('if [ "${KEY_HANDOVER:-0}" = 1 ]; then\n  echo "ROOM_KEY_HANDOVER=1"') > TEXT.index("mmdebstrap --variant")  # appends stay late
     assert "$KIT" in PARSE and TEXT.index("KIT=$(cd") < check
 
 

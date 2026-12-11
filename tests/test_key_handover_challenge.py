@@ -271,7 +271,7 @@ def test_flag_on_issue_auth_and_429_no_secret_in_logs(monkeypatch, capsys, caplo
 def test_room_env_byte_for_byte_with_flag_off(tmp_path):
     text = (KIT / "sealed" / "build-guest.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
     parse = text[text.index("# >>> key handover flag (settings check)") : text.index("# <<< key handover flag (settings check)")]
-    append = text[text.index('if [ "$KEY_HANDOVER" = 1 ]; then\n  echo "ROOM_KEY_HANDOVER=1"') : text.index('if [ -n "$VOLUME_ENV" ]; then')]
+    append = text[text.index('if [ "${KEY_HANDOVER:-0}" = 1 ]; then\n  echo "ROOM_KEY_HANDOVER=1"') : text.index('if [ -n "$VOLUME_ENV" ]; then')]
 
     def run(env, name):
         root = tmp_path / name
