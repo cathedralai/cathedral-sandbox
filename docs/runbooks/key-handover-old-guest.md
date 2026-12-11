@@ -31,6 +31,25 @@ the only one, and the code on this branch never removes it.
   hand over. A restart of the old guest is a new launch, so it needs a new approval. A v1 approval is refused.
 - Every try needs a NEW nonce. A nonce is used up when the route checks it.
 
+### Who may call
+
+Both routes (`POST /handover/challenge` and `POST /handover`) take the hotel bearer OR a valid signed approval in the
+body. On a customer hotel the machine that runs a handover does not hold the bearer, so the approval is the way in.
+- The body carries `approval` and `approval_sig` (base64; on `/handover` they are two of the request fields, on
+  `/handover/challenge` they are the whole body, at most 64 KiB). The guest accepts the caller when the approval is
+  signed by the pinned key and names THIS hotel, this old build, this chip and this launch (`from_report_id`), is
+  inside its window, and its release is not below the highest release already handed over. The successor's build is
+  not compared at this step.
+- Every refused caller gets the same 401. The answer never says which part failed, and a 401 neither uses up a nonce
+  nor counts against the open-challenge limit.
+- A holder of a COPY of a valid approval can open challenges (up to the limit of 4 open at a time) and can send
+  `/handover` requests, which `decide()` still checks in full and refuses. A copy does NOT give a wrap: that needs a
+  successor on the same chip, with the approved build, whose attestation and signed statement pass `decide()`.
+- Log line: `room-receipts: handover handover_caller_approval` each time a caller is let in by approval. A refusal
+  writes nothing. A call with a good bearer writes nothing here.
+- On a customer hotel (`ROOM_MINER=1`) the front refuses ANY request body over 64 KiB from a caller without the
+  bearer, before it reads it (401). A `/handover` request that is let in by approval must fit in 64 KiB.
+
 ## 3. Every answer of the route, and the state after it
 
 Columns: units = room units running? Volume open = the data volume is mounted? Frozen = the volume agent is frozen
@@ -122,6 +141,7 @@ One word per event. The hook writes `room-receipts: key handover: <word>` (`hand
 
 The route writes `room-receipts: handover <word>` (`handover_route.py`):
 - `handover_busy`, `handover_not_ready`, `too_large`, `bad_request`, `handover_failed`
+- `handover_caller_approval`: the caller had no bearer and was let in by a valid approval (section 2, "Who may call")
 - the 15 refusal words of `decide()` (section 3)
 - on any hook answer that is not 200, the answer's own error word (without the stage)
 
