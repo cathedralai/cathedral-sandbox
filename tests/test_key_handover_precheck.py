@@ -205,3 +205,37 @@ def test_second_check_exception_thaws_and_not_ready(agent):
     assert hp.freeze_checked(agent, containers, hp.Budget(120)) == hp.NOT_READY
     assert agent._frozen is False
     assert agent.attach({}, "t") == {"ok": 1}
+
+
+# package_missing: the installed cathedral package must have what a handover calls.
+def test_package_missing_is_empty_for_the_checkouts_real_package():
+    from cathedral import snapshot_seal
+    assert hp.package_missing(snapshot_seal, va.VolumeAgent) == []
+
+
+def test_package_missing_names_all_four_for_an_old_package():
+    class OldSeal:
+        @staticmethod
+        def seal_dek_x25519(dek, recipient_public_b64, *, source_hotel):
+            return {}
+
+        @staticmethod
+        def open_dek_x25519(wrap, private_raw, *, source_hotel):
+            return b""
+
+    class OldAgent:
+        pass
+
+    assert hp.package_missing(OldSeal, OldAgent) == [
+        "seal_dek_x25519(purpose)", "open_dek_x25519(purpose)", "freeze", "has_rooms"]
+
+
+def test_package_missing_never_raises_on_what_it_cannot_inspect():
+    class Opaque:
+        def __getattr__(self, name):
+            raise RuntimeError("no")
+
+    assert hp.package_missing(Opaque(), Opaque()) == [
+        "seal_dek_x25519(purpose)", "open_dek_x25519(purpose)", "freeze", "has_rooms"]
+    assert len(hp.package_missing(None, None)) == 4
+    assert len(hp.package_missing(object(), 5)) == 4

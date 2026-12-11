@@ -135,6 +135,7 @@ Open items. None of these has run anywhere. Ops runs them on a test hotel that h
 - [ ] kill the successor half way, then restart the old guest (rows g and h)
 - [ ] host reboot half way
 - [ ] room create and fork timing with the flag off
+- [ ] Before the first switch-on build: re-pin the cathedral package in room-kit/versions.lock (3ac8675 is too old). Needs Toby's word: a re-pin changes every guest build. A guest with the switch on and an old package logs "key handover: cathedral package too old (missing: ...)" at start and the route answers 501.
 
 Also open, from the branch itself: the CI job `key-handover-quiesce-root` (real loop device, LUKS, xfs, as root) has
 never run; it runs only in CI. The health-probe 409 of section 6 and the stage names of section 3 under real systemd

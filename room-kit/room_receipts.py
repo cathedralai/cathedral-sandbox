@@ -8236,9 +8236,19 @@ def build_key_handover_hook(env, volumes):
     if "/opt/pool-room/src" not in sys.path:
         sys.path.insert(0, "/opt/pool-room/src")
     import handover_hook  # installed beside this file; only imported when the flag is on
-    import handover_precheck  # noqa: F401 the hook imports it too; a missing file fails here, in one place
+    import handover_precheck  # the hook imports it too; a missing file fails here, in one place
     import handover_wrap
     agent = volumes.agent if volumes is not None else _NoVolumeAgent()
+    try:
+        from cathedral import snapshot_seal
+    except Exception:  # noqa: BLE001 a package without the module counts as missing, below
+        snapshot_seal = None
+    missing = handover_precheck.package_missing(snapshot_seal, type(agent))
+    if missing:
+        # Refuse like a wrap that cannot be built: the route serves and answers 501. Log only.
+        print("room-receipts: key handover: cathedral package too old (missing: " + ", ".join(missing)
+              + "); re-pin room-kit/versions.lock", flush=True)
+        raise RuntimeError("cathedral_package_too_old")
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sealed-data-quiesce.sh")
     if not os.path.isfile(script):
         script = "/opt/pool-room/bin/sealed-data-quiesce.sh"

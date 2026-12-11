@@ -54,6 +54,15 @@ def test_clean(t):
     assert r.returncode == 0 and r.stdout == "" and r.stderr == ""
 
 
+def test_kernel_thread_shape_is_clean(t):
+    # Measured on Linux 7.0 as root: 545 of 545 kernel threads answer cwd "/", root "/", 0 fds.
+    # No exe link either; the scan does not read exe.
+    d = t.add(2, ppid=0, cwd="/", root="/")
+    assert not (d / "exe").exists() and list((d / "fd").iterdir()) == []
+    r = t.scan()
+    assert r.returncode == 0 and r.stdout == "" and r.stderr == ""
+
+
 @pytest.mark.parametrize("mount", [SEALED, WS])
 @pytest.mark.parametrize("kind", ["cwd", "root", "fd", "map"])
 @pytest.mark.parametrize("where", ["equal", "below"])
