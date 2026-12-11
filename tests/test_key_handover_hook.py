@@ -36,7 +36,7 @@ class Clock:
 
 
 class Env:
-    def __init__(self, rcs=None, rooms=(False, False), mounted=True, active=True):
+    def __init__(self, rcs=None, rooms=(False, False, False), mounted=True, active=True):
         self.calls = []
         self.logs = []
         self.clock = Clock()
@@ -53,7 +53,10 @@ class Env:
     # agent
     def has_rooms(self, containers):
         self.calls.append("has_rooms")
-        return self.rooms.pop(0)
+        v = self.rooms.pop(0)
+        if isinstance(v, Exception):
+            raise v
+        return v
 
     def freeze(self, timeout_s=None):
         self.calls.append("freeze")
@@ -110,6 +113,14 @@ class Env:
         return self.hook(**kw)(details, SUCC, NONCE)
 
 
+def after_freeze(e):
+    """Calls after the freeze and its room check, without the room check that follows the stop (own tests)."""
+    c = e.calls[e.calls.index("freeze") + 2:]
+    if c[:2] == ["stop", "has_rooms"]:
+        del c[1]
+    return c
+
+
 def qf(stage):
     return (503, {"error": "handover_quiesce_failed", "stage": stage})
 
@@ -125,7 +136,7 @@ def test_success_order_and_doc():
     e = Env()
     st, doc = e.run()
     assert e.calls == ["data_mounted", "api_active", "has_rooms", "derive_key", "build_wrap", "wipe",
-                       "freeze", "has_rooms", "stop", "close"]
+                       "freeze", "has_rooms", "stop", "has_rooms", "close"]
     assert st == 200
     assert doc == {"schema": "cathedral.key-handover/v1", "hotel": "h1", "release": "r1", "wrap": WRAP}
     assert doc["wrap"] is WRAP
@@ -180,6 +191,36 @@ def test_rooms_after_freeze():
     assert e.calls.count("wipe") == 1 and "stop" not in e.calls
 
 
+def test_room_appears_before_stop_ends_it():
+    """A room made after the freeze check: the stop ends it. Re-check sees it: rollback once, 409, no close."""
+    e = Env(rooms=(False, False, True))
+    assert e.run() == (409, {"error": "handover_rooms_running"})
+    assert e.calls[e.calls.index("freeze"):] == ["freeze", "has_rooms", "stop", "has_rooms", "rollback", "thaw"]
+    assert e.calls.count("rollback") == 1 and e.calls.count("thaw") == 1
+    assert "close" not in e.calls and "reopen" not in e.calls
+    assert e.logs == ["handover_rooms_running"]
+
+
+def test_second_room_check_unreadable_refuses_the_same_way():
+    e = Env(rooms=(False, False, OSError("docker ps: secret-path")))
+    assert e.run() == (409, {"error": "handover_rooms_running"})
+    assert e.calls[e.calls.index("stop"):] == ["stop", "has_rooms", "rollback", "thaw"]
+    assert "close" not in e.calls
+    assert e.logs == ["handover_rooms_running"]
+
+
+def test_second_room_check_rollback_bad_is_not_a_409():
+    e = Env({"rollback": 3}, rooms=(False, False, True))
+    assert e.run() == qf("rollback")
+    assert e.calls.count("thaw") == 1 and "close" not in e.calls
+
+
+def test_second_room_check_rollback_125_is_broken():
+    e = Env({"rollback": 125}, rooms=(False, False, True))
+    assert e.run() == qf("broken")
+    assert "close" not in e.calls and e.calls.count("mark-broken") == 1
+
+
 def test_freeze_fails():
     e = Env()
     e.freeze_ok = False
@@ -190,7 +231,7 @@ def test_freeze_fails():
 def check_fail(e, ans, expect_calls_after_freeze, stage):
     assert ans == qf(stage)
     i = e.calls.index("freeze")
-    assert e.calls[i + 2:] == expect_calls_after_freeze
+    assert after_freeze(e) == expect_calls_after_freeze
     assert e.calls.count("thaw") == 1
     assert e.logs == [f"handover_quiesce_failed:{stage}"]
 
@@ -277,7 +318,7 @@ def test_stop_exception():
     a = e.run()
     assert a == (500, {"error": "handover_failed"})
     i = e.calls.index("freeze")
-    assert e.calls[i + 2:] == ["stop", "rollback", "thaw"]
+    assert after_freeze(e) == ["stop", "rollback", "thaw"]
     assert e.logs == ["handover_failed"]
 
 
@@ -522,7 +563,7 @@ def test_125_ends_with_one_mark_broken(name, rcs, before):
     ans = e.run()
     assert ans == qf("broken")
     i = e.calls.index("freeze")
-    assert e.calls[i + 2:] == [*before, "thaw", "mark-broken"]
+    assert after_freeze(e) == [*before, "thaw", "mark-broken"]
     assert e.calls.count("thaw") == 1 and e.calls.count("mark-broken") == 1
     assert e.calls.count("rollback") == before.count("rollback")
     assert e.calls.count("reopen") == before.count("reopen")
