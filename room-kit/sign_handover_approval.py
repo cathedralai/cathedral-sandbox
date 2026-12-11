@@ -39,6 +39,7 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--hotel", required=True)
     p.add_argument("--from-measurement", action="append", required=True, dest="from_measurements")
+    p.add_argument("--from-report-id", required=True, help="64 hex SNP REPORT_ID of the old guest's launch")
     p.add_argument("--to-measurement", required=True)
     p.add_argument("--chip", action="append", required=True, dest="chips")
     p.add_argument("--release", required=True, type=int)
@@ -63,6 +64,7 @@ def main(argv=None) -> int:
         "schema": SCHEMA,
         "hotel": a.hotel,
         "from_measurements": a.from_measurements,
+        "from_report_id": a.from_report_id,
         "to_measurement": a.to_measurement,
         "chip_ids": a.chips,
         "release": a.release,
@@ -103,7 +105,7 @@ def main(argv=None) -> int:
 
     if len(sig) != 64:
         return _fail("signature is not 64 bytes; nothing written")
-    # Self-check as the guest would: first measurement and chip, at not_before.
+    # Self-check as the guest would: first measurement and chip, the named launch, at not_before.
     verdict = check_approval(
         data,
         sig,
@@ -114,6 +116,7 @@ def main(argv=None) -> int:
         a.chips[0],
         start.replace(tzinfo=UTC),
         a.release,
+        a.from_report_id,
     )
     if verdict != "ok":
         return _fail(f"self-check failed ({verdict}); nothing written")

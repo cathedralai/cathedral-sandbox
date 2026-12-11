@@ -6,11 +6,13 @@ signed approval document. This module checks that document. It never reads
 the hotel-list key: the caller passes the pinned approval public key.
 
 Document (canonical JSON: sorted keys, compact separators, ASCII), schema
-"cathedral.keyhandover.approval/v1", detached Ed25519 signature over the
+"cathedral.keyhandover.approval/v2", detached Ed25519 signature over the
 canonical bytes:
-  schema, hotel, from_measurements (1 to 16, each 96 hex), to_measurement
-  (96 hex), chip_ids (1 to 4, each 128 hex), release (int), not_before,
-  not_after (YYYY-MM-DDTHH:MM:SSZ).
+  schema, hotel, from_measurements (1 to 16, each 96 hex), from_report_id
+  (64 lowercase hex, not all zeros: the SNP REPORT_ID of the one launch of the
+  old guest that may hand over), to_measurement (96 hex), chip_ids (1 to 4,
+  each 128 hex), release (int), not_before, not_after (YYYY-MM-DDTHH:MM:SSZ).
+A v1 document (no from_report_id) is refused as approval_invalid.
 
 The signature is checked over doc_bytes itself, and doc_bytes must equal the
 canonical form of the parsed document (exact bytes). check_approval returns
@@ -20,13 +22,14 @@ or returns key bytes.
 
 from __future__ import annotations
 
+import hmac
 import json
 import re
 from datetime import UTC, datetime, timedelta
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-SCHEMA = "cathedral.keyhandover.approval/v1"
+SCHEMA = "cathedral.keyhandover.approval/v2"
 MAX_WINDOW = timedelta(hours=48)  # the one place the window limit lives
 MAX_BYTES = 16 * 1024
 MAX_MEASUREMENTS = 16
@@ -35,6 +38,7 @@ FIELDS = {
     "schema",
     "hotel",
     "from_measurements",
+    "from_report_id",
     "to_measurement",
     "chip_ids",
     "release",
@@ -44,6 +48,7 @@ FIELDS = {
 TIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 CHIP_RE = re.compile(r"^[0-9a-f]{128}$")
 MEASUREMENT_RE = re.compile(r"^[0-9a-f]{96}$")
+REPORT_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 HOTEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 
 
@@ -111,6 +116,9 @@ def _parse(doc_bytes: bytes) -> dict:
         doc["to_measurement"]
     ):
         raise _Invalid
+    rid = doc["from_report_id"]
+    if not isinstance(rid, str) or not REPORT_ID_RE.fullmatch(rid) or rid == "0" * 64:
+        raise _Invalid
     chips = doc["chip_ids"]
     if (
         not isinstance(chips, list)
@@ -131,9 +139,11 @@ def check_approval(
     own_chip: str,
     now: datetime,
     watermark: int,
+    own_report_id: str,
 ) -> str:
     """Return "ok" or one of: approval_invalid, hotel_mismatch, source_unapproved,
-    measurement_unapproved, chip_mismatch, window_invalid, release_stale.
+    measurement_unapproved, chip_mismatch, boot_mismatch, window_invalid, release_stale.
+    own_report_id is the old guest's own SNP REPORT_ID (64 hex); the approval must name it.
     Bad arguments return approval_invalid; this function does not raise."""
     try:
         if (
@@ -143,7 +153,13 @@ def check_approval(
             or len(pinned_pubkey) != 32
             or not all(
                 isinstance(a, str)
-                for a in (own_measurement, successor_measurement, own_hotel, own_chip)
+                for a in (
+                    own_measurement,
+                    successor_measurement,
+                    own_hotel,
+                    own_chip,
+                    own_report_id,
+                )
             )
             or not isinstance(now, datetime)
             or now.tzinfo is None
@@ -166,6 +182,8 @@ def check_approval(
             return "measurement_unapproved"
         if own_chip not in doc["chip_ids"]:
             return "chip_mismatch"
+        if not hmac.compare_digest(own_report_id.encode(), doc["from_report_id"].encode()):
+            return "boot_mismatch"
         if not start < end or end - start > MAX_WINDOW or not start <= now < end:
             return "window_invalid"
         if doc["release"] < watermark:

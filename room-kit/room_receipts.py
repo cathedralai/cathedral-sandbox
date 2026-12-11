@@ -8177,6 +8177,7 @@ def key_handover_settings(ledger, env):
             "own_measurement": binding.get("measurement") if getattr(ledger, "sealed", False) else None,
             "hotel": getattr(ledger, "hotel", None) if getattr(ledger, "sealed", False) else None,
             "chip_id": binding.get("chip_id") if getattr(ledger, "sealed", False) else None,
+            "own_report_id": ledger.launch_report_id(),
             "ark_sha256": PINNED_AMD_ARK_SHA256,
             "min_tcb": verify_receipts.parse_min_tcb(specs) if specs else None,
         }

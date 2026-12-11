@@ -30,8 +30,8 @@ def _build(over=None, hook=None, **case):
     """A route and the body that passes every check for the case (decide's own fixture)."""
     kw, store = td._case(**case)
     settings = {"approval_pubkey": kw["approval_pubkey"], "own_measurement": kw["own_measurement"],
-                "hotel": kw["hotel"], "chip_id": kw["chip_id"], "ark_sha256": kw["ark_sha256"],
-                "min_tcb": kw["min_tcb"]}
+                "hotel": kw["hotel"], "chip_id": kw["chip_id"], "own_report_id": kw["own_report_id"],
+                "ark_sha256": kw["ark_sha256"], "min_tcb": kw["min_tcb"]}
     settings.update(over or {})
     lines: list[str] = []
     route = hr.HandoverRoute(store, lambda: settings, hook=hook, log=lines.append, clock=kw["clock"])
@@ -105,6 +105,7 @@ def _expired():
     ({"signer": td.Ed25519PrivateKey.from_private_bytes(b"\x02" * 32)}, "approval_invalid"),
     ({"hotel": "other"}, "hotel_mismatch"),
     ({"own": "cd" * 48}, "source_unapproved"),
+    ({"own_report_id": "6b" * 32}, "boot_mismatch"),
     ({"doc": td._doc(not_after="2026-12-10T11:00:00Z")}, "window_invalid"),
     ({"release": 6}, "release_stale"),
     ({"doc": td._doc(to_measurement="99" * 48)}, "measurement_unapproved"),
@@ -182,6 +183,9 @@ def test_size_cap():
 @pytest.mark.parametrize("over", [
     {"approval_pubkey": b""}, {"approval_pubkey": b"x" * 31}, {"own_measurement": None}, {"hotel": ""},
     {"chip_id": None}, {"ark_sha256": ()}, {"min_tcb": None}, {"min_tcb": {}},
+    {"own_report_id": None}, {"own_report_id": ""}, {"own_report_id": "5a" * 31}, {"own_report_id": "5a" * 33},
+    {"own_report_id": "5A" * 32}, {"own_report_id": "00" * 32}, {"own_report_id": b"\x5a" * 32},
+    {"own_report_id": "zz" * 32},
 ])
 def test_missing_settings_are_503_and_decide_is_never_called(over):
     route, doc, lines, kw = _build(over=over)
@@ -228,13 +232,14 @@ def test_no_nonce_key_signature_or_report_in_any_log_line(capsys, caplog):
     secrets_ = []
     outputs = []
     for over, hook in [({}, None), ({"hotel": "x"}, None), ({"nonce_sent": b"\x08" * 32}, None),
+                       ({"own_report_id": "6b" * 32}, None),
                        ({}, lambda *a: (200, {"w": 1})), ({}, lambda *a: 1 / 0)]:
         route, doc, lines, kw = _build(hook=hook, **over)
         out = _send(route, doc)
         outputs.append(repr(out))
         secrets_ += [doc["nonce"], doc["successor_pubkey"], doc["approval_sig"], doc["approval"],
                      doc["boot_report"], doc["fresh_report"], kw["nonce"].hex().upper(),
-                     kw["approval_sig"].hex(), doc["certs"]["vcek"]]
+                     kw["approval_sig"].hex(), doc["certs"]["vcek"], kw["own_report_id"], td.OWN_REPORT_ID]
         outputs += lines
     seen = capsys.readouterr()
     text = seen.out + seen.err + caplog.text + "\n".join(outputs)
@@ -363,11 +368,19 @@ def test_settings_reader_names(monkeypatch):
         class L(_Ledger):
             hotel = "fra-1"
             binding = {"measurement": "ab" * 48, "chip_id": "cd" * 64}
+            report = b"\x00" * 0x140 + b"\x5a" * 32 + b"\x00" * 64
+            launch_report_id = rr.Ledger.launch_report_id  # the real helper, not a copy
+
         env = {"ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": "11" * 32,
                "ROOM_KEY_HANDOVER_MIN_TCB": "genoa:bl=12,tee=0,snp=30,ucode=88"}
         got = rr.key_handover_settings(L(), env)()
         assert got["approval_pubkey"] == b"\x11" * 32 and got["hotel"] == "fra-1"
         assert got["own_measurement"] == "ab" * 48 and got["chip_id"] == "cd" * 64
+        assert got["own_report_id"] == "5a" * 32
+        L.report = b"\x00" * 0x160  # all zero REPORT_ID: the setting is None, so the route is not ready
+        assert rr.key_handover_settings(L(), env)()["own_report_id"] is None
+        assert hr.HandoverRoute(None, rr.key_handover_settings(L(), env))._ready() is None
+        L.report = b"\x00" * 0x140 + b"\x5a" * 32 + b"\x00" * 64
         assert got["ark_sha256"] == rr.PINNED_AMD_ARK_SHA256 and got["min_tcb"]["genoa"]["snp"] == 30
         route = hr.HandoverRoute(None, rr.key_handover_settings(L(), {}))
         assert route._ready() is None  # no approval key, no floor: not ready
