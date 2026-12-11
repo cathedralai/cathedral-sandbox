@@ -25,6 +25,12 @@ calls decide() after the successor sends its proof. It returns ("ok", details) o
 Reused from verify_receipts.py: parse_report, product, sealed_policy_problem,
 check_vmpl_and_version, verify_amd, check_tcb_floor, Fail.
 
+The approval window (not_before, not_after) is checked against this guest's own clock, and the host
+can set a guest's clock. It is NOT a security control: it only stops honest mistakes (a stale or
+early file). What holds against a hostile host is Fred's signature, the exact successor measurement,
+the hotel and chip in the approval, and the release number. certs must hold vcek, ask and ark;
+without them decide() answers attestation_invalid and never reaches the network.
+
 Reasons are fixed short texts or verify_receipts' own messages about public
 certificate facts. No nonce, key, signature or report byte is ever put in them.
 """
@@ -63,6 +69,13 @@ def _check_report(report: bytes, certs: dict, ark_sha256, min_tcb: dict, what: s
     vr.check_vmpl_and_version(report, rep, what)  # VMPL 0 and a report version with CPUID fields
     vr.need(bool(ark_sha256), "no pinned ARK")
     vr.need(bool(min_tcb), "no TCB floor")
+    # The broker is untrusted. verify_amd fetches from AMD's server when certs is None, and the old guest
+    # must never call the network in the middle of a handover. So no complete bundle means no call.
+    vr.need(
+        isinstance(certs, dict)
+        and all(isinstance(certs.get(n), str) and certs.get(n) for n in ("vcek", "ask", "ark")),
+        "certificates missing",
+    )
     vr.verify_amd(report, rep, vr.product(rep, None), "", ark_sha256, certs, require_vmpl0=True)
     vr.check_tcb_floor(report, rep, min_tcb)
     return rep

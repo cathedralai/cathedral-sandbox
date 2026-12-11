@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import sys
+import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -22,6 +23,7 @@ import handover_approval as ha  # noqa: E402
 import handover_challenge as hc  # noqa: E402
 import handover_decide as hd  # noqa: E402
 import snp_floor_support as sf  # noqa: E402
+import verify_receipts as vr  # noqa: E402
 from cryptography import x509  # noqa: E402
 
 NOW = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
@@ -222,3 +224,19 @@ def test_decide_never_raises_on_garbage():
         kw["store"].issue()
         out = hd.decide(**{**kw, "fresh_report": bad})
         assert out[0] in hd.CODES
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda c: None, lambda c: {}, lambda c: {k: v for k, v in c.items() if k != "vcek"},
+    lambda c: {k: v for k, v in c.items() if k != "ask"}, lambda c: {k: v for k, v in c.items() if k != "ark"},
+    lambda c: {**c, "ark": ""}, lambda c: {**c, "vcek": None}, lambda c: [c], lambda c: "x",
+])
+def test_missing_certs_never_touch_the_network(monkeypatch, mutate):
+    def boom(*a, **k):
+        raise AssertionError("network called")
+    monkeypatch.setattr(vr, "fetch", boom)
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    kw, _ = _case()
+    kw["certs"] = mutate(kw["certs"])
+    code, reason = hd.decide(**kw)
+    assert code == "attestation_invalid" and reason == "certificates missing"
