@@ -28,8 +28,17 @@ case "$1" in
 esac
 exit 0
 """
+# docker ps -q on the room docker socket: FAKE_ROOMS lines are the container ids, FAKE_DOCKER_FAIL makes it fail.
+# Each call also records the stop count so far (the room API unit must already be stopped, the room docker not yet).
+FAKE_DOCKER = """#!/bin/sh
+echo "docker $*" >> "$FAKE_LOG"
+echo "docker-saw-stops $(grep -c '^systemctl stop ' "$FAKE_LOG")" >> "$FAKE_LOG"
+[ -z "$FAKE_DOCKER_FAIL" ] || exit 1
+for id in $FAKE_ROOMS; do echo "$id"; done
+exit 0
+"""
 FAKE_TIMEOUT = """#!/bin/sh
-echo "timeout $1" >> "$FAKE_LOG"
+if [ "$2" = docker ]; then echo "docker-timeout $1" >> "$FAKE_LOG"; else echo "timeout $1" >> "$FAKE_LOG"; fi
 secs=$1; shift
 case " $FAKE_TIMEOUT_UNITS " in *" $3 "*) if [ "$2" = stop ]; then echo "systemctl stop $3" >> "$FAKE_LOG"; exit 124; fi;; esac
 case " $FAKE_TIMEOUT_START " in *" $3 "*) if [ "$2" = start ]; then echo "systemctl start $3" >> "$FAKE_LOG"; exit 124; fi;; esac
@@ -42,7 +51,7 @@ class Env:
         self.tmp = tmp
         bindir = tmp / "bin"
         bindir.mkdir()
-        for name, text in (("systemctl", FAKE_SYSTEMCTL), ("timeout", FAKE_TIMEOUT)):
+        for name, text in (("systemctl", FAKE_SYSTEMCTL), ("timeout", FAKE_TIMEOUT), ("docker", FAKE_DOCKER)):
             f = bindir / name
             f.write_text(text)
             f.chmod(f.stat().st_mode | stat.S_IXUSR)
@@ -54,6 +63,8 @@ class Env:
             "FAKE_ACTIVE": " ".join(active), "FAKE_FAIL_STOP": " ".join(fail_stop), "FAKE_FAIL_START": " ".join(fail_start),
             "FAKE_TIMEOUT_UNITS": " ".join(timeout_units), "FAKE_TIMEOUT_START": " ".join(timeout_start),
             "FAKE_STATES": " ".join(f"{u}={st}" for u, st in states), "ROOM_ID": "room-a", "QUIESCE_STATE_FILE": str(self.state),
+            "FAKE_ROOMS": "", "FAKE_DOCKER_FAIL": "", "ROOM_DOCKER_SOCK": "/run/test/docker.sock",
+            "QUIESCE_ROOM_ENV": str(tmp / "no-room.env"),
         }
 
     def run(self, *args: str) -> subprocess.CompletedProcess[str]:
@@ -79,6 +90,72 @@ def test_stop_order_and_state_file(tmp_path):
     assert e.stops() == STOP
     assert e.saved() == ORDER          # oneshot services stopped but never recorded
     assert e.starts() == []
+
+
+def docker_calls(e):
+    return [c for c in e.log.read_text().splitlines() if c.startswith("docker ")]
+
+
+def test_no_rooms_goes_on_and_the_check_runs_after_the_api_stop_before_the_docker_stop(tmp_path):
+    e = Env(tmp_path)
+    r = e.run("stop", "100")
+    assert r.returncode == 0, r.stderr
+    assert docker_calls(e) == ["docker -H unix:///run/test/docker.sock ps -q"]
+    assert e.calls("docker-timeout") == ["30"]
+    assert "docker-saw-stops 5" in e.log.read_text()      # four timers/services and the room API, not yet egress or docker
+    assert e.stops() == STOP and e.starts() == []
+    assert "rooms after api stop" not in r.stderr
+
+
+def test_the_check_runs_even_when_the_api_unit_was_already_stopped(tmp_path):
+    e = Env(tmp_path, active=["room-a-docker.service"])
+    assert e.run("stop", "100").returncode == 0
+    assert len(docker_calls(e)) == 1
+
+
+def test_a_room_after_the_api_stop_gives_13_and_starts_the_units_again(tmp_path):
+    e = Env(tmp_path)
+    e.env["FAKE_ROOMS"] = "secretid1 secretid2"
+    r = e.run("stop", "100")
+    assert r.returncode == 13, r.stderr
+    assert e.stops() == STOP[:5]                           # nothing after the room API was stopped
+    assert e.starts() == [u for u in BOOT if u in ORDER[:3]]
+    assert not e.state.exists()
+    assert "rooms after api stop: 2" in r.stderr and "secretid" not in r.stderr
+
+
+def test_docker_ps_failing_gives_13_and_starts_the_units_again(tmp_path):
+    e = Env(tmp_path)
+    e.env["FAKE_DOCKER_FAIL"] = "1"
+    r = e.run("stop", "100")
+    assert r.returncode == 13, r.stderr
+    assert e.starts() and not e.state.exists()
+    assert "rooms after api stop: unreadable" in r.stderr
+
+
+def test_a_failing_start_after_a_room_found_gives_11_and_keeps_the_state_file(tmp_path):
+    e = Env(tmp_path, fail_start=["room-a.service"])
+    e.env["FAKE_ROOMS"] = "x1"
+    r = e.run("stop", "100")
+    assert r.returncode == 11, r.stderr
+    assert e.state.exists()
+
+
+def test_the_socket_comes_from_room_env_when_the_environment_has_none(tmp_path):
+    e = Env(tmp_path)
+    del e.env["ROOM_DOCKER_SOCK"]
+    env_file = tmp_path / "room.env"
+    env_file.write_text('ROOM_ID="room-a"\nROOM_DOCKER_SOCK="/run/from-file/docker.sock"\n')
+    e.env["QUIESCE_ROOM_ENV"] = str(env_file)
+    assert e.run("stop", "100").returncode == 0
+    assert docker_calls(e) == ["docker -H unix:///run/from-file/docker.sock ps -q"]
+
+
+def test_the_socket_default_is_the_install_path(tmp_path):
+    e = Env(tmp_path)
+    del e.env["ROOM_DOCKER_SOCK"]
+    assert e.run("stop", "100").returncode == 0
+    assert docker_calls(e) == ["docker -H unix:///run/pool-room/docker.sock ps -q"]
 
 
 def test_timers_stop_before_docker_and_api_before_egress():

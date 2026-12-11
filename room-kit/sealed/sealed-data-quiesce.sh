@@ -7,7 +7,8 @@
 #   sealed-data-quiesce.sh reopen           put the volume and the bind back if missing, fix the status, start the units (as rollback)
 #   sealed-data-quiesce.sh mark-broken      write status broken (third text) and nothing else; 0 written, 1 write failed
 # Exit: 0 ok, 2 bad use, 10 a stop failed and every stopped unit came back, 11 a start failed too
-# (state file kept), 12 an old state file is still there (run rollback first).
+# (state file kept), 12 an old state file is still there (run rollback first), 13 stop found a room container
+# (or could not list them) right after the room API stopped; every stopped unit came back (rollback done).
 #   check: 20 not quiet.
 #   close: 0 closed (status handed_over); 20 not quiet or unmount failed, put back done (mounted as before);
 #          21 close failed, put back done (open and mounted again); 22 put back failed too (status broken, no rollback).
@@ -47,6 +48,13 @@ case "$ROOM_ID" in ''|*[!A-Za-z0-9_.-]*) echo "quiesce: ROOM_ID missing or not a
 #   moment with the API up and egress down.
 # The two oneshot services are stopped when running but are never written to the state file: rollback never
 # starts them (the timers do that).
+# ROOM_DOCKER_SOCK: the environment value wins, else room.env (read with sed, never sourced), else the install default.
+if [ -z "${ROOM_DOCKER_SOCK:-}" ] && [ -r "$ROOM_ENV" ]; then
+  ROOM_DOCKER_SOCK=$(sed -n 's/^ROOM_DOCKER_SOCK=\(.*\)$/\1/p' "$ROOM_ENV" | head -n 1)
+  ROOM_DOCKER_SOCK=${ROOM_DOCKER_SOCK#\"}; ROOM_DOCKER_SOCK=${ROOM_DOCKER_SOCK%\"}
+fi
+ROOM_DOCKER_SOCK=${ROOM_DOCKER_SOCK:-/run/pool-room/docker.sock}
+
 STOP_UNITS=("$ROOM_ID-image-gc.timer" "$ROOM_ID-reaper.timer" "$ROOM_ID-image-gc.service" "$ROOM_ID-reaper.service" \
             "$ROOM_ID.service" "$ROOM_ID-egress.service" "$ROOM_ID-docker.service")
 STOP_RECORDED=(1 1 0 0 1 1 1)
@@ -116,7 +124,7 @@ do_rollback() {
 }
 
 do_stop() {
-  local total=$1 left n u i share rc
+  local total=$1 left n u i share rc out
   case "$total" in ''|*[!0-9]*|0) echo "usage: $0 stop <seconds>" >&2; exit 2;; esac
   [ ! -e "$STATE_FILE" ] || { log "state file present; run rollback first"; exit 12; }
   : > "$STATE_FILE"
@@ -138,6 +146,22 @@ do_stop() {
         exit 10
       fi
       log "stopped $u"
+    fi
+    # The room API is down, so no room can start now, and the room docker is still up (it stops last). A room made
+    # after the hook's last check was ended by the stop above. Any room, or a list that cannot be read, undoes the
+    # stops and exits 13. Runs even when the API unit was already stopped. The log has a count, never an id.
+    if [ "$u" = "$ROOM_ID.service" ]; then
+      rc=0; out=$(timeout 30 docker -H "unix://$ROOM_DOCKER_SOCK" ps -q 2>/dev/null) || rc=$?
+      if [ "$rc" != 0 ]; then
+        log "rooms after api stop: unreadable"
+      elif [ -n "$out" ]; then
+        log "rooms after api stop: $(printf '%s\n' "$out" | grep -c .)"
+        rc=1
+      fi
+      if [ "$rc" != 0 ]; then
+        rollback_units || exit 11
+        exit 13
+      fi
     fi
     n=$((n - 1))
   done

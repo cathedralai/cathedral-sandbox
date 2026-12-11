@@ -46,6 +46,8 @@ esac
 exit 0
 """
 # prints the 32 known bytes (octal escapes, no zero byte); exits 1 when FAKE_KEY_FAIL=1
+# room docker: no containers (the stop checks the list right after the room API stops); logs nothing
+FAKE_DOCKER = "#!/bin/sh\nexit 0\n"
 FAKE_KEYTOOL = "#!/bin/sh\necho \"keytool $*\" >> \"$FAKE_LOG\"\n[ \"$FAKE_KEY_FAIL\" = 1 ] && exit 1\nprintf '" + "".join(
     f"\\{b:03o}" for b in KEY) + "'\n"
 
@@ -81,7 +83,7 @@ class Flow:
         self.capfd = capfd
         self.env = qc.Env(tmp)
         e = self.env
-        for name, text in (("systemctl", FAKE_SYSTEMCTL), ("keytool", FAKE_KEYTOOL)):
+        for name, text in (("systemctl", FAKE_SYSTEMCTL), ("keytool", FAKE_KEYTOOL), ("docker", FAKE_DOCKER)):
             f = e.bin / name
             f.write_text(text)
             f.chmod(f.stat().st_mode | stat.S_IXUSR)
@@ -172,7 +174,7 @@ def test_1_success(f):
     assert ix == sorted(ix) and t[-1] == "cryptsetup close sealed-data"
     assert f.starts() == []
     assert not [c for c in t if c.startswith(("sealed-data.sh", "room-data.sh"))]
-    assert f.agent.calls == ["has_rooms", "freeze", "has_rooms", "has_rooms"] and f.thaws() == 0
+    assert f.agent.calls == ["has_rooms", "freeze", "has_rooms"] and f.thaws() == 0
     assert f.env.mounted() == []
     assert f.logs == ["handover_ok"]
     doc = ans[1]

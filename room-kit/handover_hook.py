@@ -136,21 +136,12 @@ def make_hook(
             _log("mark_broken_failed")
         return _fail("broken")
 
-    def _undo(name, stage_if_ok, stage_if_bad, ok_answer=None):
+    def _undo(name, stage_if_ok, stage_if_bad):
         r = _q(name, (), _ROLLBACK_S)
         if r == 125:  # children may still run
             return _broken_125()
         _thaw()
-        if r == 0 and ok_answer is not None:
-            return ok_answer
         return _fail(stage_if_ok if r == 0 else stage_if_bad)
-
-    def _rooms_after_stop():
-        """True when a room exists or the list cannot be read (unreadable = refuse, as the first check does)."""
-        try:
-            return bool(agent.has_rooms(containers))
-        except Exception:
-            return True
 
     def _run(details, successor_pubkey, nonce, state):
         budget = hp.Budget(budget_seconds, clock)
@@ -188,15 +179,13 @@ def make_hook(
         if rc == 10:  # the script undid its own stops
             _thaw()
             return _fail("stop")
+        if rc == 13:  # a room was found after the room API stopped; the script undid its own stops
+            _thaw()
+            return hp.ROOMS_RUNNING
         if rc == 125:  # children of the script may still run: no rollback
             return _broken_125()
         if rc != 0:
             return _undo("rollback", "stop", "rollback")
-
-        # The room API is down now, so no new room can start. A room made between the checks above and the stop
-        # was ended by the stop: put everything back and refuse. No wrap leaves, nothing is closed.
-        if _rooms_after_stop():
-            return _undo("rollback", "rollback", "rollback", ok_answer=hp.ROOMS_RUNNING)
 
         if budget.expired():
             return _undo("rollback", "budget", "rollback")
