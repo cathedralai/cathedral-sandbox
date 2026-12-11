@@ -5996,6 +5996,13 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authorized():
                 return self.reply(401, b'{"error":"unauthorized"}')
             return self.reply(413, b'{"error":"too_large"}')
+        if n > KEY_HANDOVER_CHALLENGE_MAX_BYTES and path == KEY_HANDOVER_CHALLENGE_ROUTE \
+                and getattr(self.server, "key_handover", None) is not None:
+            # Same style: checked before a byte is read. Without a good bearer the answer is the one 401.
+            self.close_connection = True
+            if not self.authorized():
+                return self.reply(401, b'{"error":"unauthorized"}')
+            return self.reply(413, b'{"error":"too_large"}')
         succ = getattr(self.server, "key_handover_successor", None)
         if succ is not None and path in succ.PATHS and n > succ.MAX_BODY:
             # Successor routes (H mode only): same rule as /handover, the cap is checked before a byte is read.
@@ -6089,10 +6096,12 @@ class Handler(BaseHTTPRequestHandler):
             status, out = successor.handle(path, self.command, body, self.authorized())
             return self.reply(status, canonical(out))
         challenges = getattr(self.server, "key_handover", None)
+        handover = getattr(self.server, "key_handover_route", None)
         if challenges is not None and path == KEY_HANDOVER_CHALLENGE_ROUTE:
-            # Key handover step 2B (SEALED_ROOM_KEY_HANDOVER=1). Same bearer gate as /room/health and
-            # /room/receipts. Off: this branch is never reached, the path falls through like any unknown one.
-            if not self.authorized():
+            # Key handover step 2B (SEALED_ROOM_KEY_HANDOVER=1). The bearer, or (when the route's modules
+            # loaded) a valid signed approval for this guest in the body. One 401 for every refusal. Off:
+            # this branch is never reached, the path falls through like any unknown one.
+            if not self.authorized() and not (handover is not None and handover.caller_ok(body)):
                 return self.reply(401, b'{"error":"unauthorized"}')
             if self.command != "POST":
                 return self.reply(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
@@ -6100,10 +6109,10 @@ class Handler(BaseHTTPRequestHandler):
             if nonce is None:
                 return self.reply(429, b'{"error":"challenge_limit"}')
             return self.reply(200, canonical({"nonce": nonce.hex(), "ttl": int(challenges.ttl)}))
-        handover = getattr(self.server, "key_handover_route", None)
         if handover is not None and path == KEY_HANDOVER_ROUTE:
-            # Key handover step 2C-2a. Auth first, then the method, then the route's own checks.
-            if not self.authorized():
+            # Key handover step 2C-2a. Auth first (the bearer, or a valid signed approval for this guest in
+            # the body), then the method, then the route's own checks (decide() checks the approval in full).
+            if not self.authorized() and not handover.caller_ok(body):
                 return self.reply(401, b'{"error":"unauthorized"}')
             if self.command != "POST":
                 return self.reply(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
@@ -8190,6 +8199,7 @@ def start_volumes(ledger, env):
 KEY_HANDOVER_CHALLENGE_ROUTE = "/handover/challenge"
 KEY_HANDOVER_ROUTE = "/handover"
 KEY_HANDOVER_MAX_BYTES = 256 * 1024
+KEY_HANDOVER_CHALLENGE_MAX_BYTES = 64 * 1024  # the challenge body is an approval and its signature, nothing else
 
 
 class HandoverGate:

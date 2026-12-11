@@ -18,6 +18,11 @@ The signature is checked over doc_bytes itself, and doc_bytes must equal the
 canonical form of the parsed document (exact bytes). check_approval returns
 "ok" or one short reason code, never raises on bad arguments, and never logs
 or returns key bytes.
+
+Three entry points share one set of private steps (_verified, _hotel, _source, _successor, _chip, _boot,
+_window, _release): check_approval (the old guest's full check in decide), check_source ("I am the old guest
+this approval names": no successor build compared; the front's caller credential) and check_target ("I am the
+successor this approval names": no boot and no release check).
 """
 
 from __future__ import annotations
@@ -129,6 +134,66 @@ def _parse(doc_bytes: bytes) -> dict:
     return doc
 
 
+# The rules live in the private steps below; check_approval, check_source and check_target only choose
+# which steps run and in what order. A step returns a reason word, or None when it holds.
+
+
+def _strings(*values) -> bool:
+    return all(isinstance(v, str) for v in values)
+
+
+def _verified(doc_bytes, signature, pinned_pubkey, now):
+    """Parse, require the exact canonical bytes, verify the signature. Returns (doc, start, end).
+    Raises on anything wrong: the callers turn that into approval_invalid."""
+    if (
+        not isinstance(signature, (bytes, bytearray))
+        or len(signature) != 64
+        or not isinstance(pinned_pubkey, (bytes, bytearray))
+        or len(pinned_pubkey) != 32
+        or not isinstance(now, datetime)
+        or now.tzinfo is None
+        or now.utcoffset() is None
+    ):
+        raise _Invalid
+    doc = _parse(doc_bytes)
+    if bytes(doc_bytes) != canonical(doc):
+        raise _Invalid
+    Ed25519PublicKey.from_public_bytes(bytes(pinned_pubkey)).verify(
+        bytes(signature), bytes(doc_bytes)
+    )
+    return doc, _time(doc["not_before"]), _time(doc["not_after"])
+
+
+def _hotel(doc, own_hotel):
+    return None if doc["hotel"] == own_hotel else "hotel_mismatch"
+
+
+def _source(doc, own_measurement):
+    return None if own_measurement in doc["from_measurements"] else "source_unapproved"
+
+
+def _successor(doc, measurement):
+    return None if measurement == doc["to_measurement"] else "measurement_unapproved"
+
+
+def _chip(doc, own_chip):
+    return None if own_chip in doc["chip_ids"] else "chip_mismatch"
+
+
+def _boot(doc, own_report_id):
+    ok = hmac.compare_digest(own_report_id.encode(), doc["from_report_id"].encode())
+    return None if ok else "boot_mismatch"
+
+
+def _window(start, end, now):
+    ok = start < end and end - start <= MAX_WINDOW and start <= now < end
+    return None if ok else "window_invalid"
+
+
+def _release(doc, watermark):
+    return None if doc["release"] >= watermark else "release_stale"
+
+
 def check_approval(
     doc_bytes: bytes,
     signature: bytes,
@@ -146,48 +211,80 @@ def check_approval(
     own_report_id is the old guest's own SNP REPORT_ID (64 hex); the approval must name it.
     Bad arguments return approval_invalid; this function does not raise."""
     try:
-        if (
-            not isinstance(signature, (bytes, bytearray))
-            or len(signature) != 64
-            or not isinstance(pinned_pubkey, (bytes, bytearray))
-            or len(pinned_pubkey) != 32
-            or not all(
-                isinstance(a, str)
-                for a in (
-                    own_measurement,
-                    successor_measurement,
-                    own_hotel,
-                    own_chip,
-                    own_report_id,
-                )
-            )
-            or not isinstance(now, datetime)
-            or now.tzinfo is None
-            or now.utcoffset() is None
-            or type(watermark) is not int
+        if type(watermark) is not int or not _strings(
+            own_measurement, successor_measurement, own_hotel, own_chip, own_report_id
         ):
             return "approval_invalid"
-        doc = _parse(doc_bytes)
-        if bytes(doc_bytes) != canonical(doc):
-            return "approval_invalid"
-        Ed25519PublicKey.from_public_bytes(bytes(pinned_pubkey)).verify(
-            bytes(signature), bytes(doc_bytes)
+        doc, start, end = _verified(doc_bytes, signature, pinned_pubkey, now)
+        return (
+            _hotel(doc, own_hotel)
+            or _source(doc, own_measurement)
+            or _successor(doc, successor_measurement)
+            or _chip(doc, own_chip)
+            or _boot(doc, own_report_id)
+            or _window(start, end, now)
+            or _release(doc, watermark)
+            or "ok"
         )
-        start, end = _time(doc["not_before"]), _time(doc["not_after"])
-        if doc["hotel"] != own_hotel:
-            return "hotel_mismatch"
-        if own_measurement not in doc["from_measurements"]:
-            return "source_unapproved"
-        if successor_measurement != doc["to_measurement"]:
-            return "measurement_unapproved"
-        if own_chip not in doc["chip_ids"]:
-            return "chip_mismatch"
-        if not hmac.compare_digest(own_report_id.encode(), doc["from_report_id"].encode()):
-            return "boot_mismatch"
-        if not start < end or end - start > MAX_WINDOW or not start <= now < end:
-            return "window_invalid"
-        if doc["release"] < watermark:
-            return "release_stale"
-        return "ok"
+    except Exception:  # noqa: BLE001 - fail closed on anything unexpected
+        return "approval_invalid"
+
+
+def check_source(
+    doc_bytes: bytes,
+    signature: bytes,
+    pinned_pubkey: bytes,
+    own_measurement: str,
+    own_hotel: str,
+    own_chip: str,
+    now: datetime,
+    watermark: int,
+    own_report_id: str,
+) -> str:
+    """"I am the old guest this approval names." The same checks and reason words as check_approval,
+    except that the successor's build (to_measurement) is not compared. Order: signature and parse,
+    hotel, source build, chip, boot, window, release. Never raises; bad arguments: approval_invalid."""
+    try:
+        if type(watermark) is not int or not _strings(
+            own_measurement, own_hotel, own_chip, own_report_id
+        ):
+            return "approval_invalid"
+        doc, start, end = _verified(doc_bytes, signature, pinned_pubkey, now)
+        return (
+            _hotel(doc, own_hotel)
+            or _source(doc, own_measurement)
+            or _chip(doc, own_chip)
+            or _boot(doc, own_report_id)
+            or _window(start, end, now)
+            or _release(doc, watermark)
+            or "ok"
+        )
+    except Exception:  # noqa: BLE001 - fail closed on anything unexpected
+        return "approval_invalid"
+
+
+def check_target(
+    doc_bytes: bytes,
+    signature: bytes,
+    pinned_pubkey: bytes,
+    own_measurement: str,
+    own_hotel: str,
+    own_chip: str,
+    now: datetime,
+) -> str:
+    """"I am the successor this approval names." Order: signature and parse, hotel, own build equals
+    to_measurement (measurement_unapproved), chip, window. No boot check (from_report_id names the old
+    guest's launch) and no release check. Never raises; bad arguments: approval_invalid."""
+    try:
+        if not _strings(own_measurement, own_hotel, own_chip):
+            return "approval_invalid"
+        doc, start, end = _verified(doc_bytes, signature, pinned_pubkey, now)
+        return (
+            _hotel(doc, own_hotel)
+            or _successor(doc, own_measurement)
+            or _chip(doc, own_chip)
+            or _window(start, end, now)
+            or "ok"
+        )
     except Exception:  # noqa: BLE001 - fail closed on anything unexpected
         return "approval_invalid"

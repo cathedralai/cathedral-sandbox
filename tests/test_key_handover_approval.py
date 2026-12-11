@@ -247,3 +247,196 @@ def test_bad_signature_beats_boot_mismatch(key):
     bad = sig[:-1] + bytes([sig[-1] ^ 1])
     assert _check(data, sig, key, report_id="6b" * 32) == "boot_mismatch"
     assert _check(data, bad, key, report_id="6b" * 32) == "approval_invalid"
+
+
+# ---- check_source: "I am the old guest this approval names" ------------------------------------------------
+
+
+def _source(
+    data,
+    sig,
+    key,
+    *,
+    measurement=MEASURE,
+    hotel=HOTEL,
+    chip=CHIP,
+    now=NOW,
+    watermark=5,
+    report_id=REPORT_ID,
+):
+    return ha.check_source(
+        data, sig, _raw_public(key), measurement, hotel, chip, now, watermark, report_id
+    )
+
+
+def _target(data, sig, key, *, measurement=NEW, hotel=HOTEL, chip=CHIP, now=NOW):
+    return ha.check_target(data, sig, _raw_public(key), measurement, hotel, chip, now)
+
+
+def test_source_ok(key):
+    data, sig = _sign(_doc(), key)
+    assert _source(data, sig, key) == "ok"
+
+
+@pytest.mark.parametrize(
+    "over,want",
+    [
+        ({"hotel": "chi-1"}, "hotel_mismatch"),
+        ({"measurement": "11" * 48}, "source_unapproved"),
+        ({"chip": "22" * 64}, "chip_mismatch"),
+        ({"report_id": "6b" * 32}, "boot_mismatch"),
+        ({"now": NOW - timedelta(hours=3)}, "window_invalid"),
+        ({"now": NOW + timedelta(days=1)}, "window_invalid"),
+        ({"watermark": 6}, "release_stale"),
+    ],
+)
+def test_source_every_reason_word(key, over, want):
+    data, sig = _sign(_doc(), key)
+    assert _source(data, sig, key, **over) == want
+
+
+def test_source_invalid_cases(key):
+    data, sig = _sign(_doc(), key)
+    other = Ed25519PrivateKey.generate()
+    bad_sig = sig[:-1] + bytes([sig[-1] ^ 1])
+    assert _source(data, bad_sig, key) == "approval_invalid"
+    assert _source(data, sig, other) == "approval_invalid"
+    assert _source(b"not json", sig, key) == "approval_invalid"
+    v1, v1_sig = _sign(_doc(schema="cathedral.keyhandover.approval/v1"), key)
+    assert _source(v1, v1_sig, key) == "approval_invalid"
+    assert _source(data, sig, key, now=NOW.replace(tzinfo=None)) == "approval_invalid"
+    assert _source(data, sig, key, watermark="5") == "approval_invalid"
+    assert _source(data, sig, key, report_id=None) == "approval_invalid"
+    assert _source(data, sig, key, measurement=None) == "approval_invalid"
+
+
+def test_source_order_signature_first_then_the_rest(key):
+    data, sig = _sign(_doc(), key)
+    bad_sig = sig[:-1] + bytes([sig[-1] ^ 1])
+    wrong = {
+        "hotel": "chi-1",
+        "measurement": "11" * 48,
+        "chip": "22" * 64,
+        "report_id": "6b" * 32,
+        "now": NOW + timedelta(days=1),
+        "watermark": 9,
+    }
+    assert _source(data, bad_sig, key, **wrong) == "approval_invalid"
+    assert _source(data, sig, key, **wrong) == "hotel_mismatch"
+    del wrong["hotel"]
+    assert _source(data, sig, key, **wrong) == "source_unapproved"
+    del wrong["measurement"]
+    assert _source(data, sig, key, **wrong) == "chip_mismatch"
+    del wrong["chip"]
+    assert _source(data, sig, key, **wrong) == "boot_mismatch"
+    del wrong["report_id"]
+    assert _source(data, sig, key, **wrong) == "window_invalid"
+    del wrong["now"]
+    assert _source(data, sig, key, **wrong) == "release_stale"
+
+
+def test_source_ignores_to_measurement(key):
+    data, sig = _sign(_doc(to_measurement="11" * 48), key)
+    assert _source(data, sig, key) == "ok"
+    assert _check(data, sig, key) == "measurement_unapproved"  # the full check still compares it
+
+
+# ---- check_target: "I am the successor this approval names" -------------------------------------------------
+
+
+def test_target_ok(key):
+    data, sig = _sign(_doc(), key)
+    assert _target(data, sig, key) == "ok"
+
+
+@pytest.mark.parametrize(
+    "over,want",
+    [
+        ({"hotel": "chi-1"}, "hotel_mismatch"),
+        ({"measurement": "11" * 48}, "measurement_unapproved"),
+        ({"measurement": MEASURE}, "measurement_unapproved"),  # the old build is not the successor
+        ({"chip": "22" * 64}, "chip_mismatch"),
+        ({"now": NOW - timedelta(hours=3)}, "window_invalid"),
+        ({"now": NOW + timedelta(days=1)}, "window_invalid"),
+    ],
+)
+def test_target_every_reason_word(key, over, want):
+    data, sig = _sign(_doc(), key)
+    assert _target(data, sig, key, **over) == want
+
+
+def test_target_invalid_cases(key):
+    data, sig = _sign(_doc(), key)
+    bad_sig = sig[:-1] + bytes([sig[-1] ^ 1])
+    assert _target(data, bad_sig, key) == "approval_invalid"
+    assert _target(data, sig, Ed25519PrivateKey.generate()) == "approval_invalid"
+    assert _target(b"not json", sig, key) == "approval_invalid"
+    assert _target(data, sig, key, now=NOW.replace(tzinfo=None)) == "approval_invalid"
+    assert _target(data, sig, key, measurement=None) == "approval_invalid"
+    assert _target(data, sig, key, chip=7) == "approval_invalid"
+
+
+def test_target_order_signature_first_then_the_rest(key):
+    data, sig = _sign(_doc(), key)
+    bad_sig = sig[:-1] + bytes([sig[-1] ^ 1])
+    wrong = {
+        "hotel": "chi-1",
+        "measurement": "11" * 48,
+        "chip": "22" * 64,
+        "now": NOW + timedelta(days=1),
+    }
+    assert _target(data, bad_sig, key, **wrong) == "approval_invalid"
+    assert _target(data, sig, key, **wrong) == "hotel_mismatch"
+    del wrong["hotel"]
+    assert _target(data, sig, key, **wrong) == "measurement_unapproved"
+    del wrong["measurement"]
+    assert _target(data, sig, key, **wrong) == "chip_mismatch"
+    del wrong["chip"]
+    assert _target(data, sig, key, **wrong) == "window_invalid"
+
+
+def test_target_ignores_from_report_id_and_release(key):
+    data, sig = _sign(_doc(from_report_id="6b" * 32, release=0), key)
+    assert _target(data, sig, key) == "ok"
+    assert _check(data, sig, key) == "boot_mismatch"
+    data, sig = _sign(_doc(release=1), key)
+    assert _target(data, sig, key) == "ok"
+    assert _check(data, sig, key, watermark=9) == "release_stale"
+
+
+def test_target_does_not_need_the_source_build(key):
+    data, sig = _sign(_doc(from_measurements=["ef" * 48]), key)
+    assert _target(data, sig, key) == "ok"
+    assert _source(data, sig, key) == "source_unapproved"
+
+
+# ---- check_approval: verdicts and order unchanged ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "doc_over,over,want",
+    [
+        ({}, {}, "ok"),
+        ({}, {"hotel": "chi-1"}, "hotel_mismatch"),
+        ({}, {"measurement": "11" * 48}, "source_unapproved"),
+        ({}, {"successor": "11" * 48}, "measurement_unapproved"),
+        ({}, {"chip": "22" * 64}, "chip_mismatch"),
+        ({}, {"report_id": "6b" * 32}, "boot_mismatch"),
+        ({}, {"now": NOW + timedelta(days=1)}, "window_invalid"),
+        ({}, {"watermark": 6}, "release_stale"),
+        # the order: hotel, source, successor, chip, boot, window, release
+        (
+            {},
+            {"hotel": "x", "measurement": "11" * 48, "successor": "11" * 48},
+            "hotel_mismatch",
+        ),
+        ({}, {"measurement": "11" * 48, "successor": "11" * 48}, "source_unapproved"),
+        ({}, {"successor": "11" * 48, "chip": "22" * 64}, "measurement_unapproved"),
+        ({}, {"chip": "22" * 64, "report_id": "6b" * 32}, "chip_mismatch"),
+        ({}, {"report_id": "6b" * 32, "now": NOW + timedelta(days=1)}, "boot_mismatch"),
+        ({}, {"now": NOW + timedelta(days=1), "watermark": 9}, "window_invalid"),
+    ],
+)
+def test_check_approval_verdicts_unchanged(key, doc_over, over, want):
+    data, sig = _sign(_doc(**doc_over), key)
+    assert _check(data, sig, key, **over) == want

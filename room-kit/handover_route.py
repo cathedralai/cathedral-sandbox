@@ -41,6 +41,7 @@ import json
 import threading
 from datetime import UTC, datetime
 
+import handover_approval
 import handover_decide
 
 MAX_BODY = 256 * 1024
@@ -165,6 +166,30 @@ class HandoverRoute:
         if len(rid) != REPORT_ID_LEN or any(c not in "0123456789abcdef" for c in rid) or not rid.strip("0"):
             return None
         return got
+
+    def caller_ok(self, body) -> bool:
+        """True when body carries a valid signed approval that names THIS guest (hotel, source build, chip,
+        launch, window, release): the front lets such a caller in without the bearer. Reads only the fields
+        "approval" and "approval_sig"; any other field is ignored. A refusal logs nothing and says nothing.
+        One log line, the code word handover_caller_approval, when it lets a caller in. Never raises."""
+        try:
+            settings = self._ready()
+            if settings is None or not isinstance(body, (bytes, bytearray)) or len(body) > MAX_BODY:
+                return False
+            doc = json.loads(bytes(body).decode("utf-8"), object_pairs_hook=_no_dupes)
+            if not isinstance(doc, dict):
+                return False
+            verdict = handover_approval.check_source(
+                _b64(doc["approval"]), _b64(doc["approval_sig"]), settings["approval_pubkey"],
+                settings["own_measurement"], settings["hotel"], settings["chip_id"], self._clock(),
+                self.highest_release, settings["own_report_id"],
+            )
+            if verdict != "ok":
+                return False
+            self._line("handover_caller_approval")
+            return True
+        except Exception:  # noqa: BLE001 fail closed; no detail
+            return False
 
     def handle(self, body):
         """Return (status, doc). Auth and method are the caller's job."""
