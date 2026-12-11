@@ -8,13 +8,17 @@ the wrap is an injected hook, and the default hook answers 501 handover_wrap_not
 Order inside handle():
   1. one handover at a time: a second call while one runs gets 409 handover_busy
   2. settings: if any is missing, 503 handover_not_ready, and decide() is never called
-  3. body: JSON object, at most 256 KiB, exactly the seven fields; anything else 400 bad_request
+  3. body: JSON object, at most 256 KiB, the seven fields plus the optional binding and statement_sig;
+     anything else 400 bad_request. A missing binding or signature is not a parse error: it goes to
+     decide(), which refuses it (binding_mismatch / statement_invalid)
   4. handover_decide.decide(); a refusal is 403 {"error": <code>} and one log line with the code only
   5. "ok": hook(details, successor_pubkey, nonce) -> (status, doc), returned as is. The highest release
      seen (RAM only) is raised only when the hook answers 200.
 
 Body fields: approval, approval_sig, boot_report, fresh_report (base64), certs (object with vcek, ask, ark
-as base64 DER, or null), successor_pubkey, nonce (hex).
+as base64 DER, or null), successor_pubkey, nonce (hex). Optional: binding (the successor's exact boot
+binding bytes, base64, at most 8 KiB) and statement_sig (base64 of the 64-byte ed25519 signature the
+successor's receipt key made over handover_decide.statement_bytes). decide() checks both.
 
 Settings (a callable that returns a dict, or None / a dict with a missing value for "not ready"). Where
 room_receipts.py reads each one:
@@ -39,6 +43,8 @@ from datetime import UTC, datetime
 import handover_decide
 
 MAX_BODY = 256 * 1024
+MAX_BINDING = 8 * 1024
+OPTIONAL_FIELDS = ("binding", "statement_sig")
 FIELDS = ("approval", "approval_sig", "boot_report", "fresh_report", "certs", "successor_pubkey", "nonce")
 CERT_FIELDS = ("vcek", "ask", "ark")
 SETTINGS = ("approval_pubkey", "own_measurement", "hotel", "chip_id", "ark_sha256", "min_tcb")
@@ -87,15 +93,22 @@ def _hex(value, size: int) -> bytes:
 
 
 def parse_body(body) -> dict:
-    """The seven fields decoded, or _Bad. Unknown or missing fields are refused."""
+    """The fields decoded, or _Bad. Unknown fields and missing required fields are refused."""
     if not isinstance(body, (bytes, bytearray)) or len(body) > MAX_BODY:
         raise _Bad
     try:
         doc = json.loads(bytes(body).decode("utf-8"), object_pairs_hook=_no_dupes)
     except (ValueError, RecursionError):
         raise _Bad from None
-    if not isinstance(doc, dict) or set(doc) != set(FIELDS):
+    if not isinstance(doc, dict) or not set(FIELDS) <= set(doc) or not set(doc) <= set(FIELDS + OPTIONAL_FIELDS):
         raise _Bad
+    binding = statement_sig = None  # absent: decide() refuses it, so there is no second code path
+    if "binding" in doc:
+        binding = _b64(doc["binding"])
+        if len(binding) > MAX_BINDING:
+            raise _Bad
+    if "statement_sig" in doc:
+        statement_sig = _b64(doc["statement_sig"])  # any length decodes; decide() refuses a length other than 64
     certs = doc["certs"]
     if certs is not None:
         if not isinstance(certs, dict) or not set(certs) <= set(CERT_FIELDS) \
@@ -109,6 +122,8 @@ def parse_body(body) -> dict:
         "certs": certs,  # a missing or empty bundle is decide()'s attestation_invalid, not a parse error
         "successor_pubkey": _hex(doc["successor_pubkey"], 32),
         "nonce": _hex(doc["nonce"], 32),
+        "binding": binding,
+        "statement_sig": statement_sig,
     }
 
 
@@ -175,6 +190,7 @@ class HandoverRoute:
             settings["own_measurement"], settings["hotel"], settings["chip_id"], self.highest_release,
             req["boot_report"], req["fresh_report"], req["certs"], req["successor_pubkey"], req["nonce"],
             self.store, self._clock, ark_sha256=settings["ark_sha256"], min_tcb=settings["min_tcb"],
+            binding_bytes=req["binding"], statement_sig=req["statement_sig"],
         )
         if code != "ok":
             self._line(code)  # the code only; decide()'s reason text stays out of the log and the answer

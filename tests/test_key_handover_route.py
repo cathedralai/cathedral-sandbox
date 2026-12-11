@@ -38,7 +38,8 @@ def _build(over=None, hook=None, **case):
     route.highest_release = kw["highest_release"]
     doc = {"approval": b64(kw["approval_bytes"]), "approval_sig": b64(kw["approval_sig"]),
            "boot_report": b64(kw["boot_report"]), "fresh_report": b64(kw["fresh_report"]),
-           "certs": kw["certs"], "successor_pubkey": kw["successor_pubkey"].hex(), "nonce": kw["nonce"].hex()}
+           "certs": kw["certs"], "successor_pubkey": kw["successor_pubkey"].hex(), "nonce": kw["nonce"].hex(),
+           "binding": b64(kw["binding_bytes"]), "statement_sig": b64(kw["statement_sig"])}
     return route, doc, lines, kw
 
 
@@ -383,3 +384,76 @@ def test_install_sh_installs_the_route_modules_only_when_the_flag_is_on():
     for name in ("handover_challenge.py", "handover_approval.py", "handover_decide.py", "handover_route.py",
                  "verify_receipts.py"):
         assert name in block
+
+
+# ---- HOLD point 1, part 2a: the binding and the statement signature ride in the request
+
+def _doc_without(*names):
+    route, doc, lines, _kw = _build()
+    return route, {k: v for k, v in doc.items() if k not in names}, lines
+
+
+def test_missing_binding_fails_closed_through_decide():
+    route, doc, lines = _doc_without("binding")
+    assert _send(route, doc) == (403, {"error": "binding_mismatch"})
+    assert lines == ["room-receipts: handover binding_mismatch"]
+
+
+def test_missing_binding_and_signature_fails_closed_through_decide():
+    route, doc, _ = _doc_without("binding", "statement_sig")
+    assert _send(route, doc) == (403, {"error": "binding_mismatch"})
+
+
+def test_missing_signature_is_refused_by_decide():
+    called = []
+    route, doc, _lines, _ = _build(hook=lambda *a: called.append(1) or (200, {}))
+    doc.pop("statement_sig")
+    assert _send(route, doc) == (403, {"error": "statement_invalid"})
+    assert not called and route.highest_release == 0
+
+
+def test_oversized_binding_is_400_and_does_not_burn_the_nonce():
+    route, doc, lines, kw = _build()
+    doc["binding"] = b64(b"x" * (hr.MAX_BINDING + 1))
+    assert _send(route, doc) == (400, {"error": "bad_request"})
+    assert lines == ["room-receipts: handover bad_request"]
+    doc["binding"] = b64(kw["binding_bytes"])
+    assert _send(route, doc)[0] == 501  # the nonce is still open: the default hook answers
+
+
+def test_binding_at_the_cap_reaches_decide():
+    route, doc, _, _ = _build()
+    doc["binding"] = b64(b"x" * hr.MAX_BINDING)
+    assert _send(route, doc) == (403, {"error": "binding_mismatch"})
+
+
+@pytest.mark.parametrize("n", [0, 63, 65, 128])
+def test_signature_of_wrong_length_is_refused(n):
+    route, doc, _, _ = _build()
+    doc["statement_sig"] = b64(b"s" * n) if n else ""
+    got = _send(route, doc)
+    assert got in ((403, {"error": "statement_invalid"}), (400, {"error": "bad_request"}))
+    if n:
+        assert got == (403, {"error": "statement_invalid"})
+
+
+def test_non_base64_binding_or_signature_is_400():
+    for name in ("binding", "statement_sig"):
+        route, doc, _, _ = _build()
+        doc[name] = "!!!"
+        assert _send(route, doc) == (400, {"error": "bad_request"})
+        doc[name] = 5
+        assert _send(route, doc) == (400, {"error": "bad_request"})
+
+
+def test_statement_for_another_nonce_is_refused():
+    other = td.hd.statement_bytes(td.HOTEL, b"\x09" * 32, td.SUCC_KEY)
+    called = []
+    route, doc, _, _ = _build(hook=lambda *a: called.append(1) or (200, {}), stmt=other)
+    assert _send(route, doc) == (403, {"error": "statement_invalid"})
+    assert not called
+
+
+def test_statement_signed_by_another_key_is_refused():
+    route, doc, _, _ = _build(stmt_signer=td.OTHER)
+    assert _send(route, doc) == (403, {"error": "statement_invalid"})
