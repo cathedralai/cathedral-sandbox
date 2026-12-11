@@ -613,3 +613,34 @@ def test_reopen_reads_the_bind_flag_from_the_file_not_the_environment(e):
     e.state.write_text(BOOT[0] + "\n")
     r = e.run("reopen", ROOM_WORKSPACES="1", fail=["put_room"])
     assert r.returncode == 0 and not any(c.startswith("room-data.sh") for c in e.calls())
+
+
+# ---------------------------------------------------------------- mark-broken (answer 125 of the hook)
+
+CHILD_TEXT = ("key handover: a timed-out step left a process running; volume state not proved; "
+              "restart the guest from the host")
+
+
+def test_mark_broken_writes_only_the_status(e):
+    r = e.run("mark-broken")
+    assert r.returncode == 0, r.stderr
+    assert e.doc() == {"state": "broken", "persistent": False, "key_id": "abc123", "detail": CHILD_TEXT}
+    # no stop, unmount, close, start or check: no fake was called at all
+    assert e.calls() == []
+    assert e.mounted() == [SEALED, WS]
+    assert not e.state.exists()
+
+
+def test_mark_broken_status_write_failure_exits_1(e, tmp_path):
+    r = e.run("mark-broken", SEALED_DATA_STATUS=str(tmp_path / "no-such-dir" / "sealed-data.status"))
+    assert r.returncode == 1
+    assert e.calls() == []
+    assert LEAK not in r.stderr
+
+
+def test_reopen_does_not_correct_the_third_broken_text(e):
+    assert e.run("mark-broken").returncode == 0
+    before = e.status.read_text()
+    r = e.run("reopen")                       # volume and bind are mounted, status holds the new text
+    assert r.returncode == 0, r.stderr
+    assert e.status.read_text() == before and e.doc()["detail"] == CHILD_TEXT

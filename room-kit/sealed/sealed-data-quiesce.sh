@@ -5,6 +5,7 @@
 #   sealed-data-quiesce.sh check            read only: are all units down and no process on the two mounts (0 quiet, 20 not)
 #   sealed-data-quiesce.sh close            check, unmount the workspaces bind and the data mount, close the volume, write status
 #   sealed-data-quiesce.sh reopen           put the volume and the bind back if missing, fix the status, start the units (as rollback)
+#   sealed-data-quiesce.sh mark-broken      write status broken (third text) and nothing else; 0 written, 1 write failed
 # Exit: 0 ok, 2 bad use, 10 a stop failed and every stopped unit came back, 11 a start failed too
 # (state file kept), 12 an old state file is still there (run rollback first).
 #   check: 20 not quiet.
@@ -21,6 +22,10 @@
 # has left the guest. reopen must NEVER run after a 200 has left, because the successor may then hold the disk.
 # Nobody can run a command inside a sealed guest by hand: after a 22, or later, the way back is a guest restart from
 # the host (the boot runs sealed-data.sh). That belongs in the runbook, not in this script.
+# mark-broken: the hook calls it after answer 125 (a timed-out step was cut off and a child may still run). It does ONE
+# thing: write_status broken 0 BROKEN_CHILD_TEXT. No stop, no unmount, no close, no start, no check. Exit 0, or 1 when
+# the write fails. status_is_stale does not know this text on purpose: reopen must not correct it (the volume state is
+# not proved; the way back is a guest restart from the host).
 # Log lines hold unit names and exit codes only.
 set -euo pipefail
 
@@ -224,6 +229,8 @@ put_back() {
 # The two broken texts. reopen looks for exactly these when it fixes the status.
 BROKEN_DATA_TEXT="key handover: volume closed and not reopened; run reopen"
 BROKEN_BIND_TEXT="key handover: workspaces bind not mounted again; run reopen"
+# Third text, written by mark-broken only. NOT in status_is_stale: reopen leaves it alone.
+BROKEN_CHILD_TEXT="key handover: a timed-out step left a process running; volume state not proved; restart the guest from the host"
 
 # put back failed: status broken (the text says which part), exit 22
 put_back_failed() {
@@ -314,11 +321,19 @@ do_reopen() {
   exit 0
 }
 
+# ---- mark-broken: one status write, nothing else. ----
+do_mark_broken() {
+  if write_status broken 0 "$BROKEN_CHILD_TEXT"; then exit 0; fi
+  log "status write failed"
+  exit 1
+}
+
 case "${1:-}" in
   reopen) do_reopen;;
+  mark-broken) do_mark_broken;;
   check) do_check;;
   close) do_close;;
   stop) do_stop "${2:-}";;
   rollback) do_rollback;;
-  *) echo "usage: $0 stop <seconds> | rollback | check | close | reopen" >&2; exit 2;;
+  *) echo "usage: $0 stop <seconds> | rollback | check | close | reopen | mark-broken" >&2; exit 2;;
 esac

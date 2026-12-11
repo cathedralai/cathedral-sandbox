@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
+import os
+import signal
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -377,16 +381,201 @@ def test_run_quiesce_missing(tmp_path):
 def test_run_quiesce_argv_exact(monkeypatch):
     seen = {}
 
+    class P:
+        pid = 1
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
     def fake(argv, **kw):
         seen["argv"], seen["kw"] = argv, kw
+        return P()
 
-        class R:
-            returncode = 0
-
-        return R()
-
-    monkeypatch.setattr(hh.subprocess, "run", fake)
+    monkeypatch.setattr(hh.subprocess, "Popen", fake)
     hh.run_quiesce("/s", "stop", ("1", "2"), timeout_s=9)
     assert seen["argv"] == ["/s", "stop", "1", "2"]
-    assert seen["kw"]["shell"] is False and seen["kw"]["timeout"] == 9
+    assert seen["kw"]["shell"] is False and seen["kw"]["start_new_session"] is True
     assert seen["kw"]["stdin"] == hh.subprocess.DEVNULL and seen["kw"]["stdout"] == hh.subprocess.DEVNULL
+    assert len(seen["kw"]["pass_fds"]) == 1
+
+
+def _gone(pid, tries=50):
+    for _ in range(tries):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        try:
+            if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return True
+        except OSError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_run_quiesce_timeout_kills_children(tmp_path):
+    pidf = tmp_path / "pid"
+    s = script(tmp_path, f"sleep 300 &\necho $! > {pidf}\nsleep 300\n")
+    assert hh.run_quiesce(s, "stop", timeout_s=1) == 124
+    pid = int(pidf.read_text())
+    try:
+        assert _gone(pid)
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _above_fd_1024():
+    """Hold /dev/null descriptors until every new descriptor is >= 1024 (copy of tests/test_no_select_1024_limit.py)."""
+    if os.name != "posix":
+        pytest.skip("POSIX FD_SETSIZE regression requires Linux/POSIX")
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 1250
+    if hard != resource.RLIM_INFINITY and hard < want:
+        pytest.skip(f"RLIMIT_NOFILE hard limit ({hard}) too low for FD >= 1024 test")
+    raised = soft < want
+    if raised:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    held: list[int] = []
+    try:
+        while not held or held[-1] < 1050:
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        yield held[-1]
+    finally:
+        for fd in held:
+            os.close(fd)
+        if raised:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_run_quiesce_timeout_above_fd_1024(tmp_path):
+    """AB#1108: with every new descriptor >= 1024 the timeout answer is 124, not 127 (select.select would raise)."""
+    pidf = tmp_path / "pid"
+    s = script(tmp_path, f"sleep 300 &\necho $! > {pidf}\nsleep 300\n")
+    try:
+        with _above_fd_1024():
+            assert hh.run_quiesce(s, "stop", timeout_s=1) == 124
+    finally:
+        if pidf.exists():
+            try:
+                os.kill(int(pidf.read_text()), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+
+
+def test_run_quiesce_escaped_child_gives_125(tmp_path):
+    pidf = tmp_path / "pid"
+    s = script(tmp_path, f"setsid sleep 300 &\necho $! > {pidf}\nsleep 300\n")
+    try:
+        assert hh.run_quiesce(s, "stop", timeout_s=1, grace_s=1) == 125
+    finally:
+        try:
+            os.kill(int(pidf.read_text()), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+
+def test_close_125_broken_no_reopen():
+    e = Env({"close": 125})
+    check_fail(e, e.run(), ["stop", "close", "thaw", "mark-broken"], "broken")
+    assert "rollback" not in e.calls and "reopen" not in e.calls
+
+
+def test_stop_125_broken_no_rollback():
+    e = Env({"stop": 125})
+    check_fail(e, e.run(), ["stop", "thaw", "mark-broken"], "broken")
+    assert "rollback" not in e.calls
+
+
+def test_close_124_still_reopens():
+    e = Env({"close": 124})
+    check_fail(e, e.run(), ["stop", "close", "reopen", "thaw"], "close")
+
+
+@pytest.mark.parametrize("sub,rcs", [("rollback", {"stop": 11}), ("rollback", {"close": 20}), ("reopen", {"close": 5})])
+def test_cleanup_125_is_broken(sub, rcs):
+    e = Env({**rcs, sub: 125})
+    ans = e.run()
+    assert ans == qf("broken")
+    assert e.calls.count("thaw") == 1
+
+
+_125_PATHS = [
+    ("stop", {"stop": 125}, ["stop"]),
+    ("close", {"close": 125}, ["stop", "close"]),
+    ("rollback", {"stop": 11, "rollback": 125}, ["stop", "rollback"]),
+    ("rollback_after_close", {"close": 20, "rollback": 125}, ["stop", "close", "rollback"]),
+    ("reopen", {"close": 5, "reopen": 125}, ["stop", "close", "reopen"]),
+]
+
+
+@pytest.mark.parametrize("name,rcs,before", _125_PATHS, ids=[p[0] for p in _125_PATHS])
+def test_125_ends_with_one_mark_broken(name, rcs, before):
+    e = Env(rcs)
+    ans = e.run()
+    assert ans == qf("broken")
+    i = e.calls.index("freeze")
+    assert e.calls[i + 2:] == [*before, "thaw", "mark-broken"]
+    assert e.calls.count("thaw") == 1 and e.calls.count("mark-broken") == 1
+    assert e.calls.count("rollback") == before.count("rollback")
+    assert e.calls.count("reopen") == before.count("reopen")
+    assert e.logs == ["handover_quiesce_failed:broken"]
+
+
+@pytest.mark.parametrize("name,rcs,before", _125_PATHS, ids=[p[0] for p in _125_PATHS])
+@pytest.mark.parametrize("mb", [1, 125, 127, OSError("p")])
+def test_mark_broken_failure_keeps_stage_broken_and_is_not_retried(name, rcs, before, mb):
+    e = Env({**rcs, "mark-broken": mb})
+    ans = e.run()
+    assert ans == qf("broken")
+    assert e.calls.count("mark-broken") == 1
+    assert e.calls.count("thaw") == 1
+    assert e.calls[-1] == "mark-broken"
+    assert e.logs == ["mark_broken_failed", "handover_quiesce_failed:broken"]
+
+
+@pytest.mark.parametrize("rc,rcs", [(22, {"close": 22}), (10, {"stop": 10})])
+def test_exit_22_and_10_do_not_call_mark_broken(rc, rcs):
+    e = Env(rcs)
+    e.run()
+    assert "mark-broken" not in e.calls
+
+
+_EXC_CLEANUP = [
+    ("reopen", {"close": RuntimeError("x")}, ["close"]),
+    ("rollback", {"stop": RuntimeError("x")}, ["stop"]),
+]
+
+
+@pytest.mark.parametrize("sub,rcs,before", _EXC_CLEANUP, ids=[p[0] for p in _EXC_CLEANUP])
+def test_exception_cleanup_125_marks_broken(sub, rcs, before):
+    e = Env({**rcs, sub: 125})
+    assert e.run() == (500, {"error": "handover_failed"})
+    assert e.calls[-3:] == [sub, "mark-broken", "thaw"]
+    assert e.calls.count(sub) == 1 and e.calls.count("mark-broken") == 1
+    assert e.calls.count("thaw") == 1
+    assert e.logs == ["handover_failed"]
+
+
+@pytest.mark.parametrize("sub,rcs,before", _EXC_CLEANUP, ids=[p[0] for p in _EXC_CLEANUP])
+def test_exception_cleanup_125_mark_broken_failure_is_logged_once(sub, rcs, before):
+    e = Env({**rcs, sub: 125, "mark-broken": 1})
+    assert e.run() == (500, {"error": "handover_failed"})
+    assert e.calls.count("mark-broken") == 1 and e.calls.count("thaw") == 1
+    assert e.logs == ["mark_broken_failed", "handover_failed"]
+
+
+@pytest.mark.parametrize("rc", [0, 21])
+@pytest.mark.parametrize("sub,rcs,before", _EXC_CLEANUP, ids=[p[0] for p in _EXC_CLEANUP])
+def test_exception_cleanup_not_125_no_mark_broken(sub, rcs, before, rc):
+    e = Env({**rcs, sub: rc})
+    assert e.run() == (500, {"error": "handover_failed"})
+    assert "mark-broken" not in e.calls
+    assert e.calls[-2:] == [sub, "thaw"]

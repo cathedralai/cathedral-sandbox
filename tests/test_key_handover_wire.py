@@ -202,3 +202,26 @@ def test_install_sh_installs_the_three_hook_modules_only_inside_the_flag_blocks(
         hits = tr._occurrences(text, name)
         assert hits and all(inside(h) for h in hits), name
     assert 'install -m 0644 "$KIT/$f" "$ROOM_OPT/bin/$f"' in text
+
+
+def test_a_too_old_cathedral_package_refuses_the_wrap_and_logs_the_names(monkeypatch, capsys):
+    rr = _load(monkeypatch)
+    import handover_precheck
+    monkeypatch.setattr(handover_precheck, "package_missing", lambda seal, cls: ["freeze", "has_rooms"])
+    route, doc, _ = _serve(rr, None, capsys)
+    out = capsys.readouterr().out
+    assert ("room-receipts: key handover: cathedral package too old (missing: freeze, has_rooms); "
+            "re-pin room-kit/versions.lock\n") in out
+    assert "wrap NOT built: RuntimeError\n" in out and "wrap built" not in out
+    import handover_route
+    assert route._hook is handover_route.default_hook
+    assert tr._send(route, doc) == (501, {"error": "handover_wrap_not_built"})
+
+
+def test_flag_off_never_calls_package_missing(monkeypatch):
+    rr = _load(monkeypatch)
+    import handover_precheck
+    monkeypatch.setattr(handover_precheck, "package_missing",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("called")))
+    store = rr.start_key_handover({"ROOM_KEY_HANDOVER": "0"})
+    assert rr.start_key_handover_route({"ROOM_KEY_HANDOVER": "0"}, store, tr._Ledger(), None) is None

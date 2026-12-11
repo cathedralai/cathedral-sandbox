@@ -15,6 +15,9 @@ Every failure path thaws exactly once.
 
 from __future__ import annotations
 
+import os
+import selectors
+import signal
 import subprocess
 import time
 
@@ -25,21 +28,65 @@ _ROLLBACK_S = 800
 _CLOSE_S = 60
 
 
-def run_quiesce(script, sub, args=(), timeout_s=60):
-    """Run [script, sub, *args]: no shell, no stdin, no output captured. Exit code; 124 on timeout, 127 on OSError."""
+def _pipe_closed(rfd, deadline):
+    """True when every holder of the pipe's write end is gone (end-of-file on rfd) before the deadline."""
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        with selectors.DefaultSelector() as sel:  # not select.select: it raises ValueError for fd >= 1024 (AB#1108)
+            sel.register(rfd, selectors.EVENT_READ)
+            ready = sel.select(left)
+        if ready and os.read(rfd, 4096) == b"":
+            return True
+
+
+def run_quiesce(script, sub, args=(), timeout_s=60, grace_s=30):
+    """Run [script, sub, *args] in its own process group: no shell, no stdin, no output captured.
+
+    Exit code. On timeout the whole group is killed (SIGKILL), then we wait up to grace_s for every child that
+    inherited the pipe's write end to be gone: 124 = all gone, 125 = something still runs (e.g. a child that
+    left the group). 127 on OSError or anything odd. Never raises.
+    """
+    rfd = wfd = -1
+    proc = None
     try:
-        return subprocess.run(
+        rfd, wfd = os.pipe()
+        proc = subprocess.Popen(
             [script, sub, *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             shell=False,
-            timeout=timeout_s,
-            check=False,
-        ).returncode
-    except subprocess.TimeoutExpired:
-        return 124
+            start_new_session=True,
+            pass_fds=(wfd,),
+        )
+        os.close(wfd)  # the parent's copy: only the script and its children hold the write end now
+        wfd = -1
+        try:
+            return proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # before wait(): the pid is not yet reaped, so the group id is ours
+        except OSError:
+            pass
+        proc.wait()
+        return 124 if _pipe_closed(rfd, time.monotonic() + grace_s) else 125
     except Exception:  # OSError and anything odd: never raise
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            except Exception:
+                pass
         return 127
+    finally:
+        for fd in (rfd, wfd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def make_hook(
@@ -80,8 +127,19 @@ def make_hook(
     def _fail(stage):
         return hp.QUIESCE_FAILED(stage)
 
+    def _broken_125():
+        """Answer 125 (a killed step may have left a process running): thaw once, ask the script to write status
+        broken (the script did not get to), stage broken. The answer of mark-broken does not change the stage. No
+        rollback and no reopen."""
+        _thaw()
+        if _q("mark-broken", (), 15) != 0:
+            _log("mark_broken_failed")
+        return _fail("broken")
+
     def _undo(name, stage_if_ok, stage_if_bad):
         r = _q(name, (), _ROLLBACK_S)
+        if r == 125:  # children may still run
+            return _broken_125()
         _thaw()
         return _fail(stage_if_ok if r == 0 else stage_if_bad)
 
@@ -121,6 +179,8 @@ def make_hook(
         if rc == 10:  # the script undid its own stops
             _thaw()
             return _fail("stop")
+        if rc == 125:  # children of the script may still run: no rollback
+            return _broken_125()
         if rc != 0:
             return _undo("rollback", "stop", "rollback")
 
@@ -132,11 +192,15 @@ def make_hook(
             return _undo("rollback", "check", "rollback")
         if rc == 21:
             return _undo("rollback", "close", "rollback")
-        if rc == 22:  # broken: no rollback, no reopen
+        if rc == 125:  # children still running: no rollback, no reopen
+            return _broken_125()
+        if rc == 22:  # the script wrote status broken itself: no rollback, no reopen
             _thaw()
             return _fail("broken")
         if rc != 0:
             r = _q("reopen", (), _ROLLBACK_S)
+            if r == 125:
+                return _broken_125()
             _thaw()
             return _fail("close" if r == 0 else "broken")
         state["closed"] = True
@@ -149,10 +213,14 @@ def make_hook(
         try:
             answer = _run(details, successor_pubkey, nonce, state)
         except Exception:
+            r = None
             if state["closed"] or state["close_started"]:
-                _q("reopen", (), _ROLLBACK_S)
+                r = _q("reopen", (), _ROLLBACK_S)
             elif state["stop"]:
-                _q("rollback", (), _ROLLBACK_S)
+                r = _q("rollback", (), _ROLLBACK_S)
+            if r == 125:  # children may still run: the script did not write status, so write broken (once)
+                if _q("mark-broken", (), 15) != 0:
+                    _log("mark_broken_failed")
             if state["frozen"]:
                 _thaw()
             answer = (500, {"error": "handover_failed"})

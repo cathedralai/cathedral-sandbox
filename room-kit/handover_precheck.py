@@ -9,6 +9,7 @@ finally block.
 
 from __future__ import annotations
 
+import inspect
 import time
 
 NOT_READY = (503, {"error": "handover_not_ready"})
@@ -71,3 +72,27 @@ def freeze_checked(agent, containers, budget):
         agent.thaw()
         return ROOMS_RUNNING
     return None
+
+
+def package_missing(seal_mod, agent_cls):
+    """Names the installed cathedral package lacks for a key handover; [] when it has all of them.
+
+    Checks the `purpose` parameter of seal_dek_x25519 and open_dek_x25519, and the freeze and has_rooms
+    methods of the agent class. Never raises: anything it cannot inspect counts as missing.
+    """
+    missing = []
+    for name in ("seal_dek_x25519", "open_dek_x25519"):
+        try:
+            ok = "purpose" in inspect.signature(getattr(seal_mod, name)).parameters
+        except Exception:
+            ok = False
+        if not ok:
+            missing.append(f"{name}(purpose)")
+    for name in ("freeze", "has_rooms"):
+        try:
+            ok = callable(getattr(agent_cls, name))
+        except Exception:
+            ok = False
+        if not ok:
+            missing.append(f"{name}")
+    return missing
