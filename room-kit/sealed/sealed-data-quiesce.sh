@@ -4,6 +4,7 @@
 #   sealed-data-quiesce.sh rollback         start the units named in the state file, in boot order
 #   sealed-data-quiesce.sh check            read only: are all units down and no process on the two mounts (0 quiet, 20 not)
 #   sealed-data-quiesce.sh close            check, unmount the workspaces bind and the data mount, close the volume, write status
+#   sealed-data-quiesce.sh reopen           put the volume and the bind back if missing, fix the status, start the units (as rollback)
 # Exit: 0 ok, 2 bad use, 10 a stop failed and every stopped unit came back, 11 a start failed too
 # (state file kept), 12 an old state file is still there (run rollback first).
 #   check: 20 not quiet.
@@ -13,6 +14,13 @@
 # What health shows today for the state handed_over: room_health.py workspaces_storage() copies state, persistent,
 # key_id and detail from the status file as they are and has no rule for this state. So health shows
 # state handed_over, persistent false and the detail text; it does not mark the room degraded for it.
+# reopen: 0 reopened and units started (or no state file: nothing to start); 11 a start failed (state file kept);
+#   22 the volume or the bind could not be put back (status broken, no unit started).
+# reopen never stops a unit, never unmounts, never closes.
+# WHO CALLS reopen: ONLY the hook, in its finally, when something fails after a good `close` and before any 200 answer
+# has left the guest. reopen must NEVER run after a 200 has left, because the successor may then hold the disk.
+# Nobody can run a command inside a sealed guest by hand: after a 22, or later, the way back is a guest restart from
+# the host (the boot runs sealed-data.sh). That belongs in the runbook, not in this script.
 # Log lines hold unit names and exit codes only.
 set -euo pipefail
 
@@ -191,29 +199,39 @@ is_mnt() { mountpoint -q "$1" >/dev/null 2>&1; }
 # room-data.sh up (the bind). BIND_UNDONE / DATA_UNDONE say what this run undid. Returns 0 only if every part is back.
 put_back() {
   local rc ok=0
+  PB_FAILED=""
   if [ "$DATA_UNDONE" = 1 ]; then
     rc=0
     "$SEALED_DATA_SH" >/dev/null 2>&1 || rc=$?
     # sealed-data.sh exits 0 in most of its failure states, so the mount itself is checked
-    if [ "$rc" = 0 ] && is_mnt "${SEALED_DATA_MNT%/}"; then log "put back: data volume ok"; else log "put back: data volume failed rc=$rc"; ok=1; fi
+    if [ "$rc" = 0 ] && is_mnt "${SEALED_DATA_MNT%/}"; then log "put back: data volume ok"; else log "put back: data volume failed rc=$rc"; ok=1; PB_FAILED=data; fi
   fi
   if [ "$ok" = 0 ] && [ "$BIND_UNDONE" = 1 ]; then
     rc=0
     "$ROOM_DATA_SH" up "$ROOM_ENV" >/dev/null 2>&1 || rc=$?
-    if [ "$rc" = 0 ] && is_mnt "${ROOM_DATA_DIR%/}/workspaces"; then log "put back: workspaces bind ok"; else log "put back: workspaces bind failed rc=$rc"; ok=1; fi
+    if [ "$rc" = 0 ] && is_mnt "${ROOM_DATA_DIR%/}/workspaces"; then log "put back: workspaces bind ok"; else log "put back: workspaces bind failed rc=$rc"; ok=1; PB_FAILED=bind; fi
   fi
   return "$ok"
+}
+
+# The two broken texts. reopen looks for exactly these when it fixes the status.
+BROKEN_DATA_TEXT="key handover: volume closed and not reopened; run reopen"
+BROKEN_BIND_TEXT="key handover: workspaces bind not mounted again; run reopen"
+
+# put back failed: status broken (the text says which part), exit 22
+put_back_failed() {
+  if [ "$PB_FAILED" = data ]; then
+    write_status broken 0 "$BROKEN_DATA_TEXT" || log "status write failed"
+  else
+    write_status broken 0 "$BROKEN_BIND_TEXT" || log "status write failed"
+  fi
+  exit 22
 }
 
 # close_failed <exit code if put back works>: put back, then 20/21 or 22 with status broken.
 close_failed() {
   if put_back; then exit "$1"; fi
-  if [ "$DATA_UNDONE" = 1 ]; then
-    write_status broken 0 "key handover: volume closed and not reopened; run reopen" || log "status write failed"
-  else
-    write_status broken 0 "key handover: workspaces bind not mounted again; run reopen" || log "status write failed"
-  fi
-  exit 22
+  put_back_failed
 }
 
 do_close() {
@@ -254,10 +272,45 @@ do_close() {
   exit 0
 }
 
+# ---- reopen: put back what is missing, correct the status, start the units. Never stops, unmounts or closes. ----
+# Reuses put_back (sealed-data.sh, then room-data.sh up) and rollback_units. sealed-data.sh writes its own status when
+# it runs. When the volume was already mounted it did not run, so a status of handed_over or one of the two broken
+# texts is corrected here.
+status_is_stale() {
+  python3 -c 'import json,sys
+try:
+    d=json.load(open(sys.argv[1]))
+    st,de=d.get("state"),d.get("detail")
+except (OSError, ValueError, AttributeError):
+    sys.exit(1)
+sys.exit(0 if st=="handed_over" or (st=="broken" and de in sys.argv[2:]) else 1)' "$STATUS" "$BROKEN_DATA_TEXT" "$BROKEN_BIND_TEXT" >/dev/null 2>&1
+}
+
+do_reopen() {
+  local mnt ws was_mounted=0
+  case "$ROOM_DATA_DIR" in /*) ;; *) echo "quiesce: ROOM_DATA_DIR missing or not an absolute path" >&2; exit 2;; esac
+  mnt=${SEALED_DATA_MNT%/}
+  ws=${ROOM_DATA_DIR%/}/workspaces
+  BIND_UNDONE=0; DATA_UNDONE=0
+  if is_mnt "$mnt"; then was_mounted=1; else DATA_UNDONE=1; fi
+  is_mnt "$ws" || BIND_UNDONE=1
+  if [ "$DATA_UNDONE" = 1 ] || [ "$BIND_UNDONE" = 1 ]; then
+    put_back || put_back_failed
+  fi
+  if [ "$was_mounted" = 1 ] && status_is_stale; then
+    write_status open 1 "key handover: reopened" || log "status write failed"
+    log "status corrected"
+  fi
+  [ -e "$STATE_FILE" ] || { log "no state file"; exit 0; }
+  rollback_units || exit 11
+  exit 0
+}
+
 case "${1:-}" in
+  reopen) do_reopen;;
   check) do_check;;
   close) do_close;;
   stop) do_stop "${2:-}";;
   rollback) do_rollback;;
-  *) echo "usage: $0 stop <seconds> | rollback | check | close" >&2; exit 2;;
+  *) echo "usage: $0 stop <seconds> | rollback | check | close | reopen" >&2; exit 2;;
 esac

@@ -407,3 +407,146 @@ def test_syntax_is_clean():
 def test_usage_lists_close(e):
     r = e.run("bogus")
     assert r.returncode == 2 and "close" in r.stderr
+
+
+# ---------------------------------------------------------------- task 6: reopen
+
+BOOT = ["room-a-docker.service", "room-a-egress.service", "room-a.service", "room-a-reaper.timer", "room-a-image-gc.timer"]
+DATA_BROKEN = "key handover: volume closed and not reopened; run reopen"
+BIND_BROKEN = "key handover: workspaces bind not mounted again; run reopen"
+FAKE_SYSTEMCTL_START_FAILS = FAKE_SYSTEMCTL.replace('[ "$1" = show ]', '[ "$1" = start ] && [ "$2" = room-a-egress.service ] && exit 1\n[ "$1" = show ]')
+# a fake sealed-data.sh that writes its own status, as the real one does
+FAKE_SEALED_WRITES = FAKE_SEALED_SH.replace(f'echo "{SEALED}" >> "$FAKE_MOUNTS"', f'echo "{SEALED}" >> "$FAKE_MOUNTS"\necho \'{{"state": "open", "persistent": true, "key_id": "abc123", "detail": "by sealed-data.sh"}}\' > "$SEALED_DATA_STATUS"')
+
+
+def starts(e: Env) -> list[str]:
+    return [c.split()[-1] for c in e.calls() if c.startswith("systemctl start ")]
+
+
+def after_close(e: Env, units=BOOT):
+    e.state.write_text("\n".join(units) + "\n")
+    assert e.close().returncode == 0
+    e.log.write_text("")
+
+
+def test_reopen_after_full_close_puts_back_then_starts_in_boot_order(e):
+    (e.bin / "sealed-data-fake.sh").write_text(FAKE_SEALED_WRITES)   # the real sealed-data.sh writes the status
+    after_close(e, list(reversed(BOOT)))
+    r = e.run("reopen")
+    assert r.returncode == 0, r.stderr
+    calls = e.non_check_calls()
+    assert [c for c in calls if not c.startswith("systemctl start")] == [
+        f"mountpoint -q {SEALED}", f"mountpoint -q {WS}", PUT_SEALED, f"mountpoint -q {SEALED}", put_room(e), f"mountpoint -q {WS}"]
+    assert starts(e) == BOOT and calls[-5:] == [f"systemctl start {u}" for u in BOOT]
+    assert e.mounted() == [SEALED, WS]
+    assert e.doc()["state"] != "handed_over"
+    assert not e.state.exists()
+
+
+def test_reopen_after_close_status_is_open_when_sealed_data_writes_it(e):
+    (e.bin / "sealed-data-fake.sh").write_text(FAKE_SEALED_WRITES)
+    after_close(e)
+    assert e.run("reopen").returncode == 0
+    assert e.doc()["state"] == "open" and e.doc()["detail"] == "by sealed-data.sh"
+
+
+def test_reopen_after_close_without_status_writer_marks_open_when_already_mounted(e):
+    # the fake sealed-data.sh writes no status: the file still says handed_over, but the volume was NOT mounted
+    # at the start, so sealed-data.sh owns the status and reopen does not touch it
+    after_close(e)
+    assert e.run("reopen").returncode == 0
+    assert e.doc()["state"] == "handed_over"
+
+
+@pytest.mark.parametrize("state,persistent,detail", [
+    ("handed_over", False, "key handover: the data volume is closed and handed over; the room is not serving until reopen"),
+    ("broken", False, DATA_BROKEN), ("broken", False, BIND_BROKEN)])
+def test_reopen_already_mounted_calls_no_script_and_corrects_status(e, state, persistent, detail):
+    e.status.write_text(json.dumps({"state": state, "persistent": persistent, "key_id": "abc123", "detail": detail}))
+    e.state.write_text("\n".join(BOOT) + "\n")
+    r = e.run("reopen")
+    assert r.returncode == 0, r.stderr
+    assert not any(c.startswith(("sealed-data.sh", "room-data.sh")) for c in e.calls())
+    assert e.doc() == {"state": "open", "persistent": True, "key_id": "abc123", "detail": "key handover: reopened"}
+    assert starts(e) == BOOT
+
+
+def test_reopen_already_mounted_leaves_other_status_alone(e):
+    e.state.write_text(BOOT[0] + "\n")
+    r = e.run("reopen")
+    assert r.returncode == 0
+    assert e.status.read_text() == OPEN_BYTES and starts(e) == [BOOT[0]]
+
+
+def test_reopen_only_bind_missing_runs_room_data_only(e):
+    e.mounts.write_text(f"{SEALED}\n")
+    e.status.write_text(json.dumps({"state": "broken", "persistent": False, "key_id": "abc123", "detail": BIND_BROKEN}))
+    e.state.write_text(BOOT[0] + "\n")
+    r = e.run("reopen")
+    assert r.returncode == 0, r.stderr
+    scripts = [c for c in e.calls() if c.startswith(("sealed-data.sh", "room-data.sh"))]
+    assert scripts == [put_room(e)]
+    assert e.doc()["state"] == "open" and e.doc()["detail"] == "key handover: reopened"
+
+
+@pytest.mark.parametrize("fail,mounts,detail,scripts", [
+    ("put_sealed", [], DATA_BROKEN, [PUT_SEALED]),
+    ("put_sealed_nomount", [], DATA_BROKEN, [PUT_SEALED]),
+    ("put_room", [SEALED], BIND_BROKEN, [PUT_SEALED, "ROOM"]),
+    ("put_room_nomount", [SEALED], BIND_BROKEN, [PUT_SEALED, "ROOM"]),
+])
+def test_reopen_failing_part_exit_22_broken_and_no_unit_start(e, fail, mounts, detail, scripts):
+    after_close(e)
+    r = e.run("reopen", fail=[fail])
+    assert r.returncode == 22
+    assert starts(e) == [] and e.state.exists()
+    doc = e.doc()
+    assert doc["state"] == "broken" and doc["persistent"] is False and doc["detail"] == detail
+    got = [c for c in e.calls() if c.startswith(("sealed-data.sh", "room-data.sh"))]
+    assert got == [put_room(e) if s == "ROOM" else s for s in scripts]    # no second try, no bind try after a failed data put back
+    assert not any(c.startswith(("systemctl stop", "umount", "cryptsetup")) for c in e.calls())
+
+
+def test_reopen_bind_failure_alone_gives_22(e):
+    e.mounts.write_text(f"{SEALED}\n")
+    e.state.write_text(BOOT[0] + "\n")
+    r = e.run("reopen", fail=["put_room"])
+    assert r.returncode == 22 and starts(e) == [] and e.doc()["detail"] == BIND_BROKEN
+
+
+def test_reopen_no_state_file_starts_nothing(e):
+    r = e.run("reopen")
+    assert r.returncode == 0
+    assert "no state file" in r.stderr
+    assert starts(e) == []
+
+
+def test_reopen_no_state_file_still_fixes_status(e):
+    e.status.write_text(json.dumps({"state": "handed_over", "persistent": False, "key_id": None, "detail": "x"}))
+    assert e.run("reopen").returncode == 0
+    assert e.doc()["state"] == "open"
+
+
+def test_reopen_failed_start_gives_11_and_keeps_state_file(e):
+    (e.bin / "systemctl").write_text(FAKE_SYSTEMCTL_START_FAILS)
+    e.state.write_text("\n".join(BOOT) + "\n")
+    r = e.run("reopen")
+    assert r.returncode == 11
+    assert starts(e) == BOOT          # the other units are still tried, as rollback does
+    assert e.state.exists()
+
+
+def test_reopen_never_stops_unmounts_or_closes(e):
+    e.state.write_text("\n".join(BOOT) + "\n")
+    e.run("reopen")
+    after = [c for c in e.calls() if not c.startswith(("systemctl start", "mountpoint"))]
+    assert after == []
+
+
+@pytest.mark.parametrize("kw", [{}, {"fail": ["put_sealed"]}, {"fail": ["put_room"]}])
+def test_reopen_no_path_in_any_log_line(e, kw):
+    after_close(e)
+    r = e.run("reopen", **kw)
+    for token in ("/secret", "ACME", "/srv", "/run", "/etc", e.tmp.name, "[sealed-data]"):
+        assert token not in r.stderr, (token, r.stderr)
+    assert r.stdout == ""
