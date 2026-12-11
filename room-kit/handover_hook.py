@@ -213,10 +213,14 @@ def make_hook(
         try:
             answer = _run(details, successor_pubkey, nonce, state)
         except Exception:
+            r = None
             if state["closed"] or state["close_started"]:
-                _q("reopen", (), _ROLLBACK_S)
+                r = _q("reopen", (), _ROLLBACK_S)
             elif state["stop"]:
-                _q("rollback", (), _ROLLBACK_S)
+                r = _q("rollback", (), _ROLLBACK_S)
+            if r == 125:  # children may still run: the script did not write status, so write broken (once)
+                if _q("mark-broken", (), 15) != 0:
+                    _log("mark_broken_failed")
             if state["frozen"]:
                 _thaw()
             answer = (500, {"error": "handover_failed"})

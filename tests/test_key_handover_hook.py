@@ -546,3 +546,36 @@ def test_exit_22_and_10_do_not_call_mark_broken(rc, rcs):
     e = Env(rcs)
     e.run()
     assert "mark-broken" not in e.calls
+
+
+_EXC_CLEANUP = [
+    ("reopen", {"close": RuntimeError("x")}, ["close"]),
+    ("rollback", {"stop": RuntimeError("x")}, ["stop"]),
+]
+
+
+@pytest.mark.parametrize("sub,rcs,before", _EXC_CLEANUP, ids=[p[0] for p in _EXC_CLEANUP])
+def test_exception_cleanup_125_marks_broken(sub, rcs, before):
+    e = Env({**rcs, sub: 125})
+    assert e.run() == (500, {"error": "handover_failed"})
+    assert e.calls[-3:] == [sub, "mark-broken", "thaw"]
+    assert e.calls.count(sub) == 1 and e.calls.count("mark-broken") == 1
+    assert e.calls.count("thaw") == 1
+    assert e.logs == ["handover_failed"]
+
+
+@pytest.mark.parametrize("sub,rcs,before", _EXC_CLEANUP, ids=[p[0] for p in _EXC_CLEANUP])
+def test_exception_cleanup_125_mark_broken_failure_is_logged_once(sub, rcs, before):
+    e = Env({**rcs, sub: 125, "mark-broken": 1})
+    assert e.run() == (500, {"error": "handover_failed"})
+    assert e.calls.count("mark-broken") == 1 and e.calls.count("thaw") == 1
+    assert e.logs == ["mark_broken_failed", "handover_failed"]
+
+
+@pytest.mark.parametrize("rc", [0, 21])
+@pytest.mark.parametrize("sub,rcs,before", _EXC_CLEANUP, ids=[p[0] for p in _EXC_CLEANUP])
+def test_exception_cleanup_not_125_no_mark_broken(sub, rcs, before, rc):
+    e = Env({**rcs, sub: rc})
+    assert e.run() == (500, {"error": "handover_failed"})
+    assert "mark-broken" not in e.calls
+    assert e.calls[-2:] == [sub, "thaw"]
