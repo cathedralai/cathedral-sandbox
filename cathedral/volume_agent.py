@@ -292,6 +292,50 @@ class VolumeAgent:
         # workspace, and a commit never backs up a restore in progress. One lock rather than one per
         # volume because two volumes may be attached to the same workspace.
         self._lock = threading.Lock()
+        # Key handover (2C-2b): freeze() holds _lock, so attach and commit WAIT (they do not refuse) until
+        # thaw(). Waiting needs no new error path in attach/commit, which stay byte for byte as they were.
+        # The front sets .timer, so freeze can pause it. None: nothing to pause.
+        self.timer: "CommitTimer | None" = None
+        self._frozen = False
+        self._timer_paused = False
+        self._freeze_guard = threading.Lock()
+
+    def freeze(self, timeout_s: float = 20) -> bool:
+        """Stop the commit timer, then take the agent lock for at most timeout_s seconds.
+
+        True: frozen (attach and commit wait on the lock until thaw). False: the lock was not free in time,
+        and the timer is running again, so nothing is left half stopped. Freezing twice is True and does
+        nothing the second time. Call thaw() in a finally, from any thread.
+        """
+        with self._freeze_guard:
+            if self._frozen:
+                return True
+            paused = self.timer.pause() if self.timer is not None else False
+            if not self._lock.acquire(timeout=timeout_s):
+                if paused:
+                    self.timer.resume()
+                return False
+            self._frozen = True
+            self._timer_paused = paused
+            return True
+
+    def thaw(self) -> None:
+        """Release the lock and restart the timer. Safe twice, and safe when not frozen."""
+        with self._freeze_guard:
+            if not self._frozen:
+                return
+            self._frozen = False
+            self._lock.release()
+            if self._timer_paused and self.timer is not None:
+                self.timer.resume()
+
+    def has_rooms(self, containers=None) -> bool:
+        """True when any volume is attached or any room container runs (handover precondition: zero rooms).
+
+        ``containers`` is an optional zero-argument callable that lists the running room containers (the
+        handover hook gives the docker listing; this agent has no docker access of its own).
+        """
+        return bool(self.mounts) or bool(containers is not None and containers())
 
     def _env(self, volume_id: str, token: dict) -> dict:
         parts = urlsplit(self.gateway)
@@ -558,10 +602,23 @@ class CommitTimer:
         self.status: dict[str, dict] = {}
         self._status_lock = threading.Lock()
         self._stop = threading.Event()
+        self._paused = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def pause(self) -> bool:
+        """Stop ticking (a tick under way ends after its current volume). True when this call paused it."""
+        if self._paused.is_set():
+            return False
+        self._paused.set()
+        return True
+
+    def resume(self) -> None:
+        self._paused.clear()
 
     def tick(self) -> None:
         for volume_id in list(self.agent.mounts):
+            if self._paused.is_set():
+                return
             entry = {"checked_at": int(self.now())}
             try:
                 head = self.agent.commit_if_changed(volume_id)
@@ -620,6 +677,8 @@ class FrontRoutes:
         self.agent = agent
         self.workspace_root = Path(workspace_root)
         self.timer = timer
+        if timer is not None:
+            agent.timer = timer
 
     def _workspace(self, name) -> str:
         # "." is refused like "..": workspace "." would be the root of every owner's workspaces.
