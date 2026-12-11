@@ -361,7 +361,7 @@ def test_manifest_has_no_hotel_name() -> None:
 
 def test_launch_passes_the_name_in_fw_cfg_and_checks_it() -> None:
     text = (SEALED / "launch-guest.sh").read_text()
-    assert 'FW_CFG+=(-fw_cfg "name=opt/cathedral/hotel-name,string=$SEALED_NAME")' in text
+    assert 'FW_CFG+=(-fw_cfg "name=opt/cathedral/hotel-name,string=$HOTEL_NAME")' in text
     assert "SEALED_NAME must match" in text
     assert text.index("SEALED_NAME must match") < text.index("exec /usr/bin/qemu-system-x86_64")
 
