@@ -481,6 +481,8 @@ else
   # A handover run keeps the unit on and the link to the exit rollback; other runs turn it off.
   [ "$HANDOVER_USED" = 1 ] || sealed_unit disable-now >/dev/null 2>&1 || true
   [ "$HANDOVER_USED" = 1 ] || { [ -n "$PREV_IMG" ] && [ "$PREV_IMG" != "$IMG" ] && ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"; } || true
+  # The EXIT trap restores the owner's data volume from data.raw.prev (it also
+  # covers the early exits above, which the old manual restore here did not).
   exit 1
 fi
 if [ "${SEALED_MINER:-0}" = 1 ]; then

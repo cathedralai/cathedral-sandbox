@@ -10,11 +10,20 @@
 # handover_check, the same function.
 # Test seams (as in the kit): ROOM_DESTDIR (fake root for /etc), HANDOVER_PROC (default /proc),
 # HANDOVER_LAUNCH_GUEST and HANDOVER_HOST_NET (default: the kit's scripts), HANDOVER_H_STEPS and
-# HANDOVER_H_STEP (the wait for H: default 36 steps of 5 s = 180 s).
+# HANDOVER_H_STEP (the wait for H: default 36 steps of 5 s = 180 s), HANDOVER_MEMINFO (default $PROC/meminfo).
+# H's size: SEALED_HANDOVER_MEM_GIB from the new sealed.env (default 4, integer 2..16) is H's memory; H's scratch is
+# the fixed H_SCRATCH_GIB. Memory size is not in the measurement; the vcpus are, so H keeps the new env's vcpus.
+# The host lock (host-lock.sh): `h-test` (and the real run later) holds it for its whole life; `check` and `attached`
+# take none. H's launch and link scripts run with fd 9 closed, so a killed script never leaves the lock held by H.
 set -euo pipefail
 umask 077
 KIT=$(cd "$(dirname "$0")/.." && pwd)
 PROC=${HANDOVER_PROC:-/proc}
+MEMINFO=${HANDOVER_MEMINFO:-$PROC/meminfo}
+H_SCRATCH_GIB=2        # H mode opens no data volume and has no workspaces: the scratch only takes the encrypted mapping, its tags and logs
+H_MEM_MIN=2; H_MEM_MAX=16; H_MEM_DEFAULT=4; H_MEM_HEADROOM_GIB=4
+# shellcheck source=host-lock.sh
+source "$KIT/sealed/host-lock.sh"
 ETC_CATHEDRAL=${ROOM_DESTDIR:-}/etc/cathedral
 HTTP_TIMEOUT=10
 TMP=""
@@ -26,7 +35,7 @@ H_MADE=0; H_NET=0; H_PID=""
 
 refuse() { echo "key handover: $*" >&2; exit 1; }
 # Only what this run made: H (its pid, its link, its folder) and its own temp folder.
-cleanup() { h_stop || true; [ -z "$TMP" ] || rm -rf -- "$TMP"; }
+cleanup() { h_stop || true; [ -z "$TMP" ] || rm -rf -- "$TMP"; snp_lock_release; }
 trap cleanup EXIT
 
 # envval <env file> <VAR>: the value of one named setting after sourcing the env file and the
@@ -187,6 +196,16 @@ handover_check_h() {
   [ "$H_GUEST_IP" != "$(envval "$OLD_ENV" SEALED_GUEST_IP)" ] || refuse "H's guest IP $H_GUEST_IP is the hotel's own guest IP"
   [ "$H_MAC" != "$(envval "$OLD_ENV" SEALED_GUEST_MAC)" ] || refuse "H's MAC $H_MAC is the hotel's own MAC"
   ! ip link show "$H_TAP" >/dev/null 2>&1 || refuse "a link named $H_TAP already exists on this host (H's tap)"
+  # H's memory: small, not the hotel's full size (memory is not in the measurement; vcpus are, and stay).
+  H_MEM_GIB=$(envval "$NEW_ENV" SEALED_HANDOVER_MEM_GIB); H_MEM_GIB=${H_MEM_GIB:-$H_MEM_DEFAULT}
+  [[ "$H_MEM_GIB" =~ ^([2-9]|1[0-6])$ ]] \
+    || refuse "SEALED_HANDOVER_MEM_GIB in the new sealed.env must be an integer from $H_MEM_MIN to $H_MEM_MAX (got '$H_MEM_GIB')"
+  local need_gib
+  AVAIL_KB=$(awk '$1 == "MemAvailable:" { print $2; exit }' "$MEMINFO" 2>/dev/null) || AVAIL_KB=""
+  [[ "$AVAIL_KB" =~ ^[0-9]+$ ]] || refuse "cannot read MemAvailable from $MEMINFO: H's memory cannot be checked"
+  need_gib=$((H_MEM_GIB + H_MEM_HEADROOM_GIB))
+  [ "$AVAIL_KB" -ge $((need_gib * 1024 * 1024)) ] \
+    || refuse "not enough free memory for H: MemAvailable $((AVAIL_KB / 1024 / 1024)) GiB, needed $need_gib GiB (H $H_MEM_GIB GiB + $H_MEM_HEADROOM_GIB GiB left for the guests)"
   # H's own sealed.env text, in the temp folder only, and the kit's own clash check on it.
   {
     cat "$NEW_ENV"; printf '\n'   # the new settings first; H's own lines below win
@@ -195,6 +214,7 @@ handover_check_h() {
     printf 'SEALED_HOTEL_NAME=%q\n' "$HOTEL"
     printf 'SEALED_HANDOVER_MODE=successor\n'
     printf 'SEALED_DATA_GIB=0\n'
+    printf 'SEALED_MEM_GIB=%q\nSEALED_SCRATCH_GIB=%q\n' "$H_MEM_GIB" "$H_SCRATCH_GIB"
     printf 'SEALED_TAP=%q\nSEALED_HOST_IP=%q\nSEALED_GUEST_IP=%q\nSEALED_GUEST_MAC=%q\n' "$H_TAP" "$H_HOST_IP" "$H_GUEST_IP" "$H_MAC"
     # H takes no public port and no cache: host-net.sh in successor mode opens the link only (no DNAT, no lock file).
     printf 'SEALED_GUEST_INGRESS=0\nSEALED_ROOM_IMAGE_CACHE=0\nunset SEALED_HANDOVER_BLOB_FILE\n'
@@ -225,6 +245,15 @@ h_is_ours() {
   [[ "$cl" == *"sealed-$H_NAME "* || "$cl" == *"$H_DIR/sealed.env"* ]]
 }
 
+# h_evidence: when H does not come up, the last lines of its own logs, to stderr, BEFORE the folder is removed.
+h_evidence() {
+  [ "$H_MADE" = 1 ] || return 0
+  if [ -s "$H_DIR/run/launch.log" ]; then echo "key handover: H launch.log (last 20 lines):" >&2; tail -n 20 "$H_DIR/run/launch.log" >&2 || true; fi
+  if [ -s "$H_DIR/run/serial.log" ]; then echo "key handover: H serial.log (last 5 lines):" >&2; tail -n 5 "$H_DIR/run/serial.log" >&2 || true; fi
+}
+# h_fail <message>: evidence, stop, clean up, then refuse (the line names no file that is gone).
+h_fail() { h_evidence; h_stop || true; refuse "$1"; }
+
 # h_start: after handover_check. Any failure after the folder was made stops and cleans up (EXIT trap or here).
 h_start() {
   local i=0 body hm
@@ -234,22 +263,21 @@ h_start() {
   ln -s "$NEW_IMG" "$H_DIR/images/current"
   install -m 0600 "$TMP/h.env" "$H_DIR/sealed.env"
   H_NET=1
-  "$HOST_NET" up "$H_DIR/sealed.env" || { h_stop; refuse "H's link could not be brought up (host-net.sh up)"; }
-  setsid "$LAUNCH_GUEST" "$H_DIR/sealed.env" >"$H_DIR/run/launch.log" 2>&1 < /dev/null &
+  "$HOST_NET" up "$H_DIR/sealed.env" 9>&- || h_fail "H's link could not be brought up (host-net.sh up)"
+  setsid "$LAUNCH_GUEST" "$H_DIR/sealed.env" >"$H_DIR/run/launch.log" 2>&1 9>&- < /dev/null &
   H_PID=$!
   body=$TMP/h-attestation.json
   while [ "$i" -lt "$H_STEPS" ]; do
-    h_is_ours "$H_PID" || { h_stop; refuse "H's launch ended before it answered (see $H_DIR/run/launch.log; the folder is removed)"; }
+    h_is_ours "$H_PID" || h_fail "H's launch ended before it answered (its last log lines are above; the folder is removed)"
     if curl -sS --fail --max-time "$HTTP_TIMEOUT" --connect-timeout 5 -o "$body" "http://$H_GUEST_IP:18090/room/attestation" 2>/dev/null; then
-      hm=$(report_measurement "$body") || { h_stop; refuse "H answered but its attestation has no usable report"; }
-      [ "$hm" = "$NEW_M" ] || { h_stop; refuse "H's measurement $hm is not the staged image's expected-measurement $NEW_M"; }
+      hm=$(report_measurement "$body") || h_fail "H answered but its attestation has no usable report"
+      [ "$hm" = "$NEW_M" ] || h_fail "H's measurement $hm is not the staged image's expected-measurement $NEW_M"
       H_MEASUREMENT=$hm
       return 0
     fi
     i=$((i + 1)); sleep "$H_STEP"
   done
-  h_stop
-  refuse "H did not answer /room/attestation on http://$H_GUEST_IP:18090 ($H_STEPS tries)"
+  h_fail "H did not answer /room/attestation on http://$H_GUEST_IP:18090 ($H_STEPS tries; its last log lines are above)"
 }
 
 # h_stop: only the pid this run started, then the link, then the folder this run made. Safe to call twice.
@@ -269,7 +297,7 @@ h_stop() {
     H_PID=""
   fi
   if [ "$H_NET" = 1 ]; then
-    "$HOST_NET" down "$H_DIR/sealed.env" || { echo "key handover: host-net.sh down failed for H; check the link $H_TAP" >&2; rc=1; }
+    "$HOST_NET" down "$H_DIR/sealed.env" 9>&- || { echo "key handover: host-net.sh down failed for H; check the link $H_TAP" >&2; rc=1; }
     H_NET=0
   fi
   if [ "$H_MADE" = 1 ]; then
@@ -280,6 +308,12 @@ h_stop() {
 }
 
 cmd_h_test() {
+  [ "$#" = 5 ] || refuse "usage: h-test <installed sealed.env> <new sealed.env> <staged image dir> <approval file> <signature file>"
+  # The host lock first, for the whole life of this command: no install, roll or VM start runs beside H (main shell, fd 9).
+  # Part c (the real run): this process is the holder and starts install-sealed.sh as a CHILD without closing fd 9; the
+  # exported CATHEDRAL_SNP_LOCK_FD and CATHEDRAL_SNP_LOCK_OWNER make the installer take the inherited path, no second flock.
+  [ -r "$1" ] || refuse "cannot read $1"
+  snp_lock_take sealed-handover-host h-test "$(envval "$1" SEALED_NAME)" - - || refuse "the host lock was not taken: nothing was started"
   handover_check "$@"
   trap 'h_stop; exit 130' INT
   trap 'h_stop; exit 143' TERM
@@ -301,6 +335,7 @@ key handover: dry run passed. Nothing was started, stopped or written.
   new measurement:     $NEW_M
   H name:              $H_NAME
   H folder:            $H_DIR
+  H memory, scratch:   $H_MEM_GIB GiB, $H_SCRATCH_GIB GiB (MemAvailable on the host: $((AVAIL_KB / 1024 / 1024)) GiB)
   H tap, host, guest:  $H_TAP, $H_HOST_IP, $H_GUEST_IP (MAC $H_MAC)
   blob will be:        $BLOB_FILE
   SNP slot:            $SLOT_NOTE

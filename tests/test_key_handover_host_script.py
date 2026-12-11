@@ -10,8 +10,10 @@ import base64
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -47,6 +49,13 @@ LAUNCH = """#!/bin/bash
 readlink "$(dirname "$1")/images/current" >> "$FAKE_LAUNCHLOG"
 stat -c '%a' "$(dirname "$1")" "$1" >> "$FAKE_LAUNCHLOG"
 echo $$ > "$FAKE_LAUNCHLOG.pid"
+( source "$1"; echo "mem=$SEALED_MEM_GIB scratch=$SEALED_SCRATCH_GIB" ) > "$FAKE_LAUNCHLOG.mem"
+( flock -n "$FAKE_LOCKFILE" true && echo free || echo held ) > "$FAKE_LAUNCHLOG.lock"
+[ ! -e /proc/self/fd/9 ] && echo closed > "$FAKE_LAUNCHLOG.fd9"
+if [ -n "${FAKE_NOISE:-}" ]; then
+  for i in $(seq 25); do echo "launch line $i"; done
+  for i in $(seq 8); do echo "serial line $i" >> "$(dirname "$1")/run/serial.log"; done
+fi
 trap 'exit 0' TERM
 while :; do sleep 0.1; done
 """
@@ -84,6 +93,9 @@ class Host:
         self.attest_h = self.write_report("attest-h.json", NEW_M)
         self.logs = tmp / "logs"          # outside the compared tree
         self.logs.mkdir()
+        self.lockdir = tmp / "lock"       # the host lock, outside the compared tree
+        self.lockfile = self.lockdir / "cathedral-snp-host.lock"
+        self.meminfo = self.write_meminfo(64)
         self.pub = Ed25519PrivateKey.from_private_bytes(SEED).public_key().public_bytes_raw().hex()
         self.old_env = self.write_env("old.env", SEALED_NAME="hotel", SEALED_DIR=self.sdir, SEALED_DATA_GIB=1,
                                       SEALED_ROOM_KEY_HANDOVER=1, SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY=self.pub,
@@ -111,6 +123,11 @@ class Host:
         f.write_text(json.dumps({"report_b64": base64.b64encode(bytes(report)).decode()}))
         return f
 
+    def write_meminfo(self, gib) -> Path:
+        f = self.logs.parent / "meminfo" if hasattr(self, "logs") else None
+        f.write_text("MemTotal:       99999999 kB\n" + ("MemAvailable:   %d kB\n" % int(gib * 1024 * 1024) if gib is not None else "MemFree: 1 kB\n"))
+        return f
+
     def write_env(self, name: str, **v) -> Path:
         f = self.root / name
         f.write_text("".join(f"{k}={x}\n" for k, x in v.items()))
@@ -132,7 +149,9 @@ class Host:
         e = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "ROOM_DESTDIR": str(self.root),
              "TMPDIR": str(self.tmpdir), "FAKE_ATTEST": str(self.attest), "FAKE_ATTEST_H": str(self.attest_h),
              "FAKE_NETLOG": str(self.logs / "net.log"), "FAKE_LAUNCHLOG": str(self.logs / "launch.log"),
-             "HANDOVER_H_STEPS": "3", "HANDOVER_H_STEP": "0.2", **{k: str(v) for k, v in env.items()}}
+             "HANDOVER_H_STEPS": "3", "HANDOVER_H_STEP": "0.2", "HANDOVER_MEMINFO": str(self.meminfo),
+             "CATHEDRAL_SNP_LOCK_DIR": str(self.lockdir), "CATHEDRAL_SNP_LOCK_WAIT": "1", "FAKE_LOCKFILE": str(self.lockfile),
+             **{k: str(v) for k, v in env.items()}}
         return subprocess.run([BASH, str(SCRIPT), *args], capture_output=True, text=True, env=e, timeout=60)
 
     def check(self, **env):
@@ -438,3 +457,122 @@ def test_h_stop_twice_is_safe_and_stops_only_its_own_pid(h, tmp_path):
     finally:
         other.kill()
         other.wait()
+
+
+# ---- task 51: H's memory, the MemAvailable refusal, the host lock, failure evidence
+
+def lock_is_free(h) -> bool:
+    return not h.lockfile.exists() or subprocess.run(["flock", "-n", str(h.lockfile), "true"]).returncode == 0
+
+
+def test_h_memory_default_is_4_and_scratch_is_2(h):
+    r = h.htest()
+    assert r.returncode == 0, r.stderr
+    assert (h.logs / "launch.log.mem").read_text().strip() == "mem=4 scratch=2"
+    assert "H memory, scratch: 4 GiB, 2 GiB" in " ".join(h.check().stdout.split())
+
+
+@pytest.mark.parametrize("val", ["2", "16"])
+def test_h_memory_bounds_inside(h, val):
+    h.new_env.write_text(h.new_env.read_text() + f"SEALED_HANDOVER_MEM_GIB={val}\nSEALED_MEM_GIB=64\nSEALED_SCRATCH_GIB=900\n")
+    r = h.htest()
+    assert r.returncode == 0, r.stderr
+    assert (h.logs / "launch.log.mem").read_text().strip() == f"mem={val} scratch=2"   # not the hotel's own 64 and 900
+
+
+@pytest.mark.parametrize("val", ["1", "17", "0", "08", "abc", "4.5", "-3"])
+def test_h_memory_bounds_outside(h, val):
+    h.new_env.write_text(h.new_env.read_text() + f"SEALED_HANDOVER_MEM_GIB={val}\n")
+    h.refused("SEALED_HANDOVER_MEM_GIB in the new sealed.env must be an integer from 2 to 16")
+
+
+def test_memavailable_below_h_plus_4_is_refused_with_both_numbers(h):
+    h.meminfo = h.write_meminfo(7)
+    h.refused("MemAvailable 7 GiB, needed 8 GiB (H 4 GiB + 4 GiB")
+
+
+def test_memavailable_exactly_enough_passes_and_unreadable_is_a_refusal(h):
+    h.meminfo = h.write_meminfo(8)
+    assert h.check().returncode == 0
+    h.meminfo = h.write_meminfo(None)
+    h.refused("cannot read MemAvailable")
+    h.meminfo = h.logs / "no-such-meminfo"
+    h.refused("cannot read MemAvailable")
+
+
+def test_check_and_attached_take_no_lock(h):
+    assert h.check().returncode == 0
+    assert not h.lockdir.exists()
+    r = h.run("attached", str(h.old_env), HANDOVER_PROC=str(h.logs / "no-proc"))
+    assert not h.lockdir.exists() and "cannot read" in r.stderr
+
+
+def test_h_test_holds_the_lock_while_h_runs_and_releases_it_on_success(h):
+    r = h.htest()
+    assert r.returncode == 0, r.stderr
+    assert (h.logs / "launch.log.lock").read_text().strip() == "held"      # during H's life
+    assert (h.logs / "launch.log.fd9").exists()                            # H's launch does not inherit fd 9
+    assert lock_is_free(h) and not (h.lockdir / "cathedral-snp-host.owner").exists()
+
+
+def test_h_test_refuses_when_the_lock_is_held_and_starts_nothing(h):
+    h.lockdir.mkdir()
+    holder = subprocess.Popen(["flock", str(h.lockfile), "sleep", "20"])
+    try:
+        for _ in range(50):
+            if h.lockfile.exists():
+                break
+            time.sleep(0.1)
+        time.sleep(0.3)
+        r = h.htest()
+        assert r.returncode == 1 and "custom_guest_lifecycle_busy" in r.stderr and "nothing was started" in r.stderr, r.stderr
+        assert not (h.logs / "net.log").exists() and not (h.sdir / "handover-h").exists()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_lock_is_released_after_a_failed_start(h):
+    r = h.htest(FAKE_CURL_FAIL_H=1)
+    assert r.returncode == 1 and "H did not answer" in r.stderr
+    assert lock_is_free(h) and not (h.lockdir / "cathedral-snp-host.owner").exists()
+
+
+def test_ctrl_c_during_the_wait_stops_h_downs_the_link_removes_the_folder_and_frees_the_lock(h):
+    cmd = [BASH, str(SCRIPT), "h-test", str(h.old_env), str(h.new_env), str(h.new_img), str(h.approval), str(h.sig)]
+    e = {**os.environ, "PATH": f"{h.bin}:{os.environ['PATH']}", "ROOM_DESTDIR": str(h.root), "TMPDIR": str(h.tmpdir),
+         "FAKE_ATTEST": str(h.attest), "FAKE_ATTEST_H": str(h.attest_h), "FAKE_NETLOG": str(h.logs / "net.log"),
+         "FAKE_LAUNCHLOG": str(h.logs / "launch.log"), "FAKE_CURL_FAIL_H": "1", "HANDOVER_H_STEPS": "200", "HANDOVER_H_STEP": "0.2",
+         "HANDOVER_MEMINFO": str(h.meminfo), "CATHEDRAL_SNP_LOCK_DIR": str(h.lockdir), "FAKE_LOCKFILE": str(h.lockfile),
+         "HANDOVER_LAUNCH_GUEST": str(h.fake_launch), "HANDOVER_HOST_NET": str(h.fake_net)}
+    p = subprocess.Popen(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        pidfile = h.logs / "launch.log.pid"
+        for _ in range(100):
+            if pidfile.exists() and (h.logs / "launch.log.fd9").exists():
+                break
+            time.sleep(0.1)
+        time.sleep(0.5)
+        p.send_signal(signal.SIGINT)
+        out, err = p.communicate(timeout=30)
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert p.returncode == 130, (p.returncode, err)
+    assert (h.logs / "net.log").read_text().split() == ["up", "handover-h", "down", "handover-h"]
+    assert not (h.sdir / "handover-h").exists()
+    pid = int(pidfile.read_text())
+    assert not Path(f"/proc/{pid}").exists() or Path(f"/proc/{pid}/cmdline").read_bytes() == b""
+    assert lock_is_free(h) and not (h.lockdir / "cathedral-snp-host.owner").exists() and list(h.tmpdir.iterdir()) == []
+
+
+def test_failure_evidence_is_printed_before_the_folder_is_removed(h):
+    r = h.htest(FAKE_CURL_FAIL_H=1, FAKE_NOISE=1, HANDOVER_H_STEPS=15)
+    assert r.returncode == 1, r.stderr
+    err = r.stderr
+    assert "launch line 25" in err and "launch line 6" in err and "launch line 5\n" not in err   # the last 20 only
+    assert "serial line 8" in err and "serial line 4" in err and "serial line 3" not in err         # the last 5 only
+    assert err.index("serial line 8") < err.index("H did not answer")                              # evidence first, then the refusal
+    last = err.strip().splitlines()[-1]
+    assert "launch.log" not in last and str(h.sdir / "handover-h") not in last                      # no pointer to a file that is gone
+    assert not (h.sdir / "handover-h").exists()
