@@ -253,14 +253,39 @@ data_volume_launch_id() { # launch id of the build we are about to start: <host_
   python3 -c 'import hashlib,sys; print(hashlib.sha256((":".join(sys.argv[1:4])).encode()).hexdigest())' \
     "$EXPECTED" "$SEALED_DATA_POLICY" "$1"
 }
-data_volume_owner_id() { # the launch id in data.raw's token, or empty
+data_volume_owner_id() { # the launch id in data.raw's token, or empty. $1 = the new build's launch id
+  # Owner = ANY entry of the token's slots map (after a key handover the successor's key sits in
+  # slot "1"). When one entry is the new build's id, that id is printed; otherwise slot "0"'s id,
+  # as before (it only goes into the message). A token with one slot gives the same answer as before.
   cryptsetup token export --token-id 0 "$SEALED_DIR/data.raw" 2>/dev/null | python3 -c 'import json,sys
 try:
     t=json.load(sys.stdin)
-    print(t.get("slots",{}).get("0",{}).get("launch_id","") if t.get("type")=="cathedral-sealed-data" else "")
+    if t.get("type")!="cathedral-sealed-data":
+        print("")
+    else:
+        slots=t.get("slots",{})
+        want=sys.argv[1]
+        hit=[v["launch_id"] for v in slots.values() if isinstance(v,dict) and isinstance(v.get("launch_id"),str) and v["launch_id"]==want] if want else []
+        print(want if hit else slots.get("0",{}).get("launch_id",""))
 except Exception:
-    print("")' 2>/dev/null || true
+    print("")' "${1:-}" 2>/dev/null || true
 }
+# SEALED_HANDOVER_BLOB_FILE for launch-guest.sh, which reads the installed sealed.env: set the one
+# line there (replace an old one), same mode and owner as that file. It is removed again by
+# data_volume_handover_blob_clear (this task: after the new build's measurement matches).
+data_volume_handover_blob_set() { # $1 = blob file
+  local env=$SEALED_DIR/sealed.env tmp
+  tmp=$(mktemp "$SEALED_DIR/.sealed.env.XXXXXX") || return 1
+  { grep -v '^SEALED_HANDOVER_BLOB_FILE=' "$env" || true; printf 'SEALED_HANDOVER_BLOB_FILE=%q\n' "$1"; } > "$tmp" \
+    && chmod --reference="$env" "$tmp" && mv -f "$tmp" "$env" || { rm -f "$tmp"; return 1; }
+}
+data_volume_handover_blob_clear() {
+  local env=$SEALED_DIR/sealed.env tmp
+  tmp=$(mktemp "$SEALED_DIR/.sealed.env.XXXXXX") || return 1
+  { grep -v '^SEALED_HANDOVER_BLOB_FILE=' "$env" || true; } > "$tmp" \
+    && chmod --reference="$env" "$tmp" && mv -f "$tmp" "$env" || { rm -f "$tmp"; return 1; }
+}
+HANDOVER_USED=0
 data_volume_new_build() {
   { [ "${SEALED_DATA_GIB:-0}" != 0 ] && [ -f "$SEALED_DIR/data.raw" ]; } || return 0
   local new_hd_b64 new_hd_hex new_id owner_id choice
@@ -270,14 +295,20 @@ data_volume_new_build() {
     echo "sealed: cryptsetup is not installed on this host, so the owner token of $SEALED_DIR/data.raw cannot be read. Nothing was changed and no reset or keep choice is asked. Install it (apt-get install cryptsetup-bin) and re-run." >&2
     exit 1
   }
+  choice=""
+  [ -f "$SEALED_DIR/data-on-new-build" ] && choice=$(tr -d ' \r\n' < "$SEALED_DIR/data-on-new-build")
+  # handover needs a blob that is a file. Checked here, before launch-guest.sh, which would stop on the
+  # same bad name with its own two lines. Any other choice (or none) goes on exactly as before.
+  if [ "$choice" = handover ] && { [ -z "${SEALED_HANDOVER_BLOB_FILE:-}" ] || [ ! -f "$SEALED_HANDOVER_BLOB_FILE" ]; }; then
+    echo "sealed: choice handover needs SEALED_HANDOVER_BLOB_FILE to name an existing file; nothing was changed." >&2
+    exit 1
+  fi
   new_hd_b64=$(LAUNCH_PRINT_HOST_DATA=1 "$SEALED_DIR/launch-guest.sh" "$SEALED_DIR/sealed.env") \
     || { echo "sealed: could not compute the new build's HOST_DATA (launch-guest.sh)" >&2; exit 1; }
   new_hd_hex=$(python3 -c 'import base64,sys;print(base64.b64decode(sys.argv[1]).hex())' "$new_hd_b64")
   new_id=$(data_volume_launch_id "$new_hd_hex")
-  owner_id=$(data_volume_owner_id)
+  owner_id=$(data_volume_owner_id "$new_id")
   [ -n "$owner_id" ] && [ "$owner_id" = "$new_id" ] && return 0   # same launch identity: the new build opens it
-  choice=""
-  [ -f "$SEALED_DIR/data-on-new-build" ] && choice=$(tr -d ' \r\n' < "$SEALED_DIR/data-on-new-build")
   case "$choice" in
     reset)
       if [ -f "$SEALED_DIR/data.raw.prev" ] && [ "${SEALED_DATA_OVERWRITE_PREV:-0}" != 1 ]; then
@@ -295,6 +326,15 @@ data_volume_new_build() {
       mv -f "$SEALED_DIR/data.raw" "$SEALED_DIR/data.raw.prev"
       DATA_RESET=1
       log "data volume: new launch identity; the owner's volume is now data.raw.prev (only that build opens it); the new build starts empty. data.raw.prev is restored if this roll is not confirmed."
+      ;;
+    handover)
+      # The new build starts on the same data.raw with the handover blob: no reset, no data.raw.prev.
+      # The blob is named by SEALED_HANDOVER_BLOB_FILE (this env file or the caller's environment); checked above.
+      data_volume_handover_blob_set "$SEALED_HANDOVER_BLOB_FILE" \
+        || { echo "sealed: could not write SEALED_HANDOVER_BLOB_FILE into $SEALED_DIR/sealed.env; nothing else was changed." >&2; exit 1; }
+      HANDOVER_USED=1
+      rm -f "$SEALED_DIR/data-on-new-build"
+      log "data volume: handover; the new build starts on the same data.raw with the handover blob (no reset, no data.raw.prev)"
       ;;
     keep)
       rm -f "$SEALED_DIR/data-on-new-build"
@@ -326,6 +366,11 @@ if [ "$GOT" = "$EXPECTED" ]; then
   # The roll is confirmed: keep the new (empty) data volume and leave the owner's
   # volume as data.raw.prev for the operator to remove once the new build is good.
   DATA_ROLL_OK=1
+  # A handover's blob line is for this one boot; a later start must not read it again.
+  if [ "$HANDOVER_USED" = 1 ]; then
+    data_volume_handover_blob_clear && log "data volume: handover confirmed; SEALED_HANDOVER_BLOB_FILE removed from sealed.env" \
+      || log "data volume: handover confirmed, but SEALED_HANDOVER_BLOB_FILE could not be removed from $SEALED_DIR/sealed.env; remove that line"
+  fi
   [ "$DATA_RESET" = 1 ] && log "data volume: reset confirmed; the previous owner's volume is kept at $SEALED_DIR/data.raw.prev (remove it when the new build is vouched for)"
   # A dedicated machine's HOST_DATA names its owner: add it to the broker's sealed_host_data.
   log "$(python3 -c 'import json,sys;b=json.load(open(sys.argv[1]))["binding"];print("tenancy", b.get("tenancy"), "host_data", b["host_data"])' "$ATT")"

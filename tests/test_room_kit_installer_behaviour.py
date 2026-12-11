@@ -355,7 +355,8 @@ class FakeHost:
             "ROOM_DESTDIR": str(self.root), "FAKE_LOG": str(self.log), "FAKE_STATE": str(self.state),
             "FAKE_WWW": str(self.www), "FAKE_API_KEY": KEY, **(env or {}),
         }
-        return subprocess.run([BASH, "-x", str(script), *args], capture_output=True, text=True, check=False, env=full_env, timeout=600)
+        trace = [] if (env or {}).get("FAKE_NO_XTRACE") else ["-x"]  # a side-by-side output comparison runs without it
+        return subprocess.run([BASH, *trace, str(script), *args], capture_output=True, text=True, check=False, env=full_env, timeout=600)
 
     def calls(self, prefix: str = "") -> list[str]:
         return [ln for ln in self.log.read_text().splitlines() if ln.startswith(prefix)]

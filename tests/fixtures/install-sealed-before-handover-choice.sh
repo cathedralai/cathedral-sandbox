@@ -1,0 +1,357 @@
+#!/bin/bash
+# Room kit, sealed mode: make this host run ONE sealed hotel (an AMD SEV-SNP
+# guest with the room kit inside). Called as: install.sh --sealed sealed.env
+#   1. assess: SEV-SNP on, free SNP ASIDs, free disk after the scratch and data disks
+#   2. host packages: QEMU (SNP), OVMF AmdSev, mmdebstrap, zstd, cpio
+#   3. build the measured guest (build-guest.sh) and compute the expected
+#      launch measurement (sev-snp-measure, pinned, in a venv)
+#   4. unit room-sealed-<name>.service: host link (host-net.sh) + QEMU
+#   5. start, wait for the guest's attestation, save it, compare measurements
+# The host Docker daemon and other guests are not touched.
+set -euo pipefail
+umask 022
+KIT=$(cd "$(dirname "$0")/.." && pwd)
+ENV_FILE=$(readlink -f "${1:?usage: install-sealed.sh sealed.env}")
+# shellcheck disable=SC1090
+source "$ENV_FILE"
+# shellcheck disable=SC1091
+source "$KIT/sealed/guest-constants.sh"
+# shellcheck disable=SC1091
+source "$KIT/sealed/host-lock.sh"
+log() { echo "[sealed] $*"; }
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+# Same cap as launch-guest.sh and guest-boot.sh, checked before the image build.
+[[ "${SEALED_NAME:-}" =~ ^[a-z0-9][a-z0-9-]{0,58}$ ]] || { echo "SEALED_NAME must match ^[a-z0-9][a-z0-9-]{0,58}$ (59 bytes max)" >&2; exit 1; }
+UNIT=room-sealed-$SEALED_NAME.service
+SNP_MEASURE_VERSION=0.0.12
+
+# ---------------------------------------------------------------- 1. assess
+[ "$(cat /sys/module/kvm_amd/parameters/sev_snp 2>/dev/null)" = Y ] || { echo "SEV-SNP is not enabled in kvm_amd" >&2; exit 1; }
+[ -c /dev/sev ] || { echo "/dev/sev missing" >&2; exit 1; }
+if [ "${SEALED_MINER:-0}" = 1 ]; then
+  # Miner hotel: the host holds no hotel key; the control plane installs one in the guest.
+  [ -n "${SEALED_HOTEL_KEY_INSTALL_SIGNERS:-}" ] || { echo "SEALED_MINER=1 needs SEALED_HOTEL_KEY_INSTALL_SIGNERS (the control plane install keys)" >&2; exit 1; }
+else
+  [ -r "$SEALED_API_KEY_FILE" ] || { echo "hotel key file $SEALED_API_KEY_FILE missing (the kit does not make keys)" >&2; exit 1; }
+fi
+# Dedicated machine: the owner's raw 32-byte Ed25519 public key (launch-guest.sh).
+if [ -n "${SEALED_OWNER_PUBKEY_FILE:-}" ]; then
+  [ "$(stat -c %s "$SEALED_OWNER_PUBKEY_FILE" 2>/dev/null)" = 32 ] || { echo "SEALED_OWNER_PUBKEY_FILE $SEALED_OWNER_PUBKEY_FILE must hold the 32 raw bytes of an Ed25519 public key" >&2; exit 1; }
+fi
+# Bootstrap digest (AB#963): checked before the build so a typo never becomes a dark guest.
+if [ -n "${SEALED_BOOTSTRAP_SHA256:-}" ]; then
+  [ -n "${SEALED_OWNER_PUBKEY_FILE:-}" ] || { echo "SEALED_BOOTSTRAP_SHA256 needs SEALED_OWNER_PUBKEY_FILE" >&2; exit 1; }
+  [[ "$SEALED_BOOTSTRAP_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "SEALED_BOOTSTRAP_SHA256 must be 64 lowercase hex digits (owner_sign.py --bootstrap-digest)" >&2; exit 1; }
+fi
+# >>> host lock
+# One kit or custom guest lifecycle step per host at a time (AB#1008; spec r9 5.3), taken before the
+# first host change and held to the end. Under a roll's host step this checks the roll's lock
+# instead of taking a second one. While a custom guest holds this hotel (5.10) nothing here runs:
+# its return starts the kit itself, never through this installer (11.6).
+snp_lock_take install-sealed install-sealed "$SEALED_NAME" - - || exit 1
+trap snp_lock_release EXIT
+if HOLD=$(snp_hold_marker "$SEALED_DIR"); then
+  echo "custom_guest_held: launch=${HOLD#* } state=${HOLD%% *}: a custom guest holds $SEALED_NAME ($SEALED_DIR/custom-guest.hold). install-sealed.sh changes nothing until its return finishes." >&2
+  exit 1
+fi
+# <<< host lock
+# Several guests on one host (AB#432): a /30 another interface or hotel uses,
+# or a move of this hotel's link while its guest runs, stops here: before the
+# 10 to 20 minute build and before any installed file changes.
+"$KIT/sealed/host-net.sh" clash "$ENV_FILE" || exit 1
+mkdir -p "$SEALED_DIR/images" "$SEALED_DIR/run"
+FREE_GIB=$(( $(df -B1 --output=avail "$SEALED_DIR" | tail -1) / 1073741824 ))
+HAVE_GIB=0; [ -f "$SEALED_DIR/scratch.raw" ] && HAVE_GIB=$(( $(du -B1 "$SEALED_DIR/scratch.raw" | cut -f1) / 1073741824 ))
+DATA_GIB=${SEALED_DATA_GIB:-0}
+HAVE_DATA_GIB=0; [ -f "$SEALED_DIR/data.raw" ] && HAVE_DATA_GIB=$(( $(du -B1 "$SEALED_DIR/data.raw" | cut -f1) / 1073741824 ))
+LEFT=$(( FREE_GIB - (SEALED_SCRATCH_GIB - HAVE_GIB) - (DATA_GIB - HAVE_DATA_GIB) ))
+log "free ${FREE_GIB} GiB; after a full ${SEALED_SCRATCH_GIB} GiB scratch and ${DATA_GIB} GiB data disk: ${LEFT} GiB (minimum ${SEALED_MIN_HOST_FREE_GIB})"
+[ "$LEFT" -ge "$SEALED_MIN_HOST_FREE_GIB" ] || { echo "not enough disk: lower SEALED_SCRATCH_GIB or SEALED_DATA_GIB" >&2; exit 1; }
+# Host image cache (SEALED_ROOM_IMAGE_CACHE=1, image-cache.sh): it never takes the host under the
+# floor above (its guard shrinks or stops it), so it is not a reason to refuse an install. Say
+# when the full cap does not fit beside the floor: the cache then stays smaller than its cap.
+CACHE_CAP_GIB=${SEALED_IMAGE_CACHE_CAP_GIB:-200}
+[[ "$CACHE_CAP_GIB" =~ ^[1-9][0-9]{0,4}$ ]] || CACHE_CAP_GIB=200  # image-cache.sh refuses a bad value itself
+if [ "${SEALED_ROOM_IMAGE_CACHE:-0}" = 1 ] && [ "$LEFT" -lt $(( SEALED_MIN_HOST_FREE_GIB + CACHE_CAP_GIB )) ]; then
+  log "image cache: ${LEFT} GiB left after the disks is under the floor plus the $CACHE_CAP_GIB GiB cap; the cache guard keeps it smaller"
+fi
+MEM_FREE_GIB=$(( $(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 1048576 ))
+systemctl is-active -q "$UNIT" || [ "$MEM_FREE_GIB" -gt $(( SEALED_MEM_GIB + 32 )) ] || { echo "only ${MEM_FREE_GIB} GiB RAM available" >&2; exit 1; }
+# The guest guard (sweeper spec PR 6): every running SNP guest at its declared size against what the
+# host can back, the KHO scratch and zone min left out. It runs whether the unit is active or not.
+# Warn only unless /etc/cathedral/snp-guest-guard.enforce exists: then a larger kit on a full host
+# stops here, and a roll that does not grow the kit passes with a warning. Warn only, even a check
+# that fails to run never stops an install.
+if MEM_CHECK=$(python3 -I "$KIT/vm/vm_capacity.py" check-kit-memory "$ENV_FILE"); then
+  log "memory: $MEM_CHECK"
+elif [ -e "${VM_CAPACITY_ROOT:-}/etc/cathedral/snp-guest-guard.enforce" ]; then
+  exit 1
+else
+  log "memory: the guest guard check failed; warn only, the install goes on"
+fi
+# Customer VMs on this host (AB#999, VM spec r2 section 9): with the VM host switch on, the disk and
+# memory checks also count every VM and every other kit, and this kit's sizes are recorded in the
+# host ledger, under its capacity lock, before the build. Without the switch nothing here runs.
+# One install of a kit at a time: this install holds the kit's install lock (fd 8) from here to
+# its exit, so the env it copies is the env its guest runs, and its confirmed commit drops every
+# open record of the kit. A second install of the kit stops at once. VM_LEDGER_ID is this
+# install's record; on any exit without the commit it stays (the env may already be copied).
+VM_LEDGER_ID=""
+VM_LEDGER_COMMITTED=0
+VM_LEDGER_COMMIT_FAILED=0
+KIT_INSTALL_LOCK=""
+vm_ledger_on_exit() {
+  if [ -n "$VM_LEDGER_ID" ] && [ "$VM_LEDGER_COMMIT_FAILED" = 1 ]; then
+    echo "sealed: VM host ledger: commit failed for install $VM_LEDGER_ID of $SEALED_NAME (the guest was verified); the kit's records stay until a confirmed install of $SEALED_NAME (vm-ctl.sh capacity lists them)" >&2
+  elif [ -n "$VM_LEDGER_ID" ] && [ "$VM_LEDGER_COMMITTED" != 1 ]; then
+    echo "sealed: VM host ledger: install $VM_LEDGER_ID of $SEALED_NAME was not confirmed; its record stays until a confirmed install of $SEALED_NAME (vm-ctl.sh capacity lists it)" >&2
+  fi
+  # Unlock, not only close: a process this install started may still hold the descriptor.
+  [ -z "$KIT_INSTALL_LOCK" ] || flock -u 8 2>/dev/null || true
+}
+if [ -e "${VM_CAPACITY_ROOT:-}/etc/cathedral/snp-vm-host.json" ]; then
+  trap 'vm_ledger_on_exit; snp_lock_release' EXIT
+  KIT_INSTALL_LOCK="${VM_CAPACITY_ROOT:-}/run/lock/cathedral-kit-$SEALED_NAME.install.lock"
+  mkdir -p "${KIT_INSTALL_LOCK%/*}"
+  exec 8>"$KIT_INSTALL_LOCK"
+  if ! flock -n 8; then
+    echo "sealed: another install of $SEALED_NAME is running on this host (it holds $KIT_INSTALL_LOCK); this one stops. Re-run it after that install has finished." >&2
+    exit 1
+  fi
+  VM_LEDGER_ID=$(python3 -I "$KIT/vm/vm_capacity.py" assess-kit "$ENV_FILE") || exit 1
+fi
+
+# ---------------------------------------------------------------- 2. host packages
+need=()
+command -v qemu-system-x86_64 >/dev/null || need+=(qemu-system-x86)
+[ -f "$SEALED_OVMF" ] || need+=(ovmf)
+command -v mmdebstrap >/dev/null || need+=(mmdebstrap)
+command -v zstd >/dev/null || need+=(zstd)
+command -v cpio >/dev/null || need+=(cpio)
+python3 -c 'import venv' 2>/dev/null && python3 -c 'import ensurepip' 2>/dev/null || need+=(python3-venv)
+# The roll guard reads the data volume's owner token on the host (data_volume_owner_id).
+{ [ "${SEALED_DATA_GIB:-0}" = 0 ] || command -v cryptsetup >/dev/null; } || need+=(cryptsetup-bin)
+if [ ${#need[@]} -gt 0 ]; then
+  log "apt install ${need[*]}"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "${need[@]}"
+fi
+# An apt upgrade must never restart this host's guests (2 Dec 2026: 46 rooms ended). Sourced here, after the
+# host lock and the custom guest refusal, so a refused install changes nothing.
+# shellcheck disable=SC1091
+source "$KIT/lib/needrestart-conf.sh"
+write_needrestart_conf || { echo "could not write the needrestart config" >&2; exit 1; }
+qemu-system-x86_64 -object help | grep -qx '  sev-snp-guest' || { echo "this QEMU has no sev-snp-guest" >&2; exit 1; }
+# Not every release ships the AmdSev build in the ovmf package. Check before
+# the 10 to 20 minute guest build, not after it.
+[ -f "$SEALED_OVMF" ] || { echo "no AmdSev firmware at $SEALED_OVMF after apt; install ovmf-amdsev or set SEALED_OVMF" >&2; exit 1; }
+
+# ---------------------------------------------------------------- 3. build + expected measurement
+PREV_IMG=$(readlink -f "$SEALED_DIR/images/current" 2>/dev/null || true)
+if [ "${SEALED_SKIP_BUILD:-0}" != 1 ] || [ ! -e "$SEALED_DIR/images/current" ]; then
+  "$KIT/sealed/build-guest.sh" "$ENV_FILE"
+fi
+IMG=$(readlink -f "$SEALED_DIR/images/current")
+[ -x "$SEALED_DIR/venv/bin/sev-snp-measure" ] || {
+  python3 -m venv "$SEALED_DIR/venv"
+  "$SEALED_DIR/venv/bin/pip" install -q "sev-snp-measure==$SNP_MEASURE_VERSION"
+}
+EXPECTED=$("$SEALED_DIR/venv/bin/sev-snp-measure" --mode snp --vcpus "$SEALED_VCPUS" --vcpu-type "$SEALED_CPU_MODEL" \
+  --ovmf "$IMG/OVMF.amdsev.fd" --kernel "$IMG/vmlinuz" --initrd "$IMG/initrd.cpio.zst" --append "$(cat "$IMG/cmdline")")
+echo "$EXPECTED" > "$IMG/expected-measurement"
+log "expected measurement $EXPECTED"
+
+# ---------------------------------------------------------------- 4. unit
+install -m 0755 "$KIT/sealed/host-net.sh" "$KIT/sealed/launch-guest.sh" "$KIT/sealed/sealed-guest-ctl.sh" -t "$SEALED_DIR/"
+# Host image cache before the guest starts: host-net.sh opens its ports and the guest's measured
+# room.env names it. A failure here never stops the install: the guest then pulls as before.
+if [ "${SEALED_ROOM_IMAGE_CACHE:-0}" = 1 ]; then
+  "$KIT/sealed/image-cache.sh" install "$ENV_FILE" \
+    || log "image cache: install FAILED; the hotel still installs and pulls every image as before (see the lines above)"
+fi
+install -m 0644 "$KIT/sealed/guest-constants.sh" "$KIT/sealed/host-lock.sh" -t "$SEALED_DIR/"
+# A rerun may pass the installed copy itself.
+[ "$ENV_FILE" -ef "$SEALED_DIR/sealed.env" ] || install -m 0600 "$ENV_FILE" "$SEALED_DIR/sealed.env"
+"$KIT/sealed/write-units.sh" "$SEALED_DIR/sealed.env"
+systemctl enable -q --now "${UNIT%.service}-net.timer"
+
+# ---------------------------------------------------------------- 5. start and check
+# A restart ends every room in the guest (a new guest, a new measurement
+# unless the build was skipped). Refuse while rooms are live.
+# Locked hotels (/etc/cathedral/restart-lock-<name>.env) go through sealed-guest-ctl
+# and never honour SEALED_RESTART_WITH_ROOMS.
+SEALED_CTL=${SEALED_CTL:-$KIT/sealed/sealed-guest-ctl.sh}
+sealed_hotel_locked() { [ -f "${ROOM_DESTDIR:-}/etc/cathedral/restart-lock-$SEALED_NAME.env" ]; }
+sealed_guest_ctl() { "$SEALED_CTL" "$SEALED_NAME" "$1"; }
+sealed_unit() {
+  # $1 = stop | restart | disable-now
+  if sealed_hotel_locked; then
+    sealed_guest_ctl "$1"
+  else
+    case "$1" in
+      stop) systemctl stop "$UNIT" ;;
+      restart) systemctl restart "$UNIT" ;;
+      disable-now) systemctl disable --now "$UNIT" ;;
+      *) echo "sealed: sealed_unit: bad action $1" >&2; exit 2 ;;
+    esac
+  fi
+}
+refuse_sealed_restart_with_rooms() {
+  systemctl is-active -q "$UNIT" || return 0
+  if sealed_hotel_locked; then
+    if [ "${SEALED_RESTART_WITH_ROOMS:-0}" = 1 ]; then
+      echo "sealed: SEALED_RESTART_WITH_ROOMS is refused on a locked hotel ($SEALED_NAME)" >&2
+      exit 1
+    fi
+    sealed_guest_ctl check || exit 1
+    return 0
+  fi
+  [ "${SEALED_RESTART_WITH_ROOMS:-0}" = 1 ] && return 0
+  if [ "${SEALED_MINER:-0}" = 1 ]; then
+    # The host holds no hotel key, and the guest's plain HTTP port answers
+    # nothing but the attestation, so the host cannot count rooms.
+    echo "sealed: miner hotel: the host holds no hotel key, so live rooms cannot be counted; drain the hotel through the control plane, then set SEALED_RESTART_WITH_ROOMS=1" >&2
+    exit 1
+  fi
+  local live
+  live=$(curl -fsS -m 10 -H @<(printf 'Authorization: Bearer %s\n' "$(tr -d ' \r\n' < "$SEALED_API_KEY_FILE")") \
+    "http://$SEALED_GUEST_IP:18090/v1/sandboxes" 2>/dev/null | python3 -c 'import json,sys;print(len(json.load(sys.stdin).get("sandboxes",[])))' 2>/dev/null || echo "?")
+  if [ "$live" = "?" ]; then
+    echo "sealed: the hotel API on $SEALED_GUEST_IP did not answer, so live rooms cannot be counted; set SEALED_RESTART_WITH_ROOMS=1 to go on" >&2
+    exit 1
+  fi
+  if [ "$live" -gt 0 ]; then
+    echo "sealed: $live live room(s); a restart ends them with no delete receipt. Wait, or set SEALED_RESTART_WITH_ROOMS=1." >&2
+    exit 1
+  fi
+}
+# The data volume's key is bound to the build's launch identity (measurement,
+# policy and HOST_DATA), so a new build cannot open the volume an older build
+# made. Decide ownership from the launch identity recorded in the volume's own
+# LUKS token, not a side file, and never drop or strand workspaces without the
+# operator saying which (docs/SEALED_DATA_VOLUME.md).
+SEALED_DATA_POLICY=0x30000   # must match the policy in launch-guest.sh
+DATA_RESET=0
+DATA_ROLL_OK=0
+data_volume_restore_on_exit() {
+  # A reset roll is reversible until the new build's measurement checks: stop the
+  # guest, discard the fresh empty volume, and put the owner's volume back.
+  if [ "$DATA_RESET" = 1 ] && [ "$DATA_ROLL_OK" = 0 ] && [ -f "$SEALED_DIR/data.raw.prev" ]; then
+    sealed_unit stop 2>/dev/null || true
+    rm -f "$SEALED_DIR/data.raw"
+    mv -f "$SEALED_DIR/data.raw.prev" "$SEALED_DIR/data.raw"
+    log "data volume: roll not confirmed; restored the owner's volume from data.raw.prev"
+  fi
+}
+# The owner record goes last, just before the lock is released with this process. With the VM
+# host ledger, its exit step runs before that, after the volume is back.
+if [ -n "${VM_LEDGER_ID:-}" ]; then
+  trap 'data_volume_restore_on_exit; vm_ledger_on_exit; snp_lock_release' EXIT
+else
+  trap 'data_volume_restore_on_exit; snp_lock_release' EXIT
+fi
+data_volume_launch_id() { # launch id of the build we are about to start: <host_data hex>
+  python3 -c 'import hashlib,sys; print(hashlib.sha256((":".join(sys.argv[1:4])).encode()).hexdigest())' \
+    "$EXPECTED" "$SEALED_DATA_POLICY" "$1"
+}
+data_volume_owner_id() { # the launch id in data.raw's token, or empty
+  cryptsetup token export --token-id 0 "$SEALED_DIR/data.raw" 2>/dev/null | python3 -c 'import json,sys
+try:
+    t=json.load(sys.stdin)
+    print(t.get("slots",{}).get("0",{}).get("launch_id","") if t.get("type")=="cathedral-sealed-data" else "")
+except Exception:
+    print("")' 2>/dev/null || true
+}
+data_volume_new_build() {
+  { [ "${SEALED_DATA_GIB:-0}" != 0 ] && [ -f "$SEALED_DIR/data.raw" ]; } || return 0
+  local new_hd_b64 new_hd_hex new_id owner_id choice
+  # Without the binary the owner id would read as empty, which looks like another build's volume and
+  # offers a reset that sets a readable customer volume aside. Stop before any choice instead.
+  command -v cryptsetup >/dev/null || {
+    echo "sealed: cryptsetup is not installed on this host, so the owner token of $SEALED_DIR/data.raw cannot be read. Nothing was changed and no reset or keep choice is asked. Install it (apt-get install cryptsetup-bin) and re-run." >&2
+    exit 1
+  }
+  new_hd_b64=$(LAUNCH_PRINT_HOST_DATA=1 "$SEALED_DIR/launch-guest.sh" "$SEALED_DIR/sealed.env") \
+    || { echo "sealed: could not compute the new build's HOST_DATA (launch-guest.sh)" >&2; exit 1; }
+  new_hd_hex=$(python3 -c 'import base64,sys;print(base64.b64decode(sys.argv[1]).hex())' "$new_hd_b64")
+  new_id=$(data_volume_launch_id "$new_hd_hex")
+  owner_id=$(data_volume_owner_id)
+  [ -n "$owner_id" ] && [ "$owner_id" = "$new_id" ] && return 0   # same launch identity: the new build opens it
+  choice=""
+  [ -f "$SEALED_DIR/data-on-new-build" ] && choice=$(tr -d ' \r\n' < "$SEALED_DIR/data-on-new-build")
+  case "$choice" in
+    reset)
+      if [ -f "$SEALED_DIR/data.raw.prev" ] && [ "${SEALED_DATA_OVERWRITE_PREV:-0}" != 1 ]; then
+        echo "sealed: data.raw.prev already exists from an earlier reset roll. Save or remove it, or set SEALED_DATA_OVERWRITE_PREV=1 to overwrite it." >&2
+        exit 1
+      fi
+      # VM host (AB#999): data.raw.prev keeps its blocks while a fresh data.raw grows, so reserve
+      # both in the host ledger before anything moves. A refusal here leaves the volume and the
+      # running guest as they are.
+      if [ -n "${VM_LEDGER_ID:-}" ]; then
+        python3 -I "$KIT/vm/vm_capacity.py" assess-kit --install-id "$VM_LEDGER_ID" --data-reset "$ENV_FILE" \
+          >/dev/null || exit 1
+      fi
+      rm -f "$SEALED_DIR/data-on-new-build"
+      mv -f "$SEALED_DIR/data.raw" "$SEALED_DIR/data.raw.prev"
+      DATA_RESET=1
+      log "data volume: new launch identity; the owner's volume is now data.raw.prev (only that build opens it); the new build starts empty. data.raw.prev is restored if this roll is not confirmed."
+      ;;
+    keep)
+      rm -f "$SEALED_DIR/data-on-new-build"
+      log "data volume: new launch identity; data.raw kept, the new build cannot open it, so workspaces stay on the scratch disk (state locked in health) until a reset or a rekey"
+      ;;
+    *)
+      echo "sealed: the new build cannot open the data volume its current owner made (launch identity ${owner_id:-unknown} vs $new_id): its workspaces would not come back." >&2
+      echo "sealed: write the choice to $SEALED_DIR/data-on-new-build (one line), then re-run: reset (set the owner's volume aside as data.raw.prev and start empty) or keep (leave it; workspaces on the scratch disk until a reset or a rekey). The file is consumed by the run that uses it." >&2
+      exit 1
+      ;;
+  esac
+}
+refuse_sealed_restart_with_rooms
+data_volume_new_build
+sealed_unit restart
+log "guest starting; serial log $SEALED_DIR/run/serial.log"
+ATT=$SEALED_DIR/run/attestation.json
+rm -f "$ATT"
+for _ in $(seq 180); do
+  if curl -fsS -m 5 -o "$ATT.part" "http://$SEALED_GUEST_IP:18090/room/attestation" 2>/dev/null; then mv "$ATT.part" "$ATT"; break; fi
+  systemctl is-active -q "$UNIT" || { echo "guest stopped; see journalctl -u $UNIT and the serial log" >&2; exit 1; }
+  sleep 5
+done
+[ -f "$ATT" ] || { echo "no attestation after 15 min; see the serial log" >&2; exit 1; }
+GOT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["binding"]["measurement"])' "$ATT")
+cp "$ATT" "$IMG/attestation-$(date -u +%Y%m%dT%H%M%SZ).json"
+if [ "$GOT" = "$EXPECTED" ]; then
+  log "measurement matches the build: $GOT"
+  # The roll is confirmed: keep the new (empty) data volume and leave the owner's
+  # volume as data.raw.prev for the operator to remove once the new build is good.
+  DATA_ROLL_OK=1
+  [ "$DATA_RESET" = 1 ] && log "data volume: reset confirmed; the previous owner's volume is kept at $SEALED_DIR/data.raw.prev (remove it when the new build is vouched for)"
+  # A dedicated machine's HOST_DATA names its owner: add it to the broker's sealed_host_data.
+  log "$(python3 -c 'import json,sys;b=json.load(open(sys.argv[1]))["binding"];print("tenancy", b.get("tenancy"), "host_data", b["host_data"])' "$ATT")"
+  # Boot the guest again at the next host start (an unattended reboot left
+  # sealed guests off until a manual start). Only a verified image is enabled.
+  systemctl enable -q "$UNIT"
+  # VM host (AB#999): the new guest runs from the current sealed.env, which no other install can
+  # have changed (this one holds the kit's install lock), so every open record of the kit goes:
+  # this install's and any a failed install left. A failed commit keeps them (the exit step logs it).
+  if [ -n "${VM_LEDGER_ID:-}" ]; then
+    python3 -I "$KIT/vm/vm_capacity.py" commit-kit --install-id "$VM_LEDGER_ID" "$SEALED_DIR/sealed.env" \
+      && VM_LEDGER_COMMITTED=1 \
+      || VM_LEDGER_COMMIT_FAILED=1
+  fi
+else
+  # Do not serve a guest the operator cannot vouch for, and do not boot it
+  # again at the next host start. The previous image is current again.
+  log "MEASUREMENT DIFFERS: report $GOT, build $EXPECTED"
+  sealed_unit disable-now >/dev/null 2>&1 || true
+  [ -n "$PREV_IMG" ] && [ "$PREV_IMG" != "$IMG" ] && ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"
+  # The EXIT trap restores the owner's data volume from data.raw.prev (it also
+  # covers the early exits above, which the old manual restore here did not).
+  exit 1
+fi
+if [ "${SEALED_MINER:-0}" = 1 ]; then
+  log "done. miner hotel: HTTPS https://$SEALED_GUEST_IP:${SEALED_MINER_TLS_PORT:-18443} (public port ${SEALED_MINER_PUBLIC_PORT:-9443}), tls_spki_sha256 $(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["binding"].get("tls_spki_sha256"))' "$ATT"), attestation $ATT"
+else
+  log "done. hotel API (receipts front) http://$SEALED_GUEST_IP:18090, attestation $ATT"
+fi
