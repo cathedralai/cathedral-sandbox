@@ -377,13 +377,36 @@ def test_settings_reader_names(monkeypatch):
         up.shutdown()
 
 
+def _flag_blocks(text, flag_re):
+    """(start, end) of every top-level `if [ "${FLAG:-0}" = 1 ]; then` ... `\\nfi\\n` block."""
+    import re
+    return [(m.start(), text.index("\nfi\n", m.start()) + 4)
+            for m in re.finditer(r'^if \[ "\$\{' + flag_re + r':-0\}" = 1 \]; then$', text, re.M)]
+
+
+def _occurrences(text, name):
+    out, i = [], text.find(name)
+    while i != -1:
+        out.append(i)
+        i = text.find(name, i + 1)
+    return out
+
+
 def test_install_sh_installs_the_route_modules_only_when_the_flag_is_on():
     text = (KIT / "install.sh").read_text(encoding="utf-8")
-    block = text[text.index('if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]'):]
-    block = block[: block.index("\nfi\n")]
-    for name in ("handover_challenge.py", "handover_approval.py", "handover_decide.py", "handover_route.py",
-                 "verify_receipts.py"):
-        assert name in block
+    mine = _flag_blocks(text, "ROOM_KEY_HANDOVER")
+    anyflag = _flag_blocks(text, "ROOM_[A-Z_]+")
+    assert len(mine) >= 2  # the short ROOM_KEYS block and the install block
+    inside = lambda pos, blocks: any(a <= pos < b for a, b in blocks)  # noqa: E731
+    for name in ("handover_challenge.py", "handover_approval.py", "handover_decide.py", "handover_route.py"):
+        hits = _occurrences(text, name)
+        assert any(inside(h, mine) for h in hits), name
+        assert all(inside(h, mine) for h in hits), name  # nowhere outside the flag blocks
+    # verify_receipts.py is shared with the VM signer and the attested reseal: it must be in a handover block,
+    # and every other mention must still sit behind some flag (never installed unconditionally).
+    hits = _occurrences(text, "verify_receipts.py")
+    assert any(inside(h, mine) for h in hits)
+    assert all(inside(h, anyflag) for h in hits)
 
 
 # ---- HOLD point 1, part 2a: the binding and the statement signature ride in the request
