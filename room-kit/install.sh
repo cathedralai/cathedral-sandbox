@@ -255,6 +255,8 @@ fi
 if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then
   # Key handover challenge (step 2B). Off: not installed, so the image stays as measured.
   install -m 0644 "$KIT/handover_challenge.py" "$ROOM_OPT/bin/handover_challenge.py"
+  # Key handover quiesce (step 2C-2b): stop and restore the room units. Off: not installed.
+  install -m 0755 "$KIT/sealed/sealed-data-quiesce.sh" "$ROOM_OPT/bin/sealed-data-quiesce.sh"
   # Key handover route (step 2C-2a): the decision, the approval check, the route and the AMD verifier they use.
   for f in handover_approval.py handover_decide.py handover_route.py verify_receipts.py; do
     install -m 0644 "$KIT/$f" "$ROOM_OPT/bin/$f"

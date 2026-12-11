@@ -79,3 +79,23 @@ def test_the_change_is_only_inside_the_marked_block():
     # the only other touch is the one variable in the receipts unit line
     assert text.count("$RECEIPTS_API_DEP=$ROOM_ID.service") == 1
     assert text.count("RECEIPTS_API_DEP") == 3
+
+
+QUIESCE = "sealed-data-quiesce.sh"
+
+
+def test_quiesce_script_is_not_installed_with_the_flag_off(tmp_path):
+    host = FakeHost(tmp_path)
+    proc = host.install(str(host.room_env()))
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-4000:]
+    assert not (host.opt / "bin" / QUIESCE).exists()
+    assert not any(QUIESCE in c for c in host.calls())
+
+
+def test_quiesce_script_is_installed_executable_with_the_flag_on(tmp_path):
+    host = FakeHost(tmp_path)
+    proc = host.install(str(host.room_env(**ON)))
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-4000:]
+    dst = host.opt / "bin" / QUIESCE
+    assert dst.read_bytes().split(b"\n", 1)[1] == (KIT / "sealed" / QUIESCE).read_bytes().split(b"\n", 1)[1]
+    assert dst.stat().st_mode & 0o777 == 0o755
