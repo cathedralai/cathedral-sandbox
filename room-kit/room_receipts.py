@@ -5977,6 +5977,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/room/hotel-key":
                 return self.reply(413, b'{"error":{"code":"install_too_large","message":"the request is too large"}}')
             return self.reply(401, b'{"error":"unauthorized"}')
+        if n > KEY_HANDOVER_MAX_BYTES and path == KEY_HANDOVER_ROUTE \
+                and getattr(self.server, "key_handover_route", None) is not None:
+            # The 256 KiB cap is checked before a byte is read; auth still comes first.
+            self.close_connection = True
+            if not self.authorized():
+                return self.reply(401, b'{"error":"unauthorized"}')
+            return self.reply(413, b'{"error":"too_large"}')
         if self.server.max_body and n > self.server.max_body:
             self.close_connection = True
             return self.reply(413, canonical({"error": {"code": "request_too_large",
@@ -6074,6 +6081,15 @@ class Handler(BaseHTTPRequestHandler):
             if nonce is None:
                 return self.reply(429, b'{"error":"challenge_limit"}')
             return self.reply(200, canonical({"nonce": nonce.hex(), "ttl": int(challenges.ttl)}))
+        handover = getattr(self.server, "key_handover_route", None)
+        if handover is not None and path == KEY_HANDOVER_ROUTE:
+            # Key handover step 2C-2a. Auth first, then the method, then the route's own checks.
+            if not self.authorized():
+                return self.reply(401, b'{"error":"unauthorized"}')
+            if self.command != "POST":
+                return self.reply(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
+            status, out = handover.handle(body)
+            return self.reply(status, canonical(out))
         if path == "/room/escape-plant-key":
             return self.handle_escape_plant_key(ledger)
         if path == "/room/escape-nonce":
@@ -8135,6 +8151,8 @@ def start_volumes(ledger, env):
 
 
 KEY_HANDOVER_CHALLENGE_ROUTE = "/handover/challenge"
+KEY_HANDOVER_ROUTE = "/handover"
+KEY_HANDOVER_MAX_BYTES = 256 * 1024
 
 
 def start_key_handover(env):
@@ -8144,6 +8162,39 @@ def start_key_handover(env):
     import handover_challenge  # installed beside this file; only imported when the flag is on
     print("room-receipts: key handover challenge route on", flush=True)
     return handover_challenge.ChallengeStore()
+
+
+def key_handover_settings(ledger, env):
+    """The handover route's settings, read when a request comes in. Any value missing: not ready (503)."""
+    def read():
+        import verify_receipts  # installed beside this file when the flag is on
+        binding = getattr(ledger, "binding", None) or {}
+        pubkey = (env.get("ROOM_KEY_HANDOVER_APPROVAL_PUBKEY") or "").strip()
+        raw_tcb = (env.get("ROOM_KEY_HANDOVER_MIN_TCB") or "").strip()
+        specs = [part.strip() for part in re.split(r"[;\s]+", raw_tcb) if part.strip()]
+        return {
+            "approval_pubkey": bytes.fromhex(pubkey) if re.fullmatch(r"[0-9a-f]{64}", pubkey) else b"",
+            "own_measurement": binding.get("measurement") if getattr(ledger, "sealed", False) else None,
+            "hotel": getattr(ledger, "hotel", None) if getattr(ledger, "sealed", False) else None,
+            "chip_id": binding.get("chip_id") if getattr(ledger, "sealed", False) else None,
+            "ark_sha256": PINNED_AMD_ARK_SHA256,
+            "min_tcb": verify_receipts.parse_min_tcb(specs) if specs else None,
+        }
+    return read
+
+
+def start_key_handover_route(env, store, ledger):
+    """POST /handover (step 2C-2a). None unless ROOM_KEY_HANDOVER=1 and its modules load. The wrap hook is
+    not built yet, so a request that passes every check answers 501 handover_wrap_not_built."""
+    if store is None:
+        return None
+    try:
+        import handover_route  # installed beside this file; only imported when the flag is on
+    except Exception as exc:  # noqa: BLE001 the challenge route and the hotel keep serving
+        print(f"room-receipts: key handover route NOT serving: {type(exc).__name__}", flush=True)
+        return None
+    print("room-receipts: key handover route on (wrap not built)", flush=True)
+    return handover_route.HandoverRoute(store, key_handover_settings(ledger, env))
 
 
 def start_data_successor(env):
@@ -8243,6 +8294,7 @@ def main() -> int:
     volumes = start_volumes(ledger, env)
     data_successor = start_data_successor(env)
     key_handover = start_key_handover(env)
+    key_handover_route = start_key_handover_route(env, key_handover, ledger)
     if room_report_wanted():
         if ledger.sealed:
             ledger.room_reports = RoomReports(env.get("ROOM_ROOM_ATTEST_DIR") or DEFAULT_ROOM_ATTEST_DIR, ledger,
@@ -8266,6 +8318,7 @@ def main() -> int:
         srv.volumes = volumes
         srv.data_successor = data_successor
         srv.key_handover = key_handover
+        srv.key_handover_route = key_handover_route
         if ledger.room_reports is not None:
             ledger.room_reports.start(srv.api_get)
             print(f"room-receipts: in-room reports on: {ledger.room_reports.root}/<room>/{ROOM_REPORT_SOCKET}",
@@ -8278,6 +8331,7 @@ def main() -> int:
     tls.volumes = volumes
     tls.data_successor = data_successor
     tls.key_handover = key_handover
+    tls.key_handover_route = key_handover_route
     if ledger.room_reports is not None:
         ledger.room_reports.start(tls.api_get)
     plain = Server((host, int(port)), *args, attestation_only=True)

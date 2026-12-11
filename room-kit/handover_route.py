@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Key-handover route logic (build step 2C-2a, branch feature/key-handover-challenge).
+
+POST /handover on the TLS + bearer side, only when ROOM_KEY_HANDOVER=1. room_receipts.py checks the
+bearer (401) and the method (405) first, then calls HandoverRoute.handle(body). No disk, no real key:
+the wrap is an injected hook, and the default hook answers 501 handover_wrap_not_built.
+
+Order inside handle():
+  1. one handover at a time: a second call while one runs gets 409 handover_busy
+  2. settings: if any is missing, 503 handover_not_ready, and decide() is never called
+  3. body: JSON object, at most 256 KiB, exactly the seven fields; anything else 400 bad_request
+  4. handover_decide.decide(); a refusal is 403 {"error": <code>} and one log line with the code only
+  5. "ok": hook(details, successor_pubkey, nonce) -> (status, doc), returned as is. The highest release
+     seen (RAM only) is raised only when the hook answers 200.
+
+Body fields: approval, approval_sig, boot_report, fresh_report (base64), certs (object with vcek, ask, ark
+as base64 DER, or null), successor_pubkey, nonce (hex).
+
+Settings (a callable that returns a dict, or None / a dict with a missing value for "not ready"). Where
+room_receipts.py reads each one:
+  approval_pubkey  env ROOM_KEY_HANDOVER_APPROVAL_PUBKEY (64 hex, measured room.env)
+  own_measurement  ledger.binding["measurement"]  (this boot's SNP report)
+  hotel            ledger.hotel                    (ROOM_HOTEL_NAME)
+  chip_id          ledger.binding["chip_id"]       (this boot's SNP report)
+  ark_sha256       room_receipts.PINNED_AMD_ARK_SHA256 (code, measured)
+  min_tcb          env ROOM_KEY_HANDOVER_MIN_TCB   (measured room.env, verify_receipts.parse_min_tcb)
+
+Nothing from the request (nonce, key, signature, report bytes) is ever logged or echoed. Never raises.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import threading
+from datetime import UTC, datetime
+
+import handover_decide
+
+MAX_BODY = 256 * 1024
+FIELDS = ("approval", "approval_sig", "boot_report", "fresh_report", "certs", "successor_pubkey", "nonce")
+CERT_FIELDS = ("vcek", "ask", "ark")
+SETTINGS = ("approval_pubkey", "own_measurement", "hotel", "chip_id", "ark_sha256", "min_tcb")
+
+BAD_REQUEST = (400, {"error": "bad_request"})
+NOT_READY = (503, {"error": "handover_not_ready"})
+BUSY = (409, {"error": "handover_busy"})
+TOO_LARGE = (413, {"error": "too_large"})
+FAILED = (500, {"error": "handover_failed"})
+
+
+def default_hook(details, successor_pubkey, nonce):
+    """2C-2b builds the real one (quiesce the volume, wrap its key). Until then: not built."""
+    return 501, {"error": "handover_wrap_not_built"}
+
+
+class _Bad(Exception):
+    pass
+
+
+def _no_dupes(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise _Bad
+        out[key] = value
+    return out
+
+
+def _b64(value) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise _Bad
+    try:
+        return base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        raise _Bad from None
+
+
+def _hex(value, size: int) -> bytes:
+    if not isinstance(value, str) or len(value) != size * 2:
+        raise _Bad
+    try:
+        return bytes.fromhex(value)
+    except ValueError:
+        raise _Bad from None
+
+
+def parse_body(body) -> dict:
+    """The seven fields decoded, or _Bad. Unknown or missing fields are refused."""
+    if not isinstance(body, (bytes, bytearray)) or len(body) > MAX_BODY:
+        raise _Bad
+    try:
+        doc = json.loads(bytes(body).decode("utf-8"), object_pairs_hook=_no_dupes)
+    except (ValueError, RecursionError):
+        raise _Bad from None
+    if not isinstance(doc, dict) or set(doc) != set(FIELDS):
+        raise _Bad
+    certs = doc["certs"]
+    if certs is not None:
+        if not isinstance(certs, dict) or not set(certs) <= set(CERT_FIELDS) \
+                or not all(isinstance(v, str) for v in certs.values()):
+            raise _Bad
+    return {
+        "approval_bytes": _b64(doc["approval"]),
+        "approval_sig": _b64(doc["approval_sig"]),
+        "boot_report": _b64(doc["boot_report"]),
+        "fresh_report": _b64(doc["fresh_report"]),
+        "certs": certs,  # a missing or empty bundle is decide()'s attestation_invalid, not a parse error
+        "successor_pubkey": _hex(doc["successor_pubkey"], 32),
+        "nonce": _hex(doc["nonce"], 32),
+    }
+
+
+class HandoverRoute:
+    def __init__(self, store, settings, hook=None, log=None, clock=None, decide=None):
+        self.store = store
+        self._settings = settings
+        self._hook = hook or default_hook
+        self._log = log or (lambda line: print(line, flush=True))
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._decide = decide or handover_decide.decide
+        self._busy = threading.Lock()
+        self.highest_release = 0  # RAM only; raised after a successful wrap
+
+    def _line(self, code: str) -> None:
+        try:
+            self._log(f"room-receipts: handover {code}")  # the code and nothing else
+        except Exception:  # noqa: BLE001 a broken log must not change the answer
+            pass
+
+    def _ready(self):
+        try:
+            got = self._settings()
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(got, dict):
+            return None
+        for name in SETTINGS:
+            if not got.get(name):
+                return None
+        if len(got["approval_pubkey"]) != 32 or not all(
+                isinstance(got[n], str) for n in ("own_measurement", "hotel", "chip_id")):
+            return None
+        return got
+
+    def handle(self, body):
+        """Return (status, doc). Auth and method are the caller's job."""
+        if not self._busy.acquire(blocking=False):
+            self._line("handover_busy")
+            return BUSY
+        try:
+            return self._run(body)
+        except Exception:  # noqa: BLE001 fail closed; the answer names no detail
+            self._line("handover_failed")
+            return FAILED
+        finally:
+            self._busy.release()
+
+    def _run(self, body):
+        settings = self._ready()
+        if settings is None:
+            self._line("handover_not_ready")
+            return NOT_READY
+        if isinstance(body, (bytes, bytearray)) and len(body) > MAX_BODY:
+            self._line("too_large")
+            return TOO_LARGE
+        try:
+            req = parse_body(body)
+        except _Bad:
+            self._line("bad_request")
+            return BAD_REQUEST
+        code, details = self._decide(
+            req["approval_bytes"], req["approval_sig"], settings["approval_pubkey"],
+            settings["own_measurement"], settings["hotel"], settings["chip_id"], self.highest_release,
+            req["boot_report"], req["fresh_report"], req["certs"], req["successor_pubkey"], req["nonce"],
+            self.store, self._clock, ark_sha256=settings["ark_sha256"], min_tcb=settings["min_tcb"],
+        )
+        if code != "ok":
+            self._line(code)  # the code only; decide()'s reason text stays out of the log and the answer
+            return 403, {"error": code}
+        status, doc = self._hook(details, req["successor_pubkey"], req["nonce"])
+        if status == 200:
+            self.highest_release = max(self.highest_release, details["release"])
+        else:
+            self._line(doc.get("error", "handover_failed") if isinstance(doc, dict) else "handover_failed")
+        return status, doc
