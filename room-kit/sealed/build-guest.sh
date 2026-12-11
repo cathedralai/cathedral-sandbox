@@ -609,6 +609,16 @@ if [ "${SNAPSHOT_ATTESTED_RESEAL:-0}" = 1 ]; then
   [ -z "${SNAPSHOT_MIN_TCB:-}" ] || echo "ROOM_SNAPSHOT_MIN_TCB=\"$SNAPSHOT_MIN_TCB\"" >> "$R/opt/room-kit/room.env"
 fi
 
+# Key handover challenge route (2B): appended only when on, so an off build writes room.env byte for byte.
+# >>> key handover flag
+KEY_HANDOVER=${SEALED_ROOM_KEY_HANDOVER:-0}
+case "$KEY_HANDOVER" in
+  0|1) ;;
+  *) echo "SEALED_ROOM_KEY_HANDOVER must be 0 or 1" >&2; exit 1 ;;
+esac
+# <<< key handover flag
+if [ "$KEY_HANDOVER" = 1 ]; then echo "ROOM_KEY_HANDOVER=1" >> "$R/opt/room-kit/room.env"; fi
+
 if [ -n "$VOLUME_ENV" ]; then
   { echo "# Synced volumes (AB#789): install.sh fetches the pinned restic and the receipts front runs the"
     echo "# guest volume agent against this registry and gateway, trusting only these registry keys."
