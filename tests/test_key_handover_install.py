@@ -12,10 +12,9 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_room_kit_installer_behaviour import FakeHost, KIT, _clean_install  # noqa: E402
+from test_room_kit_installer_behaviour import FakeHost, KIT  # noqa: E402
 
 GOLDEN = Path(__file__).resolve().parent / "golden"
 PUBKEY = "ab" * 32
