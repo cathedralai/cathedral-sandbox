@@ -104,3 +104,21 @@ def test_quiesce_script_is_installed_executable_with_the_flag_on(tmp_path):
     dst = host.opt / "bin" / QUIESCE
     assert dst.read_bytes().split(b"\n", 1)[1] == (KIT / "sealed" / QUIESCE).read_bytes().split(b"\n", 1)[1]
     assert dst.stat().st_mode & 0o777 == 0o755
+
+
+SCAN = "handover_quiet_scan.py"
+
+
+def test_quiet_scan_is_not_installed_with_the_flag_off(tmp_path):
+    host = FakeHost(tmp_path)
+    assert host.install(str(host.room_env())).returncode == 0
+    assert not (host.opt / "bin" / SCAN).exists()
+
+
+def test_quiet_scan_is_installed_beside_the_script_with_the_flag_on(tmp_path):
+    host = FakeHost(tmp_path)
+    proc = host.install(str(host.room_env(**ON)))
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-4000:]
+    dst = host.opt / "bin" / SCAN
+    assert dst.read_bytes() == (KIT / "sealed" / SCAN).read_bytes()
+    assert dst.parent == (host.opt / "bin" / QUIESCE).parent

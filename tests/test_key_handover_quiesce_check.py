@@ -246,7 +246,7 @@ def test_no_log_line_holds_a_path_or_name(e):
         assert "/" not in line.replace("quiesce:", ""), line
         assert line.startswith("quiesce: ")
     assert {"pid 100 holds cwd", "pid 100 holds fd", "pid 100 holds map", "pid 101 holds root"} <= set(
-        l.removeprefix("quiesce: ") for l in r.stderr.splitlines())
+        ln.removeprefix("quiesce: ") for ln in r.stderr.splitlines())
 
 
 def test_check_calls_only_systemctl_show(e):

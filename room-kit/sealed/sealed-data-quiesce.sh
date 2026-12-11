@@ -125,87 +125,16 @@ do_stop() {
 }
 
 # ---- check: read only. No stop, no start, no unmount, no close, no file written. ----
-# Log lines hold a unit name and its state, or "pid <n> holds <kind>". Never a path, file name or command line.
-
-# true if pid $1 is this script or one of its children (walk the parent chain)
-is_own() {
-  local p=$1 s n=0
-  while [ "$p" -gt 1 ] && [ "$n" -lt 64 ]; do
-    [ "$p" = "$SELF_PID" ] && return 0
-    [ -r "$PROC_DIR/$p/stat" ] || return 1
-    IFS= read -r s < "$PROC_DIR/$p/stat" 2>/dev/null || return 1
-    s=${s##*) }
-    set -- $s
-    p=${2:-0}
-    n=$((n + 1))
-  done
-  return 1
-}
-
-# true if path $1 is a mount point or below it. /srv/sealed-data-old is not under /srv/sealed-data.
-under() {
-  local path=$1 m
-  for m in "${CHECK_MNTS[@]}"; do
-    case "$path" in "$m"|"$m"/*) return 0;; esac
-  done
-  return 1
-}
-
-# the process is gone, or a zombie (a zombie has no cwd or root to read)
-gone() {
-  local s
-  [ -e "$PROC_DIR/$1" ] || return 0
-  [ -r "$PROC_DIR/$1/stat" ] || return 0
-  IFS= read -r s < "$PROC_DIR/$1/stat" 2>/dev/null || return 0
-  s=${s##*) }
-  [ "${s%% *}" = Z ]
-}
-
-# scan pid $1; sets HELD to the kinds found; returns 0 clean or gone, 1 holds something, 2 read error
-scan_pid() {
-  local p=$1 d t f hit=0 a b c d2 e rest
-  HELD=""
-  for d in cwd root; do
-    if t=$(readlink "$PROC_DIR/$p/$d" 2>/dev/null); then
-      if under "$t"; then HELD="$HELD $d"; hit=1; fi
-    else
-      gone "$p" || return 2
-      return 0
-    fi
-  done
-  if [ -d "$PROC_DIR/$p/fd" ]; then
-    { [ -r "$PROC_DIR/$p/fd" ] && [ -x "$PROC_DIR/$p/fd" ]; } || { gone "$p" || return 2; }
-    for f in "$PROC_DIR/$p"/fd/*; do
-      [ -e "$f" ] || [ -L "$f" ] || continue
-      if t=$(readlink "$f" 2>/dev/null); then
-        if under "$t"; then HELD="$HELD fd"; hit=1; break; fi
-      else
-        # an fd closed during the read is fine; an entry that exists but is no link cannot be read
-        if [ -L "$f" ]; then gone "$p" || return 2; elif [ -e "$f" ]; then return 2; fi
-      fi
-    done
-  else
-    gone "$p" || return 2
-    return 0
-  fi
-  if [ -e "$PROC_DIR/$p/maps" ]; then
-    # fields: address perms offset dev inode path. The 6th field on is the path (it may hold spaces).
-    if { while read -r a b c d2 e rest; do
-           [ -n "$rest" ] || continue
-           if under "$rest"; then HELD="$HELD map"; hit=1; break; fi
-         done; } < "$PROC_DIR/$p/maps" 2>/dev/null; then :; else
-      gone "$p" || return 2
-    fi
-  else
-    gone "$p" || return 2
-  fi
-  [ "$hit" = 0 ] || return 1
-  return 0
-}
+# Log lines hold a unit name and its state, or "pid <n> holds <kind>" / "pid <n> unreadable". Never a path, file name
+# or command line. The process scan is one python3 process (handover_quiet_scan.py, beside this script): one readlink
+# per entry in bash cost one fork each, too slow on a big /proc. The rules (cwd, root, fd, map; gone or zombie is
+# fine; self and its children skipped, its parents count) live in that file only.
+SELF_DIR=${0%/*}; [ "$SELF_DIR" != "$0" ] || SELF_DIR=.
+SCAN_PY=${QUIESCE_SCAN_PY:-$SELF_DIR/handover_quiet_scan.py}
 
 # 0 quiet, 1 not quiet. Exit 2 when ROOM_DATA_DIR is not usable. Used by check and by close.
 quiet_check() {
-  local bad=0 u st e pid rc k
+  local bad=0 u st rc out line
   case "$ROOM_DATA_DIR" in /*) ;; *) echo "quiesce: ROOM_DATA_DIR missing or not an absolute path" >&2; exit 2;; esac
   CHECK_MNTS=("${SEALED_DATA_MNT%/}" "${ROOM_DATA_DIR%/}/workspaces")
   for u in "${STOP_UNITS[@]}"; do
@@ -215,19 +144,13 @@ quiet_check() {
       *) log "unit $u state ${st:-unknown}"; bad=1;;
     esac
   done
-  for e in "$PROC_DIR"/[0-9]*; do
-    pid=${e##*/}
-    case "$pid" in ''|*[!0-9]*) continue;; esac
-    [ "$pid" = "$SELF_PID" ] && continue
-    is_own "$pid" && continue
-    rc=0
-    scan_pid "$pid" || rc=$?
-    case "$rc" in
-      0) ;;
-      1) for k in $HELD; do log "pid $pid holds $k"; done; bad=1;;
-      *) log "pid $pid unreadable"; bad=1;;
-    esac
-  done
+  # the scan prints only lines of the two exact forms below; anything else (or a failed scan) is not quiet
+  rc=0; out=$(python3 -I "$SCAN_PY" "$PROC_DIR" "$SELF_PID" "${CHECK_MNTS[@]}" 2>/dev/null) || rc=$?
+  case "$rc" in 0|20) ;; *) log "scan failed rc=$rc"; bad=1;; esac
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^pid\ [0-9]+\ (holds\ (cwd|root|fd|map)|unreadable)$ ]]; then log "$line"; bad=1; fi
+  done <<< "$out"
+  [ "$rc" != 20 ] || bad=1
   if [ "$bad" = 0 ]; then log "quiet"; return 0; fi
   return 1
 }
