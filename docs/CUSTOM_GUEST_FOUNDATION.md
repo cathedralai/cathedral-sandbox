@@ -57,11 +57,11 @@ Python interoperability vector. A caller must still compare the validated values
 with guest-observed CPU, memory, disk, MAC and policy before using them. This
 library alone does not satisfy that boot gate.
 
-With the pinned Go 1.26.11 compiler installed:
+With the pinned Go 1.26.12 compiler installed:
 
 ```sh
 python3 scripts/build_custom_guest_helper.py \
-  --go /PATH/TO/go1.26.11/bin/go --output cathedral-attest
+  --go /PATH/TO/go1.26.12/bin/go --output cathedral-attest
 ```
 
 The builder disables cgo and network dependency resolution, rebuilds in two
@@ -289,7 +289,7 @@ owner software.
 Absolute symlinks such as `/sbin/init -> /lib/systemd/systemd` resolve inside the
 guest root, never against the build or host filesystem. Traversal above that
 root, symlink loops and special files fail. Go's `os.Root` confines file access;
-the module now requires Go 1.26, matching the existing pinned 1.26.11 build and
+the module now requires Go 1.26, matching the existing pinned 1.26.12 build and
 CI compiler. Tests include a real extracted reference root, but do not exercise
 a kernel dm-verity mapping or replace the pending PID1/hardware qualification.
 
@@ -465,7 +465,7 @@ requests that touch the recipes, their locks or the custom guest source.
   `scripts/fetch_reference_build_inputs.py` takes the verity inputs from
   `custom_guest_verity_inputs.json` (URLs from `vm_initrd_tools_inputs.json`, matched
   by sha256) and the rest from `scripts/reference_build_inputs.json`: the kernel
-  source, Go 1.26.11, python-zstandard 0.25.0 and the two kernel host tools the
+  source, Go 1.26.12, python-zstandard 0.25.0 and the two kernel host tools the
   image lacks (`bc`, `libelf-dev`, with its dependencies).
 - The kernel and the initrd are each built on two fresh runners (the kernel in work
   directories of different lengths). Each builder also builds twice on its own runner.

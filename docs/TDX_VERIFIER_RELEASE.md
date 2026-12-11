@@ -106,15 +106,15 @@ the owner fields a host sets per VM.
 | Field | Expected value |
 |---|---|
 | Tag | `cathedral-tdx-verifier-v1.1.0` |
-| Asset SHA-256 | `d7cf66e94b0d9d8ba337f6b448b51b9591e30d5f44eb2852ca91e11f976cf053` |
+| Asset SHA-256 | `cd09a49a4031d94b10de35274748864293a9a0ca0b9dcd9ea12362dbfa7a40bc` |
 
 That digest is the reproducible build of the verifier source on `main` after
-#267, plus sandbox #253, with Go 1.26.9 and the flags below. Two builds with
+#267, plus sandbox #253, with Go 1.26.12 and the flags below. Two builds with
 separate empty caches give the same bytes, and rebuilding the v1.0.0 source
 with the Go 1.25.13 it was released with reproduces v1.0.0's published digest
-exactly, so the build is deterministic. v1.1.0 moves to Go 1.26.9 for the
-standard-library fixes of 2026-10-08 (GO-2026-6603 and the eight related
-advisories), which the pinned vulnerability scan requires.
+exactly, so the build is deterministic. v1.1.0 moves to Go 1.26.12 for the
+standard-library fixes up to GO-2026-7049, -7051 and -7052 (and the earlier
+GO-2026-6603 group), which the pinned vulnerability scan requires.
 
 To publish it, a maintainer tags a commit on `main` whose
 `cmd/cathedral-tdx-verifier` directory matches that source:
@@ -133,7 +133,7 @@ install the new asset. Only then does the validator see exit `3`.
 
 ## Release controls and limits
 
-The tag-only release workflow uses Go 1.26.9, two separate empty build caches,
+The tag-only release workflow uses Go 1.26.12, two separate empty build caches,
 and fixed static-build flags. The builds must be byte-identical and match the
 workflow's `EXPECTED_SHA256`, which is the digest in "Next release" above. The
 workflow publishes exactly the binary and checksum, then downloads both

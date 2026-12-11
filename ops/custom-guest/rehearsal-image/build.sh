@@ -23,7 +23,7 @@ OUT=$(cd "$3" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 
-GO_IMAGE=golang:1.26.11-bookworm                  # #776 pins go1.26.11
+GO_IMAGE=golang:1.26.12-bookworm                  # #776 pins go1.26.x; now go1.26.12
 ALPINE_IMAGE=alpine:3.22                          # linux/amd64 userland: busybox-static, OpenSSH
 PY_IMAGE=python:3.12-slim
 SNP_MEASURE=0.0.12                                # spec-r9 9; the operator's measure phase pins 0.0.12

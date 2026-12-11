@@ -36,7 +36,7 @@ def local_go(monkeypatch):
     if go is None:
         pytest.skip("go toolchain required")
     version = subprocess.run([go, "env", "GOVERSION"], capture_output=True, text=True, check=True).stdout.strip()
-    # CI pins go1.26.11 and the real constant applies there. Locally any Go can cross-compile
+    # CI pins go1.26.12 and the real constant applies there. Locally any Go can cross-compile
     # the three mains, so the pin check is not what is under test here.
     monkeypatch.setattr(helper, "GO_VERSION", version)
     return go
