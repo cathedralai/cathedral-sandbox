@@ -19,11 +19,11 @@ provides its automatic source archives.
 - Module: `cmd/cathedral-tdx-verifier`
 - `go.mod` SHA-256: `{{GO_MOD_SHA256}}` ([source](https://github.com/cathedralai/cathedral-sandbox/blob/{{SOURCE_REVISION}}/cmd/cathedral-tdx-verifier/go.mod))
 - `go.sum` SHA-256: `{{GO_SUM_SHA256}}` ([source](https://github.com/cathedralai/cathedral-sandbox/blob/{{SOURCE_REVISION}}/cmd/cathedral-tdx-verifier/go.sum))
-- Toolchain: Go `1.26.9`, with automatic toolchain switching disabled
+- Toolchain: Go `1.26.12`, with automatic toolchain switching disabled
 - Environment: `GOENV=off`, `GOWORK=off`
 - Target: `CGO_ENABLED=0`, `GOOS=linux`, `GOARCH=amd64`, `GOAMD64=v1`
 - Flags: `-mod=readonly -trimpath -buildvcs=false -ldflags='-s -w'`
-- Binary SHA-256: `d7cf66e94b0d9d8ba337f6b448b51b9591e30d5f44eb2852ca91e11f976cf053`
+- Binary SHA-256: `cd09a49a4031d94b10de35274748864293a9a0ca0b9dcd9ea12362dbfa7a40bc`
 - Workflow: `.github/workflows/release-tdx-verifier.yml`
 
 The literal build command is:

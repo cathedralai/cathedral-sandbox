@@ -24,10 +24,10 @@ def test_every_input_has_an_https_url_and_a_sha256():
     pins = fetch.plan()
     assert set(pins["host"]) == {"mmdebstrap_1.5.7-3_all.deb"}
     assert set(pins["ovmf"]) == {"ovmf-amdsev_2025.11-3ubuntu7.3_all.deb"}
-    assert set(pins["go"]) == {"go1.26.11.linux-amd64.tar.gz"}
+    assert set(pins["go"]) == {"go1.26.12.linux-amd64.tar.gz"}
     # The same Go as the reference build (#808), from go.dev's published sha256.
-    assert pins["go"]["go1.26.11.linux-amd64.tar.gz"][1] == \
-        "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec"
+    assert pins["go"]["go1.26.12.linux-amd64.tar.gz"][1] == \
+        "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"
     assert all(name.startswith("zstandard-0.25.0-cp314-") for name in pins["python"])
     # Upstream rclone for the base root (noble's 1.60.1 sends x-amz-acl, which Hippius refuses), by
     # the sha256 of rclone's signed SHA256SUMS; build-bundle.sh pins the same zip and sha256.

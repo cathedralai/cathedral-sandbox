@@ -32,6 +32,7 @@ LIMIT = 512 << 20
 ATTEMPTS = 6
 BACKOFF_SECONDS = 5
 AGENT = "cathedral-reference-build"
+LAUNCHPAD_FILES = "https://launchpad.net/ubuntu/+archive/primary/+files/"
 # Not OSError as a whole: a target that already exists must still fail at once.
 TRANSIENT = (urllib.error.URLError, http.client.HTTPException, ssl.SSLError, TimeoutError, ConnectionError)
 
@@ -137,6 +138,10 @@ def main():
         directory.mkdir()
         for name, (url, sha256) in sorted(pins[group].items()):
             urls = [url, *extra.get(name, [])]
+            if group == "verity" and name.endswith(".deb"):
+                # archive.ubuntu.com drops superseded versions; Launchpad keeps every published file.
+                # The name is the file name, and the sha256 pin still decides what is accepted.
+                urls.append(LAUNCHPAD_FILES + name)
             fetched[f"{group}/{name}"] = {"sha256": sha256, "bytes": fetch(urls, sha256, directory / name)}
     print(json.dumps(fetched, sort_keys=True, indent=1))
     return 0

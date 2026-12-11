@@ -24,7 +24,7 @@ def test_every_input_has_a_url_and_a_sha256():
     assert set(pins["kernel"]) == {"linux-source-7.0.0_7.0.0-44.44_all.deb"}
     kernel_recipe = (REPO / "scripts" / "build_custom_guest_kernel.sh").read_text()
     assert f"expected={pins['kernel']['linux-source-7.0.0_7.0.0-44.44_all.deb'][1]}" in kernel_recipe
-    assert set(pins["go"]) == {"go1.26.11.linux-amd64.tar.gz"}
+    assert set(pins["go"]) == {"go1.26.12.linux-amd64.tar.gz"}
     assert all(name.startswith("zstandard-0.25.0-") for name in pins["python"])
     assert {name.split("_")[0] for name in pins["kernel-host"]} == {"bc", "libelf-dev", "libelf1t64", "zlib1g-dev", "libzstd-dev"}
 
@@ -50,7 +50,7 @@ def lanes(root, attest_second=b"attest"):
                            ("cathedral-attest", attest), ("cathedral-data", b"data"), ("cryptsetup", b"crypt")):
             (initrd / name).write_bytes(data)
         (initrd / "closure.json").write_text(json.dumps(closure))
-        (initrd / "toolchain.txt").write_text("go1.26.11\n")
+        (initrd / "toolchain.txt").write_text("go1.26.12\n")
     return closure
 
 
