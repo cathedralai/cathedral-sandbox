@@ -123,6 +123,10 @@ handover_check() {
   [[ "$HOTEL" =~ ^[a-z0-9][a-z0-9-]{0,58}$ ]] || refuse "SEALED_NAME in the installed sealed.env is missing or not valid"
   SDIR=$(envval "$OLD_ENV" SEALED_DIR)
   [ -n "$SDIR" ] || refuse "SEALED_DIR is not set in the installed sealed.env"
+  # 1b. the new sealed.env is another file, for the same hotel and the same folder (the installer overwrites the installed one with it)
+  [ ! "$OLD_ENV" -ef "$NEW_ENV" ] || refuse "the new sealed.env is the same file as the installed one ($OLD_ENV): the way back could not tell them apart"
+  [ "$(envval "$NEW_ENV" SEALED_NAME)" = "$HOTEL" ] || refuse "SEALED_NAME in the new sealed.env differs from the installed one ($HOTEL)"
+  [ "$(envval "$NEW_ENV" SEALED_DIR)" = "$SDIR" ] || refuse "SEALED_DIR in the new sealed.env differs from the installed one ($SDIR)"
   # 2. locked hotel
   [ ! -e "$ETC_CATHEDRAL/restart-lock-$HOTEL.env" ] || refuse "key handover is not built for a locked hotel yet ($HOTEL)"
   # 3. the switch, installed and new
@@ -197,7 +201,7 @@ handover_check_approval() {
   curl -sS --fail --max-time "$HTTP_TIMEOUT" --connect-timeout 5 -o "$body" "http://$guest_ip:18090/room/attestation" 2>/dev/null \
     || refuse "the old guest did not answer /room/attestation on http://$guest_ip:18090 (within ${HTTP_TIMEOUT}s)"
   guest_endpoint "$body" "$guest_ip" "$OLD_ENV"
-  O_URL=$EP_URL; O_OPTS=("${EP_OPTS[@]}"); O_DESC=$EP_DESC; O_PIN8=$EP_PIN8
+  O_URL=$EP_URL; O_OPTS=(${EP_OPTS[@]+"${EP_OPTS[@]}"}); O_DESC=$EP_DESC; O_PIN8=$EP_PIN8
   # REPORT_ID, measurement and chip come from the old guest's boot report (report_b64), the same
   # fields the guest itself checks: REPORT_ID 0x140..0x160, measurement 0x90..0xC0, chip 0x1A0..0x1E0.
   # shellcheck disable=SC2016
@@ -366,7 +370,7 @@ h_start() {
       [ "$hm" = "$NEW_M" ] || h_fail "H's measurement $hm is not the staged image's expected-measurement $NEW_M"
       H_MEASUREMENT=$hm
       guest_endpoint "$body" "$H_GUEST_IP" "$NEW_ENV"
-      H_URL=${HANDOVER_H_URL:-$EP_URL}; H_OPTS=("${EP_OPTS[@]}"); H_DESC=$EP_DESC
+      H_URL=${HANDOVER_H_URL:-$EP_URL}; H_OPTS=(${EP_OPTS[@]+"${EP_OPTS[@]}"}); H_DESC=$EP_DESC
       return 0
     fi
     i=$((i + 1)); sleep "$H_STEP"
@@ -496,7 +500,7 @@ now_ms() { date +%s%3N; }
 carry_end() { h_stop || echo "key handover: H did not stop cleanly (see above); its link and folder are left for the operator" >&2; [ -z "$BLOB_PART" ] || rm -f -- "$BLOB_PART"; BLOB_PART=""; }
 # exit 1: nothing changed on the old guest.
 # CARRY_RETURN=1 (the `run` command): the fail functions RETURN 1 or 3 and every call in carry() is followed by `|| return $?`.
-CARRY_RETURN=0; O_SENT=0
+CARRY_RETURN=0; O_SENT=0; T_O200=""
 carry_fail1() { carry_end; echo "key handover: $1; nothing changed on the old guest ($HOTEL); H stopped and removed" >&2; [ "$CARRY_RETURN" = 1 ] && return 1; exit 1; }
 # exit 3: the old guest may be or is quiesced.
 carry_fail3() {
@@ -509,19 +513,19 @@ carry_fail3() {
 # (exit 0 by return), or one clear line and nothing left behind (exit 1 or 3). No retry anywhere.
 carry() {
   local approval=$1 sig=$2 o_url h_url t0 nonce w size; local -a o_opts h_opts
-  o_url=${HANDOVER_O_URL:-$O_URL}; o_opts=("${O_OPTS[@]}")
-  h_url=$H_URL; h_opts=("${H_OPTS[@]}")
+  o_url=${HANDOVER_O_URL:-$O_URL}; o_opts=(${O_OPTS[@]+"${O_OPTS[@]}"})
+  h_url=$H_URL; h_opts=(${H_OPTS[@]+"${H_OPTS[@]}"})
   [ "$CARRY_RETURN" = 1 ] || trap 'carry_fail1 "interrupted before the old guest was asked for the handover"' INT TERM
   # 1. O: the nonce. The clock for the nonce's life starts before the call (the nonce is born inside it).
   t0=$(now_ms)
   cpy challenge "$approval" "$sig" "$TMP/b-challenge.json" || carry_fail1 "cannot build the challenge request" || return $?
-  post "$o_url/handover/challenge" "$TMP/b-challenge.json" "$TMP/a-challenge.json" 15 "${o_opts[@]}"
+  post "$o_url/handover/challenge" "$TMP/b-challenge.json" "$TMP/a-challenge.json" 15 ${o_opts[@]+"${o_opts[@]}"}
   [ "$HTTP" = 200 ] || carry_fail1 "the old guest refused or did not answer the challenge (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-challenge.json"))" || return $?
   nonce=$(cpy nonce "$TMP/a-challenge.json") || carry_fail1 "the old guest's challenge answer has no usable nonce" || return $?
   echo "carry: challenge HTTP 200"
   # 2. H: the successor's fields.
   cpy prepare "$nonce" "$approval" "$sig" "$TMP/b-prepare.json" || carry_fail1 "cannot build the prepare request" || return $?
-  post "$h_url/handover/prepare" "$TMP/b-prepare.json" "$TMP/a-prepare.json" 15 "${h_opts[@]}"
+  post "$h_url/handover/prepare" "$TMP/b-prepare.json" "$TMP/a-prepare.json" 15 ${h_opts[@]+"${h_opts[@]}"}
   [ "$HTTP" = 200 ] || carry_fail1 "H's prepare failed (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-prepare.json"))" || return $?
   echo "carry: prepare HTTP 200"
   # The nonce lives NONCE_LIFE s. Stop BEFORE /handover when too little of it is left: no call, so nothing changed on O.
@@ -535,7 +539,7 @@ carry() {
   [ "$size" -le "$MAX_BODY" ] || carry_fail1 "the /handover body is $size bytes, over the $MAX_BODY limit; /handover was not called" || return $?
   [ "$CARRY_RETURN" = 1 ] || trap 'carry_fail3 "interrupted while the old guest was handing over"' INT TERM
   O_SENT=1   # from the first byte sent the old guest may be quiesced (run's signal handler reads this)
-  post "$o_url/handover" "$TMP/b-handover.json" "$TMP/a-handover.json" "$O_TIMEOUT" "${o_opts[@]}"
+  post "$o_url/handover" "$TMP/b-handover.json" "$TMP/a-handover.json" "$O_TIMEOUT" ${o_opts[@]+"${o_opts[@]}"}
   if [ "$HTTP" = 000 ]; then
     carry_fail3 "the old guest gave no answer to /handover within ${O_TIMEOUT}s (curl $CURL_RC)" || return $?
   elif [ "$HTTP" != 200 ]; then
@@ -547,10 +551,11 @@ carry() {
       *)     carry_fail3 "the old guest answered /handover HTTP $HTTP, $w" || return $? ;;
     esac
   fi
+  T_O200=$SECONDS
   echo "carry: handover HTTP 200"
   # 4. H: the blob.
   cpy receive "$nonce" "$TMP/a-handover.json" "$approval" "$sig" "$TMP/b-receive.json" || carry_fail3 "the old guest answered 200 but its answer has no usable wrap" || return $?
-  post "$h_url/handover/receive" "$TMP/b-receive.json" "$TMP/a-receive.json" 30 "${h_opts[@]}"
+  post "$h_url/handover/receive" "$TMP/b-receive.json" "$TMP/a-receive.json" 30 ${h_opts[@]+"${h_opts[@]}"}
   [ "$HTTP" = 200 ] || carry_fail3 "H's receive failed after the old guest's 200 (HTTP $HTTP, $( [ "$HTTP" = 000 ] && echo "curl $CURL_RC" || word "$TMP/a-receive.json"))" || return $?
   echo "carry: receive HTTP 200"
   BLOB_PART=$BLOB_FILE.part.$$
@@ -577,7 +582,7 @@ cmd_h_boot_test() {
   h_start
   echo "H measurement: $H_MEASUREMENT"
   printf '{}' > "$TMP/b-empty.json"
-  post "$H_URL/handover/prepare" "$TMP/b-empty.json" "$TMP/a-empty.json" 15 "${H_OPTS[@]}"
+  post "$H_URL/handover/prepare" "$TMP/b-empty.json" "$TMP/a-empty.json" 15 ${H_OPTS[@]+"${H_OPTS[@]}"}
   [ "$HTTP" != 000 ] || h_fail "H's front gave no HTTP answer to /handover/prepare (curl $CURL_RC; reached by: $H_DESC)"
   echo "H front answered /handover/prepare: HTTP $HTTP ($H_DESC)"
   h_stop || refuse "H was started and answered, but the stop was not clean (see above)"
@@ -603,7 +608,9 @@ cmd_carry() {
 WRITE_UNITS=${HANDOVER_WRITE_UNITS:-$KIT/sealed/write-units.sh}
 STOP_STEPS=${HANDOVER_STOP_STEPS:-60}; STOP_STEP=${HANDOVER_STOP_STEP:-2}      # O's stop: 60 x 2 s = 120 s
 RUN_DIR=""; RESTORE_RESULT=""; RUN_STATE_DROP=0   # 1: the EXIT trap removes the state folder (before O was ever asked)
-run_stage() { printf '%s\n' "$1" > "$RUN_DIR/stage"; }
+run_stage() { printf '%s\n' "$1" > "$RUN_DIR/stage"; echo "run: stage $1 at ${SECONDS}s"; }
+# run_timing_line <T2>: the downtime line. T1 is the old guest's 200 on /handover.
+run_timing_line() { if [ -n "$T_O200" ]; then echo "run: old guest answered 200 at ${T_O200}s; a guest answered again at ${1}s; down for $(( $1 - T_O200 )) s"; else echo "run: the old guest never answered 200 on /handover (no downtime counted); a guest answered again at ${1}s"; fi; }
 run_state_remove() { case "$RUN_DIR" in */handover-run) rm -rf -- "$RUN_DIR" ;; esac; }
 
 # restore_old <installed sealed.env>: idempotent, safe when nothing was changed. Needs RUN_DIR (the saved old values).
@@ -655,6 +662,7 @@ run_way_back() {
   restore_old "$1"
   if [ "$RESTORE_RESULT" = restored ]; then
     run_state_remove
+    run_timing_line "$SECONDS"
     echo "key handover: $2; the old guest was restarted and its old measurement is confirmed (customers saw one guest restart)" >&2
     exit 3
   fi
@@ -689,11 +697,12 @@ cmd_restore() {
   exit 4
 }
 
-# run <5 args>: check, lock, state folder, H, carry, stop O, proof (this task: ends with the way back; part c2 is not built).
+# run <5 args>: check, lock, state folder, H, carry, stop O, proof, header copy, then run_install (part c2).
 cmd_run() {
   [ "$#" = 5 ] || refuse "usage: run <installed sealed.env> <new sealed.env> <staged image dir> <approval file> <signature file>"
   [ -r "$1" ] || refuse "cannot read $1"
   snp_lock_take sealed-handover-host run "$(envval "$1" SEALED_NAME)" - - || refuse "the host lock was not taken: nothing was started"
+  SECONDS=0
   handover_check "$@"
   [ -r "$OLD_IMG/expected-measurement" ] && [ -n "$OLD_IMG" ] || refuse "the old image name cannot be read"
   mkdir -m 0700 "$RUN_DIR" || refuse "cannot make the state folder $RUN_DIR"
@@ -733,8 +742,66 @@ cmd_run() {
     || run_way_back "$1" "the LUKS header copy failed"
   chmod 0600 "$RUN_DIR/luks-header"
   echo "run: LUKS header copy $(stat -c %s "$RUN_DIR/luks-header") bytes, mode $(stat -c %a "$RUN_DIR/luks-header") ($RUN_DIR/luks-header)"
-  echo "run: part c2 is not built" >&2
-  run_way_back "$1" "part c2 is not built"
+  run_install "$1"
+}
+
+# ---------------------------------------------------------------- run: flip, installer, confirm, cleanup (part c2)
+INSTALL_KIT=${HANDOVER_INSTALL_KIT:-$KIT}
+# The words roll.sh greps for, plus the installer's handover lines.
+INSTALL_GREP="expected measurement|measurement matches|MEASUREMENT DIFFERS|no attestation|guest stopped|guest starting|handover"
+
+# run_installer_cmdline: the installer's command line, for the plan and for the run (one place).
+run_installer_cmdline() { echo "cd $INSTALL_KIT && SEALED_SKIP_BUILD=1 SEALED_RESTART_WITH_ROOMS=1 SEALED_HANDOVER_BLOB_FILE=$BLOB_FILE ./install.sh --sealed $(readlink -f "$NEW_ENV")"; }
+
+# run_install <installed sealed.env>: image, choice, flip, installer (a child, fd 9 open), confirm, cleanup. Exit 0, 3 or 4.
+run_install() {
+  local env=$1 name new_env i=0 hm="" body holders out ilog rc=0 guest_ip
+  name=$(basename "$NEW_IMG"); new_env=$(readlink -f "$NEW_ENV")
+  ilog=$RUN_DIR/installer.log
+  # The slow part first: the image copy (as ops/roll/roll.sh host_install does), the choice file the installer reads.
+  if [ ! -d "$SDIR/images/$name" ]; then
+    cp -a "$NEW_IMG" "$SDIR/images/" || run_way_back "$env" "the new image could not be copied to $SDIR/images/$name"
+  fi
+  [ "$(tr -d ' \r\n' < "$SDIR/images/$name/expected-measurement" 2>/dev/null)" = "$NEW_M" ] \
+    || run_way_back "$env" "$SDIR/images/$name has not the new measurement"
+  printf 'handover\n' > "$SDIR/data-on-new-build" || run_way_back "$env" "the choice file could not be written"
+  # The flip is the last step before the installer.
+  ln -sfn "$name" "$SDIR/images/current" || run_way_back "$env" "images/current could not be linked to the new image"
+  run_stage flipped
+  run_stage installing
+  # The installer is a CHILD: fd 9 (the host lock) stays open, CATHEDRAL_SNP_LOCK_FD and _OWNER are exported by snp_lock_take.
+  # SEALED_RESTART_WITH_ROOMS=1 is given here only: after O's 200 and O's stop (the proof), never earlier.
+  ( cd "$INSTALL_KIT" && SEALED_SKIP_BUILD=1 SEALED_RESTART_WITH_ROOMS=1 SEALED_HANDOVER_BLOB_FILE="$BLOB_FILE" ./install.sh --sealed "$new_env" ) > "$ilog" 2>&1 || rc=$?
+  grep -E "$INSTALL_GREP" "$ilog" | cut -c1-200 || true
+  echo "run: installer exit $rc at ${SECONDS}s"
+  if [ "$rc" != 0 ]; then
+    cp -f -- "$ilog" "$SDIR/handover-installer.log" 2>/dev/null && echo "key handover: the installer log is $SDIR/handover-installer.log" >&2
+    run_way_back "$env" "the installer exited $rc"
+  fi
+  # Confirm before any cleanup: the new guest gives the NEW measurement, and exactly ONE process holds data.raw.
+  guest_ip=$(envval "$env" SEALED_GUEST_IP); body=$RUN_DIR/n-attestation.json
+  while [ "$i" -lt "$H_STEPS" ]; do
+    if curl -sS --fail --max-time "$HTTP_TIMEOUT" --connect-timeout 5 -o "$body" "http://$guest_ip:18090/room/attestation" 2>/dev/null; then
+      hm=$(report_measurement "$body") || hm=""
+      [ -z "$hm" ] || break
+    fi
+    i=$((i + 1)); sleep "$H_STEP"
+  done
+  rm -f -- "$body"
+  [ "$hm" = "$NEW_M" ] || run_way_back "$env" "the new guest's attestation does not give the new measurement (got ${hm:-none})"
+  T_NEW=$SECONDS
+  out=$(cmd_attached "$env" 2>/dev/null) || out=""
+  holders=$(printf '%s\n' "$out" | sed -n 's/^processes with data.raw open: //p')
+  [ "$holders" = 1 ] || run_way_back "$env" "${holders:-unknown} processes hold data.raw after the install (expected exactly 1)"
+  echo "run: confirmed: the new guest gives $NEW_M; one holder of data.raw"
+  # Cleanup: the blob, the header copy, the choice (when the installer left it), the state folder.
+  rm -f -- "$BLOB_FILE" "$RUN_DIR/luks-header" "$SDIR/data-on-new-build"
+  logger -t cathedral-key-handover "hotel $HOTEL: key handover done: old image $(basename "$OLD_IMG") new image $name new measurement $NEW_M, $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    || echo "key handover: logger failed; the evidence line was not written" >&2
+  run_state_remove
+  run_timing_line "$T_NEW"
+  echo "key handover: done. Hotel $HOTEL runs image $name; the blob, the header copy and the state folder are removed."
+  exit 0
 }
 
 cmd_check() {
@@ -753,6 +820,20 @@ key handover: dry run passed. Nothing was started, stopped or written.
   old guest reached by: $O_DESC${O_PIN8:+ (pin $O_PIN8...)}
   blob will be:        $BLOB_FILE
   SNP slot:            $SLOT_NOTE
+The plan of run (stages in order, each printed with the seconds since the start):
+  1 checked      this dry run again, the state folder $RUN_DIR (old image, old measurement, a copy of $OLD_ENV)
+  2 h-up         H started (successor guest, own link)
+  3 carried      challenge on the old guest, prepare on H, /handover on the old guest, receive on H; the blob file; H stopped
+  4 o-stopped    the old guest's unit stopped; wait until no process holds data.raw
+  5 proof        evidence line (logger -t cathedral-key-handover), LUKS header copy in the state folder
+  6 flipped      copy the new image to $SDIR/images/ if it is missing, write the choice file (handover), link images/current to it
+  7 installing   the installer, a child with the host lock (fd 9) and its two exported lock settings; log $RUN_DIR/installer.log:
+                 $(run_installer_cmdline)
+  8 confirm      the new guest's /room/attestation gives $NEW_M and exactly one process holds data.raw
+  9 done         remove the blob file, the header copy, the choice file, the state folder; evidence line; release the lock; exit 0
+The way back (installer exit not 0, a failed confirm, any step after the old guest's 200): H stopped, images/current to the old
+image, the old sealed.env and its units, blob and choice removed, the old guest started or restarted, old measurement $OLD_M
+confirmed; exit 3. When that cannot be confirmed: exit 4, OPERATOR NEEDED. Timing lines end with "down for N s".
 EOF
 }
 

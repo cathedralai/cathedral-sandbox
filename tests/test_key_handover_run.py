@@ -178,9 +178,18 @@ def w(monkeypatch, tmp_path):
     world.stop()
 
 
+def failing_kit(h) -> Path:
+    """A fake kit whose install.sh refuses (part c2: no test may reach the real installer)."""
+    kit = h.root.parent / "failkit"
+    kit.mkdir(exist_ok=True)
+    (kit / "install.sh").write_text("#!/bin/bash\nexit 1\n")
+    (kit / "install.sh").chmod(0o755)
+    return kit
+
+
 def run(w, **env):
     h = w.h
-    e = dict(HANDOVER_O_URL=w.o_url, FAKE_CURLCALLS=w.calls, FAKE_CURL_ATT=h.root.parent / "curl-att",
+    e = dict(HANDOVER_INSTALL_KIT=failing_kit(h), HANDOVER_O_URL=w.o_url, FAKE_CURLCALLS=w.calls, FAKE_CURL_ATT=h.root.parent / "curl-att",
              FAKE_H_PORT=w.hsrv.server_address[1], REAL_CURL=tc.REAL_CURL, FAKE_BEARER=tc.BEAR,
              HANDOVER_LAUNCH_GUEST=h.fake_launch, HANDOVER_HOST_NET=h.fake_net, **h.extra)
     e.update(env)
@@ -234,7 +243,7 @@ def test_run_the_header_copy_size_mode_and_the_evidence_line(w):
     r = run(w, FAKE_HDR_BYTES=8192)
     way_back_done(w, r)
     assert "run: LUKS header copy 8192 bytes, mode 600" in r.stdout
-    assert "part c2 is not built" in r.stderr
+    assert "installer exited 1" in r.stderr
     assert f"luksHeaderBackup {w.h.sdir}/data.raw --header-backup-file {w.h.sdir}/handover-run/luks-header" in log(w.h, "cryptsetup.log")
     ev = log(w.h, "logger.log")
     assert ev.startswith("-t cathedral-key-handover") and "hotel hotel" in ev and "no holder of data.raw" in ev and "old" in ev
