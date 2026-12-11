@@ -278,15 +278,17 @@ def test_room_env_byte_for_byte_with_flag_off(tmp_path):
         (root / "opt" / "room-kit").mkdir(parents=True)
         (root / "opt" / "room-kit" / "room.env").write_text("A=1\n", encoding="utf-8")
         sh = root / "slice.sh"
-        sh.write_text(f'set -euo pipefail\nR="{root}"\n{parse}\n{append}\n', encoding="utf-8", newline="\n")
+        sh.write_text(f'set -euo pipefail\nR="{root}"\nKIT="{KIT}"\n{parse}\n{append}\n', encoding="utf-8", newline="\n")
         p = subprocess.run(["/bin/bash", str(sh)], env={"PATH": "/usr/bin:/bin", **env}, capture_output=True, text=True)
         return p, (root / "opt" / "room-kit" / "room.env").read_bytes()
 
     for i, env in enumerate(({}, {"SEALED_ROOM_KEY_HANDOVER": "0"})):
         p, data = run(env, f"off{i}")
         assert p.returncode == 0 and data == b"A=1\n"
-    p, data = run({"SEALED_ROOM_KEY_HANDOVER": "1"}, "on")
-    assert p.returncode == 0 and data == b"A=1\nROOM_KEY_HANDOVER=1\n"
+    on = {"SEALED_ROOM_KEY_HANDOVER": "1", "SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": "ab" * 32,
+          "SEALED_ROOM_KEY_HANDOVER_MIN_TCB": "genoa:bl=12,tee=0,snp=30,ucode=88"}
+    p, data = run(on, "on")
+    assert p.returncode == 0 and data.startswith(b"A=1\nROOM_KEY_HANDOVER=1\n")
     p, data = run({"SEALED_ROOM_KEY_HANDOVER": "yes"}, "bad")
     assert p.returncode != 0 and data == b"A=1\n"
     assert 'ROOM_KEY_HANDOVER' in (KIT / "install.sh").read_text(encoding="utf-8")

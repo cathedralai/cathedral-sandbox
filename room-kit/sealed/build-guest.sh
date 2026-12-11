@@ -616,8 +616,43 @@ case "$KEY_HANDOVER" in
   0|1) ;;
   *) echo "SEALED_ROOM_KEY_HANDOVER must be 0 or 1" >&2; exit 1 ;;
 esac
+# Flag on: two explicit settings, no defaults. Both checked before the long build.
+#  - the approval PUBLIC key (64 hex; never the private half),
+#  - the chip firmware floor (same character check as the snapshot floor, then verify_receipts.parse_min_tcb).
+KEY_HANDOVER_APPROVAL_PUBKEY=${SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY:-}
+KEY_HANDOVER_MIN_TCB=${SEALED_ROOM_KEY_HANDOVER_MIN_TCB:-}
+if [ "$KEY_HANDOVER" = 1 ]; then
+  if [ -z "$KEY_HANDOVER_APPROVAL_PUBKEY" ]; then
+    echo "SEALED_ROOM_KEY_HANDOVER=1 needs SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY (64 hex, the PUBLIC approval key)" >&2; exit 1
+  fi
+  if ! [[ "$KEY_HANDOVER_APPROVAL_PUBKEY" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+    echo "SEALED_ROOM_KEY_HANDOVER_APPROVAL_PUBKEY must be exactly 64 hex characters (the PUBLIC approval key)" >&2; exit 1
+  fi
+  if [ -z "$KEY_HANDOVER_MIN_TCB" ]; then
+    echo "SEALED_ROOM_KEY_HANDOVER=1 needs SEALED_ROOM_KEY_HANDOVER_MIN_TCB (explicit chip firmware floor, no default)" >&2; exit 1
+  fi
+  _tcb_re='^[A-Za-z0-9:,=;_-]+([[:space:]]+[A-Za-z0-9:,=;_-]+)*$'
+  if ! [[ "$KEY_HANDOVER_MIN_TCB" =~ $_tcb_re ]]; then
+    echo "SEALED_ROOM_KEY_HANDOVER_MIN_TCB contains invalid characters" >&2; exit 1
+  fi
+  read -r -a _tcb_specs <<< "$KEY_HANDOVER_MIN_TCB"
+  python3 -I -c 'import importlib.util, sys
+spec = importlib.util.spec_from_file_location("verify_receipts", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules["verify_receipts"] = mod
+spec.loader.exec_module(mod)
+try:
+    mod.parse_min_tcb(sys.argv[2:])
+except ValueError as e:
+    sys.exit(str(e))' "$KIT/verify_receipts.py" "${_tcb_specs[@]}" \
+    || { echo "SEALED_ROOM_KEY_HANDOVER_MIN_TCB is not a valid floor" >&2; exit 1; }
+fi
 # <<< key handover flag
-if [ "$KEY_HANDOVER" = 1 ]; then echo "ROOM_KEY_HANDOVER=1" >> "$R/opt/room-kit/room.env"; fi
+if [ "$KEY_HANDOVER" = 1 ]; then
+  echo "ROOM_KEY_HANDOVER=1" >> "$R/opt/room-kit/room.env"
+  echo "ROOM_KEY_HANDOVER_APPROVAL_PUBKEY=$KEY_HANDOVER_APPROVAL_PUBKEY" >> "$R/opt/room-kit/room.env"
+  echo "ROOM_KEY_HANDOVER_MIN_TCB=\"$KEY_HANDOVER_MIN_TCB\"" >> "$R/opt/room-kit/room.env"
+fi
 
 if [ -n "$VOLUME_ENV" ]; then
   { echo "# Synced volumes (AB#789): install.sh fetches the pinned restic and the receipts front runs the"
