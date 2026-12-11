@@ -1063,5 +1063,5 @@
     "usr/lib/cathedral/mke2fs",
     "usr/lib/cathedral/resize2fs"
   ],
-  "status": "pinned"
+  "status": "unpinned"
 }
