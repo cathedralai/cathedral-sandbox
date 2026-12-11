@@ -452,8 +452,42 @@ def test_h_stop_twice_is_safe_and_stops_only_its_own_pid(h, tmp_path):
         PROC=/proc; H_NAME=hotel-h; H_DIR={tmp_path}/handover-h; H_NET=0; H_MADE=1; HOST_NET=/bin/true
         mkdir "$H_DIR"; echo x > "$H_DIR/sealed.env"
         bash -c 'while :; do sleep 0.1; done' "$H_DIR/sealed.env" & H_PID=$!
+        H_START=$(h_starttime "$H_PID")
         sleep 0.3
         h_stop; h_stop
+        [ ! -e "$H_DIR" ]
+        """
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_h_launch_that_execs_late_is_still_ours(h, tmp_path):
+    # The fork has the script's own command line until it execs: the identity is the start time, which exec does not change.
+    slow = tmp_path / "slow-launch.sh"
+    slow.write_text(f'#!/bin/bash\nif [ -z "${{SLOW_DONE:-}}" ]; then sleep 0.5; SLOW_DONE=1 exec "$0" "$@"; fi\nexec {h.fake_launch} "$@"\n')
+    slow.chmod(0o755)
+    h.fake_launch = slow
+    r = h.htest(HANDOVER_H_STEPS="10")
+    assert r.returncode == 0, r.stderr
+    assert (h.logs / "net.log").read_text().split() == ["up", "handover-h", "down", "handover-h"]
+    assert not (h.sdir / "handover-h").exists() and list(h.tmpdir.iterdir()) == []
+
+
+def test_h_pid_with_another_start_time_is_not_ours_and_is_never_signalled(tmp_path):
+    other = subprocess.Popen(["sleep", "30"])
+    try:
+        script = f"""
+        set -e
+        source <(sed -n '/^# report_measurement/,/^cmd_h_test/p' {SCRIPT} | sed '$d')
+        PROC=/proc; H_NAME=hotel-h; H_DIR={tmp_path}/handover-h; H_NET=0; H_MADE=1; HOST_NET=/bin/true
+        mkdir "$H_DIR"
+        H_PID={other.pid}; H_START=$(( $(h_starttime "$H_PID") + 1 ))
+        ! h_is_ours "$H_PID"
+        h_stop
         [ ! -e "$H_DIR" ]
         """
         r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)

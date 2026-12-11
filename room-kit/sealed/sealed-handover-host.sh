@@ -43,7 +43,7 @@ LAUNCH_GUEST=${HANDOVER_LAUNCH_GUEST:-$KIT/sealed/launch-guest.sh}
 HOST_NET=${HANDOVER_HOST_NET:-$KIT/sealed/host-net.sh}
 H_STEPS=${HANDOVER_H_STEPS:-36}
 H_STEP=${HANDOVER_H_STEP:-5}
-H_MADE=0; H_NET=0; H_PID=""
+H_MADE=0; H_NET=0; H_PID=""; H_START=""
 BLOB_PART=""   # the half-written blob (temp name) of this run; removed on every exit path
 
 refuse() { echo "key handover: $*" >&2; exit 1; }
@@ -307,12 +307,28 @@ guest_endpoint() {
   EP_URL=https://$ip:$port; EP_OPTS=(-k --pinnedpubkey "sha256//$pin"); EP_DESC="https $port, pinned"
 }
 
-# h_is_ours <pid>: the pid is still the process this run started (H's launch or H's QEMU).
+# h_starttime <pid>: the kernel start time of the process (field 22 of $PROC/<pid>/stat), read after the LAST ")" so a
+# process name with spaces or brackets cannot shift the fields. Prints nothing and fails when it cannot be read.
+h_starttime() {
+  local st rest f
+  [ -n "${1:-}" ] && [ -r "$PROC/$1/stat" ] || return 1
+  st=$(cat "$PROC/$1/stat" 2>/dev/null) || return 1
+  [[ "$st" == *")"* ]] || return 1
+  rest=${st##*)}
+  # shellcheck disable=SC2086
+  set -- $rest
+  f=${20:-}
+  [[ "$f" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$f"
+}
+
+# h_is_ours <pid>: the pid exists and its start time is the one recorded right after the launch (H_START). The start
+# time does not change across exec, and a reused pid has another one, so it is never ours.
 h_is_ours() {
-  local cl
-  [ -n "${1:-}" ] && [ -r "$PROC/$1/cmdline" ] || return 1
-  cl=$(tr '\0' ' ' < "$PROC/$1/cmdline" 2>/dev/null) || return 1
-  [[ "$cl" == *"sealed-$H_NAME "* || "$cl" == *"$H_DIR/sealed.env"* ]]
+  local t
+  [ -n "${1:-}" ] && [ -n "${H_START:-}" ] || return 1
+  t=$(h_starttime "$1") || return 1
+  [ "$t" = "$H_START" ]
 }
 
 # h_evidence: when H does not come up, the last lines of its own logs, to stderr, BEFORE the folder is removed.
@@ -336,6 +352,7 @@ h_start() {
   "$HOST_NET" up "$H_DIR/sealed.env" 9>&- || h_fail "H's link could not be brought up (host-net.sh up)"
   setsid "$LAUNCH_GUEST" "$H_DIR/sealed.env" >"$H_DIR/run/launch.log" 2>&1 9>&- < /dev/null &
   H_PID=$!
+  H_START=$(h_starttime "$H_PID") || h_fail "H's launch did not start (its start time cannot be read)"
   body=$TMP/h-attestation.json
   while [ "$i" -lt "$H_STEPS" ]; do
     h_is_ours "$H_PID" || h_fail "H's launch ended before it answered (its last log lines are above; the folder is removed)"
@@ -366,7 +383,7 @@ h_stop() {
       echo "key handover: H (pid $H_PID) did not stop; its link and folder are left for the operator" >&2
       return 1
     fi
-    H_PID=""
+    H_PID=""; H_START=""
   fi
   if [ "$H_NET" = 1 ]; then
     "$HOST_NET" down "$H_DIR/sealed.env" 9>&- || { echo "key handover: host-net.sh down failed for H; check the link $H_TAP" >&2; rc=1; }
