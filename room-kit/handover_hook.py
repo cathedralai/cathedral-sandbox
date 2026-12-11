@@ -16,7 +16,7 @@ Every failure path thaws exactly once.
 from __future__ import annotations
 
 import os
-import select
+import selectors
 import signal
 import subprocess
 import time
@@ -34,7 +34,9 @@ def _pipe_closed(rfd, deadline):
         left = deadline - time.monotonic()
         if left <= 0:
             return False
-        ready, _, _ = select.select([rfd], [], [], left)
+        with selectors.DefaultSelector() as sel:  # not select.select: it raises ValueError for fd >= 1024 (AB#1108)
+            sel.register(rfd, selectors.EVENT_READ)
+            ready = sel.select(left)
         if ready and os.read(rfd, 4096) == b"":
             return True
 

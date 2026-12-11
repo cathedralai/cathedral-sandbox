@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -426,6 +427,47 @@ def test_run_quiesce_timeout_kills_children(tmp_path):
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
+
+
+@contextlib.contextmanager
+def _above_fd_1024():
+    """Hold /dev/null descriptors until every new descriptor is >= 1024 (copy of tests/test_no_select_1024_limit.py)."""
+    if os.name != "posix":
+        pytest.skip("POSIX FD_SETSIZE regression requires Linux/POSIX")
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 1250
+    if hard != resource.RLIM_INFINITY and hard < want:
+        pytest.skip(f"RLIMIT_NOFILE hard limit ({hard}) too low for FD >= 1024 test")
+    raised = soft < want
+    if raised:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    held: list[int] = []
+    try:
+        while not held or held[-1] < 1050:
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        yield held[-1]
+    finally:
+        for fd in held:
+            os.close(fd)
+        if raised:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_run_quiesce_timeout_above_fd_1024(tmp_path):
+    """AB#1108: with every new descriptor >= 1024 the timeout answer is 124, not 127 (select.select would raise)."""
+    pidf = tmp_path / "pid"
+    s = script(tmp_path, f"sleep 300 &\necho $! > {pidf}\nsleep 300\n")
+    try:
+        with _above_fd_1024():
+            assert hh.run_quiesce(s, "stop", timeout_s=1) == 124
+    finally:
+        if pidf.exists():
+            try:
+                os.kill(int(pidf.read_text()), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
 
 
 def test_run_quiesce_escaped_child_gives_125(tmp_path):
