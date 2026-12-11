@@ -12,7 +12,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 ROOT = Path(__file__).resolve().parents[1]
-_spec = importlib.util.spec_from_file_location("handover_approval", ROOT / "room-kit" / "handover_approval.py")
+_spec = importlib.util.spec_from_file_location(
+    "handover_approval", ROOT / "room-kit" / "handover_approval.py"
+)
 ha = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ha)
 
@@ -47,8 +49,21 @@ def _sign(doc: dict, key: Ed25519PrivateKey) -> tuple[bytes, bytes]:
     return data, key.sign(data)
 
 
-def _check(data, sig, key, *, measurement=MEASURE, successor=NEW, hotel=HOTEL, chip=CHIP, now=NOW, watermark=5):
-    return ha.check_approval(data, sig, _raw_public(key), measurement, successor, hotel, chip, now, watermark)
+def _check(
+    data,
+    sig,
+    key,
+    *,
+    measurement=MEASURE,
+    successor=NEW,
+    hotel=HOTEL,
+    chip=CHIP,
+    now=NOW,
+    watermark=5,
+):
+    return ha.check_approval(
+        data, sig, _raw_public(key), measurement, successor, hotel, chip, now, watermark
+    )
 
 
 @pytest.fixture
@@ -129,7 +144,9 @@ def test_non_canonical_bytes_refused(key):
     doc = _doc()
     spaced = json.dumps(doc, sort_keys=True, separators=(", ", ": ")).encode()
     assert json.loads(spaced) == doc
-    assert _check(spaced, key.sign(spaced), key) == "approval_invalid"  # validly signed, still refused
+    assert (
+        _check(spaced, key.sign(spaced), key) == "approval_invalid"
+    )  # validly signed, still refused
 
 
 def test_now_without_timezone_refused(key):
@@ -146,7 +163,12 @@ def test_wrong_length_signature_refused(key):
 def test_bad_arguments_fail_closed(key):
     data, sig = _sign(_doc(), key)
     pub = _raw_public(key)
-    assert ha.check_approval(data, sig, pub[:-1], MEASURE, NEW, HOTEL, CHIP, NOW, 5) == "approval_invalid"
-    assert ha.check_approval(data, sig, pub, MEASURE, NEW, HOTEL, CHIP, NOW, "5") == "approval_invalid"
+    assert (
+        ha.check_approval(data, sig, pub[:-1], MEASURE, NEW, HOTEL, CHIP, NOW, 5)
+        == "approval_invalid"
+    )
+    assert (
+        ha.check_approval(data, sig, pub, MEASURE, NEW, HOTEL, CHIP, NOW, "5") == "approval_invalid"
+    )
     assert ha.check_approval(data, sig, pub, None, NEW, HOTEL, CHIP, NOW, 5) == "approval_invalid"
     assert ha.check_approval(data, sig, pub, MEASURE, NEW, HOTEL, 7, NOW, 5) == "approval_invalid"

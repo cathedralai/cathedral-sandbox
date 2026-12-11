@@ -24,7 +24,6 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 SCHEMA = "cathedral.keyhandover.approval/v1"
@@ -53,9 +52,9 @@ class _Invalid(Exception):
 
 
 def canonical(value) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode(
-        "ascii"
-    )
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("ascii")
 
 
 def _no_duplicates(pairs):
@@ -108,7 +107,9 @@ def _parse(doc_bytes: bytes) -> dict:
         or not all(isinstance(m, str) and MEASUREMENT_RE.fullmatch(m) for m in ms)
     ):
         raise _Invalid
-    if not isinstance(doc["to_measurement"], str) or not MEASUREMENT_RE.fullmatch(doc["to_measurement"]):
+    if not isinstance(doc["to_measurement"], str) or not MEASUREMENT_RE.fullmatch(
+        doc["to_measurement"]
+    ):
         raise _Invalid
     chips = doc["chip_ids"]
     if (
@@ -140,7 +141,10 @@ def check_approval(
             or len(signature) != 64
             or not isinstance(pinned_pubkey, (bytes, bytearray))
             or len(pinned_pubkey) != 32
-            or not all(isinstance(a, str) for a in (own_measurement, successor_measurement, own_hotel, own_chip))
+            or not all(
+                isinstance(a, str)
+                for a in (own_measurement, successor_measurement, own_hotel, own_chip)
+            )
             or not isinstance(now, datetime)
             or now.tzinfo is None
             or now.utcoffset() is None
@@ -150,7 +154,9 @@ def check_approval(
         doc = _parse(doc_bytes)
         if bytes(doc_bytes) != canonical(doc):
             return "approval_invalid"
-        Ed25519PublicKey.from_public_bytes(bytes(pinned_pubkey)).verify(bytes(signature), bytes(doc_bytes))
+        Ed25519PublicKey.from_public_bytes(bytes(pinned_pubkey)).verify(
+            bytes(signature), bytes(doc_bytes)
+        )
         start, end = _time(doc["not_before"]), _time(doc["not_after"])
         if doc["hotel"] != own_hotel:
             return "hotel_mismatch"
@@ -165,5 +171,5 @@ def check_approval(
         if doc["release"] < watermark:
             return "release_stale"
         return "ok"
-    except Exception:  # fail closed on anything unexpected
+    except Exception:  # noqa: BLE001 - fail closed on anything unexpected
         return "approval_invalid"

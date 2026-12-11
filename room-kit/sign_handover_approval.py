@@ -16,11 +16,10 @@ import hashlib
 import shlex
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from handover_approval import MAX_WINDOW, SCHEMA, _time, canonical, check_approval
 
 
@@ -72,7 +71,7 @@ def main(argv=None) -> int:
     }
     try:
         start, end = _time(a.not_before), _time(a.not_after)
-    except Exception:
+    except Exception:  # noqa: BLE001 - any bad time string is a usage error
         return _fail("not_before and not_after must look like YYYY-MM-DDTHH:MM:SSZ")
     if not start < end:
         return _fail("not_after must be after not_before")
@@ -106,7 +105,15 @@ def main(argv=None) -> int:
         return _fail("signature is not 64 bytes; nothing written")
     # Self-check as the guest would: first measurement and chip, at not_before.
     verdict = check_approval(
-        data, sig, pub, a.from_measurements[0], a.to_measurement, a.hotel, a.chips[0], start.replace(tzinfo=UTC), a.release
+        data,
+        sig,
+        pub,
+        a.from_measurements[0],
+        a.to_measurement,
+        a.hotel,
+        a.chips[0],
+        start.replace(tzinfo=UTC),
+        a.release,
     )
     if verdict != "ok":
         return _fail(f"self-check failed ({verdict}); nothing written")
@@ -121,7 +128,9 @@ def main(argv=None) -> int:
             Path(a.out_doc).unlink(missing_ok=True)
             raise
     except OSError as e:
-        return _fail(f"cannot write output ({type(e).__name__}); existing files are never overwritten")
+        return _fail(
+            f"cannot write output ({type(e).__name__}); existing files are never overwritten"
+        )
     print(hashlib.sha256(data).hexdigest())
     return 0
 

@@ -16,7 +16,9 @@ M, NEW, CHIP, HOTEL = "ab" * 48, "99" * 48, "cd" * 64, "fra-1"
 
 
 def run(script, *args):
-    return subprocess.run([sys.executable, str(script), *map(str, args)], capture_output=True, timeout=60)
+    return subprocess.run(
+        [sys.executable, str(script), *map(str, args)], check=False, capture_output=True, timeout=60
+    )
 
 
 @pytest.fixture
