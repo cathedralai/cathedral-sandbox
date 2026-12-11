@@ -24,7 +24,6 @@ import handover_challenge as hc  # noqa: E402
 import handover_decide as hd  # noqa: E402
 import snp_floor_support as sf  # noqa: E402
 import verify_receipts as vr  # noqa: E402
-from cryptography import x509  # noqa: E402
 
 NOW = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
 OWN = "ab" * 48
@@ -214,7 +213,7 @@ def test_no_secret_in_any_reason():
     for over in cases:
         (code, reason), kw, _ = _go(**over)
         text = repr(reason)
-        data, sig = kw["approval_bytes"], kw["approval_sig"]
+        sig = kw["approval_sig"]
         assert not any(s in text for s in secrets_ + [sig.hex(), base64.b64encode(sig).decode()])
 
 

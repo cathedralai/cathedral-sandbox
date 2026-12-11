@@ -19,9 +19,7 @@ KIT = ROOT / "room-kit"
 sys.path.insert(0, str(KIT))
 sys.path.insert(0, str(ROOT / "tests"))
 
-import handover_decide as hd  # noqa: E402
 import handover_route as hr  # noqa: E402
-import snp_floor_support as sf  # noqa: E402
 import test_key_handover_decide as td  # noqa: E402
 import verify_receipts as vr  # noqa: E402
 
