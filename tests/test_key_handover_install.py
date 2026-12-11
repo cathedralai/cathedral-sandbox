@@ -19,13 +19,16 @@ from test_room_kit_installer_behaviour import BASH, FakeHost, KIT  # noqa: E402
 
 import pytest  # noqa: E402
 
-pytestmark = pytest.mark.skipif(BASH is None or shutil.which("bzip2") is None, reason="needs bash 4+ and bzip2")
+NEEDS_BASH = pytest.mark.skipif(BASH is None or shutil.which("bzip2") is None, reason="needs bash 4+ and bzip2")
+TEXT_ONLY = {"test_the_change_is_only_inside_the_marked_block", "test_receipts_env_block_is_inside_a_flag_block_after_the_unit_is_created"}  # read install.sh only; run without bzip2
 
 GOLDEN = Path(__file__).resolve().parent / "golden"
 PUBKEY = "ab" * 32
 TCB = "genoa:bl=12,tee=0,snp=30,ucode=88"
 ON = {"ROOM_KEY_HANDOVER": "1", "ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": PUBKEY, "ROOM_KEY_HANDOVER_MIN_TCB": TCB}
 RECEIPTS = "unit/room-a-receipts.service"
+ENV_LINES = [f"Environment=ROOM_KEY_HANDOVER=1 ROOM_ID=room-a ROOM_KEY_HANDOVER_APPROVAL_PUBKEY={PUBKEY}",
+             f'Environment="ROOM_KEY_HANDOVER_MIN_TCB={TCB}"']
 
 
 def _capture(tmp_path: Path, **env: str) -> dict[str, str]:
@@ -64,11 +67,12 @@ def test_flag_on_adds_exactly_two_keys_and_changes_exactly_one_unit_line(tmp_pat
             assert got[k] == before[k], k
     # room.env: the old text plus exactly the two settings, at the end of the key list
     assert got["etc/room.env"] == before["etc/room.env"] + f'ROOM_KEY_HANDOVER_APPROVAL_PUBKEY="{PUBKEY}"\nROOM_KEY_HANDOVER_MIN_TCB="{TCB}"\n'
-    # receipts unit: only the one dependency line differs
+    # receipts unit: the one dependency line differs, plus the two Environment lines the front reads (task 9b)
     old, new = before[RECEIPTS].splitlines(), got[RECEIPTS].splitlines()
-    assert len(old) == len(new)
+    assert new[:len(old)] != old and len(new) == len(old) + 2
     diffs = [(a, b) for a, b in zip(old, new) if a != b]
     assert diffs == [("Requires=room-a.service", "Wants=room-a.service")]
+    assert [ln for ln in new if ln not in old] == ["Wants=room-a.service"] + ENV_LINES
 
 
 def test_flag_on_room_api_unit_and_others_still_require_their_deps(tmp_path):
@@ -122,3 +126,39 @@ def test_quiet_scan_is_installed_beside_the_script_with_the_flag_on(tmp_path):
     dst = host.opt / "bin" / SCAN
     assert dst.read_bytes() == (KIT / "sealed" / SCAN).read_bytes()
     assert dst.parent == (host.opt / "bin" / QUIESCE).parent
+
+
+def test_flag_on_receipts_unit_holds_exactly_the_two_environment_lines(tmp_path):
+    unit = _capture(tmp_path, **ON)[RECEIPTS].splitlines()
+    assert [ln for ln in unit if "ROOM_KEY_HANDOVER" in ln or "ROOM_ID=" in ln] == ENV_LINES
+
+
+def test_flag_off_receipts_unit_has_no_handover_text_and_no_room_id(tmp_path):
+    unit = _capture(tmp_path)[RECEIPTS]
+    assert "ROOM_KEY_HANDOVER" not in unit and "ROOM_ID=" not in unit
+
+
+def test_flag_on_refuses_a_bad_min_tcb_pubkey_or_room_id(tmp_path):
+    for bad in ({"ROOM_KEY_HANDOVER_MIN_TCB": 'genoa:bl=1"; x'}, {"ROOM_KEY_HANDOVER_MIN_TCB": "genoa:bl=1%h"},
+                {"ROOM_KEY_HANDOVER_MIN_TCB": ""}, {"ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": "AB" * 32},
+                {"ROOM_KEY_HANDOVER_APPROVAL_PUBKEY": "00" * 32}):
+        host = FakeHost(tmp_path / str(abs(hash(str(bad)))))
+        proc = host.install(str(host.room_env(**{**ON, **bad})))
+        assert proc.returncode != 0, bad
+
+
+def test_receipts_env_block_is_inside_a_flag_block_after_the_unit_is_created():
+    text = (KIT / "install.sh").read_text()
+    start = text.index("# >>> key handover receipts env (install.sh)")
+    end = text.index("# <<< key handover receipts env (install.sh)")
+    block = text[start:end]
+    assert block.count('if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then') == 1 and block.rstrip().endswith("fi")
+    assert "ROOM_KEY_HANDOVER_MIN_TCB=$ROOM_KEY_HANDOVER_MIN_TCB" in block and "ROOM_ID=$ROOM_ID" in block
+    assert start > text.index('cat > "$UNIT_DIR/$ROOM_ID-receipts.service"')
+    assert start < text.index('ExecStart=$ROOM_OPT/venv/bin/python $ROOM_OPT/bin/room_receipts.py')
+    assert text.count("# >>> key handover receipts env (install.sh)") == 1
+
+
+for _name, _fn in list(globals().items()):
+    if _name.startswith("test_") and _name not in TEXT_ONLY:
+        globals()[_name] = NEEDS_BASH(_fn)

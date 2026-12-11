@@ -132,6 +132,14 @@ RECEIPTS_API_DEP=Requires
 if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then
   ROOM_KEYS="$ROOM_KEYS ROOM_KEY_HANDOVER_APPROVAL_PUBKEY ROOM_KEY_HANDOVER_MIN_TCB"
   RECEIPTS_API_DEP=Wants
+  # These three values are written into the receipts unit below (Environment= lines): check them now, before
+  # anything is installed. Same floor character set as build-guest.sh; no quote, backslash or percent sign.
+  [[ "${ROOM_KEY_HANDOVER_APPROVAL_PUBKEY:-}" =~ ^[0-9a-f]{64}$ ]] && ! [[ "${ROOM_KEY_HANDOVER_APPROVAL_PUBKEY:-}" =~ ^0{64}$ ]] \
+    || { echo "ROOM_KEY_HANDOVER_APPROVAL_PUBKEY must be exactly 64 lowercase hex characters, not all zeros" >&2; exit 1; }
+  _kh_tcb_re='^[A-Za-z0-9:,=;_-]+([[:space:]]+[A-Za-z0-9:,=;_-]+)*$'
+  [[ "${ROOM_KEY_HANDOVER_MIN_TCB:-}" =~ $_kh_tcb_re ]] \
+    || { echo "ROOM_KEY_HANDOVER_MIN_TCB must be set and use only [A-Za-z0-9:,=;_-] and spaces" >&2; exit 1; }
+  [[ "$ROOM_ID" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "ROOM_ID must use only [A-Za-z0-9_.-] when ROOM_KEY_HANDOVER=1" >&2; exit 1; }
 fi
 # <<< key handover flag (install.sh)
 write_room_env() {
@@ -727,6 +735,16 @@ EOF
 [ -z "${ROOM_SNAPSHOT_MIN_TCB:-}" ] || echo "Environment=\"ROOM_SNAPSHOT_MIN_TCB=$ROOM_SNAPSHOT_MIN_TCB\"" >> "$UNIT_DIR/$ROOM_ID-receipts.service"
 fi
 fi
+# >>> key handover receipts env (install.sh)
+if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then
+# Key handover (step 2C-2b): the receipts front reads these from its own unit environment (it has no
+# EnvironmentFile). Values were checked at the top of this file. Off: the unit is as before.
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=ROOM_KEY_HANDOVER=1 ROOM_ID=$ROOM_ID ROOM_KEY_HANDOVER_APPROVAL_PUBKEY=$ROOM_KEY_HANDOVER_APPROVAL_PUBKEY
+EOF
+echo "Environment=\"ROOM_KEY_HANDOVER_MIN_TCB=$ROOM_KEY_HANDOVER_MIN_TCB\"" >> "$UNIT_DIR/$ROOM_ID-receipts.service"
+fi
+# <<< key handover receipts env (install.sh)
 if [ "${ROOM_VOLUMES:-0}" = 1 ]; then
 # Synced volumes (AB#789): the front runs the guest volume agent (pinned restic) against
 # the API registry and the storage gateway; restore checks the chain against these
