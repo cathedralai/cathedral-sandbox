@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import signal
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -377,16 +380,86 @@ def test_run_quiesce_missing(tmp_path):
 def test_run_quiesce_argv_exact(monkeypatch):
     seen = {}
 
+    class P:
+        pid = 1
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
     def fake(argv, **kw):
         seen["argv"], seen["kw"] = argv, kw
+        return P()
 
-        class R:
-            returncode = 0
-
-        return R()
-
-    monkeypatch.setattr(hh.subprocess, "run", fake)
+    monkeypatch.setattr(hh.subprocess, "Popen", fake)
     hh.run_quiesce("/s", "stop", ("1", "2"), timeout_s=9)
     assert seen["argv"] == ["/s", "stop", "1", "2"]
-    assert seen["kw"]["shell"] is False and seen["kw"]["timeout"] == 9
+    assert seen["kw"]["shell"] is False and seen["kw"]["start_new_session"] is True
     assert seen["kw"]["stdin"] == hh.subprocess.DEVNULL and seen["kw"]["stdout"] == hh.subprocess.DEVNULL
+    assert len(seen["kw"]["pass_fds"]) == 1
+
+
+def _gone(pid, tries=50):
+    for _ in range(tries):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        try:
+            if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return True
+        except OSError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_run_quiesce_timeout_kills_children(tmp_path):
+    pidf = tmp_path / "pid"
+    s = script(tmp_path, f"sleep 300 &\necho $! > {pidf}\nsleep 300\n")
+    assert hh.run_quiesce(s, "stop", timeout_s=1) == 124
+    pid = int(pidf.read_text())
+    try:
+        assert _gone(pid)
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def test_run_quiesce_escaped_child_gives_125(tmp_path):
+    pidf = tmp_path / "pid"
+    s = script(tmp_path, f"setsid sleep 300 &\necho $! > {pidf}\nsleep 300\n")
+    try:
+        assert hh.run_quiesce(s, "stop", timeout_s=1, grace_s=1) == 125
+    finally:
+        try:
+            os.kill(int(pidf.read_text()), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+
+def test_close_125_broken_no_reopen():
+    e = Env({"close": 125})
+    check_fail(e, e.run(), ["stop", "close", "thaw"], "broken")
+    assert "rollback" not in e.calls and "reopen" not in e.calls
+
+
+def test_stop_125_broken_no_rollback():
+    e = Env({"stop": 125})
+    check_fail(e, e.run(), ["stop", "thaw"], "broken")
+    assert "rollback" not in e.calls
+
+
+def test_close_124_still_reopens():
+    e = Env({"close": 124})
+    check_fail(e, e.run(), ["stop", "close", "reopen", "thaw"], "close")
+
+
+@pytest.mark.parametrize("sub,rcs", [("rollback", {"stop": 11}), ("rollback", {"close": 20}), ("reopen", {"close": 5})])
+def test_cleanup_125_is_broken(sub, rcs):
+    e = Env({**rcs, sub: 125})
+    ans = e.run()
+    assert ans == qf("broken")
+    assert e.calls.count("thaw") == 1

@@ -15,6 +15,9 @@ Every failure path thaws exactly once.
 
 from __future__ import annotations
 
+import os
+import select
+import signal
 import subprocess
 import time
 
@@ -25,21 +28,63 @@ _ROLLBACK_S = 800
 _CLOSE_S = 60
 
 
-def run_quiesce(script, sub, args=(), timeout_s=60):
-    """Run [script, sub, *args]: no shell, no stdin, no output captured. Exit code; 124 on timeout, 127 on OSError."""
+def _pipe_closed(rfd, deadline):
+    """True when every holder of the pipe's write end is gone (end-of-file on rfd) before the deadline."""
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        ready, _, _ = select.select([rfd], [], [], left)
+        if ready and os.read(rfd, 4096) == b"":
+            return True
+
+
+def run_quiesce(script, sub, args=(), timeout_s=60, grace_s=30):
+    """Run [script, sub, *args] in its own process group: no shell, no stdin, no output captured.
+
+    Exit code. On timeout the whole group is killed (SIGKILL), then we wait up to grace_s for every child that
+    inherited the pipe's write end to be gone: 124 = all gone, 125 = something still runs (e.g. a child that
+    left the group). 127 on OSError or anything odd. Never raises.
+    """
+    rfd = wfd = -1
+    proc = None
     try:
-        return subprocess.run(
+        rfd, wfd = os.pipe()
+        proc = subprocess.Popen(
             [script, sub, *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             shell=False,
-            timeout=timeout_s,
-            check=False,
-        ).returncode
-    except subprocess.TimeoutExpired:
-        return 124
+            start_new_session=True,
+            pass_fds=(wfd,),
+        )
+        os.close(wfd)  # the parent's copy: only the script and its children hold the write end now
+        wfd = -1
+        try:
+            return proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # before wait(): the pid is not yet reaped, so the group id is ours
+        except OSError:
+            pass
+        proc.wait()
+        return 124 if _pipe_closed(rfd, time.monotonic() + grace_s) else 125
     except Exception:  # OSError and anything odd: never raise
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            except Exception:
+                pass
         return 127
+    finally:
+        for fd in (rfd, wfd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def make_hook(
@@ -83,6 +128,8 @@ def make_hook(
     def _undo(name, stage_if_ok, stage_if_bad):
         r = _q(name, (), _ROLLBACK_S)
         _thaw()
+        if r == 125:  # children may still run
+            return _fail("broken")
         return _fail(stage_if_ok if r == 0 else stage_if_bad)
 
     def _run(details, successor_pubkey, nonce, state):
@@ -121,6 +168,9 @@ def make_hook(
         if rc == 10:  # the script undid its own stops
             _thaw()
             return _fail("stop")
+        if rc == 125:  # children of the script may still run: no rollback
+            _thaw()
+            return _fail("broken")
         if rc != 0:
             return _undo("rollback", "stop", "rollback")
 
@@ -132,7 +182,7 @@ def make_hook(
             return _undo("rollback", "check", "rollback")
         if rc == 21:
             return _undo("rollback", "close", "rollback")
-        if rc == 22:  # broken: no rollback, no reopen
+        if rc in (22, 125):  # broken (22) or children still running (125): no rollback, no reopen
             _thaw()
             return _fail("broken")
         if rc != 0:
