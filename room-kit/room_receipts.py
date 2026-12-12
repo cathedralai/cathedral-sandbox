@@ -832,6 +832,250 @@ def check_owner_signature(owner_key: bytes, action: str, headers, body: bytes | 
     return None, "", {"owner_request_sha256": digest, "owner_timestamp": int(ts), "owner_signature_b64": b64(sig)}
 
 
+# ---------------------------------------------------------------- sealed_only rooms (Wave 2A, SEC-01)
+# ROOM_SEALED_ONLY_ENABLED=1, sealed guests only. Off (unset or any other value): nothing here runs, the
+# binding is byte for byte what it was, and a create's "sealed_only" and "room_owner_pubkey" fields go to the
+# room API, which ignores them, as before.
+#
+# On: the binding names the schema below, so a customer who checks the attestation knows this front keeps the
+# promise. A create with "sealed_only": true and "room_owner_pubkey" (base64 raw Ed25519, the customer's key)
+# makes a room bound to that key; the create receipt signs both. From then on the bearer (the host's and
+# Cathedral's key) reaches only the room's lifecycle (status, heartbeat, lifetime, delete) and the names of its
+# sealed secrets and env. Every plaintext route (exec, files, tar, terminals, ports, logs, stat, wait,
+# processes, ...) answers 403, signed bearer or not: a route on no list below is refused, so a route the API
+# gains later is closed too. The sealed routes (sealed-exec, sealed-secrets, sealed-env) and viewer grants
+# (access-tickets) need, on top of the bearer, the room owner's Ed25519 signature over
+#   "cathedral-room-owner-v1\n" binding_sha256 "\n" room "\n" incarnation "\n" METHOD "\n" path "\n"
+#   counter "\n" timestamp "\n" sha256(body)
+# where incarnation is the room's create receipt_sha256. The counter is a per-room watermark: it must be
+# above every counter accepted before (kept on disk next to the chain, so a front restart keeps it), and a
+# signature is accepted once per boot (replay cache), within OWNER_MAX_SKEW_SECONDS of the guest clock.
+# A client must send its signed calls for one room one at a time, in counter order: when counter 6 lands
+# before 5, 5 is refused 409 room_owner_counter_stale and must be signed again with a new counter.
+#
+# ROOM_DEDICATED_POST_CREATE_LOCK=1, dedicated sealed machines only: the same signed message, by the HOST_DATA
+# owner key (owner_ed25519_b64) with room "-" for a call that names no room, on every signed route and every
+# room route that is not lifecycle; create and build keep their owner gate as before. Off: as before.
+SEALED_ONLY_SCHEMA = "cathedral_sealed_only_v1"
+SEALED_ONLY_FILE = "sealed-only.json"
+ROOM_OWNER_SIGNATURE_HEADER = "X-Cathedral-Room-Owner-Signature"
+ROOM_OWNER_TIMESTAMP_HEADER = "X-Cathedral-Room-Owner-Timestamp"
+ROOM_OWNER_COUNTER_HEADER = "X-Cathedral-Room-Owner-Counter"
+ROOM_OWNER_COUNTER_RE = re.compile(r"[1-9][0-9]{0,17}")
+ROOM_OWNER_REPLAY_CAP = 65536
+DEDICATED_OWNER_SCOPE = "-"
+_SO_ROOM = r"/v1/sandboxes/(?P<id>[^/]+)"
+# What the bearer alone still reaches on a sealed_only room: the host keeps the room alive or ends it, and
+# reads what the front signed. None of these carries the room's plaintext.
+SEALED_ONLY_BEARER = [
+    ("GET", re.compile("^" + _SO_ROOM + r"$")),
+    ("DELETE", re.compile("^" + _SO_ROOM + r"$")),
+    ("PATCH", re.compile("^" + _SO_ROOM + r"$")),
+    ("POST", re.compile("^" + _SO_ROOM + r"/heartbeat$")),
+    ("POST", re.compile("^" + _SO_ROOM + r"/lifetime$")),
+    ("PATCH", re.compile("^" + _SO_ROOM + r"/lifetime$")),
+    ("GET", re.compile("^" + _SO_ROOM + r"/receipts$")),
+    ("GET", re.compile("^" + _SO_ROOM + r"/sealed-secrets$")),
+    ("GET", re.compile("^" + _SO_ROOM + r"/sealed-env$")),
+]
+# What needs the room owner's signature as well as the bearer.
+SEALED_ONLY_OWNER_SIGNED = [
+    ("POST", re.compile("^" + _SO_ROOM + r"/sealed-exec$")),
+    ("POST", re.compile("^" + _SO_ROOM + r"/sealed-secrets$")),
+    ("POST", re.compile("^" + _SO_ROOM + r"/sealed-env$")),
+    ("POST", re.compile("^" + _SO_ROOM + r"/access-tickets$")),
+]
+# Post-create lock: the only calls that name no room and still pass on the bearer alone. Reads of the
+# hotel that carry no room's content. Every other call that names no room needs the owner's signature.
+POST_CREATE_LOCK_OPEN = [
+    ("GET", re.compile(r"^/v1/sandboxes$")),
+    ("GET", re.compile(r"^/v1/status$")),
+    ("GET", re.compile(r"^/v1/quota$")),
+    ("GET", re.compile(r"^/v1/usage$")),
+    ("GET", re.compile(r"^/openapi\.json$")),
+]
+
+
+def sealed_only_wanted() -> bool:
+    """ROOM_SEALED_ONLY_ENABLED=1. Unset or any other value: off."""
+    return os.environ.get("ROOM_SEALED_ONLY_ENABLED") == "1"
+
+
+def dedicated_post_create_lock_wanted() -> bool:
+    """ROOM_DEDICATED_POST_CREATE_LOCK=1. Unset or any other value: off."""
+    return os.environ.get("ROOM_DEDICATED_POST_CREATE_LOCK") == "1"
+
+
+def room_owner_message(binding_sha256: str, room: str, incarnation: str, method: str, path: str,
+                       counter: int, timestamp: int, body: bytes | None) -> bytes:
+    """The bytes a room owner (or a dedicated machine's owner) signs for one call."""
+    return (f"cathedral-room-owner-v1\n{binding_sha256}\n{room}\n{incarnation}\n{method}\n{path}\n"
+            f"{counter}\n{timestamp}\n{sha(body or b'')}").encode()
+
+
+def sealed_only_create_ask(body: bytes | None) -> tuple[bytes | None, tuple[str, str] | None]:
+    """(owner key, None) for a sealed_only create, (None, None) for any other create, (None, (code, message))
+    for a create that asks badly. Only "sealed_only": true with a 32-byte base64 Ed25519 key is a yes."""
+    try:
+        doc = json.loads(body or b"")
+    except (ValueError, RecursionError):
+        return None, None  # not JSON: the API answers, as before
+    if not isinstance(doc, dict) or ("sealed_only" not in doc and "room_owner_pubkey" not in doc):
+        return None, None
+    if doc.get("sealed_only") is not True:
+        return None, ("sealed_only_invalid", 'room_owner_pubkey goes with "sealed_only": true')
+    raw = doc.get("room_owner_pubkey")
+    try:
+        key = base64.b64decode(raw, validate=True) if isinstance(raw, str) else b""
+        Ed25519PublicKey.from_public_bytes(key)
+    except ValueError:
+        return None, ("sealed_only_invalid", "room_owner_pubkey must be a base64 raw Ed25519 public key")
+    return key, None
+
+
+def rooms_in_chains(store: str) -> tuple[dict[str, str], set[str]]:
+    """What the chains of earlier fronts of this boot (in *store*) hold as live: (room id -> owner key, base64,
+    of every sealed_only room; every room id). Live: a 2xx create, with no 2xx delete or room_end of the room
+    after it; a sealed_only room stays sealed_only until it ends. Read once at start, only with the switch on.
+    A line that does not parse is skipped (the chain is the front's own file)."""
+    live: dict[str, str] = {}
+    rooms: set[str] = set()
+    try:
+        paths = [os.path.join(store, n) for n in os.listdir(store) if n.startswith("chain-") and n.endswith(".jsonl")]
+    except FileNotFoundError:
+        return live, rooms
+    # Oldest front first: an earlier front's chain was last written before the next front made its own.
+    for path in sorted(paths, key=lambda p: (os.stat(p).st_mtime_ns, p)):
+        with open(path, "rb") as f:
+            # Fast path: keep only lines that can begin or end a room.
+            lines = [line for line in f if b'"create"' in line or b'"delete"' in line or b'"room_end"' in line]
+        for line in lines:
+            try:
+                statement = json.loads(line).get("statement")
+            except (ValueError, RecursionError, AttributeError):
+                continue
+            if not isinstance(statement, dict) or not isinstance(statement.get("sandbox_id"), str):
+                continue
+            room, action, status = statement["sandbox_id"], statement.get("action"), statement.get("status")
+            ok = isinstance(status, int) and 200 <= status < 300
+            if action == "create" and ok:
+                rooms.add(room)
+                if statement.get("sealed_only") is True and isinstance(statement.get("room_owner_ed25519_b64"), str):
+                    live[room] = statement["room_owner_ed25519_b64"]
+            elif (action == "delete" and ok) or action == "room_end":
+                live.pop(room, None)
+                rooms.discard(room)
+    return live, rooms
+
+
+class SealedOnlyRooms:
+    """The sealed_only rooms of this guest, their owner keys and watermarks, kept on disk next to the chain.
+
+    A file that is there but does not read stops the front (fail closed): a restart must never forget that a
+    room is sealed_only. The replay cache is per boot and bounded; the watermark is what holds across restarts.
+    """
+
+    def __init__(self, store: str):
+        self.path = os.path.join(store, SEALED_ONLY_FILE)
+        self.lock = threading.Lock()
+        self.rooms: dict[str, dict] = {}
+        self.watermarks: dict[str, int] = {}
+        self.seen: dict[str, float] = {}
+        try:
+            with open(self.path, "rb") as f:
+                doc = json.loads(f.read())
+        except FileNotFoundError:
+            doc = {"rooms": {}, "watermarks": {}}
+        if not (isinstance(doc, dict) and isinstance(doc.get("rooms"), dict) and isinstance(doc.get("watermarks"), dict)):
+            raise RuntimeError(f"{self.path} does not read as the sealed_only room list")  # noqa: TRY004 fail closed at start
+        self.rooms = doc["rooms"]
+        self.watermarks = {k: int(v) for k, v in doc["watermarks"].items()}
+        # A lost or older list must not open a room: the chain of every earlier front of this boot says which
+        # sealed_only rooms still live. One the list does not name (or names under another key) stops the front.
+        sealed_before, self.earlier = rooms_in_chains(store)
+        # self.earlier: rooms an earlier front of this boot made. This front has no create receipt for them, yet
+        # they are not new: the gate lets plain ones through as before (see sealed_only_gate).
+        missing = [room for room, owner in sealed_before.items()
+                   if (self.rooms.get(room) or {}).get("owner_ed25519_b64") != owner]
+        if missing:
+            raise RuntimeError(
+                f"{self.path} does not name the live sealed_only room(s) {', '.join(sorted(missing))} that the "
+                "receipt chain holds: the front will not start and open them to the bearer. Put the list back, or "
+                "end those rooms at the room API, then start the front again")
+
+    def _save(self) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(canonical({"rooms": self.rooms, "watermarks": self.watermarks}))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+    def get(self, room: str) -> dict | None:
+        with self.lock:
+            entry = self.rooms.get(room)
+            return dict(entry) if entry is not None else None
+
+    def add(self, room: str, owner_b64: str, incarnation: str) -> None:
+        with self.lock:
+            self.rooms[room] = {"owner_ed25519_b64": owner_b64, "incarnation": incarnation}
+            self._save()
+
+    def forget(self, room: str) -> None:
+        # The watermark stays: a later room under the same id must not take an old counter.
+        with self.lock:
+            if self.rooms.pop(room, None) is not None:
+                self._save()
+
+    def check(self, key: bytes, scope: str, binding_sha256: str, incarnation: str, method: str, path: str,
+              headers, body: bytes | None, now: float) -> tuple[int, str, str] | None:
+        """None when this call carries a fresh, unreplayed signature by *key* above *scope*'s watermark;
+        else (status, code, message). An accepted call moves the watermark on disk before it runs."""
+        sig_b64 = (headers.get(ROOM_OWNER_SIGNATURE_HEADER) or "").strip()
+        ts = (headers.get(ROOM_OWNER_TIMESTAMP_HEADER) or "").strip()
+        counter = (headers.get(ROOM_OWNER_COUNTER_HEADER) or "").strip()
+        if not sig_b64 or not ts or not counter:
+            return (403, "room_owner_signature_required",
+                    (f"this call needs {ROOM_OWNER_TIMESTAMP_HEADER}, {ROOM_OWNER_COUNTER_HEADER} and "
+                     f"{ROOM_OWNER_SIGNATURE_HEADER} by the owner key in the create receipt"))
+        if not OWNER_TIMESTAMP_RE.fullmatch(ts) or not ROOM_OWNER_COUNTER_RE.fullmatch(counter):
+            return 403, "room_owner_signature_invalid", "the timestamp or counter is not a positive whole number"
+        if abs(now - int(ts)) > OWNER_MAX_SKEW_SECONDS:
+            return (403, "room_owner_signature_invalid",
+                    f"the timestamp is more than {OWNER_MAX_SKEW_SECONDS} s from the guest clock")
+        try:
+            sig = base64.b64decode(sig_b64, validate=True)
+            Ed25519PublicKey.from_public_bytes(key).verify(
+                sig, room_owner_message(binding_sha256, scope, incarnation, method, path, int(counter), int(ts), body))
+        except (ValueError, InvalidSignature):
+            return 403, "room_owner_signature_invalid", "the signature does not verify over this call"
+        seen_key = sha(sig)
+        with self.lock:
+            for k in [k for k, t in self.seen.items() if t < now - OWNER_MAX_SKEW_SECONDS]:
+                del self.seen[k]
+            if seen_key in self.seen:
+                return 409, "room_owner_replayed", "this signed call was already accepted"
+            if int(counter) <= self.watermarks.get(scope, 0):
+                return 409, "room_owner_counter_stale", "the counter is not above the last one accepted"
+            if len(self.seen) >= ROOM_OWNER_REPLAY_CAP:
+                return 503, "room_owner_busy", "too many signed calls in the window; retry shortly"
+            previous = self.watermarks.get(scope)
+            self.watermarks[scope] = int(counter)
+            try:
+                self._save()
+            except OSError:
+                # Not on disk: not accepted, so a restart cannot take the same counter again.
+                if previous is None:
+                    self.watermarks.pop(scope, None)
+                else:
+                    self.watermarks[scope] = previous
+                return 503, "room_owner_state_unwritable", "the watermark could not be kept; retry shortly"
+            self.seen[seen_key] = int(ts)
+        return None
+
+
 def launch_gate(bootstrap_sha256: str, action: str, body: bytes | None) -> tuple[bytes | None, dict]:
     """(403 body, {}) unless this owner-signed request is the bootstrap create,
     else (None, receipt fields). AB#963."""
@@ -2269,8 +2513,13 @@ class Ledger:
     def __init__(self, hotel: str, store: str, miner: MinerHotel | None = None,
                  secrets: SealedSecrets | None = None, sealed_exec: SealedExec | None = None,
                  ingress: GuestIngress | None = None,
-                 snapshot_reseal: "SnapshotResealKey | None" = None):
+                 snapshot_reseal: "SnapshotResealKey | None" = None, sealed_only: bool = False,
+                 post_create_lock: bool = False):
         self.miner = miner
+        # Wave 2A (ROOM_SEALED_ONLY_ENABLED / ROOM_DEDICATED_POST_CREATE_LOCK): sealed guests only, set below.
+        self.sealed_only: SealedOnlyRooms | None = None
+        self.post_create_lock = False
+        self._want_sealed_only, self._want_post_create_lock = sealed_only, post_create_lock
         # Like the secrets key, the ingress key means something only under an SNP report.
         self.ingress = ingress
         # A secrets or sealed exec key means something only under an SNP report: level 1 drops both below.
@@ -2410,6 +2659,14 @@ class Ledger:
                 # Only with a bootstrap digest: a v1 binding stays byte for byte.
                 self.bootstrap_sha256 = bootstrap.hex()
                 self.binding.update({"host_data_version": 2, "bootstrap_sha256": self.bootstrap_sha256})
+        if self._want_sealed_only:
+            # One added key, only with the flag on: a customer sees in the attestation that this front
+            # refuses plaintext routes on a sealed_only room.
+            self.sealed_only = SealedOnlyRooms(store)
+            self.binding.update({"sealed_only": {"schema": SEALED_ONLY_SCHEMA}})
+        if self._want_post_create_lock and self.owner_key is not None:
+            self.post_create_lock = True
+            self.binding.update({"owner_post_create_lock": True})
         self.binding_sha256 = sha(canonical(self.binding))
         self.report = snp_report(bytes.fromhex(self.binding_sha256) + bytes(32))
         second = report_fields(self.report)
@@ -5307,6 +5564,8 @@ def retire_room(ledger: "Ledger", room: str, exec_results: "ExecResults | None" 
         ledger.sealed_exec.retire(room, ledger.room_incarnation)
     if ledger.sealed_env is not None:
         ledger.sealed_env.retire(room, ledger.room_incarnation)
+    if getattr(ledger, "sealed_only", None) is not None and ledger.room_incarnation(room) is None:
+        ledger.sealed_only.forget(room)
     if exec_results is not None:
         exec_results.forget_room(room, ledger.room_life)
     if ledger.ingress is not None and ledger.ingress.serving is not None:
@@ -6125,6 +6384,10 @@ class Handler(BaseHTTPRequestHandler):
                 # The API behind accepts the internal key the front adds, so the
                 # front is the gate for every call it passes on.
                 return self.reply(401, b'{"error":"unauthorized"}')
+        refusal = self.sealed_only_gate(ledger, room, path, body)
+        if refusal is not None:
+            # Wave 2A: answered here, before any route that could reach the room's plaintext.
+            return self.reply(refusal[0], canonical({"error": {"code": refusal[1], "message": refusal[2]}}))
         gate = getattr(self.server, "handover_gate", None)
         if gate is not None and self.command not in ("GET", "HEAD"):
             # Key handover door (ROOM_KEY_HANDOVER=1). Every write the front would pass on to the room API (or make
@@ -6223,6 +6486,14 @@ class Handler(BaseHTTPRequestHandler):
             problem, create_ask = self.reserved_label_check(body)
             if problem is not None:
                 return self.reply(400, canonical({"error": {"code": problem[0], "message": problem[1]}}))
+        sealed_owner = None
+        if refusal is None and action == "create" and getattr(ledger, "sealed_only", None) is not None:
+            # Wave 2A: checked before the API runs; a bad ask is refused unsent and unsigned.
+            sealed_owner, problem = sealed_only_create_ask(body)
+            if problem is not None:
+                return self.reply(400, canonical({"error": {"code": problem[0], "message": problem[1]}}))
+            if sealed_owner is not None:
+                owner_fields = {**owner_fields, "sealed_only": True, "room_owner_ed25519_b64": b64(sealed_owner)}
         fresh = None
         if action == "create" and self.headers.get_all(ESCAPE_FRESH_HEADER) is not None:
             # Checked and consumed before the API runs; any refusal is unsent and unsigned.
@@ -6318,6 +6589,11 @@ class Handler(BaseHTTPRequestHandler):
                     created_at = None
                 create_ask = {**create_ask, "expires_at": parse_expires_at(expiry, time.time()),
                               "created_at": created_at}
+            if sealed_owner is not None and 200 <= status < 300:
+                # Wave 2A: bound (locked shut, no incarnation yet) before its create receipt is signed. The gate
+                # refuses plaintext on a room with no create receipt, and reads the receipt before the list, so
+                # there is no moment where the room is neither bound nor refused.
+                self.register_sealed_only(ledger, sealed_owner, out, None)
             if action and self.authorized():
                 try:
                     if action == "snapshot":
@@ -6337,6 +6613,9 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:  # noqa: BLE001 the action ran: answer, and say the receipt is missing
                     traceback.print_exc()
                     extra["X-Room-Receipt-Error"] = type(exc).__name__
+                    receipt = None
+                if sealed_owner is not None and 200 <= status < 300:
+                    self.register_sealed_only(ledger, sealed_owner, out, receipt)
                 if action == "create" and 200 <= status < 300 and ledger.sealed_env is not None:
                     # A create answered again for a room the API kept moves its incarnation: an
                     # overlay set under the old one comes off before the room is used again.
@@ -6845,6 +7124,74 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             return False  # not JSON: the API answers
         return isinstance(doc, dict) and "count" in doc and not (type(doc["count"]) is int and doc["count"] == 1)
+
+    def sealed_only_gate(self, ledger: Ledger, room: str | None, path: str,
+                         body: bytes | None) -> tuple[int, str, str] | None:
+        """Wave 2A: None to go on, else (status, code, message). Off (no sealed_only rooms list, no post-create
+        lock): always None. *path* is the API's path form, so no spelling of a room route passes unchecked."""
+        sealed_only = getattr(ledger, "sealed_only", None)  # off, or a stand-in ledger: no attribute, no gate
+        post_create_lock = getattr(ledger, "post_create_lock", False)
+        if sealed_only is None and not post_create_lock:
+            return None  # both off: no new code runs for this request
+        method = self.command
+        if sealed_only is not None and room is not None:
+            # The receipt first, then the list. The create path binds a sealed_only room before it signs the
+            # room's create receipt, so a room seen here with a receipt is already on the list when it is read.
+            known = ledger.room_incarnation(room) is not None or room in sealed_only.earlier
+            entry = sealed_only.get(room)
+            if entry is None and not known:
+                # No create receipt yet: the room may be a sealed_only room the API made a moment ago and the
+                # front has not bound yet. Only lifecycle passes until its receipt is signed.
+                if not self.authorized():
+                    return 401, "unauthorized", "no caller reaches a room without the bearer"
+                if any(m == method and p.match(path) for m, p in SEALED_ONLY_BEARER):
+                    return None
+                return (409, "room_not_bound",
+                        "this room has no create receipt on this front yet; retry once its create has answered")
+            if entry is not None:
+                if not self.authorized():
+                    return 401, "unauthorized", "a sealed_only room answers no caller without the bearer"
+                if any(m == method and p.match(path) for m, p in SEALED_ONLY_BEARER):
+                    return None
+                if not any(m == method and p.match(path) for m, p in SEALED_ONLY_OWNER_SIGNED):
+                    return (403, "sealed_only_plaintext_refused",
+                            "this room is sealed_only: plaintext routes are closed, the bearer included")
+                return ledger.sealed_only.check(base64.b64decode(entry["owner_ed25519_b64"]), room, ledger.binding_sha256,
+                                                entry.get("incarnation") or "", method, path, self.headers, body,
+                                                time.time())
+        if post_create_lock and ledger.owner_key is not None and self.authorized():
+            if any(meth == method and pat.match(path) for meth, pat, _a in OWNER_GATED):
+                return None  # create and build: the owner gate below, as before
+            if room is None and any(m == method and p.match(path) for m, p in POST_CREATE_LOCK_OPEN):
+                return None  # hotel reads that carry no room's content (list, status, quota)
+            # Closed by default: any other call that names no room (snapshots, volumes, workspaces, images,
+            # templates, secrets, a route the API gains later) needs the owner's signature, scope "-".
+            if room is not None and any(m == method and p.match(path) for m, p in SEALED_ONLY_BEARER):
+                return None
+            scope = room or DEDICATED_OWNER_SCOPE
+            if sealed_only is None:
+                return (503, "room_owner_state_unavailable",
+                        "the post-create lock needs ROOM_SEALED_ONLY_ENABLED=1 for its watermark")
+            return ledger.sealed_only.check(ledger.owner_key, scope, ledger.binding_sha256,
+                                            ledger.room_incarnation(room) or "" if room else "", method, path,
+                                            self.headers, body, time.time())
+        return None
+
+    def register_sealed_only(self, ledger: Ledger, owner: bytes, out: bytes, receipt: dict | None) -> None:
+        """Bind a new sealed_only room to its owner key. Without a receipt the room is still bound, with no
+        incarnation the owner can sign for: locked shut (fail closed), the owner can only delete it."""
+        try:
+            room = json.loads(out).get("id")
+        except (ValueError, RecursionError, AttributeError):
+            room = None
+        statement = receipt.get("statement") if isinstance(receipt, dict) else None
+        if isinstance(statement, dict) and isinstance(statement.get("sandbox_id"), str):
+            room = statement["sandbox_id"]
+        if not isinstance(room, str) or not room:
+            console_line("room-receipts: a sealed_only create answered no room id; nothing to bind")
+            return
+        incarnation = ledger.room_incarnation(room) if receipt is not None else None
+        ledger.sealed_only.add(room, b64(owner), incarnation or "")
 
     def owner_gate(self, ledger: "Ledger", body: bytes | None) -> tuple[bytes | None, dict]:
         """Dedicated machine: (403 body, {}) for a gated request without a
@@ -8411,7 +8758,8 @@ def main() -> int:
     snapshot_reseal = SnapshotResealKey() if snapshot_attested_reseal_wanted() else None
     try:
         ledger = Ledger(env["ROOM_HOTEL_NAME"], store, miner=miner, secrets=secrets, sealed_exec=sealed_exec,
-                        ingress=ingress, snapshot_reseal=snapshot_reseal)
+                        ingress=ingress, snapshot_reseal=snapshot_reseal, sealed_only=sealed_only_wanted(),
+                        post_create_lock=dedicated_post_create_lock_wanted())
     except OwnerBindingError as exc:
         # Fail closed: nothing listens, so the broker sees the hotel down.
         console_line(f"room-receipts: REFUSING TO SERVE (dedicated owner check): {exc}")

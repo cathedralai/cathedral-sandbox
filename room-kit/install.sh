@@ -715,6 +715,19 @@ cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
 Environment=ROOM_SEALED_EXEC=1
 EOF
 fi
+if [ "${ROOM_SEALED_ONLY_ENABLED:-0}" = 1 ]; then
+# Customer-signed sealed_only rooms (Wave 2A, SEC-01): the front refuses plaintext routes on a
+# sealed_only room. Off: the unit and room.env are as before (the key is not on ROOM_KEYS).
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=ROOM_SEALED_ONLY_ENABLED=1
+EOF
+fi
+if [ "${ROOM_SEALED_ONLY_ENABLED:-0}" = 1 ] && [ "${ROOM_DEDICATED_POST_CREATE_LOCK:-0}" = 1 ]; then
+# Dedicated post-create lock (Wave 2A): every post-create call signed by the HOST_DATA owner key.
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=ROOM_DEDICATED_POST_CREATE_LOCK=1
+EOF
+fi
 if [ "${ROOM_VM_SIGNER:-0}" = 1 ]; then
 # Premade VM slot signer (AB 1033): POST /room/vm-slot-key and /room/vm-assign.
 # Off: the unit is as before.

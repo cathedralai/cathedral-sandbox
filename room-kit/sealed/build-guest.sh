@@ -610,6 +610,14 @@ ROOM_GUEST_INGRESS=${SEALED_ROOM_GUEST_INGRESS:-0}
 # so the listen addresses resolve then; unset, the install stops.
 EOF
 [ -z "$DEDICATED_ENV" ] || { echo; echo "$DEDICATED_ENV"; } >> "$R/opt/room-kit/room.env"
+# Wave 2A: customer-signed sealed_only rooms and the dedicated post-create lock, written only
+# when on, so a build with them off keeps the room.env (and the measurement) it had. The lock
+# needs the sealed_only switch (its watermark lives there), so it is written only with it.
+# >>> sealed_only switch
+[ "${SEALED_ROOM_SEALED_ONLY:-0}" != 1 ] || echo "ROOM_SEALED_ONLY_ENABLED=1" >> "$R/opt/room-kit/room.env"
+[ "${SEALED_ROOM_SEALED_ONLY:-0}" != 1 ] || [ "${SEALED_ROOM_DEDICATED_POST_CREATE_LOCK:-0}" != 1 ] \
+  || echo "ROOM_DEDICATED_POST_CREATE_LOCK=1" >> "$R/opt/room-kit/room.env"
+# <<< sealed_only switch
 # AB#1001: the in-room report call is on for dedicated images only. It sits outside the
 # measured dedicated TUN block above, whose output is pinned by its own tests.
 [ "$TENANCY" != dedicated ] || echo "ROOM_IN_ROOM_ATTEST=1" >> "$R/opt/room-kit/room.env"
