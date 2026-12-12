@@ -217,7 +217,10 @@ def workspaces_storage(env: dict, status: Path | None = None) -> dict | None:
         doc = json.loads(path.read_text())
     except (OSError, ValueError):
         return {"state": "unknown", "persistent": False, "key_id": None, "detail": f"no readable {path}"}
-    return {k: doc.get(k) for k in ("state", "persistent", "key_id", "detail")}
+    out = {k: doc.get(k) for k in ("state", "persistent", "key_id", "detail")}
+    if "generation" in doc:  # ROOM_DATA_ROLLBACK=1 only, so an off build reports what it did
+        out["generation"] = doc.get("generation")
+    return out
 
 
 def disk_integrity(env: dict, status: Path | None = None) -> dict | None:

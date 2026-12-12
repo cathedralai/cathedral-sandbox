@@ -89,10 +89,11 @@ if grep -q '^ROOM_WORKSPACES_SOURCE=/' /opt/room-kit/room.env; then
   /usr/local/sbin/sealed-data.sh || log "sealed-data.sh failed (exit $?): workspaces stay on the scratch disk this boot"
   # >>> data volume tamper stop (tests/test_sealed_disk_integrity.py runs this block)
   # Tamper check on (AB#1176): a data volume whose header is not our layout means the
-  # host changed it. Fail closed: raise the alert and do not start the hotel.
+  # host changed it; with ROOM_DATA_ROLLBACK=1 also one whose header or data is not the
+  # latest (SEC-05 A5/F7). Fail closed: raise the alert and do not start the hotel.
   if grep -qxE 'ROOM_DISK_INTEGRITY=(data|all)' /opt/room-kit/room.env \
      && python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("state") != "tampered")' /run/sealed-data.status 2>/dev/null; then
-    echo "[sealed-integrity] ALERT tampered: the data volume header is not our layout (the host changed it); the volume is closed and untouched; refusing to start the hotel"
+    echo "[sealed-integrity] ALERT tampered: the data volume header is not our layout or not the latest (the host changed it or put an older copy back); the volume is closed and untouched; refusing to start the hotel"
     exit 1
   fi
   # <<< data volume tamper stop

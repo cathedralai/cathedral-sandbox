@@ -138,7 +138,9 @@ none and is the layout the custom guest already ships and checks. The cost is
 - **Rollback of a block or of the whole disk.** A tag proves a block was
   written by this key at this sector, not that it is the latest write. The
   host can put back an older copy of the same block, or of the whole disk.
-  A generation counter is still needed (AB#396; for synced volumes the signed
+  `SEALED_DATA_ROLLBACK=1` (below) catches a header, or a volume from two or
+  more boots ago, put back on its own. A whole backing file put back still
+  needs a witness outside the host (AB#396; for synced volumes the signed
   generation chain of AB#395).
 - **Availability.** The host can still delete or damage the disk. With
   integrity on, damage turns into I/O errors and an alert instead of silent
@@ -149,6 +151,54 @@ none and is the layout the custom guest already ships and checks. The cost is
 - **The broker does not read `disk_integrity` yet.** The alert is in the serial
   log, the guest journal and health. Wiring health `disk_integrity.alerts > 0`
   into the broker's OPS-ALERT path is a follow-up.
+
+## Rollback check on the data volume (SEC-05 A5/F7)
+
+Status: built, default off. `SEALED_DATA_ROLLBACK=1` in `sealed.env` (needs
+`SEALED_DISK_INTEGRITY=data` or `all` and a data volume) writes
+`ROOM_DATA_ROLLBACK=1` to the measured `room.env`. `0` (default) writes
+`room.env` byte for byte as before and installs nothing new.
+
+With it on, `sealed_data_generation.py` keeps a generation number in two
+places the host can roll back separately:
+
+- **in the volume**: `/srv/sealed-data/.cathedral/generation`, and next to it
+  a random 32-byte MAC key made at the first boot. Both are under the volume
+  key (encrypted and integrity-checked), so a key handover carries them.
+- **in the header**: LUKS2 token 1, `{"generation", "uuid", "mac"}`, the MAC
+  over the LUKS UUID and the number with the key above. The host can replay
+  an old token but cannot make one for a number it never saw.
+
+At each boot, after the mount and before any workspace is made, the two must
+agree (header = volume, or header = volume + 1 after a power cut between the
+two writes). Then both count one up: header first, volume second. A stale
+header, a stale volume record, a forged or flipped token, a token from
+another volume or a stripped record closes the volume as `tampered` (detail
+`rollback: ...`), and `guest-boot.sh` stops the hotel. Any error in the check
+also fails closed. The number is in `/run/sealed-data.status` and in health
+(`workspaces_storage.generation`).
+
+**Limit: one count per boot.** The number moves only at boot. A volume
+copy made after this boot's count (or in the last boot, because of the
+power-cut allowance above) agrees with the header, so the host can still put
+back what the volume held earlier in the current or the last boot. The check
+stops older copies: anything from two or more boots ago.
+
+**Limit: the whole file.** A whole `data.raw` put back (header and data from
+the same earlier time) agrees with itself. The tool takes `--floor N` (the lowest number a
+witness allows) and refuses anything below it, but no attested channel
+delivers that floor yet. Next step: the broker records the highest generation
+it saw per hotel and key in attested health, and sends it as the floor with
+the attested hotel-key install; until then the broker can alarm on a
+generation that goes down.
+
+**Turning it on.** As for the integrity setting: it changes the measurement,
+so it rides a roll. A volume made by a build without it has no record and
+fails closed under a build with it, so turn it on with a `reset` roll (new
+volume) or together with `SEALED_DISK_INTEGRITY` itself. Roll back: a build
+with `SEALED_DATA_ROLLBACK=0` ignores the record and the token (it is a new
+measurement, so it opens the volume only through a key handover, as at any
+roll).
 
 ## Turning it on (per hotel, in an approved window)
 
