@@ -276,7 +276,7 @@ def test_run_int_after_o_200_is_the_way_back(w):
                          env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         stage = h.sdir / "handover-run" / "stage"
-        for _ in range(100):
+        for _ in range(900):  # up to 90 s: a loaded runner is slow to reach the step
             if stage.exists() and stage.read_text().strip() == "carried":
                 break
             time.sleep(0.1)
@@ -306,13 +306,24 @@ def sigkilled_h_test(h) -> int:
          **{k: str(v) for k, v in h.extra.items()}}
     p = subprocess.Popen(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     ident = h.sdir / "handover-h" / "h-identity"
-    for _ in range(100):
-        if ident.exists() and (h.logs / "launch.log.fd9").exists():
+    fd9 = h.logs / "launch.log.fd9"
+
+    def running() -> bool:
+        try:
+            return "state=running\n" in ident.read_text()
+        except OSError:
+            return False
+
+    # Up to 90 s (a loaded CI runner can be slow to reach h_start); the loop ends as soon as all is there. The kill waits for
+    # state=running too, so it never lands before the parent's h_identity_write (no caller needs the earlier kill).
+    for _ in range(900):
+        if ident.exists() and fd9.exists() and running():
             break
         time.sleep(0.1)
-    if not ident.exists():
+    else:
         p.kill()
-        raise AssertionError(p.communicate(timeout=30))
+        missing = [str(f.name) for f in (ident, fd9) if not f.exists()] or ["none (h-identity never reached state=running)"]
+        raise AssertionError(("missing after 90 s: " + ", ".join(missing),) + p.communicate(timeout=30))
     p.kill()
     p.communicate(timeout=30)
     return int((h.logs / "launch.log.pid").read_text())

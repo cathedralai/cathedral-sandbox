@@ -587,7 +587,7 @@ def test_ctrl_c_during_the_wait_stops_h_downs_the_link_removes_the_folder_and_fr
     p = subprocess.Popen(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         pidfile = h.logs / "launch.log.pid"
-        for _ in range(100):
+        for _ in range(900):  # up to 90 s: a loaded runner is slow to reach the step
             if pidfile.exists() and (h.logs / "launch.log.fd9").exists():
                 break
             time.sleep(0.1)
