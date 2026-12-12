@@ -261,6 +261,14 @@ case "$DISK_INTEGRITY" in off|data|all) ;; *) echo "SEALED_DISK_INTEGRITY must b
 if [ "$DISK_INTEGRITY" = data ] && [ "$DATA_GIB" = 0 ]; then
   echo "SEALED_DISK_INTEGRITY=data needs the data volume (SEALED_DATA_GIB > 0); all covers the scratch too" >&2; exit 1
 fi
+# Rollback check on the data volume (SEC-05 A5/F7): 0 (default) changes nothing. 1: a
+# generation number in the volume and in its header must agree at each boot. It needs
+# the integrity layout (a block the host edits must fail its read, not just be stale).
+DATA_ROLLBACK=${SEALED_DATA_ROLLBACK:-0}
+case "$DATA_ROLLBACK" in 0|1) ;; *) echo "SEALED_DATA_ROLLBACK must be 0 or 1" >&2; exit 1 ;; esac
+if [ "$DATA_ROLLBACK" = 1 ] && { [ "$DISK_INTEGRITY" = off ] || [ "$DATA_GIB" = 0 ]; }; then
+  echo "SEALED_DATA_ROLLBACK=1 needs the data volume (SEALED_DATA_GIB > 0) and SEALED_DISK_INTEGRITY=data or all" >&2; exit 1
+fi
 # <<< disk integrity
 
 # G4: egress secrets kept across an egress restart, in the egress unit's tmpfs runtime
@@ -492,6 +500,7 @@ install -m 0755 "$KIT/sealed/guest-boot.sh" "$R/usr/local/sbin/sealed-hotel-boot
 install -m 0755 "$KIT/sealed/guest-link.sh" "$R/usr/local/sbin/sealed-link.sh"
 install -m 0755 "$KIT/sealed/sealed-data.sh" "$R/usr/local/sbin/sealed-data.sh"
 install -m 0755 "$KIT/sealed/sealed_data_key.py" "$R/usr/local/sbin/sealed_data_key.py"
+[ "$DATA_ROLLBACK" = 0 ] || install -m 0755 "$KIT/sealed/sealed_data_generation.py" "$R/usr/local/sbin/sealed_data_generation.py"
 if [ "$DISK_INTEGRITY" != off ]; then
   install -m 0755 "$KIT/sealed/sealed-integrity-watch.py" "$R/usr/local/sbin/sealed-integrity-watch.py"
   cat > "$R/etc/systemd/system/sealed-integrity-watch.service" <<'EOF'
@@ -631,6 +640,8 @@ fi
 [ "$VM_SIGNER" != 1 ] || echo "ROOM_VM_SIGNER=1" >> "$R/opt/room-kit/room.env"
 # AB#1176: appended only when on, so an off build writes room.env byte for byte as before.
 [ "$DISK_INTEGRITY" = off ] || echo "ROOM_DISK_INTEGRITY=$DISK_INTEGRITY" >> "$R/opt/room-kit/room.env"
+# SEC-05 A5/F7: appended only when on, so an off build writes room.env byte for byte as before.
+[ "$DATA_ROLLBACK" = 0 ] || echo "ROOM_DATA_ROLLBACK=1" >> "$R/opt/room-kit/room.env"
 # Image cache: appended, never in the heredoc above, so a build with it off measures as before.
 [ -z "$IMAGE_CACHE_ENV" ] || echo "$IMAGE_CACHE_ENV" >> "$R/opt/room-kit/room.env"
 # Hippius snapshot offload (AB#1187): appended only when on, so an off build writes room.env byte for byte.

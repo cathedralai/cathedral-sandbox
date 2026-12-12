@@ -50,6 +50,16 @@
 #   changes nothing the guest uses;
 # - the LUKS magic scan looks at the primary offset and all nine LUKS2
 #   secondary offsets, not two, before calling a disk "not LUKS".
+#
+# Rollback check (SEC-05 A5/F7): with ROOM_DATA_ROLLBACK=1 in the measured room.env
+# (only with ROOM_DISK_INTEGRITY=data or all), sealed_data_generation.py keeps a
+# generation number inside the volume and, with a MAC, in a LUKS2 token on the
+# host-held header. Each boot checks that the two agree (a header put back over a
+# newer volume, or volume blocks put back under a newer header, do not), then counts
+# one up in both. A mismatch closes the volume as tampered, and guest-boot.sh stops
+# the hotel. The number is in the status ("generation") for a witness outside the
+# host: a whole backing file put back (header and data from the same earlier time)
+# agrees with itself and needs that witness. Unset: nothing changes.
 set -euo pipefail
 log() { echo "[sealed-data] $*"; }
 
@@ -69,6 +79,11 @@ MIN_CRYPTSETUP=2.8.1   # 2.8.1+ refuses null ciphers on key slots (not on data s
 ROOM_ENV=${SEALED_DATA_ROOM_ENV:-/opt/room-kit/room.env}  # measured; the tests point this at a file
 INTEGRITY=0
 grep -qxE 'ROOM_DISK_INTEGRITY=(data|all)' "$ROOM_ENV" 2>/dev/null && INTEGRITY=1
+ROLLBACK=0
+grep -qx 'ROOM_DATA_ROLLBACK=1' "$ROOM_ENV" 2>/dev/null && ROLLBACK=1
+GENTOOL=${SEALED_DATA_GENTOOL:-/usr/local/sbin/sealed_data_generation.py}
+GEN_TOKEN_ID=1
+GENERATION=""
 if [ "$INTEGRITY" = 1 ]; then
   # LUKS2 authenticated mode: the volume key is the 512-bit XTS key plus a 256-bit HMAC key.
   KEY_SIZE=96
@@ -86,11 +101,12 @@ KEYFILE=""
 HDRDIR=""  # integrity on: the private /run directory that holds the header copy
 HDR=""     # integrity on: the header copy every LUKS read and the open use; off: empty (the disk, as before)
 STATUS_SET=0
-status() { # status <state> <detail>; "integrity" only with the setting on, so an off build writes what it did
-  python3 -c 'import json,sys; s,d,k,i=sys.argv[1:]; doc={"state": s, "persistent": s in ("new", "open"), "key_id": k or None, "detail": d}
+status() { # status <state> <detail>; "integrity" and "generation" only with their setting on, so an off build writes what it did
+  python3 -c 'import json,sys; s,d,k,i,r,g=sys.argv[1:]; doc={"state": s, "persistent": s in ("new", "open"), "key_id": k or None, "detail": d}
 if i=="1": doc["integrity"]="hmac-sha256"
+if r=="1": doc["generation"]=int(g) if g else None
 print(json.dumps(doc, sort_keys=True))' \
-    "$1" "$2" "$KEY_ID" "$INTEGRITY" > "$STATUS"
+    "$1" "$2" "$KEY_ID" "$INTEGRITY" "$ROLLBACK" "$GENERATION" > "$STATUS"
   STATUS_SET=1
   log "$1: $2"
 }
@@ -98,6 +114,7 @@ on_exit() {
   local rc=$?
   [ -z "$KEYFILE" ] || rm -f "$KEYFILE"
   [ -z "$HDRDIR" ] || rm -rf "$HDRDIR"
+  [ -z "${GENDIR:-}" ] || rm -rf "$GENDIR"
   if [ "$rc" != 0 ] && [ "$STATUS_SET" = 0 ]; then status error "a step failed (exit $rc); see [sealed-data] in the serial log"; fi
 }
 trap on_exit EXIT
@@ -335,5 +352,36 @@ if ! mountpoint -q "$MNT"; then
     exit 0
   fi
 fi
+# >>> data volume rollback check (tests/test_sealed_data_rollback.py runs this script)
+if [ "$ROLLBACK" = 1 ]; then
+  rollback_stop() { # the volume is not the latest: unmount, close, leave it untouched
+    umount "$MNT" 2>/dev/null || true
+    close_untouched tampered "rollback: $1; closed, left untouched"
+  }
+  GENDIR=$(mktemp -d "$RUNDIR/sealed-data.gen.XXXXXX")
+  cryptsetup token export --token-id "$GEN_TOKEN_ID" "${HDR:-$DEV}" > "$GENDIR/token" 2>/dev/null || : > "$GENDIR/token"
+  UUID=$(cryptsetup luksUUID "${HDR:-$DEV}" 2>/dev/null) || UUID=""
+  CREATED_ARG=()
+  [ "$CREATED_HERE" != 1 ] || CREATED_ARG=(--created)
+  grc=0
+  "$GENTOOL" check --mnt "$MNT" --uuid "$UUID" --token-file "$GENDIR/token" "${CREATED_ARG[@]}" \
+    > "$GENDIR/next" 2> "$GENDIR/err" || grc=$?
+  if [ "$grc" = 3 ]; then
+    why=$(sed -n 's/^rollback: //p' "$GENDIR/err" | head -1); rm -rf "$GENDIR"
+    rollback_stop "${why:-the generation check failed}"
+  elif [ "$grc" != 0 ]; then
+    why=$(tail -1 "$GENDIR/err"); rm -rf "$GENDIR"
+    rollback_stop "the generation check could not run (exit $grc: $why)"
+  fi
+  NEXT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["generation"])' "$GENDIR/next")
+  # Header first, then the volume: a power cut between leaves header = volume + 1, which the check accepts.
+  python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["token"]))' "$GENDIR/next" \
+    | cryptsetup token import --token-id "$GEN_TOKEN_ID" --token-replace --json-file - "$DEV"
+  "$GENTOOL" commit --mnt "$MNT" --generation "$NEXT"
+  rm -rf "$GENDIR"
+  GENERATION=$NEXT
+  log "generation $GENERATION (header and volume agree)"
+fi
+# <<< data volume rollback check
 install -d -m 0700 "$MNT/workspaces" "$MNT/hotel"
 status "$STATE" "LUKS2 volume mounted at $MNT ($(df -B1 --output=size "$MNT" | tail -1 | tr -d ' ') bytes)"
