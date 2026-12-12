@@ -6,7 +6,6 @@ Synthetic AMD chain from snp_floor_support (Genoa CPUID). All keys are generated
 from __future__ import annotations
 
 import base64
-import datetime as dt
 import json
 import subprocess
 import sys
@@ -14,12 +13,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import snp_floor_support as s
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-import snp_floor_support as s
 from cathedral import sealed_hotels_v2 as v2
 
 ROOT = Path(__file__).resolve().parents[1]

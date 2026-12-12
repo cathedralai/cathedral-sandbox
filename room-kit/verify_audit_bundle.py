@@ -46,7 +46,7 @@ import importlib.util
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 
 MANIFEST_SCHEMA = "cathedral_audit_bundle_v1"
 MANIFEST_KEYS = {"schema", "hotel", "at", "list_schema", "ark_sha256"}

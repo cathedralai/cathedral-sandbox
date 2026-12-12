@@ -38,10 +38,11 @@ import base64
 import binascii
 import hashlib
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -319,7 +320,7 @@ def verify_any(
     accept_v1: bool = True,
     now: datetime | None = None,
     historical_at: datetime | None = None,
-) -> "v1.SealedHotelsRelease | SealedHotelsReleaseV2":
+) -> v1.SealedHotelsRelease | SealedHotelsReleaseV2:
     """Verify a v1 or v2 envelope. ``accept_v1=False`` is the post-cutover setting: v1 is refused."""
     if envelope_schema(envelope_bytes) == SCHEMA:
         return verify_envelope_v2(envelope_bytes, pins, now=now, historical_at=historical_at)
@@ -367,7 +368,7 @@ def build_unsigned_v2(
     return document
 
 
-def sign_envelope_v2(unsigned_document: Mapping[str, object], signers: Sequence["Signer"]) -> bytes:
+def sign_envelope_v2(unsigned_document: Mapping[str, object], signers: Sequence[Signer]) -> bytes:
     """Sign with one or more cathedral.signer backends (any mix of local_file and aws_kms).
 
     Each backend signs only the 59-byte signing input, so the AWS KMS 4,096-byte
@@ -405,11 +406,11 @@ __all__ = [
     "CAPABILITIES",
     "DOMAIN",
     "GENERATIONS",
-    "HotelEntryV2",
     "SCHEMA",
     "SIGNING_INPUT_BYTES",
-    "SealedHotelsReleaseV2",
     "TCB_COMPONENTS",
+    "HotelEntryV2",
+    "SealedHotelsReleaseV2",
     "build_unsigned_v2",
     "envelope_schema",
     "sign_envelope_v2",
