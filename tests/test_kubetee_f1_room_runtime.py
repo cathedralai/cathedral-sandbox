@@ -96,3 +96,65 @@ def test_install_wires_flag_default_off():
     # room.env gets the key only with the flag on (flag off: room.env byte-identical to today)
     assert 'ROOM_KEYS="$ROOM_KEYS ROOM_ATTEST_RUNTIME"' in text
     assert 'ROOM_KEY_HANDOVER ROOM_ATTEST_RUNTIME"' not in text
+
+
+# ---- install.sh behaviour (run the installer on the fake host; Spock task 70) ----
+# Before this fix the receipts block sat in step 5 (Caddy) and the later "cat >" that makes the
+# receipts unit replaced it: flag on, the front never got ROOM_ATTEST_RUNTIME and nothing was attested.
+
+import re  # noqa: E402
+
+from tests.test_key_handover_install import NEEDS_BASH, RECEIPTS, _capture, _golden  # noqa: E402
+
+ATTEST_LINE = "Environment=ROOM_ATTEST_RUNTIME=1 ROOM_DAEMON_JSON=<TMP>/root/etc/pool-room/daemon.json"
+
+
+def _env_of(unit: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for ln in unit.splitlines():
+        if ln.startswith("Environment="):
+            for kv in ln[len("Environment="):].split():
+                k, _, v = kv.strip('"').partition("=")
+                out[k] = v
+    return out
+
+
+@NEEDS_BASH
+def test_install_flag_on_receipts_unit_gets_exactly_one_line_in_service(tmp_path):
+    got, off = _capture(tmp_path, ROOM_ATTEST_RUNTIME="1"), _golden("install_flag_off.json")
+    assert sorted(got) == sorted(off)
+    for k in off:
+        if k not in (RECEIPTS, "etc/room.env"):
+            assert got[k] == off[k], k                                   # every other unit as today
+    assert got["etc/room.env"] == off["etc/room.env"] + 'ROOM_ATTEST_RUNTIME="1"\n'
+    old, new = off[RECEIPTS].splitlines(), got[RECEIPTS].splitlines()
+    assert new.count(ATTEST_LINE) == 1
+    i = new.index(ATTEST_LINE)
+    assert new[:i] + new[i + 1:] == old                                 # exactly this one added line
+    assert new.index("[Service]") < i < new.index("[Install]")          # in [Service] ...
+    assert i < next(n for n, ln in enumerate(new) if ln.startswith("ExecStart="))  # ... before ExecStart
+    assert sum("ROOM_ATTEST_RUNTIME" in v or "ROOM_DAEMON_JSON" in v for k, v in got.items() if k.startswith("unit/")) == 1
+
+
+@NEEDS_BASH
+def test_install_flag_on_daemon_json_is_the_file_dockerd_reads(tmp_path):
+    got = _capture(tmp_path, ROOM_ATTEST_RUNTIME="1")
+    env = _env_of(got[RECEIPTS])
+    docker = re.search(r"^ExecStart=/usr/bin/dockerd --config-file (\S+)$", got["unit/room-a-docker.service"], re.M)
+    assert docker and env["ROOM_DAEMON_JSON"] == docker.group(1)
+    # room_runtime_facts() fallback (no ROOM_DAEMON_JSON): beside ROOM_API_KEY_PATH, which the unit always sets
+    assert str(Path(env["ROOM_API_KEY_PATH"]).parent / "daemon.json") == docker.group(1)
+
+
+@NEEDS_BASH
+def test_install_flag_off_unit_and_room_env_bytes_as_today(tmp_path):
+    got = _capture(tmp_path, ROOM_ATTEST_RUNTIME="0")
+    assert got == _golden("install_flag_off.json")
+
+
+@NEEDS_BASH
+def test_install_flag_on_receipts_off_makes_no_receipts_unit(tmp_path):
+    on = _capture(tmp_path / "on", ROOM_ATTEST_RUNTIME="1", ROOM_RECEIPTS="0")
+    off = _capture(tmp_path / "off", ROOM_RECEIPTS="0")
+    assert RECEIPTS not in on and RECEIPTS not in off
+    assert {k: v for k, v in on.items() if k.startswith("unit/")} == {k: v for k, v in off.items() if k.startswith("unit/")}

@@ -281,13 +281,6 @@ fi
 # ---------------------------------------------------------------- 5. Caddy (pinned, sha512)
 fetch "$CADDY_URL" sha512 "$CADDY_SHA512" "$ROOM_OPT/cache/caddy-$CADDY_VERSION.tar.gz"
 tar --no-same-owner -xzf "$ROOM_OPT/cache/caddy-$CADDY_VERSION.tar.gz" -C "$ROOM_OPT/bin" caddy
-if [ "${ROOM_ATTEST_RUNTIME:-0}" = 1 ]; then
-# KubeTEE F1: the binding names room_runtime and runsc_sha256 (read from $ROOM_ETC/daemon.json); the front
-# refuses to serve if the room daemon is not runsc. Off: the unit is as before.
-cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
-Environment=ROOM_ATTEST_RUNTIME=1 ROOM_DAEMON_JSON=$ROOM_ETC/daemon.json
-EOF
-fi
 if [ "${ROOM_VOLUMES:-0}" = 1 ]; then
 # Synced volumes (AB#789): pinned restic for the guest volume agent. Off: nothing is fetched.
 fetch "$RESTIC_URL" sha256 "$RESTIC_SHA256" "$ROOM_OPT/cache/restic-$RESTIC_VERSION.bz2"
@@ -754,6 +747,14 @@ EOF
 echo "Environment=\"ROOM_KEY_HANDOVER_MIN_TCB=$ROOM_KEY_HANDOVER_MIN_TCB\"" >> "$UNIT_DIR/$ROOM_ID-receipts.service"
 fi
 # <<< key handover receipts env (install.sh)
+if [ "${ROOM_ATTEST_RUNTIME:-0}" = 1 ]; then
+# KubeTEE F1: the binding names room_runtime and runsc_sha256, read from the same daemon.json dockerd is
+# started with (--config-file in the docker unit); the front refuses to serve if the room daemon is not
+# runsc. The front has no EnvironmentFile, so the setting must be in this unit. Off: the unit is as before.
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=ROOM_ATTEST_RUNTIME=1 ROOM_DAEMON_JSON=$ROOM_ETC/daemon.json
+EOF
+fi
 if [ "${ROOM_VOLUMES:-0}" = 1 ]; then
 # Synced volumes (AB#789): the front runs the guest volume agent (pinned restic) against
 # the API registry and the storage gateway; restore checks the chain against these
