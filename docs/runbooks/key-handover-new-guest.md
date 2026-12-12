@@ -136,6 +136,7 @@ Exit 4, exact recovery steps:
    leftovers), links `images/current` to the old image, puts the saved `sealed.env` back and rewrites the units,
    removes the blob and the choice file, starts or restarts the unit, then waits for the old measurement.
    `restore` reads H's saved identity (`handover-h/h-identity`: pid, start time, hotel) and stops H only if the pid, its start time and its QEMU command line all match; if H is already gone it says so and cleans up; on "H identity mismatch" it kills nothing, keeps the state folder and exits 4: look at that pid by hand before any retry.
+   On "H identity incomplete: pid N looks like H but was never recorded" (the run was killed between the launch of H and the write of its pid), `restore` killed nothing and kept the state folder: check pid N by hand (`ps -o pid,lstart,args -p N`), stop it yourself if it is the H of this hotel, then run `restore` again.
 4. If `restore` exits 0, the state folder is removed. Check as in section 6 (old unit, one holder), then ask Fred
    for a new approval before any new try.
 5. If `restore` exits 4 again, do the same by hand from the files in the state folder, in this order: stop H and

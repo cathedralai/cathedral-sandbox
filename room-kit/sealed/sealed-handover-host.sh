@@ -361,6 +361,8 @@ h_start() {
   install -m 0600 "$TMP/h.env" "$H_DIR/sealed.env"
   H_NET=1
   "$HOST_NET" up "$H_DIR/sealed.env" 9>&- || h_fail "H's link could not be brought up (host-net.sh up)"
+  # The marker BEFORE the launch: a SIGKILL between the launch and h_identity_write leaves state=launching, never no file.
+  h_identity_mark || h_fail "H's launch marker could not be written (nothing was launched)"
   setsid "$LAUNCH_GUEST" "$H_DIR/sealed.env" >"$H_DIR/run/launch.log" 2>&1 9>&- < /dev/null &
   H_PID=$!
   H_START=$(h_starttime "$H_PID") || h_fail "H's launch did not start (its start time cannot be read)"
@@ -383,19 +385,48 @@ h_start() {
 
 # h_identity_write: right after the launch, H's identity goes to $H_DIR/h-identity (mode 600 in the 700 folder): pid, kernel start
 # time, hotel. It survives a SIGKILL of this script, so a later `restore` can still stop H (and only H).
-h_identity_write() {
+# h_identity_mark (before the launch) writes the same file with pid and start empty and state=launching; h_identity_write
+# replaces it with state=running. So the file exists from just before the launch until h_stop removes the folder.
+h_identity_put() {
   local f=$H_DIR/h-identity
-  ( umask 077; printf 'pid=%s\nstart=%s\nhotel=%s\n' "$H_PID" "$H_START" "$HOTEL" > "$f.part" ) && mv -f -- "$f.part" "$f"
+  ( umask 077; printf 'pid=%s\nstart=%s\nhotel=%s\nstate=%s\n' "$1" "$2" "$HOTEL" "$3" > "$f.part" ) && mv -f -- "$f.part" "$f"
+}
+h_identity_mark() { h_identity_put "" "" launching; }
+h_identity_write() { h_identity_put "$H_PID" "$H_START" running; }
+
+# h_find_unrecorded <hotel>: the pids of live, non-zombie processes that look like H by command line only: H's QEMU
+# (-name sealed-<hotel>-h) or H's launch script (it names $H_DIR/sealed.env). Reads $PROC directly (no pgrep -f, whose
+# pattern could match this script); this shell and its subshell are skipped. One grep picks candidates (patterns from a
+# pipe, never in its own argv, so it cannot match itself); each candidate is then checked exactly.
+h_find_unrecorded() {
+  local p pid cl found=""
+  for p in $(grep -lsaF -f <(printf '%s\n' "$H_DIR/sealed.env" "sealed-$1-h") "$PROC"/[0-9]*/cmdline 2>/dev/null); do
+    p=${p%/cmdline}; pid=${p##*/}
+    [ "$pid" != "$$" ] && [ "$pid" != "$BASHPID" ] || continue
+    h_starttime "$pid" >/dev/null || continue          # gone or a zombie
+    cl=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || continue
+    if [[ "$cl" == *"-name sealed-$1-h "* || "$cl" == *"$H_DIR/sealed.env"* ]]; then found="$found $pid"; fi
+  done
+  printf '%s\n' "${found# }"
 }
 
 # h_identity_load: only when this shell has no H_PID (a restore after a killed run) and the H folder exists. Prints what it did.
 # Sets H_PID/H_START when the process is ours. Sets H_MISMATCH=1 when the pid is alive but is not H (nothing is killed).
 # Ours = the pid exists, its start time is the recorded one, and its command line is H's QEMU (-name sealed-<hotel>-h) or H's
 # launch script (it names $H_DIR/sealed.env, until it execs).
+# No file: H was never launched (the marker comes before the launch). state=launching or no pid: H may live without a
+# recorded pid; it is looked for by command line, and when one is found nothing is killed (H_MISMATCH=1).
 h_identity_load() {
-  local f=$H_DIR/h-identity pid="" start="" hotel="" k v t cl
-  [ -f "$f" ] || return 0
-  while IFS='=' read -r k v; do case "$k" in pid) pid=$v;; start) start=$v;; hotel) hotel=$v;; esac; done < "$f"
+  local f=$H_DIR/h-identity pid="" start="" hotel="" state="" k v t cl seen
+  if [ ! -f "$f" ]; then echo "key handover: H has no identity file, so it was never launched; cleaning up its link and folder" >&2; return 0; fi
+  while IFS='=' read -r k v; do case "$k" in pid) pid=$v;; start) start=$v;; hotel) hotel=$v;; state) state=$v;; esac; done < "$f"
+  if [ "$state" = launching ] || [ -z "$pid" ]; then
+    seen=$(h_find_unrecorded "${hotel:-$HOTEL}")
+    if [ -z "$seen" ]; then
+      echo "key handover: H was being launched but no H process is alive, so it never came up; cleaning up its link and folder" >&2; return 0
+    fi
+    H_MISMATCH=1; echo "key handover: H identity incomplete: pid $seen looks like H but was never recorded; nothing was killed, the state folder is kept" >&2; return 0
+  fi
   if ! [[ "$pid" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ && -n "$hotel" ]]; then
     H_MISMATCH=1; echo "key handover: H identity mismatch: $f is unreadable; nothing was killed, the state folder is kept" >&2; return 0
   fi

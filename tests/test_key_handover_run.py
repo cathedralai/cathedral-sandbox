@@ -375,3 +375,65 @@ def test_restore_when_h_is_already_gone_cleans_up_and_succeeds(h):
     assert r.returncode == 0, r.stderr
     assert "already gone" in r.stderr
     assert not (h.sdir / "handover-h").exists() and not (h.sdir / "handover-run").exists()
+
+
+# ---------------------------------------------------------------- SIGKILL between H's launch and its identity write
+def marker(h) -> None:
+    """The identity file as h_start leaves it right before the launch (pid and start not yet known)."""
+    ident = h.sdir / "handover-h" / "h-identity"
+    ident.write_text("pid=\nstart=\nhotel=hotel\nstate=launching\n")
+    ident.chmod(0o600)
+
+
+def test_the_launch_marker_is_on_disk_before_h_is_launched(h):
+    seen = h.root.parent / "identity-at-launch"
+    wrap = h.root.parent / "peek-launch.sh"
+    wrap.write_text(f'#!/bin/bash\ncat "$(dirname "$1")/h-identity" > {seen}\nexec {h.fake_launch} "$@"\n')
+    wrap.chmod(0o755)
+    h.fake_launch = wrap
+    pid = sigkilled_h_test(h)
+    try:
+        assert "state=launching" in seen.read_text() and "pid=\n" in seen.read_text()
+        assert "state=running" in (h.sdir / "handover-h" / "h-identity").read_text()
+    finally:
+        os.kill(pid, signal.SIGKILL) if alive(pid) else None
+
+
+def test_restore_with_h_alive_but_only_the_launch_marker_kills_nothing(h):
+    pid = sigkilled_h_test(h)
+    try:
+        marker(h)                                       # as if the SIGKILL landed before h_identity_write's rename
+        mkstate(h, "h-up")
+        r = restore_h(h)
+        assert r.returncode == 4, r.stderr
+        assert f"H identity incomplete: pid {pid} looks like H but was never recorded" in r.stderr, r.stderr
+        assert "nothing was killed" in r.stderr
+        assert alive(pid)                                                       # not killed
+        assert (h.sdir / "handover-h").exists() and (h.sdir / "handover-run").exists()   # state kept
+        assert "down handover-h" not in log(h, "net.log")                                # H's link left up
+        assert "restart" not in log(h, "systemctl.log") and "start room-sealed" not in log(h, "systemctl.log")
+    finally:
+        os.kill(pid, signal.SIGKILL) if alive(pid) else None
+
+
+def test_restore_with_the_launch_marker_and_no_h_process_cleans_up(h):
+    pid = sigkilled_h_test(h)
+    os.kill(pid, signal.SIGKILL)
+    wait_gone(pid)
+    marker(h)
+    mkstate(h, "h-up")
+    r = restore_h(h)
+    assert r.returncode == 0, r.stderr
+    assert "no H process is alive, so it never came up" in r.stderr
+    assert not (h.sdir / "handover-h").exists() and not (h.sdir / "handover-run").exists()
+
+
+def test_restore_with_an_h_folder_but_no_identity_file_cleans_up_as_before(h):
+    hd = h.sdir / "handover-h"
+    hd.mkdir(mode=0o700)
+    (hd / "sealed.env").write_text(h.new_env.read_text())
+    mkstate(h, "h-up")
+    r = restore_h(h)
+    assert r.returncode == 0, r.stderr
+    assert "no identity file, so it was never launched" in r.stderr
+    assert not hd.exists() and not (h.sdir / "handover-run").exists()
