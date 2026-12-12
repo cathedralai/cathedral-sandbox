@@ -5506,7 +5506,7 @@ def retire_room(ledger: "Ledger", room: str, exec_results: "ExecResults | None" 
         ledger.sealed_exec.retire(room, ledger.room_incarnation)
     if ledger.sealed_env is not None:
         ledger.sealed_env.retire(room, ledger.room_incarnation)
-    if ledger.sealed_only is not None and ledger.room_incarnation(room) is None:
+    if getattr(ledger, "sealed_only", None) is not None and ledger.room_incarnation(room) is None:
         ledger.sealed_only.forget(room)
     if exec_results is not None:
         exec_results.forget_room(room, ledger.room_life)
@@ -6429,7 +6429,7 @@ class Handler(BaseHTTPRequestHandler):
             if problem is not None:
                 return self.reply(400, canonical({"error": {"code": problem[0], "message": problem[1]}}))
         sealed_owner = None
-        if refusal is None and action == "create" and ledger.sealed_only is not None:
+        if refusal is None and action == "create" and getattr(ledger, "sealed_only", None) is not None:
             # Wave 2A: checked before the API runs; a bad ask is refused unsent and unsigned.
             sealed_owner, problem = sealed_only_create_ask(body)
             if problem is not None:
@@ -7067,8 +7067,9 @@ class Handler(BaseHTTPRequestHandler):
         """Wave 2A: None to go on, else (status, code, message). Off (no sealed_only rooms list, no post-create
         lock): always None. *path* is the API's path form, so no spelling of a room route passes unchecked."""
         method = self.command
-        if ledger.sealed_only is not None and room is not None:
-            entry = ledger.sealed_only.get(room)
+        sealed_only = getattr(ledger, "sealed_only", None)  # off, or a stand-in ledger: no attribute, no gate
+        if sealed_only is not None and room is not None:
+            entry = sealed_only.get(room)
             if entry is not None:
                 if not self.authorized():
                     return 401, "unauthorized", "a sealed_only room answers no caller without the bearer"
@@ -7080,7 +7081,7 @@ class Handler(BaseHTTPRequestHandler):
                 return ledger.sealed_only.check(base64.b64decode(entry["owner_ed25519_b64"]), room, ledger.binding_sha256,
                                                 entry.get("incarnation") or "", method, path, self.headers, body,
                                                 time.time())
-        if ledger.post_create_lock and ledger.owner_key is not None and self.authorized():
+        if getattr(ledger, "post_create_lock", False) and ledger.owner_key is not None and self.authorized():
             if any(meth == method and pat.match(path) for meth, pat, _a in OWNER_GATED):
                 return None  # create and build: the owner gate below, as before
             signed = any(meth == method and pat.match(path) for meth, pat, _a in SIGNED)
