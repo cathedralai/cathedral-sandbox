@@ -86,14 +86,23 @@ def make_front(tmp_path, monkeypatch, gate):
     return server, api
 
 
+def stop_front(server, api):
+    """Stop what make_front started: the front (server_close ends its health loop and frees the socket), its chain
+    file, and the fake API. shutdown alone leaves the loop and the open descriptors for the rest of the process."""
+    api.release.set()
+    server.shutdown()
+    server.server_close()
+    server.ledger.close()
+    api.httpd.shutdown()
+    api.httpd.server_close()
+
+
 @pytest.fixture
 def front(tmp_path, monkeypatch):
     gate = rr.HandoverGate()
     server, api = make_front(tmp_path, monkeypatch, gate)
     yield server.server_address[1], api, gate
-    api.release.set()
-    server.shutdown()
-    api.httpd.shutdown()
+    stop_front(server, api)
 
 
 def call(port, method, path, body=b"{}", timeout=20):
@@ -174,8 +183,7 @@ def test_flag_off_has_no_gate_object_and_the_same_answers(tmp_path, monkeypatch)
         assert api_off.seen == api_on.seen
     finally:
         for s, a in ((off, api_off), (on, api_on)):
-            s.shutdown()
-            a.httpd.shutdown()
+            stop_front(s, a)
 
 
 # ---- part 2: the hook with a gate
@@ -389,6 +397,4 @@ def test_a_create_in_flight_holds_the_handover_then_is_counted_and_nothing_is_st
         assert api.seen == [("POST", "/v1/sandboxes")]  # the second create never reached the API
         assert call(port, "POST", "/v1/sandboxes/sbx_1/exec")[0] == 200  # door open again after the 409
     finally:
-        api.release.set()
-        server.shutdown()
-        api.httpd.shutdown()
+        stop_front(server, api)

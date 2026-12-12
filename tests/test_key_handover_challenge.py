@@ -219,6 +219,14 @@ def _front(monkeypatch, env):
     return rr, srv, up
 
 
+def _stop(srv, up):
+    """shutdown alone leaves the front's health loop and listening socket alive; server_close ends them."""
+    srv.shutdown()
+    srv.server_close()
+    up.shutdown()
+    up.server_close()
+
+
 def _post(srv, path, key=b"k" * 32, method="POST"):
     c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
     h = {"Authorization": "Bearer " + key.decode()} if key else {}
@@ -239,8 +247,7 @@ def test_flag_off_route_is_unknown_and_module_not_imported(monkeypatch):
             # is that the route is treated exactly like an unknown path and issues nothing.
             assert (status_a, body_a) == (status_b, body_b) and status_a != 200 and b"nonce" not in body_a
         finally:
-            srv.shutdown()
-            up.shutdown()
+            _stop(srv, up)
 
 
 def test_flag_on_issue_auth_and_429_no_secret_in_logs(monkeypatch, capsys, caplog):
@@ -264,8 +271,7 @@ def test_flag_on_issue_auth_and_429_no_secret_in_logs(monkeypatch, capsys, caplo
         logs = seen.out + seen.err + caplog.text
         assert not any(n in logs for n in nonces)
     finally:
-        srv.shutdown()
-        up.shutdown()
+        _stop(srv, up)
 
 
 def test_room_env_byte_for_byte_with_flag_off(tmp_path):

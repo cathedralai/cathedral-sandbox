@@ -44,6 +44,12 @@ if [ "${CATHEDRAL_HOTEL_TENANCY:-shared}" = dedicated ] && [ "${ROOM_RECEIPTS:-1
   echo "dedicated tenancy requires ROOM_RECEIPTS=1" >&2; exit 1
 fi
 
+# Key handover successor (H mode, set by guest-boot.sh in the guest only): ROOM_KEY_HANDOVER=1 in the measured
+# room.env AND ROOM_KEY_HANDOVER_SUCCESSOR=1 in this process's environment. Then only the receipts front is
+# installed and started: no room daemon, API, health, reaper, image cleanup or egress. Anything else: H_MODE=0
+# and every line below runs as before.
+H_MODE=0
+[ "${ROOM_KEY_HANDOVER:-0}" = 1 ] && [ "${ROOM_KEY_HANDOVER_SUCCESSOR:-0}" = 1 ] && H_MODE=1
 # ROOM_DESTDIR prefixes every host path the installer writes. It is empty on a
 # hotel; the behaviour tests set it to a temporary directory and fake the host.
 ROOM_ETC=${ROOM_DESTDIR:-}/etc/pool-room
@@ -112,15 +118,17 @@ if [ ${#need[@]} -gt 0 ]; then
     systemctl mask docker.service docker.socket >/dev/null 2>&1 && mark "masked:docker"
   fi
 fi
-[ -S /run/containerd/containerd.sock ] || systemctl enable --now containerd
+[ "$H_MODE" = 1 ] || [ -S /run/containerd/containerd.sock ] || systemctl enable --now containerd
 # An apt upgrade must never restart this host's room daemon or guests (2 Dec 2026: 46 rooms ended).
 # shellcheck disable=SC1091
 source "$KIT/lib/needrestart-conf.sh"
 write_needrestart_conf || { echo "room-kit: could not write the needrestart config" >&2; exit 1; }
 
 # ---------------------------------------------------------------- 1. assess (read-only)
+if [ "$H_MODE" != 1 ]; then
 python3 "$KIT/assess.py" --data-dir "$ROOM_DATA_DIR" --room-socket "$SOCK" --out "$ROOM_ETC/machine.json"
 log "assess: $ROOM_ETC/machine.json"
+fi
 
 # Resolved copy of the config (values only, no comments) for units and health.
 ROOM_KEYS="CATHEDRAL_HOTEL_TENANCY ROOM_ALLOW_TUN ROOM_TLS ROOM_REGISTRY_MIRRORS ROOM_ID ROOM_HOSTNAME ROOM_ACME_EMAIL ROOM_CUSTOMER ROOM_REGION API_PROFILE ROOM_API_PORT ROOM_HEALTH_PORT ROOM_PUBLIC_PORT ROOM_DATA_DIR ROOM_DATA_DEVICE ROOM_DATA_IMG ROOM_DATA_SIZE_GB ROOM_IMAGE_GC ROOM_IMAGE_GC_HIGH_PCT ROOM_IMAGE_GC_LOW_PCT ROOM_IMAGE_GC_MIN_IDLE_MIN ROOM_IMAGE_PIN_MAX_PCT ROOM_HEALTH_RESOURCES ROOM_BRIDGE ROOM_BRIDGE_CIDR ROOM_DNS ROOM_RUNSC_FLAGS ROOM_ALLOW_DIND ROOM_DIND_STRICT_IMAGES ROOM_DIND_IMAGE_ALLOWLIST ROOM_CREATES_PER_MINUTE ROOM_GC_PARALLELISM ROOM_DIND_DOCKERD_ARGS ROOM_DIND_ENV ROOM_BRIDGE_PORT_CAP ROOM_NETS ROOM_NETS_POOL ROOM_NET_SIZE ROOM_NET_BRIDGE_PREFIX SHAPE_VCPU SHAPE_MEM_GIB SHAPE_DISK_GIB RESERVE_RAM_PCT RESERVE_THREADS DISK_MAX_FILL_PCT CPU_OVERCOMMIT MEM_OVERCOMMIT DISK_OVERCOMMIT ROOM_MAX_SLOTS ROOM_QUOTA_VCPU ROOM_RECEIPTS ROOM_RECEIPTS_LISTEN ROOM_HOTEL_NAME ROOM_EGRESS ROOM_WORKSPACES ROOM_SECRETS_PERSIST ROOM_SECRETS_RUNTIME ROOM_SECRETS_PER_OWNER ROOM_ESCAPE ROOM_ESCAPE_ALLOW_PLAINTEXT ROOM_SEALED_SECRETS ROOM_IN_ROOM_ATTEST ROOM_SEALED_EXEC ROOM_GUEST_INGRESS ROOM_WORKSPACES_SOURCE ROOM_VOLUMES ROOM_VOLUME_REGISTRY_URL ROOM_VOLUME_GATEWAY_URL ROOM_VOLUME_REGISTRY_KEYS ROOM_VOLUME_COMMIT_SECONDS ROOM_EGRESS_IDLE_TIMEOUT_SECONDS ROOM_EGRESS_DNS_UDP_MAX ROOM_EGRESS_DNS_UDP_PER_ROOM ROOM_EGRESS_DNS_TCP_MAX ROOM_EGRESS_DNS_TCP_PER_ROOM ROOM_EGRESS_DNS_TCP_READ_TIMEOUT_SECONDS ROOM_EGRESS_DNS_QUERY_TIMEOUT_SECONDS ROOM_SNAPSHOTS_PERSIST ROOM_SNAPSHOT_OFFLOAD ROOM_SNAPSHOT_S3_HOST ROOM_SNAPSHOT_ATTESTED_RESEAL ROOM_SNAPSHOT_MIN_TCB ROOM_KEY_HANDOVER"
@@ -169,6 +177,7 @@ else
 fi
 
 # ---------------------------------------------------------------- 2. data volume (xfs, prjquota, no nodev)
+if [ "$H_MODE" != 1 ]; then  # sections 2, 7 and 8 serve the room daemon: not in H mode
 DATA_UNIT=$ROOM_ID-data.service
 install -m 0755 "$KIT/lib/room-data.sh" "$ROOM_OPT/bin/room-data.sh"
 if [ -n "${ROOM_DATA_DEVICE:-}" ]; then
@@ -214,6 +223,7 @@ ExecStop=$ROOM_OPT/bin/room-data.sh down $ROOM_ETC/room.env
 WantedBy=multi-user.target
 EOF
 mark "unit:$DATA_UNIT"
+fi
 
 # ---------------------------------------------------------------- 3. gVisor runsc (pinned, sha512)
 fetch "$GVISOR_URL" sha512 "$GVISOR_SHA512" "$ROOM_OPT/cache/gvisor-$GVISOR_RELEASE.tar.bz2"
@@ -274,6 +284,11 @@ if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then
   for f in handover_precheck.py handover_wrap.py handover_hook.py; do
     install -m 0644 "$KIT/$f" "$ROOM_OPT/bin/$f"
   done
+  # Key handover successor routes (H mode): room_receipts.py imports these beside itself. cathedral.snapshot_seal
+  # comes from $ROOM_OPT/src (the pinned tarball) and cryptography from the venv; neither is installed here.
+  for f in handover_prepare.py handover_receive.py handover_successor.py; do
+    install -m 0644 "$KIT/$f" "$ROOM_OPT/bin/$f"
+  done
 fi
 
 # ---------------------------------------------------------------- 5. Caddy (pinned, sha512)
@@ -306,6 +321,7 @@ if [ -f /run/sealed-snapshot-kek ]; then
   chgrp poolroom /run/sealed-snapshot-kek && chmod 0440 /run/sealed-snapshot-kek
 fi
 
+if [ "$H_MODE" != 1 ]; then  # H mode skips sections 7 and 8 (room daemon, size, probe image)
 # ---------------------------------------------------------------- 7. room Docker daemon (runsc default)
 # The firewall for room bridges comes from room-net.sh and the bridge settings;
 # a change in any of them restarts the room daemon (room guests only).
@@ -489,6 +505,7 @@ cp "$ROOM_ETC/room.env" "$ROOM_ETC/room.env.applied"
 for _ in $(seq 60); do docker -H "unix://$SOCK" info >/dev/null 2>&1 && break; sleep 1; done
 [ "$(docker -H "unix://$SOCK" info --format '{{.DefaultRuntime}}')" = runsc ] || { echo "room daemon default runtime is not runsc" >&2; exit 1; }
 docker -H "unix://$SOCK" pull -q "$PROBE_IMAGE" >/dev/null
+fi
 
 # ---------------------------------------------------------------- 9. key (from a file; never printed)
 { XTRACE=$(set +o | grep xtrace); set +x; } 2>/dev/null
@@ -496,15 +513,18 @@ KEY=$(tr -d ' \r\n' < "$ROOM_API_KEY_FILE")
 [[ "$KEY" =~ ^[A-Za-z0-9_-]{32,}$ ]] || { echo "key file must hold one key of 32+ chars [A-Za-z0-9_-]" >&2; exit 1; }
 install -m 0640 -o root -g poolroom /dev/null "$ROOM_ETC/api.key"
 printf '%s\n' "$KEY" > "$ROOM_ETC/api.key"
+if [ "$H_MODE" != 1 ]; then  # H mode: the API's key env and the reaper's header file have no reader (profile needs the size from section 8)
 # shellcheck disable=SC1090
 source "$PROFILE_FILE"
 install -m 0600 -o root -g root /dev/null "$ROOM_ETC/secret.env"
 profile_keys_env "$KEY" > "$ROOM_ETC/secret.env"
 install -m 0600 -o root -g root /dev/null "$ROOM_ETC/reaper.headers"
 printf 'Authorization: Bearer %s\n' "$KEY" > "$ROOM_ETC/reaper.headers"
+fi
 unset KEY
 eval "$XTRACE"
 
+if [ "$H_MODE" != 1 ]; then  # H mode: no API, health, reaper, image cleanup or egress unit
 # ---------------------------------------------------------------- 10. API unit (profile)
 {
   echo "DOCKER_HOST=unix://$SOCK"
@@ -666,6 +686,7 @@ WantedBy=multi-user.target
 EOF
 mark "unit:$ROOM_ID-egress.service"
 fi
+fi
 
 # Signed receipts (ROOM_RECEIPTS=1, the default). Level 1 is an Ed25519 hotel
 # chain and does not read the SNP report. When the TSM provider is sev_guest
@@ -743,6 +764,8 @@ cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
 Environment=ROOM_KEY_HANDOVER=1 ROOM_ID=$ROOM_ID ROOM_KEY_HANDOVER_APPROVAL_PUBKEY=$ROOM_KEY_HANDOVER_APPROVAL_PUBKEY
 EOF
 echo "Environment=\"ROOM_KEY_HANDOVER_MIN_TCB=$ROOM_KEY_HANDOVER_MIN_TCB\"" >> "$UNIT_DIR/$ROOM_ID-receipts.service"
+# H mode mark: the front then serves /handover/prepare and /handover/receive (room_receipts.py start_key_handover_successor).
+[ "$H_MODE" != 1 ] || echo "Environment=ROOM_KEY_HANDOVER_SUCCESSOR=1" >> "$UNIT_DIR/$ROOM_ID-receipts.service"
 fi
 # <<< key handover receipts env (install.sh)
 if [ "${ROOM_VOLUMES:-0}" = 1 ]; then
@@ -788,6 +811,7 @@ fi
 # ---------------------------------------------------------------- 11. Caddy on 443 (TLS-ALPN only, no port 80)
 # Receipts on: create, exec and delete go to the receipt proxy. /room/health
 # stays on the health port. Receipts off: the API port, as before.
+[ "$H_MODE" != 1 ] || ROOM_TLS=off  # H mode: no Caddy (a sealed guest has ROOM_TLS=off already); the front is the only listener
 ROOM_API_UPSTREAM=$(receipts_api_upstream)
 if [ "${ROOM_TLS:-on}" = on ]; then
 CADDY_AFTER="network-online.target $ROOM_ID.service"
@@ -856,6 +880,15 @@ elif [ "$(iptables -S INPUT | head -1)" = "-P INPUT DROP" ] && ! iptables -C INP
 fi
 
 # ---------------------------------------------------------------- 13. start
+if [ "$H_MODE" = 1 ]; then
+  # H mode: the receipts front only. Its Wants= and After= name the room API and health units, which H mode never
+  # writes, so systemd skips them and nothing else starts with it.
+  [ "$ROOM_RECEIPTS" = 1 ] || { echo "H mode (ROOM_KEY_HANDOVER_SUCCESSOR=1) needs ROOM_RECEIPTS=1" >&2; exit 1; }
+  systemctl daemon-reload
+  systemctl enable -q "$ROOM_ID-receipts.service"; systemctl restart "$ROOM_ID-receipts.service"
+  systemctl is-active --quiet "$ROOM_ID-receipts.service" || { echo "the receipts front did not start; see journalctl -u $ROOM_ID-receipts.service" >&2; exit 1; }
+  log "H mode (key handover successor): only $ROOM_ID-receipts.service runs; no room daemon, no API"
+else
 refuse_restart_with_rooms  # the guard at the top is minutes old by now
 systemctl daemon-reload
 if [ "${ROOM_EGRESS:-1}" = 1 ]; then systemctl enable -q "$ROOM_ID-egress.service"; systemctl restart "$ROOM_ID-egress.service"; fi
@@ -877,3 +910,4 @@ done
 log "API status: $API_CODE"
 log "python: $("$ROOM_OPT/venv/bin/python" -V) runsc: $("$RUNSC" --version | head -1) caddy: $("$ROOM_OPT/bin/caddy" version | cut -d' ' -f1)"
 log "done. health: curl -H 'Authorization: Bearer <key>' https://$ROOM_HOSTNAME/room/health"
+fi

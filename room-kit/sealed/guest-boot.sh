@@ -49,6 +49,21 @@ if grep -qE '^SEALED_LINK_INGRESS_PUBLIC_PORT=[0-9]+$' "$LINK_ENV"; then
 fi
 log "guest IP $SEALED_LINK_GUEST_IP"
 
+# Handover mode (key handover successor, H mode): from QEMU fw_cfg like the hotel name, host-provided and not
+# measured. Looked at ONLY when the measured room.env has ROOM_KEY_HANDOVER=1: with the flag off the file is never
+# read. One value counts, HANDOVER_MODE_SUCCESSOR; anything else, or no file, is the normal boot.
+HANDOVER_MODE_FILE=/sys/firmware/qemu_fw_cfg/by_name/opt/cathedral/handover-mode/raw
+HANDOVER_MODE_SUCCESSOR=successor
+H_MODE=0
+if grep -qx 'ROOM_KEY_HANDOVER=1' /opt/room-kit/room.env && [ -r "$HANDOVER_MODE_FILE" ] \
+   && [ "$(cat "$HANDOVER_MODE_FILE")" = "$HANDOVER_MODE_SUCCESSOR" ]; then
+  H_MODE=1
+  log "handover successor (H mode): no data volume, only the receipts front"
+fi
+# Key handover blob (successor rekey, sealed-data.sh handover_rekey): the fw_cfg file the host fills while a blob exists.
+# The name is set here once; sealed-data.sh reads the file only with the measured ROOM_KEY_HANDOVER=1.
+export SEALED_DATA_HANDOVER_BLOB_FILE=/sys/firmware/qemu_fw_cfg/by_name/opt/cathedral/handover-blob/raw
+
 DEV=/dev/disk/by-id/virtio-sealed-scratch
 for _ in $(seq 60); do [ -b "$DEV" ] && break; sleep 1; done
 [ -b "$DEV" ] || { log "no scratch disk"; exit 1; }
@@ -83,7 +98,11 @@ if [ ! -e /dev/mapper/sealed-scratch ]; then
 fi
 # <<< scratch open
 log "scratch encrypted: $(blockdev --getsize64 /dev/mapper/sealed-scratch) bytes"
-if grep -q '^ROOM_WORKSPACES_SOURCE=/' /opt/room-kit/room.env; then
+if [ "$H_MODE" = 1 ]; then
+  # H mode: the data volume is not opened, formatted, created or tamper-checked, with or without a disk.
+  # Same status file shape as sealed-data.sh; the new state word says why.
+  python3 -c 'import json; print(json.dumps({"state": "handover_successor", "persistent": False, "key_id": None, "detail": "H mode: the data volume is not touched on this boot"}, sort_keys=True))' > /run/sealed-data.status
+elif grep -q '^ROOM_WORKSPACES_SOURCE=/' /opt/room-kit/room.env; then
   # A data volume that fails must not keep the hotel down: workspaces then
   # stay on the scratch disk for this boot, and health says why.
   /usr/local/sbin/sealed-data.sh || log "sealed-data.sh failed (exit $?): workspaces stay on the scratch disk this boot"
@@ -141,6 +160,8 @@ sys.stdout.buffer.write(kek)
     log "snapshot K1 derivation failed: snapshot offload will answer snapshot_offload_nokey this boot"
   fi
 fi
+# H mode: the mark install.sh and the receipts unit take (never in room.env, which is measured).
+[ "$H_MODE" != 1 ] || export ROOM_KEY_HANDOVER_SUCCESSOR=1
 /opt/room-kit/install.sh /opt/room-kit/room.env
 rm -f /run/room-api-key
 log "ready"

@@ -6003,6 +6003,13 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authorized():
                 return self.reply(401, b'{"error":"unauthorized"}')
             return self.reply(413, b'{"error":"too_large"}')
+        succ = getattr(self.server, "key_handover_successor", None)
+        if succ is not None and path in succ.PATHS and n > succ.MAX_BODY:
+            # Successor routes (H mode only): same rule as /handover, the cap is checked before a byte is read.
+            self.close_connection = True
+            if not self.authorized():
+                return self.reply(401, b'{"error":"unauthorized"}')
+            return self.reply(413, b'{"error":"too_large"}')
         if self.server.max_body and n > self.server.max_body:
             self.close_connection = True
             return self.reply(413, canonical({"error": {"code": "request_too_large",
@@ -6110,6 +6117,16 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "POST":
                 return self.reply(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
             status, out = handover.handle(body)
+            return self.reply(status, canonical(out))
+        successor_handover = getattr(self.server, "key_handover_successor", None)
+        if successor_handover is not None and path in successor_handover.PATHS:
+            # Key handover successor routes (ROOM_KEY_HANDOVER=1 and the H mode mark). Same gates as /handover:
+            # the bearer, or a valid signed approval whose target is this guest in the body.
+            if not self.authorized() and not successor_handover.caller_ok(body):
+                return self.reply(401, b'{"error":"unauthorized"}')
+            if self.command != "POST":
+                return self.reply(405, b'{"error":"method_not_allowed"}', {"Allow": "POST"})
+            status, out = successor_handover.handle(path, body)
             return self.reply(status, canonical(out))
         if path == "/room/escape-plant-key":
             return self.handle_escape_plant_key(ledger)
@@ -8363,6 +8380,207 @@ def start_key_handover_route(env, store, ledger, volumes=None, gate=None):
     return handover_route.HandoverRoute(store, key_handover_settings(ledger, env), hook=hook)
 
 
+KEY_HANDOVER_PREPARE_ROUTE = "/handover/prepare"
+KEY_HANDOVER_RECEIVE_ROUTE = "/handover/receive"
+SEALED_DATA_KEY_TOOL = "/usr/local/sbin/sealed_data_key.py"
+
+
+class KeyHandoverSuccessor:
+    """POST /handover/prepare and /handover/receive on the successor (H mode). Glue only: the logic is in
+    handover_prepare, handover_receive and `sealed_data_key.py blob-seal`. The caller checks bearer and method.
+
+    prepare {nonce}  -> the fields the old guest's POST /handover takes from the successor (see FIELDS below)
+    receive {nonce, wrap} -> {"blob": base64}: the old volume key sealed to this guest's own key
+    Errors: {"error": <code word>}, one status each (table in the status file). Logs: code words only.
+    """
+
+    PATHS = (KEY_HANDOVER_PREPARE_ROUTE, KEY_HANDOVER_RECEIVE_ROUTE)
+    MAX_BODY = 16 * 1024
+    STATUS = {"bad_request": 400, "too_large": 413, "handover_busy": 409, "handover_not_ready": 503,
+              "handover_failed": 500, "bad_nonce": 400, "bad_hotel": 500, "hotel_mismatch": 500,
+              "prepare_failed": 500, "key_unavailable": 410, "wrap_unopenable": 422,
+              "package_too_old": 501, "blob_failed": 500}
+
+    def __init__(self, ledger, store, seal_blob=None, log=None, receive=None, env=None, clock=None):
+        import handover_receive  # installed beside this file; only imported when the flag is on
+        self.ledger, self.store = ledger, store
+        self._env = env if env is not None else {}  # no env: no pinned approval key: caller_ok is False
+        self._clock = clock or (lambda: datetime.datetime.now(datetime.timezone.utc))
+        self._receive = receive or handover_receive.receive
+        self._receive_error = handover_receive.ReceiveError
+        self._seal_blob = seal_blob or self.seal_with_tool
+        self._log = log or (lambda line: print(line, flush=True))
+        self._busy = threading.Lock()
+
+    @staticmethod
+    def seal_with_tool(key, hotel, tool=SEALED_DATA_KEY_TOOL, timeout_s=20):
+        """`sealed_data_key.py blob-seal <hotel>`: the secret on stdin only, the base64 blob on stdout."""
+        try:
+            proc = subprocess.run([tool, "blob-seal", hotel], input=key, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, timeout=timeout_s, shell=False, check=False)
+            out = proc.stdout
+            if proc.returncode != 0 or not isinstance(out, bytes):
+                raise ValueError
+            blob = out.strip()
+            if len(base64.b64decode(blob, validate=True)) != 97:  # sealed_data_key.BLOB_BYTES
+                raise ValueError
+            return blob.decode("ascii")
+        except Exception:  # noqa: BLE001 one code word, no child text
+            raise RuntimeError("blob_failed") from None
+
+    def _line(self, code):
+        try:
+            self._log(f"room-receipts: handover successor {code}")  # the code and nothing else
+        except Exception:  # noqa: BLE001 a broken log must not change the answer
+            pass
+
+    def _fail(self, code):
+        self._line(code)
+        return self.STATUS[code], {"error": code}
+
+    def caller_ok(self, body) -> bool:
+        """True when body carries a valid signed approval whose TARGET is this guest (hotel, to_measurement is
+        this build, chip, window): the front lets such a caller in without the bearer. Reads only "approval"
+        and "approval_sig". Settings: pinned key = env ROOM_KEY_HANDOVER_APPROVAL_PUBKEY; measurement, hotel
+        and chip = the ledger's own sealed binding. Any missing: False. A refusal logs nothing and says
+        nothing. One log line (handover_target_caller_approval) on success. Never raises."""
+        try:
+            import handover_approval
+            import handover_route  # same strict parsing helpers as the old guest's caller_ok
+            if not isinstance(body, (bytes, bytearray)) or len(body) > self.MAX_BODY:
+                return False
+            ledger = self.ledger
+            if not getattr(ledger, "sealed", False):
+                return False
+            binding = getattr(ledger, "binding", None)
+            if not isinstance(binding, dict):
+                return False
+            pubkey = (self._env.get("ROOM_KEY_HANDOVER_APPROVAL_PUBKEY") or "").strip()
+            if not re.fullmatch(r"[0-9a-f]{64}", pubkey):
+                return False
+            measurement, hotel, chip = binding.get("measurement"), getattr(ledger, "hotel", None), binding.get("chip_id")
+            if not all(isinstance(v, str) and v for v in (measurement, hotel, chip)):
+                return False
+            doc = json.loads(bytes(body).decode("utf-8"), object_pairs_hook=handover_route._no_dupes)
+            if not isinstance(doc, dict):
+                return False
+            verdict = handover_approval.check_target(
+                handover_route._b64(doc["approval"]), handover_route._b64(doc["approval_sig"]),
+                bytes.fromhex(pubkey), measurement, hotel, chip, self._clock())
+            if verdict != "ok":
+                return False
+            self._line("handover_target_caller_approval")
+            return True
+        except Exception:  # noqa: BLE001 fail closed; no detail
+            return False
+
+    def _hotel(self):
+        binding = getattr(self.ledger, "binding", None)
+        hotel = binding.get("hotel") if isinstance(binding, dict) else None
+        ok = (getattr(self.ledger, "sealed", False) and isinstance(hotel, str) and hotel
+              and getattr(self.ledger, "key", None) is not None and getattr(self.ledger, "report", b""))
+        return hotel if ok else None
+
+    def handle(self, path, body):
+        """(status, doc). Never raises."""
+        if not self._busy.acquire(blocking=False):
+            return self._fail("handover_busy")
+        try:
+            return self._run(path, body)
+        except Exception:  # noqa: BLE001 fail closed, no detail
+            return self._fail("handover_failed")
+        finally:
+            self._busy.release()
+
+    def _parse(self, body, fields):
+        if not isinstance(body, (bytes, bytearray)):
+            return None
+        if len(body) > self.MAX_BODY:
+            return "too_large"
+        try:
+            def no_dupes(pairs):
+                out = {}
+                for k, v in pairs:
+                    if k in out:
+                        raise ValueError
+                    out[k] = v
+                return out
+            doc = json.loads(bytes(body).decode("utf-8"), object_pairs_hook=no_dupes)
+            if not isinstance(doc, dict):
+                return None
+            for ignored in ("approval", "approval_sig"):  # the caller's credential: read by caller_ok only
+                doc.pop(ignored, None)
+            nonce = doc["nonce"]
+            if set(doc) != set(fields) or not isinstance(nonce, str) or len(nonce) != 64:
+                return None
+            doc["nonce"] = bytes.fromhex(nonce)
+            if "wrap" in doc and not isinstance(doc["wrap"], dict):
+                return None
+            return doc
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return None
+
+    def _run(self, path, body):
+        hotel = self._hotel()
+        if hotel is None:
+            return self._fail("handover_not_ready")
+        prepare = path == KEY_HANDOVER_PREPARE_ROUTE
+        doc = self._parse(body, ("nonce",) if prepare else ("nonce", "wrap"))
+        if doc is None or doc == "too_large":
+            return self._fail("bad_request" if doc is None else "too_large")
+        return self._prepare(doc["nonce"], hotel) if prepare else self._do_receive(doc, hotel)
+
+    def _prepare(self, nonce, hotel):
+        import handover_prepare
+        ledger = self.ledger
+        try:
+            got = self.store.prepare(nonce, hotel, ledger.key, ledger.binding)
+        except handover_prepare.PrepareError as exc:
+            return self._fail(exc.code if exc.code in self.STATUS else "prepare_failed")
+        try:
+            fresh = ledger.attest(got.report_data)  # REPORT_DATA = handover_challenge.report_data(...)
+            certs = fresh["cert_chain"]
+            out = {"successor_pubkey": got.x25519_pub.hex(), "nonce": nonce.hex(),
+                   "statement_sig": b64(got.signature), "binding": b64(canonical(ledger.binding)),
+                   "boot_report": b64(ledger.report), "fresh_report": fresh["report_b64"], "certs": certs}
+        except Exception:  # noqa: BLE001
+            self.store.discard(nonce)  # no answer went out: do not hold the one slot (first wins) for nothing
+            return self._fail("prepare_failed")
+        return 200, out
+
+    def _do_receive(self, doc, hotel):
+        key = None
+        try:
+            try:
+                key = self._receive(doc["wrap"], doc["nonce"], hotel, self.store)
+            except self._receive_error as exc:
+                return self._fail(exc.code if exc.code in self.STATUS else "wrap_unopenable")
+            try:
+                blob = self._seal_blob(key, hotel)
+            except Exception:  # noqa: BLE001
+                return self._fail("blob_failed")
+            return 200, {"blob": blob}
+        finally:
+            if isinstance(key, bytearray):
+                for i in range(len(key)):
+                    key[i] = 0
+
+
+def start_key_handover_successor(env, store, ledger):
+    """The two successor routes. None unless ROOM_KEY_HANDOVER=1 (store exists) AND the process env has
+    ROOM_KEY_HANDOVER_SUCCESSOR=1 (the H mode mark; the host chooses it, it is not measured)."""
+    if store is None or env.get("ROOM_KEY_HANDOVER_SUCCESSOR", "0") != "1":
+        return None
+    try:
+        import handover_prepare  # installed beside this file; only imported when both are on
+        route = KeyHandoverSuccessor(ledger, handover_prepare.PrepareStore(), env=env)
+    except Exception as exc:  # noqa: BLE001 the hotel keeps serving
+        print(f"room-receipts: key handover successor routes NOT serving: {type(exc).__name__}", flush=True)
+        return None
+    print("room-receipts: key handover successor routes on (H mode)", flush=True)
+    return route
+
+
 def start_data_successor(env):
     """Option A disk-key handover routes. Always attached; answers 501 until SEALED_DATA_HANDOVER=1."""
     if "/opt/pool-room/src" not in sys.path:
@@ -8462,6 +8680,7 @@ def main() -> int:
     key_handover = start_key_handover(env)
     handover_gate = start_handover_gate(env)
     key_handover_route = start_key_handover_route(env, key_handover, ledger, volumes, handover_gate)
+    key_handover_successor = start_key_handover_successor(env, key_handover, ledger)
     if room_report_wanted():
         if ledger.sealed:
             ledger.room_reports = RoomReports(env.get("ROOM_ROOM_ATTEST_DIR") or DEFAULT_ROOM_ATTEST_DIR, ledger,
@@ -8487,6 +8706,7 @@ def main() -> int:
         srv.key_handover = key_handover
         srv.key_handover_route = key_handover_route
         srv.handover_gate = handover_gate
+        srv.key_handover_successor = key_handover_successor
         if ledger.room_reports is not None:
             ledger.room_reports.start(srv.api_get)
             print(f"room-receipts: in-room reports on: {ledger.room_reports.root}/<room>/{ROOM_REPORT_SOCKET}",
@@ -8501,6 +8721,7 @@ def main() -> int:
     tls.key_handover = key_handover
     tls.key_handover_route = key_handover_route
     tls.handover_gate = handover_gate
+    tls.key_handover_successor = key_handover_successor
     if ledger.room_reports is not None:
         ledger.room_reports.start(tls.api_get)
     plain = Server((host, int(port)), *args, attestation_only=True)

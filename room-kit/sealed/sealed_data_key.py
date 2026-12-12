@@ -26,6 +26,10 @@ Usage:
   sealed_data_key.py key    32 raw key bytes on stdout, for cryptsetup --key-file -
   sealed_data_key.py info   JSON on stdout: field select, measurement, policy,
                             HOST_DATA and key_id (an HKDF label of the key, not the key)
+  sealed_data_key.py blob-seal <hotel>   32 secret bytes on stdin, base64 blob on stdout
+  sealed_data_key.py blob-open <hotel>   base64 blob on stdin, the same 32 raw bytes on stdout
+      (key handover, see blob_seal below). Failure: one code word on stderr,
+      non-zero exit, empty stdout. The secret is never in argv, env, a file or an error text.
 
 Nothing else is printed, and the key never goes to a log. sealed-data.sh keeps
 it in a 0600 file on /run (tmpfs, so guest memory) for the seconds cryptsetup
@@ -39,7 +43,9 @@ import fcntl
 import hashlib
 import hmac
 import json
+import base64
 import os
+import re
 import sys
 import uuid
 
@@ -191,7 +197,94 @@ def material(path: str = SEV_GUEST, tsm_root: str = TSM, ioctl=fcntl.ioctl) -> t
     return key, info
 
 
+# ---------------------------------------------------------------- key handover blob
+# A 32-byte secret (the raw `key` output of the old guest) sealed under this guest's own
+# derived key, so a host can keep it and only a guest with the same chip, policy, measurement
+# and HOST_DATA can open it. Standard library only: one block, so XOR with a fresh key per salt
+# plus HMAC-SHA256 (encrypt-then-MAC). blob = version + salt + ct + tag.
+BLOB_VERSION = b"\x01"
+BLOB_PURPOSE = b"cathedral-key-handover-v1"
+BLOB_ENC_INFO = b"cathedral.handover-blob.v1.enc"
+BLOB_MAC_INFO = b"cathedral.handover-blob.v1.mac"
+BLOB_SECRET_BYTES = 32
+BLOB_BYTES = 1 + 32 + BLOB_SECRET_BYTES + 32
+HOTEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+class BlobError(Exception):
+    """Carries one code word only (never a secret)."""
+
+
+def _blob_keys(root: bytes, salt: bytes, context: bytes) -> tuple[bytes, bytes]:
+    return hkdf(root, salt, BLOB_ENC_INFO + context, 32), hkdf(root, salt, BLOB_MAC_INFO + context, 32)
+
+
+def _blob_context(hotel: str) -> bytes:
+    if not isinstance(hotel, str) or not HOTEL_RE.fullmatch(hotel):
+        raise BlobError("bad_hotel")
+    return hotel.encode("ascii") + BLOB_PURPOSE
+
+
+def _xor(a: bytes, b: bytes) -> bytes:
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+def blob_seal(root: bytes, hotel: str, secret: bytes, salt: bytes | None = None) -> bytes:
+    """Raw blob bytes. *root* is the guest's own volume_key (binds chip, policy, measurement, HOST_DATA)."""
+    context = _blob_context(hotel)
+    if not isinstance(secret, bytes) or len(secret) != BLOB_SECRET_BYTES:
+        raise BlobError("bad_secret")
+    salt = os.urandom(32) if salt is None else salt
+    k_enc, k_mac = _blob_keys(root, salt, context)
+    ct = _xor(secret, k_enc)
+    tag = hmac.new(k_mac, BLOB_VERSION + salt + ct + context, hashlib.sha256).digest()
+    return BLOB_VERSION + salt + ct + tag
+
+
+def blob_open(root: bytes, hotel: str, blob: bytes) -> bytes:
+    context = _blob_context(hotel)
+    if not isinstance(blob, bytes) or len(blob) != BLOB_BYTES or blob[:1] != BLOB_VERSION:
+        raise BlobError("bad_blob")
+    salt, ct, tag = blob[1:33], blob[33:65], blob[65:]
+    k_enc, k_mac = _blob_keys(root, salt, context)
+    want = hmac.new(k_mac, BLOB_VERSION + salt + ct + context, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, want):
+        raise BlobError("bad_blob")
+    return _xor(ct, k_enc)
+
+
+def _blob_main(argv: list[str]) -> int:
+    """Secret on stdin or stdout only. One code word on stderr on any failure, stdout empty."""
+    try:
+        if len(argv) != 3:
+            raise BlobError("bad_usage")
+        data = sys.stdin.buffer.read(4096)
+        try:
+            root, _ = material()
+        except SealedKeyError:
+            raise BlobError("key_unavailable") from None
+        if argv[1] == "blob-seal":
+            out = base64.b64encode(blob_seal(root, argv[2], data)) + b"\n"
+        else:
+            try:
+                raw = base64.b64decode(data.strip(), validate=True)
+            except ValueError:
+                raise BlobError("bad_blob") from None
+            out = blob_open(root, argv[2], raw)
+    except BlobError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except Exception:  # noqa: BLE001 - never let a message carry a secret
+        print("blob_failed", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(out)
+    sys.stdout.buffer.flush()
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[1] in ("blob-seal", "blob-open"):
+        return _blob_main(argv)
     if len(argv) != 2 or argv[1] not in ("key", "info"):
         print("usage: sealed_data_key.py key|info", file=sys.stderr)
         return 2

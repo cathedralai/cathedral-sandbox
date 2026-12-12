@@ -24,6 +24,22 @@ log() { echo "[sealed] $*"; }
 [[ "${SEALED_NAME:-}" =~ ^[a-z0-9][a-z0-9-]{0,58}$ ]] || { echo "SEALED_NAME must match ^[a-z0-9][a-z0-9-]{0,58}$ (59 bytes max)" >&2; exit 1; }
 UNIT=room-sealed-$SEALED_NAME.service
 SNP_MEASURE_VERSION=0.0.12
+# Key handover (piece 9): section 4 writes the new sealed.env (SEALED_VCPUS, SEALED_CPU_MODEL: part of the
+# measurement line) before the choice is read. When the choice file says handover, keep the installed one as
+# sealed.env.before-handover so a rollback puts the old settings back, not only the old image. Read-only
+# look at the choice file; the real decision stays in data_volume_new_build. An older copy is overwritten;
+# with no installed sealed.env a stale copy is removed (it would not belong to this run).
+HANDOVER_ENV_COPY=$SEALED_DIR/sealed.env.before-handover
+handover_save_env() {
+  local choice=""
+  [ -f "$SEALED_DIR/data-on-new-build" ] && choice=$(tr -d ' \r\n' < "$SEALED_DIR/data-on-new-build")
+  [ "$choice" = handover ] || return 0
+  if [ -f "$SEALED_DIR/sealed.env" ]; then
+    cp -p "$SEALED_DIR/sealed.env" "$HANDOVER_ENV_COPY"
+  else
+    rm -f "$HANDOVER_ENV_COPY"
+  fi
+}
 
 # ---------------------------------------------------------------- 1. assess
 [ "$(cat /sys/module/kvm_amd/parameters/sev_snp 2>/dev/null)" = Y ] || { echo "SEV-SNP is not enabled in kvm_amd" >&2; exit 1; }
@@ -169,6 +185,7 @@ if [ "${SEALED_ROOM_IMAGE_CACHE:-0}" = 1 ]; then
     || log "image cache: install FAILED; the hotel still installs and pulls every image as before (see the lines above)"
 fi
 install -m 0644 "$KIT/sealed/guest-constants.sh" "$KIT/sealed/host-lock.sh" -t "$SEALED_DIR/"
+handover_save_env
 # A rerun may pass the installed copy itself.
 [ "$ENV_FILE" -ef "$SEALED_DIR/sealed.env" ] || install -m 0600 "$ENV_FILE" "$SEALED_DIR/sealed.env"
 "$KIT/sealed/write-units.sh" "$SEALED_DIR/sealed.env"
@@ -183,12 +200,15 @@ SEALED_CTL=${SEALED_CTL:-$KIT/sealed/sealed-guest-ctl.sh}
 sealed_hotel_locked() { [ -f "${ROOM_DESTDIR:-}/etc/cathedral/restart-lock-$SEALED_NAME.env" ]; }
 sealed_guest_ctl() { "$SEALED_CTL" "$SEALED_NAME" "$1"; }
 sealed_unit() {
-  # $1 = stop | restart | disable-now
+  # $1 = stop | start | restart | disable-now
   if sealed_hotel_locked; then
-    sealed_guest_ctl "$1"
+    # sealed-guest-ctl has no start action; its restart on a stopped unit skips the rooms check and
+    # ends in systemctl start, so start maps to it.
+    if [ "$1" = start ]; then sealed_guest_ctl restart; else sealed_guest_ctl "$1"; fi
   else
     case "$1" in
       stop) systemctl stop "$UNIT" ;;
+      start) systemctl start "$UNIT" ;;
       restart) systemctl restart "$UNIT" ;;
       disable-now) systemctl disable --now "$UNIT" ;;
       *) echo "sealed: sealed_unit: bad action $1" >&2; exit 2 ;;
@@ -230,6 +250,48 @@ refuse_sealed_restart_with_rooms() {
 # LUKS token, not a side file, and never drop or strand workspaces without the
 # operator saying which (docs/SEALED_DATA_VOLUME.md).
 SEALED_DATA_POLICY=0x30000   # must match the policy in launch-guest.sh
+# Key handover run (HANDOVER_USED=1) that is not confirmed: put the old build back. data.raw is never
+# moved, copied or deleted here (a handover run has no data.raw.prev); the old build opens its slot 0.
+# Set by data_volume_new_build / the checks below; HANDOVER_WHY names what failed (one log line).
+HANDOVER_USED=0
+HANDOVER_OK=0
+HANDOVER_NEW_ID=""
+HANDOVER_OLD_IMG=""   # the image the old build runs; set before HANDOVER_USED=1 (the rollback links it back)
+HANDOVER_WHY="the run ended before the handover was confirmed"
+# The rollback must know the old image. A caller (roll.sh apply, the host script) may have linked
+# images/current to the new image already, so PREV_IMG can equal IMG. The unit's own run folder names
+# the image the running guest booted (launch-guest.sh writes run/booted-image); another guest with its own
+# SEALED_RUN_DIR never overwrites it. Fallback: PREV_IMG when it differs from IMG. Called before HANDOVER_USED=1.
+handover_find_old_img() {
+  HANDOVER_OLD_IMG=$(readlink -f "$SEALED_DIR/run/booted-image" 2>/dev/null || true)
+  { [ -n "$HANDOVER_OLD_IMG" ] && [ -d "$HANDOVER_OLD_IMG" ]; } || HANDOVER_OLD_IMG=$(readlink -f "${PREV_IMG:-}" 2>/dev/null || true)
+  if [ -z "$HANDOVER_OLD_IMG" ] || [ ! -d "$HANDOVER_OLD_IMG" ] || [ "$HANDOVER_OLD_IMG" = "$(readlink -f "$IMG")" ]; then
+    echo "key handover: cannot tell the old build's image; nothing was started" >&2
+    return 1
+  fi
+}
+handover_rollback_on_exit() {
+  [ "$HANDOVER_USED" = 1 ] && [ "$HANDOVER_OK" = 0 ] || return 0
+  local started=1
+  sealed_unit stop 2>/dev/null || true
+  ln -sfn "$HANDOVER_OLD_IMG" "$SEALED_DIR/images/current" || true
+  if [ -f "$HANDOVER_ENV_COPY" ]; then
+    # The old settings (and with them no blob line) come back, and the units are written from them again.
+    # The host scripts (launch-guest.sh, host-net.sh, sealed-guest-ctl.sh) stay the new kit's, as on the
+    # "measurement differs" path.
+    mv -f "$HANDOVER_ENV_COPY" "$SEALED_DIR/sealed.env" || true
+    "$KIT/sealed/write-units.sh" "$SEALED_DIR/sealed.env" >/dev/null 2>&1 \
+      || log "data volume: handover rollback: write-units.sh failed on the old sealed.env; check $UNIT"
+  else
+    data_volume_handover_blob_clear 2>/dev/null || true
+  fi
+  sealed_unit start >/dev/null 2>&1 || started=0
+  if [ "$started" = 1 ]; then
+    log "data volume: handover NOT confirmed ($HANDOVER_WHY); the old image $(basename "$HANDOVER_OLD_IMG") is current again and the old build was started again (data.raw untouched)"
+  else
+    log "data volume: handover NOT confirmed ($HANDOVER_WHY); the old image $(basename "$HANDOVER_OLD_IMG") is current again but the old build could NOT be started again: start $UNIT by hand (data.raw untouched)"
+  fi
+}
 DATA_RESET=0
 DATA_ROLL_OK=0
 data_volume_restore_on_exit() {
@@ -241,6 +303,8 @@ data_volume_restore_on_exit() {
     mv -f "$SEALED_DIR/data.raw.prev" "$SEALED_DIR/data.raw"
     log "data volume: roll not confirmed; restored the owner's volume from data.raw.prev"
   fi
+  # A handover run is another choice than a reset roll: this does nothing unless HANDOVER_USED=1 and not HANDOVER_OK.
+  handover_rollback_on_exit
 }
 # The owner record goes last, just before the lock is released with this process. With the VM
 # host ledger, its exit step runs before that, after the volume is back.
@@ -253,13 +317,47 @@ data_volume_launch_id() { # launch id of the build we are about to start: <host_
   python3 -c 'import hashlib,sys; print(hashlib.sha256((":".join(sys.argv[1:4])).encode()).hexdigest())' \
     "$EXPECTED" "$SEALED_DATA_POLICY" "$1"
 }
-data_volume_owner_id() { # the launch id in data.raw's token, or empty
+data_volume_owner_id() { # the launch id in data.raw's token, or empty. $1 = the new build's launch id
+  # Owner = ANY entry of the token's slots map (after a key handover the successor's key sits in
+  # slot "1"). When one entry is the new build's id, that id is printed; otherwise slot "0"'s id,
+  # as before (it only goes into the message). A token with one slot gives the same answer as before.
   cryptsetup token export --token-id 0 "$SEALED_DIR/data.raw" 2>/dev/null | python3 -c 'import json,sys
 try:
     t=json.load(sys.stdin)
-    print(t.get("slots",{}).get("0",{}).get("launch_id","") if t.get("type")=="cathedral-sealed-data" else "")
+    if t.get("type")!="cathedral-sealed-data":
+        print("")
+    else:
+        slots=t.get("slots",{})
+        want=sys.argv[1]
+        hit=[v["launch_id"] for v in slots.values() if isinstance(v,dict) and isinstance(v.get("launch_id"),str) and v["launch_id"]==want] if want else []
+        print(want if hit else slots.get("0",{}).get("launch_id",""))
 except Exception:
-    print("")' 2>/dev/null || true
+    print("")' "${1:-}" 2>/dev/null || true
+}
+# SEALED_HANDOVER_BLOB_FILE for launch-guest.sh, which reads the installed sealed.env: set the one
+# line there (replace an old one), same mode and owner as that file. It is removed again by
+# data_volume_handover_blob_clear (this task: after the new build's measurement matches).
+data_volume_handover_blob_set() { # $1 = blob file
+  local env=$SEALED_DIR/sealed.env tmp
+  tmp=$(mktemp "$SEALED_DIR/.sealed.env.XXXXXX") || return 1
+  { grep -v '^SEALED_HANDOVER_BLOB_FILE=' "$env" || true; printf 'SEALED_HANDOVER_BLOB_FILE=%q\n' "$1"; } > "$tmp" \
+    && chmod --reference="$env" "$tmp" && mv -f "$tmp" "$env" || { rm -f "$tmp"; return 1; }
+}
+data_volume_handover_blob_clear() {
+  local env=$SEALED_DIR/sealed.env tmp
+  tmp=$(mktemp "$SEALED_DIR/.sealed.env.XXXXXX") || return 1
+  { grep -v '^SEALED_HANDOVER_BLOB_FILE=' "$env" || true; } > "$tmp" \
+    && chmod --reference="$env" "$tmp" && mv -f "$tmp" "$env" || { rm -f "$tmp"; return 1; }
+}
+# Confirm step of a handover run: the guest writes its token entry only after it proved its own key, so the
+# volume must now name the new build as an owner. Bounded wait (default 24 x 5 s).
+handover_wait_owner() {
+  local i steps=${SEALED_HANDOVER_OWNER_WAIT_STEPS:-24}
+  for ((i = 0; i <= steps; i++)); do
+    [ "$(data_volume_owner_id "$HANDOVER_NEW_ID")" = "$HANDOVER_NEW_ID" ] && return 0
+    [ "$i" -lt "$steps" ] && sleep "${SEALED_HANDOVER_OWNER_WAIT_SLEEP:-5}"
+  done
+  return 1
 }
 data_volume_new_build() {
   { [ "${SEALED_DATA_GIB:-0}" != 0 ] && [ -f "$SEALED_DIR/data.raw" ]; } || return 0
@@ -270,14 +368,27 @@ data_volume_new_build() {
     echo "sealed: cryptsetup is not installed on this host, so the owner token of $SEALED_DIR/data.raw cannot be read. Nothing was changed and no reset or keep choice is asked. Install it (apt-get install cryptsetup-bin) and re-run." >&2
     exit 1
   }
+  choice=""
+  [ -f "$SEALED_DIR/data-on-new-build" ] && choice=$(tr -d ' \r\n' < "$SEALED_DIR/data-on-new-build")
+  # handover needs a blob that is a file. Checked here, before launch-guest.sh, which would stop on the
+  # same bad name with its own two lines. Any other choice (or none) goes on exactly as before.
+  # Version 1 of the handover is for unlocked hotels only (the host script refuses a locked one at its start).
+  # Nothing has run yet (HANDOVER_USED is 0), so this exit starts no rollback.
+  if [ "$choice" = handover ] && sealed_hotel_locked; then
+    echo "sealed: key handover is not built for a locked hotel yet" >&2
+    exit 1
+  fi
+  if [ "$choice" = handover ] && { [ -z "${SEALED_HANDOVER_BLOB_FILE:-}" ] || [ ! -f "$SEALED_HANDOVER_BLOB_FILE" ]; }; then
+    echo "sealed: choice handover needs SEALED_HANDOVER_BLOB_FILE to name an existing file; nothing was changed." >&2
+    exit 1
+  fi
+  [ "$choice" != handover ] || handover_find_old_img || exit 1
   new_hd_b64=$(LAUNCH_PRINT_HOST_DATA=1 "$SEALED_DIR/launch-guest.sh" "$SEALED_DIR/sealed.env") \
     || { echo "sealed: could not compute the new build's HOST_DATA (launch-guest.sh)" >&2; exit 1; }
   new_hd_hex=$(python3 -c 'import base64,sys;print(base64.b64decode(sys.argv[1]).hex())' "$new_hd_b64")
   new_id=$(data_volume_launch_id "$new_hd_hex")
-  owner_id=$(data_volume_owner_id)
+  owner_id=$(data_volume_owner_id "$new_id")
   [ -n "$owner_id" ] && [ "$owner_id" = "$new_id" ] && return 0   # same launch identity: the new build opens it
-  choice=""
-  [ -f "$SEALED_DIR/data-on-new-build" ] && choice=$(tr -d ' \r\n' < "$SEALED_DIR/data-on-new-build")
   case "$choice" in
     reset)
       if [ -f "$SEALED_DIR/data.raw.prev" ] && [ "${SEALED_DATA_OVERWRITE_PREV:-0}" != 1 ]; then
@@ -295,6 +406,16 @@ data_volume_new_build() {
       mv -f "$SEALED_DIR/data.raw" "$SEALED_DIR/data.raw.prev"
       DATA_RESET=1
       log "data volume: new launch identity; the owner's volume is now data.raw.prev (only that build opens it); the new build starts empty. data.raw.prev is restored if this roll is not confirmed."
+      ;;
+    handover)
+      # The new build starts on the same data.raw with the handover blob: no reset, no data.raw.prev.
+      # The blob is named by SEALED_HANDOVER_BLOB_FILE (this env file or the caller's environment); checked above.
+      data_volume_handover_blob_set "$SEALED_HANDOVER_BLOB_FILE" \
+        || { echo "sealed: could not write SEALED_HANDOVER_BLOB_FILE into $SEALED_DIR/sealed.env; nothing else was changed." >&2; exit 1; }
+      HANDOVER_USED=1
+      HANDOVER_NEW_ID=$new_id
+      rm -f "$SEALED_DIR/data-on-new-build"
+      log "data volume: handover; the new build starts on the same data.raw with the handover blob (no reset, no data.raw.prev)"
       ;;
     keep)
       rm -f "$SEALED_DIR/data-on-new-build"
@@ -315,17 +436,29 @@ ATT=$SEALED_DIR/run/attestation.json
 rm -f "$ATT"
 for _ in $(seq 180); do
   if curl -fsS -m 5 -o "$ATT.part" "http://$SEALED_GUEST_IP:18090/room/attestation" 2>/dev/null; then mv "$ATT.part" "$ATT"; break; fi
-  systemctl is-active -q "$UNIT" || { echo "guest stopped; see journalctl -u $UNIT and the serial log" >&2; exit 1; }
+  systemctl is-active -q "$UNIT" || { HANDOVER_WHY="the guest stopped"; echo "guest stopped; see journalctl -u $UNIT and the serial log" >&2; exit 1; }
   sleep 5
 done
-[ -f "$ATT" ] || { echo "no attestation after 15 min; see the serial log" >&2; exit 1; }
+[ -f "$ATT" ] || { HANDOVER_WHY="no attestation after 15 min"; echo "no attestation after 15 min; see the serial log" >&2; exit 1; }
 GOT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["binding"]["measurement"])' "$ATT")
 cp "$ATT" "$IMG/attestation-$(date -u +%Y%m%dT%H%M%SZ).json"
 if [ "$GOT" = "$EXPECTED" ]; then
   log "measurement matches the build: $GOT"
+  # A matching measurement does not prove the rekey worked: a handover run is confirmed only when the
+  # volume also names the new build as an owner. Otherwise the EXIT trap puts the old build back.
+  if [ "$HANDOVER_USED" = 1 ]; then
+    HANDOVER_WHY="the data volume does not name the new build as an owner after the wait"
+    handover_wait_owner || { echo "sealed: handover not confirmed: the data volume does not name the new build as an owner" >&2; exit 1; }
+    HANDOVER_OK=1
+  fi
   # The roll is confirmed: keep the new (empty) data volume and leave the owner's
   # volume as data.raw.prev for the operator to remove once the new build is good.
   DATA_ROLL_OK=1
+  # A handover's blob line is for this one boot; a later start must not read it again.
+  if [ "$HANDOVER_USED" = 1 ]; then
+    data_volume_handover_blob_clear && log "data volume: handover confirmed; SEALED_HANDOVER_BLOB_FILE removed from sealed.env$([ -f "$HANDOVER_ENV_COPY" ] && echo "; the old settings stay in $HANDOVER_ENV_COPY")" \
+      || log "data volume: handover confirmed, but SEALED_HANDOVER_BLOB_FILE could not be removed from $SEALED_DIR/sealed.env; remove that line"
+  fi
   [ "$DATA_RESET" = 1 ] && log "data volume: reset confirmed; the previous owner's volume is kept at $SEALED_DIR/data.raw.prev (remove it when the new build is vouched for)"
   # A dedicated machine's HOST_DATA names its owner: add it to the broker's sealed_host_data.
   log "$(python3 -c 'import json,sys;b=json.load(open(sys.argv[1]))["binding"];print("tenancy", b.get("tenancy"), "host_data", b["host_data"])' "$ATT")"
@@ -344,8 +477,10 @@ else
   # Do not serve a guest the operator cannot vouch for, and do not boot it
   # again at the next host start. The previous image is current again.
   log "MEASUREMENT DIFFERS: report $GOT, build $EXPECTED"
-  sealed_unit disable-now >/dev/null 2>&1 || true
-  [ -n "$PREV_IMG" ] && [ "$PREV_IMG" != "$IMG" ] && ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"
+  HANDOVER_WHY="the measurement differs"
+  # A handover run keeps the unit on and the link to the exit rollback; other runs turn it off.
+  [ "$HANDOVER_USED" = 1 ] || sealed_unit disable-now >/dev/null 2>&1 || true
+  [ "$HANDOVER_USED" = 1 ] || { [ -n "$PREV_IMG" ] && [ "$PREV_IMG" != "$IMG" ] && ln -sfn "$PREV_IMG" "$SEALED_DIR/images/current"; } || true
   # The EXIT trap restores the owner's data volume from data.raw.prev (it also
   # covers the early exits above, which the old manual restore here did not).
   exit 1
