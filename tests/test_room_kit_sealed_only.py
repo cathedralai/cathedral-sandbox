@@ -376,3 +376,205 @@ def test_the_post_create_lock_leaves_lifecycle_to_the_bearer(dedicated) -> None:
     _l, _api, port, _o = dedicated
     assert se._request(port, "POST", f"/v1/sandboxes/{se.ROOM}/heartbeat", b"{}")[0] == 200
     assert se._request(port, "GET", f"/v1/sandboxes/{se.ROOM}")[0] == 200
+
+
+# ---------------------------------------------------------------- task 12d A: both off, the gate runs no new code
+
+
+class _Tripwire:
+    """A ledger whose every field but the two switches fails the test when read."""
+
+    sealed_only = None
+    post_create_lock = False
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the gate read ledger.{name} with both switches off")
+
+
+@pytest.mark.parametrize("room,path", [("r1", "/v1/sandboxes/r1/exec"), (None, "/v1/snapshots")])
+def test_both_off_the_gate_returns_at_once(room, path) -> None:
+    class NoHandler:
+        def __getattr__(self, name):
+            raise AssertionError(f"the gate read self.{name} with both switches off")
+
+    assert rr.Handler.sealed_only_gate(NoHandler(), _Tripwire(), room, path, b"{}") is None
+
+
+def test_a_stand_in_ledger_without_the_fields_passes_the_gate() -> None:
+    class Bare:
+        pass
+
+    assert rr.Handler.sealed_only_gate(object(), Bare(), "r1", "/v1/sandboxes/r1/exec", b"{}") is None
+
+
+# ---------------------------------------------------------------- task 12d B2: post-create lock closed by default
+
+
+@pytest.mark.parametrize("method,path,body", [
+    ("GET", "/v1/snapshots", None),
+    ("POST", "/v1/snapshots/snap1/offload", b"{}"),
+    ("POST", "/v1/snapshots/snap1/reseal", b"{}"),
+    ("GET", "/v1/workspaces", None),
+    ("GET", "/v1/workspaces/ws1/versions", None),
+    ("GET", "/v1/sandbox-templates", None),
+    ("GET", "/v1/secrets", None),
+    ("GET", "/v1/images/alpine:3.20", None),
+    ("GET", "/v1/operations/op1", None),
+    ("POST", "/v1/volumes", b"{}"),
+    ("GET", "/v1/a-route-the-api-adds-later", None),
+    ("POST", "/v1/a-route-the-api-adds-later", b"{}"),
+])
+def test_the_post_create_lock_refuses_unsigned_calls_that_name_no_room(dedicated, method, path, body) -> None:
+    _l, api, port, _o = dedicated
+    status, _h, out = se._request(port, method, path, body)
+    assert status == 403 and se._code(out) == "room_owner_signature_required", (method, path, status, out)
+    assert api.seen == []
+
+
+@pytest.mark.parametrize("path", ["/v1/sandboxes", "/v1/status", "/v1/quota", "/v1/usage", "/openapi.json"])
+def test_the_post_create_lock_lets_hotel_reads_through(dedicated, path) -> None:
+    _l, api, port, _o = dedicated
+    assert se._request(port, "GET", path)[0] == 200
+    assert api.seen[-1][1] == path
+
+
+def test_the_post_create_lock_runs_an_owner_signed_call_that_names_no_room(dedicated) -> None:
+    ledger, api, port, owner = dedicated
+    h = owner.headers(ledger, rr.DEDICATED_OWNER_SCOPE, "", "GET", "/v1/snapshots", None)
+    assert se._request(port, "GET", "/v1/snapshots", None, h)[0] == 200
+    assert api.seen[-1][1] == "/v1/snapshots"
+
+
+# ---------------------------------------------------------------- task 12d B3: a lost list does not open the rooms
+
+
+def test_a_missing_list_with_a_live_sealed_only_room_stops_the_front(sealed, tmp_path, monkeypatch) -> None:
+    (tmp_path / "store" / rr.SEALED_ONLY_FILE).unlink()
+    with pytest.raises(RuntimeError, match=se.ROOM):
+        _ledger(tmp_path, monkeypatch)
+
+
+def test_a_list_without_the_room_stops_the_front(sealed, tmp_path, monkeypatch) -> None:
+    (tmp_path / "store" / rr.SEALED_ONLY_FILE).write_text('{"rooms":{},"watermarks":{}}')
+    with pytest.raises(RuntimeError, match="receipt chain"):
+        _ledger(tmp_path, monkeypatch)
+
+
+def test_a_list_that_names_the_room_under_another_key_stops_the_front(sealed, tmp_path, monkeypatch) -> None:
+    other = Owner()
+    (tmp_path / "store" / rr.SEALED_ONLY_FILE).write_text(json.dumps(
+        {"rooms": {se.ROOM: {"owner_ed25519_b64": other.pub_b64, "incarnation": ""}}, "watermarks": {}}))
+    with pytest.raises(RuntimeError, match=se.ROOM):
+        _ledger(tmp_path, monkeypatch)
+
+
+def test_after_a_restart_with_the_list_kept_the_bearer_is_still_refused(sealed, tmp_path, monkeypatch) -> None:
+    again = _ledger(tmp_path, monkeypatch)
+    api = RoomApi(se.ROOM)
+    port = se._front(again, api.port)
+    status, _h, out = se._request(port, "POST", f"/v1/sandboxes/{se.ROOM}/exec", b'{"cmd":["id"]}')
+    assert status == 403 and se._code(out) == "sealed_only_plaintext_refused"
+    assert api.seen == []
+
+
+def test_a_sealed_only_room_that_ended_does_not_stop_the_front(sealed, tmp_path, monkeypatch) -> None:
+    _l, api, port, _o, _r = sealed
+    api.answer = b'{"deleted":true}'
+    assert se._request(port, "DELETE", f"/v1/sandboxes/{se.ROOM}")[0] == 200
+    (tmp_path / "store" / rr.SEALED_ONLY_FILE).unlink()
+    assert _ledger(tmp_path, monkeypatch).sealed_only.rooms == {}
+
+
+def test_a_plain_room_of_an_earlier_front_still_answers_the_bearer(tmp_path, monkeypatch) -> None:
+    first = _ledger(tmp_path, monkeypatch)
+    first.sign({"action": "create", "target": "POST /v1/sandboxes", "sandbox_id": "sbx_plain0000001", "status": 200})
+    again = _ledger(tmp_path, monkeypatch)
+    assert "sbx_plain0000001" in again.sealed_only.earlier
+    api = RoomApi("sbx_plain0000001")
+    port = se._front(again, api.port)
+    api.answer = b'{"exit_code":0}'
+    assert se._request(port, "POST", "/v1/sandboxes/sbx_plain0000001/exec", b'{"cmd":["id"]}')[0] == 200
+
+
+# ---------------------------------------------------------------- task 12d B4: no window between create and binding
+
+
+def _race(tmp_path, monkeypatch, where: str):
+    """A sealed_only create; at *where* a plain exec with the bearer names the new room. Its answers."""
+    ledger = _ledger(tmp_path, monkeypatch)
+    api = RoomApi(se.ROOM)
+    port = se._front(ledger, api.port)
+    answers: list[tuple[int, str]] = []
+
+    def plain_exec():
+        status, _h, out = se._request(port, "POST", f"/v1/sandboxes/{se.ROOM}/exec", b'{"cmd":["id"]}')
+        answers.append((status, se._code(out) if status >= 400 else ""))
+
+    if where == "api":
+        # The API has made the room and not answered yet: the id is visible, no receipt, no binding.
+        handler = api.server.RequestHandlerClass
+        original = handler.do_POST
+
+        def answer(self):
+            if self.path == "/v1/sandboxes":
+                plain_exec()
+            original(self)
+
+        monkeypatch.setattr(handler, "do_POST", answer)
+    else:
+        # The API answered; the front has not signed the create receipt yet.
+        sign = ledger.sign
+
+        def signing(statement, **kw):
+            if statement.get("action") == "create":
+                plain_exec()
+            return sign(statement, **kw)
+
+        monkeypatch.setattr(ledger, "sign", signing)
+    status, _h, _out = _create(port, Owner(), se.ROOM)
+    assert status == 200
+    return ledger, api, answers
+
+
+@pytest.mark.parametrize("where,code", [("api", "room_not_bound"), ("sign", "sealed_only_plaintext_refused")])
+def test_a_plain_exec_raced_against_a_sealed_only_create_never_runs(tmp_path, monkeypatch, where, code) -> None:
+    ledger, api, answers = _race(tmp_path, monkeypatch, where)
+    assert answers and answers[0][0] in (403, 409) and answers[0][1] == code, answers
+    assert not api.execs(), "the plain exec never reached the room API"
+    assert ledger.sealed_only.get(se.ROOM)["incarnation"] == ledger.room_incarnation(se.ROOM)
+
+
+def test_a_plain_exec_hammered_during_a_sealed_only_create_never_runs(tmp_path, monkeypatch) -> None:
+    import threading
+
+    ledger = _ledger(tmp_path, monkeypatch)
+    api = RoomApi(se.ROOM)
+    port = se._front(ledger, api.port)
+    stop = threading.Event()
+    statuses: list[int] = []
+
+    def hammer():
+        while not stop.is_set():
+            statuses.append(se._request(port, "POST", f"/v1/sandboxes/{se.ROOM}/exec", b'{"cmd":["id"]}')[0])
+
+    threads = [threading.Thread(target=hammer) for _ in range(4)]
+    for t in threads:
+        t.start()
+    time.sleep(0.05)
+    assert _create(port, Owner(), se.ROOM)[0] == 200
+    time.sleep(0.05)
+    stop.set()
+    for t in threads:
+        t.join(timeout=20)
+    assert statuses and set(statuses) <= {403, 409}, set(statuses)
+    assert not api.execs()
+
+
+def test_with_the_switch_on_a_room_with_no_create_receipt_gets_lifecycle_only(tmp_path, monkeypatch) -> None:
+    ledger = _ledger(tmp_path, monkeypatch)
+    api = RoomApi("sbx_unknown000001")
+    port = se._front(ledger, api.port)
+    status, _h, out = se._request(port, "POST", "/v1/sandboxes/sbx_unknown000001/exec", b'{"cmd":["id"]}')
+    assert status == 409 and se._code(out) == "room_not_bound"
+    assert se._request(port, "GET", "/v1/sandboxes/sbx_unknown000001")[0] == 200
+    assert not api.execs()

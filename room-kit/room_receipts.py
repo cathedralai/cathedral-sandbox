@@ -883,6 +883,15 @@ SEALED_ONLY_OWNER_SIGNED = [
     ("POST", re.compile("^" + _SO_ROOM + r"/sealed-env$")),
     ("POST", re.compile("^" + _SO_ROOM + r"/access-tickets$")),
 ]
+# Post-create lock: the only calls that name no room and still pass on the bearer alone. Reads of the
+# hotel that carry no room's content. Every other call that names no room needs the owner's signature.
+POST_CREATE_LOCK_OPEN = [
+    ("GET", re.compile(r"^/v1/sandboxes$")),
+    ("GET", re.compile(r"^/v1/status$")),
+    ("GET", re.compile(r"^/v1/quota$")),
+    ("GET", re.compile(r"^/v1/usage$")),
+    ("GET", re.compile(r"^/openapi\.json$")),
+]
 
 
 def sealed_only_wanted() -> bool:
@@ -922,6 +931,41 @@ def sealed_only_create_ask(body: bytes | None) -> tuple[bytes | None, tuple[str,
     return key, None
 
 
+def rooms_in_chains(store: str) -> tuple[dict[str, str], set[str]]:
+    """What the chains of earlier fronts of this boot (in *store*) hold as live: (room id -> owner key, base64,
+    of every sealed_only room; every room id). Live: a 2xx create, with no 2xx delete or room_end of the room
+    after it; a sealed_only room stays sealed_only until it ends. Read once at start, only with the switch on.
+    A line that does not parse is skipped (the chain is the front's own file)."""
+    live: dict[str, str] = {}
+    rooms: set[str] = set()
+    try:
+        paths = [os.path.join(store, n) for n in os.listdir(store) if n.startswith("chain-") and n.endswith(".jsonl")]
+    except FileNotFoundError:
+        return live, rooms
+    # Oldest front first: an earlier front's chain was last written before the next front made its own.
+    for path in sorted(paths, key=lambda p: (os.stat(p).st_mtime_ns, p)):
+        with open(path, "rb") as f:
+            # Fast path: keep only lines that can begin or end a room.
+            lines = [line for line in f if b'"create"' in line or b'"delete"' in line or b'"room_end"' in line]
+        for line in lines:
+            try:
+                statement = json.loads(line).get("statement")
+            except (ValueError, RecursionError, AttributeError):
+                continue
+            if not isinstance(statement, dict) or not isinstance(statement.get("sandbox_id"), str):
+                continue
+            room, action, status = statement["sandbox_id"], statement.get("action"), statement.get("status")
+            ok = isinstance(status, int) and 200 <= status < 300
+            if action == "create" and ok:
+                rooms.add(room)
+                if statement.get("sealed_only") is True and isinstance(statement.get("room_owner_ed25519_b64"), str):
+                    live[room] = statement["room_owner_ed25519_b64"]
+            elif (action == "delete" and ok) or action == "room_end":
+                live.pop(room, None)
+                rooms.discard(room)
+    return live, rooms
+
+
 class SealedOnlyRooms:
     """The sealed_only rooms of this guest, their owner keys and watermarks, kept on disk next to the chain.
 
@@ -944,6 +988,18 @@ class SealedOnlyRooms:
             raise RuntimeError(f"{self.path} does not read as the sealed_only room list")  # noqa: TRY004 fail closed at start
         self.rooms = doc["rooms"]
         self.watermarks = {k: int(v) for k, v in doc["watermarks"].items()}
+        # A lost or older list must not open a room: the chain of every earlier front of this boot says which
+        # sealed_only rooms still live. One the list does not name (or names under another key) stops the front.
+        sealed_before, self.earlier = rooms_in_chains(store)
+        # self.earlier: rooms an earlier front of this boot made. This front has no create receipt for them, yet
+        # they are not new: the gate lets plain ones through as before (see sealed_only_gate).
+        missing = [room for room, owner in sealed_before.items()
+                   if (self.rooms.get(room) or {}).get("owner_ed25519_b64") != owner]
+        if missing:
+            raise RuntimeError(
+                f"{self.path} does not name the live sealed_only room(s) {', '.join(sorted(missing))} that the "
+                "receipt chain holds: the front will not start and open them to the bearer. Put the list back, or "
+                "end those rooms at the room API, then start the front again")
 
     def _save(self) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -6531,6 +6587,11 @@ class Handler(BaseHTTPRequestHandler):
                     created_at = None
                 create_ask = {**create_ask, "expires_at": parse_expires_at(expiry, time.time()),
                               "created_at": created_at}
+            if sealed_owner is not None and 200 <= status < 300:
+                # Wave 2A: bound (locked shut, no incarnation yet) before its create receipt is signed. The gate
+                # refuses plaintext on a room with no create receipt, and reads the receipt before the list, so
+                # there is no moment where the room is neither bound nor refused.
+                self.register_sealed_only(ledger, sealed_owner, out, None)
             if action and self.authorized():
                 try:
                     if action == "snapshot":
@@ -7066,10 +7127,25 @@ class Handler(BaseHTTPRequestHandler):
                          body: bytes | None) -> tuple[int, str, str] | None:
         """Wave 2A: None to go on, else (status, code, message). Off (no sealed_only rooms list, no post-create
         lock): always None. *path* is the API's path form, so no spelling of a room route passes unchecked."""
-        method = self.command
         sealed_only = getattr(ledger, "sealed_only", None)  # off, or a stand-in ledger: no attribute, no gate
+        post_create_lock = getattr(ledger, "post_create_lock", False)
+        if sealed_only is None and not post_create_lock:
+            return None  # both off: no new code runs for this request
+        method = self.command
         if sealed_only is not None and room is not None:
+            # The receipt first, then the list. The create path binds a sealed_only room before it signs the
+            # room's create receipt, so a room seen here with a receipt is already on the list when it is read.
+            known = ledger.room_incarnation(room) is not None or room in sealed_only.earlier
             entry = sealed_only.get(room)
+            if entry is None and not known:
+                # No create receipt yet: the room may be a sealed_only room the API made a moment ago and the
+                # front has not bound yet. Only lifecycle passes until its receipt is signed.
+                if not self.authorized():
+                    return 401, "unauthorized", "no caller reaches a room without the bearer"
+                if any(m == method and p.match(path) for m, p in SEALED_ONLY_BEARER):
+                    return None
+                return (409, "room_not_bound",
+                        "this room has no create receipt on this front yet; retry once its create has answered")
             if entry is not None:
                 if not self.authorized():
                     return 401, "unauthorized", "a sealed_only room answers no caller without the bearer"
@@ -7081,16 +7157,17 @@ class Handler(BaseHTTPRequestHandler):
                 return ledger.sealed_only.check(base64.b64decode(entry["owner_ed25519_b64"]), room, ledger.binding_sha256,
                                                 entry.get("incarnation") or "", method, path, self.headers, body,
                                                 time.time())
-        if getattr(ledger, "post_create_lock", False) and ledger.owner_key is not None and self.authorized():
+        if post_create_lock and ledger.owner_key is not None and self.authorized():
             if any(meth == method and pat.match(path) for meth, pat, _a in OWNER_GATED):
                 return None  # create and build: the owner gate below, as before
-            signed = any(meth == method and pat.match(path) for meth, pat, _a in SIGNED)
-            if room is None and not signed:
-                return None  # hotel reads (list, health): no room's content
+            if room is None and any(m == method and p.match(path) for m, p in POST_CREATE_LOCK_OPEN):
+                return None  # hotel reads that carry no room's content (list, status, quota)
+            # Closed by default: any other call that names no room (snapshots, volumes, workspaces, images,
+            # templates, secrets, a route the API gains later) needs the owner's signature, scope "-".
             if room is not None and any(m == method and p.match(path) for m, p in SEALED_ONLY_BEARER):
                 return None
             scope = room or DEDICATED_OWNER_SCOPE
-            if ledger.sealed_only is None:
+            if sealed_only is None:
                 return (503, "room_owner_state_unavailable",
                         "the post-create lock needs ROOM_SEALED_ONLY_ENABLED=1 for its watermark")
             return ledger.sealed_only.check(ledger.owner_key, scope, ledger.binding_sha256,
