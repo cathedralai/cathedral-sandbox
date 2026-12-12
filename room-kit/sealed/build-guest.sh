@@ -328,6 +328,33 @@ if [ -n "$SNAPSHOT" ]; then
 fi
 # <<< pinned snapshot
 
+# Reproducible sealed build (SEC-06, W3-C): SEALED_REPRO_BUILD=1 builds an image that any
+# rebuilder gets byte for byte, and that boots with no download: the pinned room kit downloads,
+# the Python runtime and the locked wheels are baked into /opt/pool-room in the measured initrd,
+# and room.env says ROOM_OFFLINE_INSTALL=1 so install.sh never calls curl at boot. It needs the
+# pinned snapshot and its committed lock, and the firmware's sha256. 0 or unset (default): the
+# build is as before, byte for byte. Checked before the long build.
+# >>> reproducible build (tests/test_wave3c_reproducible_sealed_build.py runs this block)
+REPRO=${SEALED_REPRO_BUILD:-0}
+case "$REPRO" in 0|1) ;; *) echo "SEALED_REPRO_BUILD must be 0 or 1" >&2; exit 1 ;; esac
+ZSTD_THREADS=0
+if [ "$REPRO" = 1 ]; then
+  ZSTD_THREADS=1
+  [ -n "${SEALED_SNAPSHOT:-}" ] \
+    || { echo "SEALED_REPRO_BUILD=1 needs SEALED_SNAPSHOT and SEALED_PACKAGES_LOCK: a mirror build is not reproducible" >&2; exit 1; }
+  [ "${SEALED_PACKAGES_LOCK_UPDATE:-0}" = 0 ] \
+    || { echo "SEALED_REPRO_BUILD=1 checks the committed lock; make a new lock without it (SEALED_PACKAGES_LOCK_UPDATE=1), then commit it" >&2; exit 1; }
+  [[ "${SEALED_OVMF_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+    || { echo "SEALED_REPRO_BUILD=1 needs SEALED_OVMF_SHA256: the sha256 of the AmdSev firmware (64 lowercase hex)" >&2; exit 1; }
+  [ -f "${SEALED_OVMF:-}" ] || { echo "SEALED_REPRO_BUILD=1: no firmware at SEALED_OVMF" >&2; exit 1; }
+  [ "$(sha256sum < "$SEALED_OVMF" | cut -d' ' -f1)" = "$SEALED_OVMF_SHA256" ] \
+    || { echo "SEALED_REPRO_BUILD=1: $SEALED_OVMF is not the firmware SEALED_OVMF_SHA256 pins" >&2; exit 1; }
+  if [ -n "${SEALED_REPRO_INPUTS:-}" ] && [ ! -d "$SEALED_REPRO_INPUTS" ]; then
+    echo "SEALED_REPRO_INPUTS must be a directory of the pinned room kit downloads (or unset: the build fetches them)" >&2; exit 1
+  fi
+fi
+# <<< reproducible build
+
 B=$SEALED_DIR/build
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 OUT=$SEALED_DIR/images/$STAMP
@@ -684,6 +711,55 @@ EOF
 fi
 
 # Units: no logins, no host Docker daemon, no apt timers; the hotel and the guard on.
+# >>> reproducible build: bake /opt/pool-room
+# install.sh's fetch() keeps a file whose sum is the pin, so the cache names here are its names.
+# Each download is checked against versions.lock on the build host; the guest checks it again.
+if [ "$REPRO" = 1 ]; then
+  RO=$R/opt/pool-room
+  RC=$B/repro-inputs
+  mkdir -p "$RO/cache" "$RC"
+  repro_input() { # url sha-algo sum name: copy a pinned download into $RO/cache, checked
+    local url=$1 algo=$2 sum=$3 name=$4 src
+    src=${SEALED_REPRO_INPUTS:+$SEALED_REPRO_INPUTS/$name}
+    if [ -z "$src" ] || [ ! -f "$src" ]; then
+      src=$RC/$name
+      if ! { [ -f "$src" ] && echo "$sum  $src" | "${algo}sum" -c --quiet - 2>/dev/null; }; then
+        log "repro: fetching $name on the build host"
+        curl -fsSL --retry 3 -o "$src.part" "$url" && mv "$src.part" "$src"
+      fi
+    fi
+    echo "$sum  $src" | "${algo}sum" -c --quiet - || { echo "SEALED_REPRO_BUILD=1: $name is not the file versions.lock pins" >&2; exit 1; }
+    install -m 0644 "$src" "$RO/cache/$name"
+  }
+  repro_input "$GVISOR_URL" sha512 "$GVISOR_SHA512" "gvisor-$GVISOR_RELEASE.tar.bz2"
+  repro_input "$UV_URL" sha256 "$UV_SHA256" "uv-$UV_VERSION.tar.gz"
+  repro_input "$CADDY_URL" sha512 "$CADDY_SHA512" "caddy-$CADDY_VERSION.tar.gz"
+  [ "$VOLUMES" != 1 ] || repro_input "$RESTIC_URL" sha256 "$RESTIC_SHA256" "restic-$RESTIC_VERSION.bz2"
+  [ "$SNAPSHOT_OFFLOAD" != 1 ] || repro_input "$RCLONE_URL" sha256 "$RCLONE_SHA256" "rclone-v$RCLONE_VERSION-linux-amd64.zip"
+  # The Python runtime: the pinned uv installs the build of $PYTHON_VERSION it names (uv checks
+  # that download's sha256 against its own table). No link outside the image, no uv state files.
+  rm -rf "$B/repro-uv" && mkdir -p "$B/repro-uv/bin"
+  tar --no-same-owner -xzf "$RO/cache/uv-$UV_VERSION.tar.gz" -C "$B/repro-uv/bin" --strip-components=1
+  ( export UV_PYTHON_INSTALL_DIR=$RO/python UV_CACHE_DIR=$B/repro-uv/cache UV_PYTHON_BIN_DIR=$B/repro-uv/pybin UV_NO_CONFIG=1
+    "$B/repro-uv/bin/uv" python install -q "$PYTHON_VERSION" )
+  rm -rf "$RO/python/.lock" "$RO/python/.temp" "$RO/python/.cache"
+  # uv writes its install path (this build's rootfs) into the runtime; make it the guest's.
+  python3 -I "$KIT/sealed/repro_relocate.py" "$RO/python" "$RO" /opt/pool-room \
+    || { echo "SEALED_REPRO_BUILD=1: the Python runtime depends on the build path (above)" >&2; exit 1; }
+  # The locked wheels, by hash, for install.sh's offline uv pip install. -I -B: the baked runtime
+  # reads no site or user config and writes no .pyc into the image.
+  PY=$(find "$RO/python" -mindepth 3 -maxdepth 3 -path '*/bin/python3' \( -type f -o -type l \) | LC_ALL=C sort | head -1)
+  [ -n "$PY" ] || { echo "SEALED_REPRO_BUILD=1: uv installed no python3 under $RO/python" >&2; exit 1; }
+  PIP_CONFIG_FILE=/dev/null "$PY" -I -B -m pip download -q --no-cache-dir --disable-pip-version-check --no-deps \
+    --only-binary :all: --require-hashes -d "$RO/wheels" -r "$KIT/files/requirements.lock"
+  find "$RO" -name __pycache__ -prune -exec rm -rf {} +
+  python3 -I "$KIT/sealed/repro_relocate.py" "$RO" "$RO" /opt/pool-room \
+    || { echo "SEALED_REPRO_BUILD=1: /opt/pool-room depends on the build host (above)" >&2; exit 1; }
+  echo "ROOM_OFFLINE_INSTALL=1" >> "$R/opt/room-kit/room.env"
+  log "repro: /opt/pool-room baked ($(du -sh "$RO" | cut -f1)); install.sh runs offline at boot"
+fi
+# <<< reproducible build: bake /opt/pool-room
+
 in_root() { chroot "$R" "$@"; }
 in_root systemctl mask -q docker.service docker.socket serial-getty@ttyS0.service getty@tty1.service \
   console-getty.service getty.target apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
@@ -728,11 +804,29 @@ if [ "$SHADOW_DAY" -gt 0 ]; then
 fi
 # <<< shadow day
 
+# >>> reproducible build: scrub
+# Files that differ per build host or per run go; then build-bundle.sh's host_leaks (the one
+# copy of that check) stops the build if a copy of this host's resolv.conf, hostname, hosts or
+# machine-id is left. The guest's own resolv.conf (SEALED_DNS) is set aside while it looks.
+if [ "$REPRO" = 1 ]; then
+  rm -f "$R/etc/.resolv.conf.systemd-resolved.bak" "$R/var/cache/ldconfig/aux-cache" \
+    "$R/var/lib/dbus/machine-id" "$R/var/lib/systemd/random-seed"
+  rm -rf "${R:?}"/tmp/* "${R:?}"/var/tmp/*
+  find "$R/var/log" -type f -delete
+  die() { echo "[sealed-build] $*" >&2; exit 1; }
+  eval "$(sed -n '/^host_leaks() {$/,/^}$/p' "$KIT/vm/build-bundle.sh")"
+  declare -F host_leaks >/dev/null || { echo "build-bundle.sh has no host_leaks function" >&2; exit 1; }
+  mv "$R/etc/resolv.conf" "$B/resolv.conf.guest"
+  host_leaks "$R"
+  mv "$B/resolv.conf.guest" "$R/etc/resolv.conf"
+fi
+# <<< reproducible build: scrub
+
 # ---------------------------------------------------------------- 4. initrd = whole root, cmdline
 log "packing initrd"
 # shellcheck disable=SC1091
 source "$KIT/sealed/pack-initrd.sh"
-pack_initrd "$R" "$OUT/initrd.cpio.zst" "$SOURCE_DATE_EPOCH"
+pack_initrd "$R" "$OUT/initrd.cpio.zst" "$SOURCE_DATE_EPOCH" "$ZSTD_THREADS"
 # systemd.import_credentials=no: systemd would otherwise import credentials from QEMU fw_cfg
 # and SMBIOS, which the host sets and nothing measures (a systemd.extra-unit.* credential is
 # root code in the guest with the measurement unchanged). Its confidential-VM detection is not
@@ -740,11 +834,14 @@ pack_initrd "$R" "$OUT/initrd.cpio.zst" "$SOURCE_DATE_EPOCH"
 CMDLINE="console=ttyS0 loglevel=7 systemd.show_status=error panic=-1 rdinit=/init systemd.import_credentials=no cathedral.debug=$DEBUG"
 printf '%s' "$CMDLINE" > "$OUT/cmdline"
 install -m 0644 "$SEALED_OVMF" "$OUT/OVMF.amdsev.fd"
+if [ "$REPRO" = 1 ] && [ "$(sha256sum < "$OUT/OVMF.amdsev.fd" | cut -d' ' -f1)" != "$SEALED_OVMF_SHA256" ]; then
+  echo "SEALED_REPRO_BUILD=1: the firmware copied into the image is not the one SEALED_OVMF_SHA256 pins" >&2; exit 1
+fi
 
 python3 - "$OUT" "$SEALED_VCPUS" "$SEALED_CPU_MODEL" "$KVER" "$DEBUG" "$BASE_ROOTFS" \
-  "$MINER" "${MINER_TLS_PORT:-}" "${MINER_SIGNERS:-}" "$DATA_WS" <<'EOF'
+  "$MINER" "${MINER_TLS_PORT:-}" "${MINER_SIGNERS:-}" "$DATA_WS" "$REPRO" <<'EOF'
 import hashlib, json, os, sys
-out, vcpus, cpu, kver, debug, base, miner, tls_port, signers, data_ws = sys.argv[1:]
+out, vcpus, cpu, kver, debug, base, miner, tls_port, signers, data_ws, repro = sys.argv[1:]
 def sha(p):
     h = hashlib.sha256()
     with open(os.path.join(out, p), "rb") as f:
@@ -761,6 +858,8 @@ if miner == "1":  # a config hotel's manifest keeps its old fields only
 if data_ws:  # likewise: only a build with the persistent data volume names it
     m["data_volume"] = {"format": "luks2", "cipher": "aes-xts-plain64", "key": "snp-derived",
                         "root_key": "vcek", "guest_field_select": 9, "mixes_host_data": True, "holds": ["workspaces"]}
+if repro == "1":  # likewise: only a SEALED_REPRO_BUILD=1 image names how it was built
+    m["reproducible"] = {"offline_boot": True, "zstd_threads": 1}
 json.dump(m, open(os.path.join(out, "manifest.json"), "w"), indent=1, sort_keys=True)
 EOF
 ln -sfn "$STAMP" "$SEALED_DIR/images/current"
