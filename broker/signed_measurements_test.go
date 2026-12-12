@@ -34,10 +34,10 @@ func TestSignedMeasurementsLoadAndAllow(t *testing.T) {
 	if ok || !strings.Contains(why, "not in signed list") {
 		t.Fatalf("want refusal, got ok=%v why=%q", ok, why)
 	}
-	// Unknown hotel id: any listed measurement still matches.
-	ok, _ = c.allow("other", strings.Repeat("22", 48))
-	if !ok {
-		t.Fatal("expected global measurement allow for unknown hotel id")
+	// Unknown hotel id: refused, no fallback to other hotels (Wave 3A, SEC-07).
+	ok, why = c.allow("other", strings.Repeat("22", 48))
+	if ok || !strings.Contains(why, "not in the signed list") {
+		t.Fatalf("unknown hotel id must be refused: ok=%v why=%q", ok, why)
 	}
 	hotels := c.hotelsForChip(strings.Repeat("aa", 64))
 	if len(hotels) != 1 || hotels[0] != "owner-hotel" {
@@ -141,9 +141,13 @@ func TestVerifySignedMeasurementsEd25519(t *testing.T) {
 	if err := c.load(raw, "test"); err != nil {
 		t.Fatal(err)
 	}
-	ok, _ := c.allow("h1", strings.Repeat("11", 48))
-	if !ok {
-		t.Fatal("verified list should allow")
+	// The list's valid_until (2026-11-25) has passed on the wall clock: the
+	// cache must not admit from it (Wave 3A, SEC-07).
+	if ok, why := c.allow("h1", strings.Repeat("11", 48)); ok || !strings.Contains(why, "expired") {
+		t.Fatalf("an expired list must not admit: ok=%v why=%q", ok, why)
+	}
+	if !c.currentLocked(now) {
+		t.Fatal("the list is current at its own time")
 	}
 
 	// Tamper: change a measurement after signing.

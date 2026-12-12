@@ -264,14 +264,13 @@ func TestStrictSignedListHotelMeasurementAndChip(t *testing.T) {
 			t.Fatalf("%s passed", name)
 		}
 	}
-	// The older lenient path still takes the cross-hotel fallback: strict
-	// mode is what removes it.
+	// Wave 3A (SEC-07): the older path has no cross-hotel fallback either.
 	old := &signedMeasurementsCache{}
 	if err := old.load(raw, "u"); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := old.allow("h3", measA); !ok {
-		t.Fatal("lenient path changed")
+	if ok, _ := old.allow("h3", measA); ok {
+		t.Fatal("default path must not take another hotel's measurement")
 	}
 }
 

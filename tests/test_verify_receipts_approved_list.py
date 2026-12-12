@@ -144,7 +144,8 @@ def test_require_release_fails_on_a_v1_list_and_says_why(tmp_path: Path) -> None
 def test_list_rules_refuse_vmpl_1_and_report_version_2(tmp_path: Path) -> None:
     listed, pins = _write_list(tmp_path)
     code, out, _ = s.run(tmp_path, s.attestation(tmp_path / "cache", vmpl=1), *_list_args(listed, pins))
-    assert (code, out["reason"]) == (1, "approved list: the report is from VMPL 1, not VMPL 0")
+    # Wave 3A: VMPL 0 is checked on every attestation, before the list.
+    assert (code, out["reason"]) == (1, "the report is from VMPL 1, not VMPL 0")
     code, out, _ = s.run(tmp_path, s.attestation(tmp_path / "v2", version=2), *_list_args(listed, pins),
                          "--product", "Genoa", "--kds-cache", str(tmp_path / "v2"))
     assert (code, out["reason"]) == (1, "approved list: report version 2 has no CPUID fields, so the generation "
@@ -160,8 +161,7 @@ def test_a_dedicated_machine_checks_the_owner_and_the_list(tmp_path: Path) -> No
 
 @pytest.mark.parametrize("extra,message", [
     (("--approved-list", "x.json", "--hotel", HOTEL), "--approved-list needs --approved-list-schema v1 or v2"),
-    (("--approved-list", "x.json", "--approved-list-schema", "v2", "--hotel", HOTEL),
-     "list v2 not published yet (plan PR 5)"),
+    (("--require-capability", "sealed_exec"), "--require-capability only go with --approved-list"),
     (("--approved-list", "x.json", "--approved-list-schema", "v1"), "--approved-list needs --hotel"),
     (("--approved-list", "x.json", "--approved-list-schema", "v1", "--hotel", HOTEL, "--skip-amd"),
      "needs the AMD chain and --ark-sha256"),

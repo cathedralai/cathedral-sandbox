@@ -58,8 +58,13 @@ def test_strict_refuses_vmpl_and_old_versions(version, vmpl, message, tmp_path):
     with pytest.raises(vr.Fail) as exc:
         _check(att, tmp_path, True)
     assert str(exc.value).startswith(message)
-    # Default off: the same report passes the plain check, as before.
-    assert _check(att, tmp_path, False)["measurement"] == "ab" * 48
+    if vmpl:
+        # Wave 3A (SEC-07): VMPL 0 is required without the flag too.
+        with pytest.raises(vr.Fail, match=f"the report is from VMPL {vmpl}, not VMPL 0"):
+            _check(att, tmp_path, False)
+    else:
+        # Default off: a version 2 report at VMPL 0 passes the plain check, as before.
+        assert _check(att, tmp_path, False)["measurement"] == "ab" * 48
 
 
 def test_strict_report_on_a_fresh_report(tmp_path):
@@ -88,7 +93,8 @@ def test_cli_strict_report_passes_vmpl_0_and_refuses_vmpl_1(tmp_path):
     code, out, err = s.run(tmp_path, s.attestation(tmp_path / "cache", vmpl=1), "--strict-report")
     assert (code, out["verdict"]) == (1, "FAIL") and "VMPL 1" in out["reason"], (out, err)
     code, out, err = s.run(tmp_path, s.attestation(tmp_path / "cache", vmpl=1))
-    assert (code, out["verdict"]) == (0, "PASS"), (out, err)  # off by default
+    # Wave 3A (SEC-07): VMPL 0 is required on every attestation, with or without --strict-report.
+    assert (code, out["verdict"]) == (1, "FAIL") and out["reason"] == "the report is from VMPL 1, not VMPL 0", (out, err)
 
 
 def test_cli_strict_report_refuses_a_level_1_answer(tmp_path):

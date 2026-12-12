@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,8 @@ type attestOpts struct {
 	reportID      byte   // fill byte of REPORT_ID (0x140, 32 bytes); 0 is the default fill 0x3c
 	noReportID    bool   // REPORT_ID all zeros
 	sealedSecrets bool   // the binding names a sealed secrets key (room-kit ROOM_SEALED_SECRETS=1, AB#417)
+	vmpl          uint32 // report VMPL (0x30); 0 is the sealed guest
+	migrateMA     bool   // guest policy bit 18 (migration agent) set
 }
 
 // snpAttestation builds a GET /room/attestation body the way room_receipts.py
@@ -58,7 +61,11 @@ func snpAttestation(t testing.TB, o attestOpts) []byte {
 	if o.debugPolicy {
 		policy |= 1 << 19
 	}
+	if o.migrateMA {
+		policy |= 1 << 18
+	}
 	binary.LittleEndian.PutUint64(rep[0x08:0x10], policy)
+	binary.LittleEndian.PutUint32(rep[0x30:0x34], o.vmpl)
 	for i := 0x90; i < 0xC0; i++ {
 		rep[i] = m
 	}
@@ -99,9 +106,7 @@ func snpAttestation(t testing.TB, o attestOpts) []byte {
 		"policy": "0x30000", "host_data": hex.EncodeToString(rep[0xC0:0xE0]), "kernel_cmdline": cmdline,
 		"kernel_release": "6.8.0", "software": map[string]any{"room_kit": "abc", "cathedral": "def"},
 	}
-	if o.debugPolicy {
-		binding["policy"] = "0xb0000"
-	}
+	binding["policy"] = "0x" + strconv.FormatUint(policy, 16)
 	if o.sealedSecrets {
 		binding["sealed_secrets"] = map[string]any{"schema": "cathedral_sealed_secret_v2",
 			"algorithm": "x25519-hkdf-sha256-aes256gcm-v1", "path": "/run/secrets",

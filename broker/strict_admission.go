@@ -49,12 +49,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -279,68 +276,23 @@ type strictSignedCache struct {
 
 var strictSigned = &strictSignedCache{}
 
-// listMeta reads the release fields strict admission needs.
-type listMeta struct {
-	Release     json.Number `json:"release"`
-	GeneratedAt string      `json:"generated_at"`
-	ValidFrom   string      `json:"valid_from"`
-	ValidUntil  string      `json:"valid_until"`
-	KeyID       string      `json:"key_id"`
-}
-
 // loadStrict verifies raw with every list rule at now and loads it. It
 // returns why a list was not loaded; the cache then keeps what it had.
 func (c *strictSignedCache) loadStrict(raw []byte, url string, pins map[string]signedMeasurementPin, maxAge time.Duration, now time.Time) error {
 	if len(raw) > strictListMaxBytes {
 		return fmt.Errorf("signed list is over %d bytes", strictListMaxBytes)
 	}
-	if err := verifySignedMeasurements(raw, pins, now); err != nil {
+	// Every list rule, v1 or v2 (signed_list_verify.go): canonical bytes,
+	// closed pin windows holding generated_at and now, valid window.
+	info, err := verifySignedList(raw, pins, now, signedListRefuseV1.Load())
+	if err != nil {
 		return err
 	}
-	var meta listMeta
-	var schema struct {
-		Schema string `json:"schema"`
-	}
-	if json.Unmarshal(raw, &schema) != nil || schema.Schema != signedMeasurementsSchema {
-		return fmt.Errorf("signed list: schema must be %s", signedMeasurementsSchema)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&meta); err != nil {
-		return fmt.Errorf("signed list: %v", err)
-	}
-	rel, err := meta.Release.Int64()
-	if err != nil || rel <= 0 {
-		return errors.New("signed list: release must be a positive integer")
-	}
-	gen, err1 := time.Parse(time.RFC3339, meta.GeneratedAt)
-	vf, err2 := time.Parse(time.RFC3339, meta.ValidFrom)
-	vu, err3 := time.Parse(time.RFC3339, meta.ValidUntil)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return errors.New("signed list: generated_at, valid_from and valid_until must be RFC 3339 UTC times")
-	}
-	if !vf.Before(vu) || !gen.Before(vu) {
-		return errors.New("signed list: validity window is empty or inverted")
-	}
-	if gen.After(now.Add(signedFutureSkew)) {
-		return errors.New("signed list: generated_at is in the future")
-	}
+	rel, gen, vf, vu, digest := info.Release, info.GeneratedAt, info.ValidFrom, info.ValidUntil, info.Digest
+	nb, na := info.PinNB, info.PinNA
 	if err := listTimeProblem(rel, gen, vf, vu, maxAge, now); err != nil {
 		return err
 	}
-	// verifySignedMeasurements skips the pin window when a pin leaves it
-	// open; strict needs a closed one that holds generated_at and now.
-	pin := pins[meta.KeyID]
-	nb, errNB := time.Parse(time.RFC3339, pin.NotBefore)
-	na, errNA := time.Parse(time.RFC3339, pin.NotAfter)
-	if errNB != nil || errNA != nil || !nb.Before(na) {
-		return fmt.Errorf("signed list: key %q has no closed pin window (not_before, not_after)", meta.KeyID)
-	}
-	if gen.Before(nb) || gen.After(na) || now.Before(nb) || now.After(na) {
-		return fmt.Errorf("signed list: key %q pin window does not hold generated_at and now", meta.KeyID)
-	}
-	sum := sha256.Sum256(raw)
-	digest := "sha256:" + hex.EncodeToString(sum[:])
 
 	var doc signedHotelsRelease
 	if err := json.Unmarshal(raw, &doc); err != nil {

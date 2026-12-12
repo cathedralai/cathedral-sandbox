@@ -68,7 +68,11 @@ def roots():
     ask_key = rsa.generate_private_key(65537, 2048)
     ark = _cert("ARK-Genoa", "ARK-Genoa", ark_key.public_key(), ark_key, 1)
     ask = _cert("SEV-Genoa", "ARK-Genoa", ask_key.public_key(), ark_key, 2)
+    ARK_KEY.append(ark_key)  # for tests that sign an ARK CRL (Wave 3A offline bundle)
     return ark, ask, ask_key
+
+
+ARK_KEY: list = []
 
 
 def ark_pin() -> str:

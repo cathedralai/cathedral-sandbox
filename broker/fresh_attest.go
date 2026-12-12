@@ -344,6 +344,9 @@ func checkFreshFields(report, want []byte, t freshTarget, measurements []string)
 	if policy&snpPolicyDebugBit != 0 {
 		return errors.New("fresh report policy allows debug")
 	}
+	if err := snpBaselineProblem(report); err != nil {
+		return fmt.Errorf("fresh report: %v", err)
+	}
 	if hex.EncodeToString(report[0x1F0:0x1F8]) != t.launchTCB {
 		return errors.New("fresh report LAUNCH_TCB differs from the admitted one")
 	}

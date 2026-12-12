@@ -542,6 +542,11 @@ func verifyAttestation(rawBinding []byte, bindingSHA, reportB64 string, measurem
 	if policy&snpPolicyDebugBit != 0 {
 		return fail("guest policy allows debug")
 	}
+	// Wave 3A (SEC-07): VMPL 0 and no migration agent on every sealed
+	// admission, not only under strict_signed_measurements.
+	if err := snpBaselineProblem(report); err != nil {
+		return fail(err.Error())
+	}
 	for _, f := range strings.Fields(bd.KernelCmdline) {
 		if f == "cathedral.debug=1" {
 			return fail("debug build: the host can log in to this guest")
@@ -675,4 +680,21 @@ func (b *broker) syncAdmission(ctx context.Context, h *hotel, healthOK bool) {
 	h.adm.running = false
 	b.mu.Unlock()
 	b.saveEscapeSlotsIfDirty()
+}
+
+// snpBaselineProblem is the always-on report rule (Wave 3A, SEC-07): the
+// report comes from VMPL 0 and the guest policy refuses a migration agent
+// (MIGRATE_MA, bit 18). A guest at another VMPL, or one a migration agent may
+// move, is not the sealed guest the measurement describes.
+func snpBaselineProblem(report []byte) error {
+	if len(report) < 0x34 {
+		return errors.New("malformed attestation report")
+	}
+	if vmpl := binary.LittleEndian.Uint32(report[0x30:0x34]); vmpl != 0 {
+		return fmt.Errorf("the report is from VMPL %d, not VMPL 0", vmpl)
+	}
+	if binary.LittleEndian.Uint64(report[0x08:0x10])&snpPolicyMigrateBit != 0 {
+		return errors.New("guest policy allows a migration agent (MIGRATE_MA, bit 18)")
+	}
+	return nil
 }

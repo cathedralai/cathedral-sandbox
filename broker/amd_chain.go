@@ -22,7 +22,9 @@
 //	  "ark_sha256": "<sha256 of the AMD ARK DER>",   required: the chain is pinned;
 //	                                                 a list of pins admits any of them
 //	  "kds_cache": "/var/lib/thin-broker/amd-kds",   optional
-//	  "timeout_seconds": 120                          optional
+//	  "timeout_seconds": 120,                         optional
+//	  "check_ark_crl": false                          optional (Wave 3A): also
+//	                                                 check the AMD ARK CRL
 //	}
 //
 // ark_sha256 is one pin (a string) or a list. Each AMD product has its own
@@ -74,6 +76,11 @@ type amdVerifierConfig struct {
 	ARKSHA256      arkPins  `json:"ark_sha256"`
 	KDSCache       string   `json:"kds_cache,omitempty"`
 	TimeoutSeconds float64  `json:"timeout_seconds,omitempty"`
+	// CheckARKCRL adds --check-ark-crl (Wave 3A): the verifier fetches the
+	// AMD ARK-signed CRL for the report's product and refuses a revoked ASK
+	// or a certificate outside its validity now. Off by default: it needs
+	// KDS reachable on every chain check, and a CRL outage refuses.
+	CheckARKCRL bool `json:"check_ark_crl,omitempty"`
 }
 
 const (
@@ -205,6 +212,9 @@ func (b *broker) runAMDVerifier(ctx context.Context, raw []byte, mode []string, 
 	}
 	if c.KDSCache != "" {
 		args = append(args, "--kds-cache", c.KDSCache)
+	}
+	if c.CheckARKCRL {
+		args = append(args, "--check-ark-crl")
 	}
 	cmd := exec.CommandContext(ctx, c.Command[0], args...)
 	var stdout, stderr bytes.Buffer

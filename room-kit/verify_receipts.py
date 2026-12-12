@@ -202,7 +202,11 @@ with verify_sealed_hotels.py (next to this file; pinned keys, windows, 24 h age,
 requires the binding's hotel to equal --hotel and the list to name that hotel with the report's chip id and
 measurement. It needs --ark-sha256 (no --skip-amd), a report of version 3 or later and VMPL 0. List v1 carries no
 policy, tenancy or manifest_sha256, so the output names those as not checked; every v1 entry is legacy, so
---require-release fails. --approved-list-schema v2 is refused until list v2 is published (plan PR 5). Fresh
+--require-release fails. --approved-list-schema v2 (Wave 3A, docs/SEALED_HOTELS_V2.md) also checks the hotel's signed
+generation against the report's CPUID, the signed per-generation TCB floor on the current, reported, committed and
+launch TCB, and each --require-capability NAME. Every report must be from VMPL 0, with or without a list.
+--check-ark-crl adds the AMD ARK-signed CRL (ASK not revoked) and current certificate validity; --ark-crl FILE
+gives the CRL for offline use. Fresh
 report mode takes the same flags (with --hotel) and also names tenancy and the debug cmdline as not checked.
 The output says approved_list: release, digest, schema and release_id, or "not checked".
 
@@ -584,7 +588,7 @@ def check_approved_list(opts: dict, report: bytes, rep: dict, binding: dict | No
             pins = vsh.load_pins({"schema": vsh.PINS_SCHEMA, "keys": vsh.PINNED_KEYS})
         now = datetime.now(UTC).replace(microsecond=0)
         at = vsh.utc_time(opts["at"], "--at") if opts["at"] else None
-        listed = vsh.verify(data, pins, now, at)
+        listed = vsh.verify(data, pins, now, at, accept_v1=not opts.get("refuse_v1"))
         vsh.check_previous(listed, opts["previous_release"], opts["previous_digest"])
     except OSError as exc:
         raise Fail(f"approved list: cannot read {exc.filename}") from exc
@@ -592,18 +596,66 @@ def check_approved_list(opts: dict, report: bytes, rep: dict, binding: dict | No
         raise Fail(f"approved list: {exc}") from exc
     need(not opts["require_release"],
          "approved list: --require-release refuses legacy entries, and every list v1 entry is legacy (no "
-         "release_id; list v2 with release entries is plan PR 5)")
+         "release_id; list v2 entries are legacy too)")
     entry = listed["hotels"].get(hotel)
     need(entry is not None, f"approved list: hotel {hotel} is not listed in release {listed['release']}")
     need(rep["chip_id"].hex() == entry["chip_id"],
          f"approved list: the report chip id is not the chip listed for hotel {hotel}")
     need(rep["measurement"] in entry["measurements"],
          f"approved list: the measurement is not listed for hotel {hotel}")
+    want_schema = opts.get("schema") or "v1"
+    need(listed["schema"] == want_schema,
+         f"approved list: the list is {listed['schema']}, not --approved-list-schema {want_schema}")
+    wanted_caps = list(opts.get("require_capability") or [])
+    if listed["schema"] == "v2":
+        return check_approved_list_v2(listed, entry, hotel, report, rep, binding, wanted_caps)
+    need(not wanted_caps, "approved list: --require-capability needs list v2 (v1 carries no capabilities)")
     not_checked = ["policy, tenancy and host_data: list v1 has no policy, tenancy or manifest_sha256"]
     if binding is None:
         not_checked.append("tenancy and the debug cmdline: a fresh report has no binding")
     return {"release": listed["release"], "digest": listed["digest"], "schema": "v1",
             "release_id": "none (not reproducible)", "hotel": hotel, "key_id": listed["key_id"],
+            "checked_at": listed["checked_at"], "not_checked": not_checked}
+
+
+# List v2 floors per generation. Milan has Genoa's TCB layout; the CPUID ranges are product()'s.
+LIST_V2_GENERATIONS = {"milan": (0x19, range(0x00, 0x10)), "genoa": (0x19, range(0x10, 0x20)),
+                       "turin": (0x1A, range(0x00, 0x12))}
+LIST_V2_COMPONENTS = {"milan": TCB_COMPONENTS["genoa"], "genoa": TCB_COMPONENTS["genoa"],
+                      "turin": TCB_COMPONENTS["turin"]}
+
+
+def check_approved_list_v2(listed: dict, entry: dict, hotel: str, report: bytes, rep: dict, binding: dict | None,
+                           wanted_caps: list[str]) -> dict:
+    """List v2 (Wave 3A): the hotel's signed generation must be the report's processor, every component of the
+    current, reported, committed and launch TCB must reach that generation's signed floor, and each
+    --require-capability must be signed true for the hotel."""
+    family, model = rep["cpuid_fam"], rep["cpuid_mod"]
+    generation = entry["generation"]
+    fam, models = LIST_V2_GENERATIONS[generation]
+    need(family == fam and model in models,
+         f"approved list: hotel {hotel} is listed as {generation}, but the report is CPUID family 0x{family:02x} "
+         f"model 0x{model:02x}")
+    floor = listed["min_tcb"][generation]
+    components = LIST_V2_COMPONENTS[generation]
+    tcbs = {}
+    for tcb_name, offset in TCB_OFFSETS:
+        tcb = report[offset:offset + 8]
+        tcbs[tcb_name] = {name: tcb[index] for name, index in components.items()}
+        for name, index in components.items():
+            need(tcb[index] >= floor[name],
+                 f"approved list: {tcb_name} TCB {TCB_COMPONENT_NAMES[name]} {tcb[index]} is below the signed "
+                 f"{generation} floor {floor[name]}")
+    for name in wanted_caps:
+        need(entry["capabilities"].get(name) is True,
+             f"approved list: hotel {hotel} is not signed for capability {name}")
+    not_checked = ["policy, tenancy and host_data: list v2 has no policy, tenancy or manifest_sha256"]
+    if binding is None:
+        not_checked.append("tenancy and the debug cmdline: a fresh report has no binding")
+    return {"release": listed["release"], "digest": listed["digest"], "schema": "v2",
+            "release_id": "none (not reproducible)", "hotel": hotel, "key_id": listed["key_id"],
+            "key_ids": listed["key_ids"], "generation": generation, "tcb_floor": {"floor": floor, "tcbs": tcbs},
+            "capabilities": entry["capabilities"], "required_capabilities": wanted_caps,
             "checked_at": listed["checked_at"], "not_checked": not_checked}
 
 
@@ -658,7 +710,7 @@ def load_bundle_certs(certs: dict) -> tuple[x509.Certificate, x509.Certificate, 
         raise Fail("the AMD certificates are not base64 DER certificates (vcek, ask, ark)") from exc
 
 
-def verify_certificate_status(ark, ask, vcek, crl_der: bytes) -> dict:
+def verify_certificate_status(ark, ask, vcek, crl_der: bytes, when=None) -> dict:
     """Current-time checks for a live admission, not retrospective receipt verification.
 
     AMD KDS publishes the ARK-signed CRL for ASK revocation. VCEK TCB
@@ -667,7 +719,9 @@ def verify_certificate_status(ark, ask, vcek, crl_der: bytes) -> dict:
     """
     from datetime import datetime, timezone
 
-    now = datetime.now(timezone.utc)
+    # ``when`` is only for an offline audit of an archived admission (verify_audit_bundle.py): the CRL and
+    # certificates are judged at the admission time the bundle names, never at a time the report gives.
+    now = when if when is not None else datetime.now(timezone.utc)
     for name, cert in (("ARK", ark), ("ASK", ask), ("VCEK", vcek)):
         need(cert.not_valid_before_utc <= now < cert.not_valid_after_utc,
              f"{name} certificate is not currently valid")
@@ -798,6 +852,8 @@ def verify_fresh_report(answer, report_data_hex: str, prod: str | None, cache: s
                      current_certificates=current_certificates, ark_crl=ark_crl)
     pins = check_report_pins(report, rep, min_tcb, expected_chip_id)
     listed = check_approved_list(approved_list, report, rep, None) if approved_list else "not checked"
+    vmpl = int.from_bytes(report[0x30:0x34], "little")
+    need(vmpl == 0, f"the report is from VMPL {vmpl}, not VMPL 0")  # Wave 3A: always, not only --strict-report
     return {"fresh_report": {"report_data_hex": rep["report_data"].hex(), "measurement": rep["measurement"],
                              "chip_id": rep["chip_id"].hex(), "report_id": report[0x140:0x160].hex(),
                              "policy": hex(rep["policy"]), "launch_tcb": report[0x1F0:0x1F8].hex(),
@@ -951,7 +1007,8 @@ def verify_hotel_attestation(att: dict) -> dict:
 def verify_attestation(att: dict, expected_measurement: str | list[str] | None, prod: str | None, cache: str,
                        ark_sha256: str | list[str] | None, skip_amd: bool, certs: dict | None = None,
                        min_genoa_snp_spl: int = 0, min_tcb: dict | None = None,
-                       expected_chip_id: str | None = None, strict_report: bool = False) -> dict:
+                       expected_chip_id: str | None = None, strict_report: bool = False,
+                       current_certificates: bool = False, ark_crl: bytes | None = None) -> dict:
     binding = att["binding"]
     bsha = sha(canonical(binding))
     need(bsha == att["binding_sha256"], "binding_sha256 does not match the binding")
@@ -981,7 +1038,12 @@ def verify_attestation(att: dict, expected_measurement: str | list[str] | None, 
            "policy": hex(rep["policy"]), "host_data": rep["host_data"], "report_version": rep["version"],
            "kernel_cmdline": cmdline}
     if not skip_amd:
-        out["amd"] = verify_amd(report, rep, product(rep, prod), cache, ark_sha256, certs)
+        need(not current_certificates or bool(ark_sha256), "--check-ark-crl needs --ark-sha256")
+        # The CRL keywords only when asked, so the plain call is the one it always was.
+        crl_kwargs = {"current_certificates": True, "ark_crl": ark_crl} if current_certificates else {}
+        out["amd"] = verify_amd(report, rep, product(rep, prod), cache, ark_sha256, certs, **crl_kwargs)
+    else:
+        need(not current_certificates, "--check-ark-crl needs the AMD chain (no --skip-amd)")
     if min_tcb or expected_chip_id is not None:
         need(not skip_amd and bool(ark_sha256), "--min-tcb and --expected-chip-id need the AMD chain and --ark-sha256")
         out.update(check_report_pins(report, rep, min_tcb, expected_chip_id))
@@ -996,6 +1058,10 @@ def verify_attestation(att: dict, expected_measurement: str | list[str] | None, 
             out["amd"]["min_genoa_snp_spl_checked"] = min_genoa_snp_spl
         else:
             out["amd"]["min_genoa_snp_spl_not_applied"] = "Genoa floor not applied to Milan"
+    # Wave 3A (SEC-07): VMPL 0 on every attestation, not only under --strict-report, a floor or a list.
+    # Last, so a check those flags name keeps its own reason.
+    vmpl = int.from_bytes(report[0x30:0x34], "little")
+    need(vmpl == 0, f"the report is from VMPL {vmpl}, not VMPL 0")
     return out
 
 
@@ -2992,6 +3058,12 @@ def main() -> int:
     ap.add_argument("--strict-report", action="store_true",
                     help="fail unless the SNP report is from VMPL 0 and version 3 or later (always checked under "
                          "--min-tcb and --approved-list; this flag checks it on every attestation and fresh report)")
+    ap.add_argument("--check-ark-crl", action="store_true",
+                    help="also check the AMD ARK-signed CRL (ASK not revoked, CRL current) and that ARK, ASK and "
+                         "VCEK are inside their validity now; needs --ark-sha256. Fetches the CRL from AMD KDS "
+                         "unless --ark-crl gives it (Wave 3A)")
+    ap.add_argument("--ark-crl", metavar="FILE", help="with --check-ark-crl: the AMD CRL (DER) for the report's product, "
+                                                      "for offline use")
     ap.add_argument("--min-tcb", action="append", default=[], metavar="SPEC",
                     help="TCB floor per generation: " + MIN_TCB_HELP + " (repeat per generation). "
                          "Every component of the current, reported, committed and launch TCB must "
@@ -3007,6 +3079,9 @@ def main() -> int:
     ap.add_argument("--at", help="with --approved-list: historical check time, UTC YYYY-MM-DDTHH:MM:SSZ")
     ap.add_argument("--previous-release", type=int, help="with --approved-list: refuse a release below this one")
     ap.add_argument("--previous-digest", help="with --approved-list: sha256:<64 hex> of --previous-release")
+    ap.add_argument("--require-capability", action="append", default=[], metavar="NAME",
+                    choices=("sealed_exec", "sealed_secrets", "guest_tls", "sealed_stream"),
+                    help="with --approved-list-schema v2: the list must give --hotel this signed capability; repeat")
     ap.add_argument("--require-release", action="store_true",
                     help="with --approved-list: refuse a legacy entry (every list v1 entry is legacy)")
     ap.add_argument("--product", help="Milan, Genoa or Turin (default: from the report)")
@@ -3052,27 +3127,36 @@ def main() -> int:
     list_only = [flag for flag, value in (
         ("--approved-list-schema", a.approved_list_schema), ("--approved-list-pins", a.approved_list_pins),
         ("--at", a.at), ("--previous-release", a.previous_release), ("--previous-digest", a.previous_digest),
-        ("--require-release", a.require_release)) if value is not None and value is not False]
+        ("--require-release", a.require_release),
+        ("--require-capability", a.require_capability or None)) if value is not None and value is not False]
     if a.approved_list is None and list_only:
         ap.error(f"{', '.join(list_only)} only go with --approved-list")
+    if a.ark_crl is not None and not a.check_ark_crl:
+        ap.error("--ark-crl only goes with --check-ark-crl")
+    a.ark_crl_der = None
+    if a.ark_crl is not None:
+        try:
+            with open(a.ark_crl, "rb") as f:
+                a.ark_crl_der = f.read(1024 * 1024 + 1)
+        except OSError as exc:
+            ap.error(f"--ark-crl: cannot read {exc.filename}")
     a.list_opts = None
     if a.approved_list is not None and not a.oneshot:
         if a.approved_list_schema is None:
             ap.error("--approved-list needs --approved-list-schema v1 or v2")
-        if a.approved_list_schema == "v2":
-            ap.error("--approved-list-schema v2: list v2 not published yet (plan PR 5)")
         if not a.hotel:
             ap.error("--approved-list needs --hotel: the list is checked for that hotel")
         if a.skip_amd or not a.ark_sha256:
             ap.error("--approved-list needs the AMD chain and --ark-sha256 (no --skip-amd)")
         a.list_opts = {"path": a.approved_list, "pins": a.approved_list_pins, "at": a.at,
                        "previous_release": a.previous_release, "previous_digest": a.previous_digest,
-                       "require_release": a.require_release, "hotel": a.hotel}
+                       "require_release": a.require_release, "hotel": a.hotel,
+                       "schema": a.approved_list_schema, "require_capability": a.require_capability}
     if a.room_report is not None or a.nonce is not None or a.sandbox_id is not None or a.incarnation is not None:
         allowed = ("room_report", "nonce", "sandbox_id", "incarnation", "ark_sha256", "kds_cache", "product", "min_tcb", "min_tcb_floors",
                    "expected_chip_id", "expected_measurement", "approved_list", "approved_list_schema",
                    "approved_list_pins", "at", "previous_release", "previous_digest", "require_release", "hotel",
-                   "list_opts")
+                   "list_opts", "require_capability")
         clash = [flag for flag, value in vars(a).items()
                  if flag not in allowed and value is not None and value is not False and value != []]
         if clash:
@@ -3105,7 +3189,8 @@ def main() -> int:
                  if flag not in ("fresh_report", "report_data_hex", "ark_sha256", "kds_cache", "product", "min_tcb",
                                  "min_tcb_floors", "expected_chip_id", "approved_list", "approved_list_schema",
                                  "approved_list_pins", "at", "previous_release", "previous_digest",
-                                 "require_release", "hotel", "list_opts", "strict_report")
+                                 "require_release", "hotel", "list_opts", "strict_report", "check_ark_crl",
+                                 "ark_crl", "ark_crl_der", "require_capability")
                  and value is not None and value is not False and value != []]
         if clash:
             ap.error("--fresh-report takes only --report-data-hex, --ark-sha256, --kds-cache, --product, --min-tcb, "
@@ -3120,7 +3205,8 @@ def main() -> int:
             out = verify_fresh_report(read_document(a.fresh_report, "fresh report answer"), a.report_data_hex,
                                       a.product, a.kds_cache or os.path.expanduser("~/.cache/amd-kds"),
                                       a.ark_sha256, a.min_tcb_floors, a.expected_chip_id, a.list_opts,
-                                      strict_report=a.strict_report)
+                                      strict_report=a.strict_report, current_certificates=a.check_ark_crl,
+                                      ark_crl=a.ark_crl_der)
         except Fail as exc:
             print(json.dumps({"verdict": "FAIL", "reason": str(exc)}))
             return 1
@@ -3148,7 +3234,8 @@ def main() -> int:
             ("--approved-list", a.approved_list), ("--approved-list-schema", a.approved_list_schema),
             ("--approved-list-pins", a.approved_list_pins), ("--at", a.at), ("--previous-release", a.previous_release),
             ("--previous-digest", a.previous_digest), ("--require-release", a.require_release),
-            ("--strict-report", a.strict_report))
+            ("--strict-report", a.strict_report), ("--check-ark-crl", a.check_ark_crl), ("--ark-crl", a.ark_crl),
+            ("--require-capability", a.require_capability))
             if value is not None and value is not False and value != []]
         if clash:
             ap.error(f"--oneshot checks one file; it takes no {', '.join(clash)}")
@@ -3249,7 +3336,8 @@ def main() -> int:
                                                  a.ark_sha256, a.skip_amd,
                                                  min_genoa_snp_spl=a.min_genoa_snp_spl or 0,
                                                  min_tcb=a.min_tcb_floors, expected_chip_id=a.expected_chip_id,
-                                                 strict_report=a.strict_report)
+                                                 strict_report=a.strict_report,
+                                                 current_certificates=a.check_ark_crl, ark_crl=a.ark_crl_der)
             if a.list_opts:
                 live_report = base64.b64decode(att["report_b64"])
                 attestation_out["approved_list"] = check_approved_list(a.list_opts, live_report,

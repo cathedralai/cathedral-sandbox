@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone customer verifier for a cathedral_sealed_hotels_v1 release (AB#382).
+"""Standalone customer verifier for a cathedral_sealed_hotels_v1 or _v2 release (AB#382, Wave 3A).
 
 Needs only Python 3.11+ and the ``cryptography`` package. It does not import
 any Cathedral code and does not trust any key carried by the document: the
@@ -17,6 +17,14 @@ the AB#382 card; the website alone is not an independent trust root.
     # refuse a rollback against a release you accepted before
     python3 verify_sealed_hotels.py release.json --previous-release 3 \\
         --previous-digest sha256:<64 hex>
+
+    # after the v2 cutover: refuse a v1 list
+    python3 verify_sealed_hotels.py release.json --refuse-v1
+
+A v2 list (docs/SEALED_HOTELS_V2.md) carries one to four signatures over a
+59-byte domain-separated digest. It passes when at least one signature is by
+a pinned key whose window holds generated_at and the check time; a pinned
+key's signature that does not verify refuses the list.
 
 Exit status 0 and a line starting with PASS when every check holds; otherwise
 exit status 1 and a line starting with FAIL naming the first refused check.
@@ -37,6 +45,16 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 SCHEMA = "cathedral_sealed_hotels_v1"
+SCHEMA_V2 = "cathedral_sealed_hotels_v2"
+V2_DOMAIN = b"cathedral_sealed_hotels_v2\x00"
+V2_TOP_LEVEL = {"schema", "release", "generated_at", "valid_from", "valid_until", "min_tcb", "hotels", "signatures"}
+V2_TCB_COMPONENTS = {
+    "milan": {"bl", "tee", "snp", "ucode"},
+    "genoa": {"bl", "tee", "snp", "ucode"},
+    "turin": {"fmc", "bl", "tee", "snp", "ucode"},
+}
+V2_CAPABILITIES = {"guest_tls", "sealed_exec", "sealed_secrets", "sealed_stream"}
+V2_MAX_SIGNATURES = 4
 PINS_SCHEMA = "cathedral_sealed_hotels_pins_v1"
 
 # Owner keys pinned in this verifier. Same content as
@@ -152,9 +170,152 @@ def load_pins(document: dict) -> dict:
     return pins
 
 
-def verify(data: bytes, pins: dict, now: datetime, at: datetime | None = None) -> dict:
+def _check_times(document: dict, now: datetime, at: datetime | None) -> None:
     check_time = at or now
+    generated_at = utc_time(document["generated_at"], "generated_at")
+    valid_from = utc_time(document["valid_from"], "valid_from")
+    valid_until = utc_time(document["valid_until"], "valid_until")
+    if not valid_from < valid_until:
+        raise Refused("validity window is empty or inverted")
+    if generated_at >= valid_until:
+        raise Refused("generated_at must precede valid_until")
+    if generated_at > now + MAX_FUTURE_SKEW:
+        raise Refused("generated_at is in the future")
+    if at is not None and not generated_at <= at <= now:
+        raise Refused("historical time must lie between generated_at and now")
+    if check_time < valid_from:
+        raise Refused("release is not yet valid (valid_from is in the future)")
+    if check_time > valid_until:
+        raise Refused("release has expired (past valid_until)")
+    if check_time - generated_at > MAX_AGE:
+        raise Refused("release is older than the 24 hour maximum policy age")
+
+
+def _check_hotel_common(hotel_id: str, entry: dict) -> None:
+    chip_id = entry["chip_id"]
+    if not isinstance(chip_id, str) or not CHIP_RE.fullmatch(chip_id):
+        raise Refused(f"hotel {hotel_id!r} chip_id must be the full 64-byte SNP CHIP_ID as 128 lowercase hex")
+    if chip_id == "0" * 128:
+        raise Refused(f"hotel {hotel_id!r} chip_id is all zero")
+    measurements = entry["measurements"]
+    if not isinstance(measurements, list) or not measurements or len(measurements) > MAX_MEASUREMENTS:
+        raise Refused(f"hotel {hotel_id!r} measurements must be a non-empty list")
+    for measurement in measurements:
+        if not isinstance(measurement, str) or not MEASUREMENT_RE.fullmatch(measurement):
+            raise Refused(f"hotel {hotel_id!r} measurement must be 96 lowercase hex (SNP MEASUREMENT)")
+    if len(set(measurements)) != len(measurements):
+        raise Refused(f"hotel {hotel_id!r} lists a measurement twice")
+
+
+def verify_v2(data: bytes, document: dict, pins: dict, now: datetime, at: datetime | None = None) -> dict:
+    """cathedral_sealed_hotels_v2: same rules as v1, plus several signatures over a 59-byte digest."""
+    check_time = at or now
+    if set(document) != V2_TOP_LEVEL:
+        raise Refused(
+            f"envelope fields wrong (missing {sorted(V2_TOP_LEVEL - set(document))},"
+            f" unknown {sorted(set(document) - V2_TOP_LEVEL)})"
+        )
+    if canonical(document) != data:
+        raise Refused("envelope bytes are not canonical JSON")
+    release = document["release"]
+    if isinstance(release, bool) or not isinstance(release, int) or not 0 < release <= MAX_RELEASE:
+        raise Refused("release must be a positive integer")
+    signatures = document["signatures"]
+    if not isinstance(signatures, list) or not 1 <= len(signatures) <= V2_MAX_SIGNATURES:
+        raise Refused(f"signatures must be a list of 1 to {V2_MAX_SIGNATURES} entries")
+    unsigned = {k: v for k, v in document.items() if k != "signatures"}
+    message = V2_DOMAIN + hashlib.sha256(canonical(unsigned)).digest()
+    generated_at = utc_time(document["generated_at"], "generated_at")
+    ids, counted = [], []
+    for item in signatures:
+        if not isinstance(item, dict) or set(item) != {"key_id", "algorithm", "value_base64"}:
+            raise Refused("signature entry has missing or unknown fields")
+        key_id = item["key_id"]
+        if not isinstance(key_id, str) or not ID_RE.fullmatch(key_id):
+            raise Refused("signature key_id is malformed")
+        if item["algorithm"] != "ed25519":
+            raise Refused("signature algorithm is unsupported")
+        try:
+            raw_signature = base64.b64decode(item["value_base64"], validate=True)
+        except (TypeError, binascii.Error, ValueError):
+            raise Refused("signature is not canonical base64") from None
+        if len(raw_signature) != 64 or base64.b64encode(raw_signature).decode("ascii") != item["value_base64"]:
+            raise Refused("signature must be 64 bytes in canonical base64")
+        ids.append(key_id)
+        if key_id not in pins:
+            continue
+        public, not_before, not_after = pins[key_id]
+        try:
+            Ed25519PublicKey.from_public_bytes(public).verify(raw_signature, message)
+        except (InvalidSignature, ValueError):
+            raise Refused(f"signature by pinned key {key_id!r} does not verify") from None
+        if not_before <= generated_at <= not_after and not_before <= check_time <= not_after:
+            counted.append((key_id, public))
+    if ids != sorted(set(ids)):
+        raise Refused("signatures must be sorted by key_id with no key_id twice")
+    if not counted:
+        raise Refused("no signature by a pinned key whose window contains generated_at and the verification time")
+    _check_times(document, now, at)
+    floors = document["min_tcb"]
+    if not isinstance(floors, dict) or not floors:
+        raise Refused("min_tcb must be a non-empty object keyed by generation")
+    for generation, floor in floors.items():
+        if generation not in V2_TCB_COMPONENTS:
+            raise Refused(f"min_tcb generation {generation!r} is unknown")
+        if not isinstance(floor, dict) or set(floor) != V2_TCB_COMPONENTS[generation]:
+            raise Refused(f"min_tcb.{generation} must name exactly {', '.join(sorted(V2_TCB_COMPONENTS[generation]))}")
+        for name, value in floor.items():
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 255:
+                raise Refused(f"min_tcb.{generation}.{name} must be an integer from 0 to 255")
+    hotels = document["hotels"]
+    if not isinstance(hotels, dict) or not hotels or len(hotels) > MAX_HOTELS:
+        raise Refused("hotels must be a non-empty object keyed by enrolled hotel ID")
+    for hotel_id, entry in hotels.items():
+        if not ID_RE.fullmatch(hotel_id):
+            raise Refused(f"hotel ID {hotel_id!r} is malformed")
+        if not isinstance(entry, dict) or set(entry) != {"chip_id", "generation", "measurements", "capabilities"}:
+            raise Refused(f"hotel {hotel_id!r} has missing or unknown fields")
+        generation = entry["generation"]
+        if generation not in V2_TCB_COMPONENTS:
+            raise Refused(f"hotel {hotel_id!r} generation must be milan, genoa or turin")
+        if generation not in floors:
+            raise Refused(f"hotel {hotel_id!r} is {generation} but min_tcb has no {generation} floor")
+        _check_hotel_common(hotel_id, entry)
+        if generation == "turin" and entry["chip_id"][16:] != "0" * 112:
+            raise Refused(f"hotel {hotel_id!r} is turin: chip_id must be 8 bytes followed by zeros")
+        capabilities = entry["capabilities"]
+        if (not isinstance(capabilities, dict) or set(capabilities) != V2_CAPABILITIES
+                or not all(isinstance(v, bool) for v in capabilities.values())):
+            raise Refused(f"hotel {hotel_id!r} capabilities must name exactly {', '.join(sorted(V2_CAPABILITIES))}"
+                          " as true or false")
+    return {
+        "schema": "v2",
+        "release": release,
+        "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+        "key_id": counted[0][0],
+        "key_ids": [key_id for key_id, _ in counted],
+        "key_fingerprint_sha256": hashlib.sha256(counted[0][1]).hexdigest(),
+        "generated_at": document["generated_at"],
+        "valid_from": document["valid_from"],
+        "valid_until": document["valid_until"],
+        "checked_at": check_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "min_tcb": floors,
+        "hotels": hotels,
+    }
+
+
+def verify(data: bytes, pins: dict, now: datetime, at: datetime | None = None, accept_v1: bool = True) -> dict:
+    """A v1 or v2 release. accept_v1=False (--refuse-v1) is the setting after the v2 cutover."""
     document = strict_json(data, "envelope")
+    if document.get("schema") == SCHEMA_V2:
+        return verify_v2(data, document, pins, now, at)
+    if not accept_v1:
+        raise Refused("cathedral_sealed_hotels_v1 is refused after the v2 cutover (--refuse-v1)")
+    return verify_v1(data, document, pins, now, at)
+
+
+def verify_v1(data: bytes, document: dict, pins: dict, now: datetime, at: datetime | None = None) -> dict:
+    check_time = at or now
     if set(document) != TOP_LEVEL:
         raise Refused(
             f"envelope fields wrong (missing {sorted(TOP_LEVEL - set(document))},"
@@ -234,9 +395,11 @@ def verify(data: bytes, pins: dict, now: datetime, at: datetime | None = None) -
         if len(set(measurements)) != len(measurements):
             raise Refused(f"hotel {hotel_id!r} lists a measurement twice")
     return {
+        "schema": "v1",
         "release": release,
         "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
         "key_id": key_id,
+        "key_ids": [key_id],
         "key_fingerprint_sha256": hashlib.sha256(public).hexdigest(),
         "generated_at": document["generated_at"],
         "valid_from": document["valid_from"],
@@ -271,6 +434,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expect-digest", help="refuse unless the envelope digest is sha256:<this>")
     parser.add_argument("--previous-release", type=int)
     parser.add_argument("--previous-digest")
+    parser.add_argument("--refuse-v1", action="store_true",
+                        help="refuse a cathedral_sealed_hotels_v1 list (the setting after the v2 cutover)")
     parser.add_argument("--json", action="store_true", help="print the verified result as JSON")
     args = parser.parse_args(argv)
     try:
@@ -286,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
             pins = load_pins({"schema": PINS_SCHEMA, "keys": PINNED_KEYS})
         now = utc_time(args.now, "--now") if args.now else datetime.now(UTC).replace(microsecond=0)
         at = utc_time(args.at, "--at") if args.at else None
-        result = verify(data, pins, now, at)
+        result = verify(data, pins, now, at, accept_v1=not args.refuse_v1)
         if args.expect_digest is not None:
             expected = args.expect_digest if args.expect_digest.startswith("sha256:") else "sha256:" + args.expect_digest
             if result["digest"] != expected:
@@ -305,9 +470,13 @@ def main(argv: list[str] | None = None) -> int:
             f"PASS release {result['release']} digest {result['digest']} key {result['key_id']}"
             f" (sha256 {result['key_fingerprint_sha256']}) generated_at {result['generated_at']}"
             f" valid {result['valid_from']}..{result['valid_until']} checked_at {result['checked_at']}"
+            f" schema {result['schema']}"
         )
         for hotel_id, entry in sorted(result["hotels"].items()):
             print(f"  {hotel_id} chip_id {entry['chip_id']}")
+            if "generation" in entry:
+                flags = ",".join(name for name, on in sorted(entry["capabilities"].items()) if on) or "none"
+                print(f"    generation {entry['generation']} capabilities {flags}")
             for measurement in entry["measurements"]:
                 print(f"    measurement {measurement}")
     return 0

@@ -2,17 +2,20 @@
 //
 // When config "signed_measurements_url" is set and "signed_measurements_admission"
 // is true, a hotel's launch measurement must appear in the signed list for its
-// hotel id (or, if the id is absent, in any hotel entry's approved measurements).
-// The list Ed25519 signature is verified against pinned keys (default:
-// sealed-hotels-local-1) before membership is trusted. On fetch or verify
-// failure the broker falls back to the local sealed_measurements pin list so
-// admission does not flap.
+// own hotel id. A hotel id the list does not name is refused: there is no
+// fallback to another hotel's measurements (Wave 3A, SEC-07; it was the
+// c.all fallback). The list (v1 or v2) passes every rule of
+// signed_list_verify.go before membership is trusted; a release below the
+// highest loaded (rollback) or the same release with other bytes
+// (equivocation) is refused. A list that was never loaded, or whose
+// valid_until or 24 h age has passed, counts as absent: the broker falls back
+// to the local sealed_measurements pin list so admission does not flap, and
+// never to the stale list.
 package main
 
 import (
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -54,8 +57,9 @@ type signedHotelsRelease struct {
 	ValidUntil  string `json:"valid_until"`
 	KeyID       string `json:"key_id"`
 	Hotels      map[string]struct {
-		Measurements []string `json:"measurements"`
-		ChipID       string   `json:"chip_id"`
+		Measurements []string        `json:"measurements"`
+		ChipID       string          `json:"chip_id"`
+		Capabilities map[string]bool `json:"capabilities"`
 	} `json:"hotels"`
 	Signature *struct {
 		Algorithm   string `json:"algorithm"`
@@ -67,9 +71,14 @@ type signedMeasurementsCache struct {
 	mu         sync.Mutex
 	byHotel    map[string][]string
 	byChip     map[string][]string // chip_id -> hotel ids that list it
-	all        []string
+	all        []string            // every listed measurement; "loaded" marker only, never admits
 	raw        []byte
+	release    int64
+	digest     string
+	generated  time.Time
+	validFrom  time.Time
 	validUntil time.Time
+	caps       map[string]map[string]bool // v2 signed capabilities per hotel
 	loadedAt   time.Time
 	source     string
 	tryURL     string
@@ -177,72 +186,11 @@ func pinsFor(cfg *config) map[string]signedMeasurementPin {
 	return defaultSignedMeasurementPins
 }
 
+// verifySignedMeasurements applies every list rule (signed_list_verify.go):
+// v1 or v2, canonical bytes, closed pin windows, valid_from / valid_until.
 func verifySignedMeasurements(raw []byte, pins map[string]signedMeasurementPin, now time.Time) error {
-	var top map[string]any
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.UseNumber()
-	if err := dec.Decode(&top); err != nil {
-		return fmt.Errorf("signed measurements json: %w", err)
-	}
-	sigObj, _ := top["signature"].(map[string]any)
-	if sigObj == nil {
-		return fmt.Errorf("signed measurements missing signature")
-	}
-	alg, _ := sigObj["algorithm"].(string)
-	if alg != "ed25519" {
-		return fmt.Errorf("signed measurements algorithm %q, want ed25519", alg)
-	}
-	sigB64, _ := sigObj["value_base64"].(string)
-	sig, err := base64.StdEncoding.DecodeString(sigB64)
-	if err != nil || len(sig) != ed25519.SignatureSize {
-		return fmt.Errorf("signed measurements signature must be 64-byte base64")
-	}
-	keyID, _ := top["key_id"].(string)
-	pin, ok := pins[keyID]
-	if !ok {
-		return fmt.Errorf("signed measurements key_id %q not pinned", keyID)
-	}
-	pub, err := hex.DecodeString(pin.PublicKeyHex)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return fmt.Errorf("signed measurements pin %q public key invalid", keyID)
-	}
-	unsigned := map[string]any{}
-	for k, v := range top {
-		if k == "signature" {
-			continue
-		}
-		unsigned[k] = v
-	}
-	msg, err := marshalCanonical(unsigned)
-	if err != nil {
-		return err
-	}
-	if !ed25519.Verify(ed25519.PublicKey(pub), msg, sig) {
-		return fmt.Errorf("signed measurements signature verification failed")
-	}
-	schema, _ := top["schema"].(string)
-	if schema != "" && schema != signedMeasurementsSchema {
-		return fmt.Errorf("signed measurements schema %q, want %s", schema, signedMeasurementsSchema)
-	}
-	generatedAt, _ := top["generated_at"].(string)
-	if generatedAt != "" && pin.NotBefore != "" && pin.NotAfter != "" {
-		gen, err := parsePinTime(generatedAt)
-		if err != nil {
-			return fmt.Errorf("signed measurements generated_at: %w", err)
-		}
-		nb, err1 := parsePinTime(pin.NotBefore)
-		na, err2 := parsePinTime(pin.NotAfter)
-		if err1 != nil || err2 != nil {
-			return fmt.Errorf("signed measurements pin window invalid")
-		}
-		if gen.Before(nb) || gen.After(na) {
-			return fmt.Errorf("signed measurements key %q pin window does not contain generated_at", keyID)
-		}
-		if now.Before(nb) || now.After(na) {
-			return fmt.Errorf("signed measurements key %q pin window does not contain now", keyID)
-		}
-	}
-	return nil
+	_, err := verifySignedList(raw, pins, now, signedListRefuseV1.Load())
+	return err
 }
 
 func (c *signedMeasurementsCache) load(raw []byte, source string) error {
@@ -250,9 +198,11 @@ func (c *signedMeasurementsCache) load(raw []byte, source string) error {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return err
 	}
-	if doc.Schema != "" && doc.Schema != signedMeasurementsSchema {
-		return fmt.Errorf("signed measurements schema %q, want %s", doc.Schema, signedMeasurementsSchema)
+	if doc.Schema != "" && doc.Schema != signedMeasurementsSchema && doc.Schema != signedMeasurementsSchemaV2 {
+		return fmt.Errorf("signed measurements schema %q, want %s or %s", doc.Schema, signedMeasurementsSchema, signedMeasurementsSchemaV2)
 	}
+	sum := sha256.Sum256(raw)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
 	byHotel := map[string][]string{}
 	byChip := map[string][]string{}
 	all := []string{}
@@ -281,19 +231,69 @@ func (c *signedMeasurementsCache) load(raw []byte, source string) error {
 	if len(all) == 0 {
 		return fmt.Errorf("signed measurements list has no 96-hex measurements")
 	}
-	var vu time.Time
+	var vu, vf, gen time.Time
 	if doc.ValidUntil != "" {
 		if parsed, err := parsePinTime(doc.ValidUntil); err == nil {
 			vu = parsed
 		}
 	}
+	if parsed, err := parsePinTime(doc.ValidFrom); err == nil {
+		vf = parsed
+	}
+	if parsed, err := parsePinTime(doc.GeneratedAt); err == nil {
+		gen = parsed
+	}
+	caps := map[string]map[string]bool{}
+	for id, hotel := range doc.Hotels {
+		if hotel.Capabilities != nil {
+			caps[id] = hotel.Capabilities
+		}
+	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Monotonic release (SEC-07): never go back to a lower release, and never
+	// take other bytes under a release already loaded.
+	if doc.Release > 0 && c.release > 0 {
+		if doc.Release < c.release {
+			return fmt.Errorf("signed measurements: rollback refused: release %d is below release %d already loaded", doc.Release, c.release)
+		}
+		if doc.Release == c.release && digest != c.digest {
+			return fmt.Errorf("signed measurements: equivocation refused: release %d has other bytes than the one loaded", doc.Release)
+		}
+	}
 	c.byHotel, c.byChip, c.all = byHotel, byChip, all
+	c.release, c.digest, c.generated, c.validFrom, c.caps = doc.Release, digest, gen, vf, caps
 	c.raw = append([]byte(nil), raw...)
 	c.validUntil = vu
 	c.loadedAt, c.source = time.Now().UTC(), source
-	c.mu.Unlock()
 	return nil
+}
+
+// currentLocked reports whether the loaded list may still be used at now:
+// loaded, inside valid_from / valid_until and no older than 24 h. A test
+// list without times is only checked for being loaded.
+func (c *signedMeasurementsCache) currentLocked(now time.Time) bool {
+	if len(c.all) == 0 {
+		return false
+	}
+	if !c.validUntil.IsZero() && now.After(c.validUntil) {
+		return false
+	}
+	if !c.validFrom.IsZero() && now.Before(c.validFrom) {
+		return false
+	}
+	if !c.generated.IsZero() && now.Sub(c.generated) > defaultSignedMaxAge {
+		return false
+	}
+	return true
+}
+
+// capability is a v2 signed capability flag for hotelID; false when the
+// list is v1, stale, or does not name the hotel.
+func (c *signedMeasurementsCache) capability(hotelID, name string, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.currentLocked(now) && c.caps[hotelID][name]
 }
 
 // rawApprovedList returns a copy of the verified raw approved-measurements.signed.json
@@ -316,21 +316,21 @@ func (c *signedMeasurementsCache) allow(hotelID, measurement string) (bool, stri
 	if len(c.all) == 0 {
 		return false, "signed measurements not loaded"
 	}
-	m := strings.ToLower(measurement)
-	if ms, ok := c.byHotel[hotelID]; ok {
-		for _, x := range ms {
-			if x == m {
-				return true, c.source
-			}
-		}
-		return false, "measurement not in signed list for hotel " + hotelID
+	if !c.currentLocked(time.Now().UTC()) {
+		return false, "signed measurements list is expired or older than 24 h"
 	}
-	for _, x := range c.all {
+	m := strings.ToLower(measurement)
+	ms, ok := c.byHotel[hotelID]
+	if !ok {
+		// No fallback to other hotels' measurements (SEC-07).
+		return false, "hotel " + hotelID + " is not in the signed list"
+	}
+	for _, x := range ms {
 		if x == m {
 			return true, c.source
 		}
 	}
-	return false, "measurement not in signed list"
+	return false, "measurement not in signed list for hotel " + hotelID
 }
 
 func (c *signedMeasurementsCache) hotelsForChip(chipID string) []string {
@@ -403,10 +403,15 @@ func (b *broker) refreshSignedMeasurementsURL(ctx context.Context) {
 		c.inflight = done
 		c.mu.Unlock()
 
+		signedListRefuseV1.Store(b.cfg.SignedMeasurementsRefuseV1)
 		raw, err := fetchSignedMeasurementsCtx(ctx, url)
 		if err == nil {
-			if err = verifySignedMeasurements(raw, pinsFor(&b.cfg), time.Now().UTC()); err == nil {
-				err = c.load(raw, url)
+			var info *signedListInfo
+			now := time.Now().UTC()
+			if info, err = verifySignedList(raw, pinsFor(&b.cfg), now, b.cfg.SignedMeasurementsRefuseV1); err == nil {
+				if err = listTimeProblem(info.Release, info.GeneratedAt, info.ValidFrom, info.ValidUntil, defaultSignedMaxAge, now); err == nil {
+					err = c.load(raw, url)
+				}
 			}
 		}
 		var nHotels int
@@ -459,13 +464,13 @@ func measurementAllowed(hotelID, measurement string, localPins []string, signedR
 	}
 	// Fallback: never-loaded or stale list → local pin, so admission does not flap.
 	signedMeas.mu.Lock()
-	empty := len(signedMeas.all) == 0
+	empty := !signedMeas.currentLocked(time.Now().UTC())
 	signedMeas.mu.Unlock()
 	if empty && len(localPins) > 0 && inFold(localPins, measurement) {
 		return true, "local_fallback"
 	}
 	if empty {
-		return false, "signed measurements not loaded and no local pin match"
+		return false, "signed measurements not loaded or stale, and no local pin match"
 	}
 	return false, src
 }
