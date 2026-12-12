@@ -93,4 +93,6 @@ def test_verifier_absent_is_ok_unless_required():
 def test_install_wires_flag_default_off():
     text = (ROOT / "room-kit" / "install.sh").read_text()
     assert 'if [ "${ROOM_ATTEST_RUNTIME:-0}" = 1 ]' in text
-    assert "ROOM_ATTEST_RUNTIME\"" in text  # in ROOM_KEYS
+    # room.env gets the key only with the flag on (flag off: room.env byte-identical to today)
+    assert 'ROOM_KEYS="$ROOM_KEYS ROOM_ATTEST_RUNTIME"' in text
+    assert 'ROOM_KEY_HANDOVER ROOM_ATTEST_RUNTIME"' not in text
