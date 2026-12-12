@@ -377,6 +377,9 @@ type config struct {
 	SignedMeasurementsURL       string                          `json:"signed_measurements_url,omitempty"`
 	SignedMeasurementsAdmission bool                            `json:"signed_measurements_admission,omitempty"`
 	SignedMeasurementsPins      map[string]signedMeasurementPin `json:"signed_measurements_pins,omitempty"` // key_id -> pin; empty uses sealed-hotels-local-1 default
+	// SignedMeasurementsRefuseV1 refuses a cathedral_sealed_hotels_v1 list.
+	// Off until the v2 cutover is complete (Wave 3A); v2 is always read.
+	SignedMeasurementsRefuseV1 bool `json:"signed_measurements_refuse_v1,omitempty"`
 	// Strict admission (strict_admission.go, found by Bolt): "off" (the
 	// default, also false), "warn" (log what it would refuse) or "enforce"
 	// (also true). MinTCB: per-generation TCB floor ("genoa", "turin"), every
