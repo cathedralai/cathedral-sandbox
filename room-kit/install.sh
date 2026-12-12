@@ -76,9 +76,23 @@ refuse_restart_with_rooms() {
 }
 refuse_restart_with_rooms
 
+# >>> offline install (tests/test_wave3c_reproducible_sealed_build.py runs install.sh with it)
+# ROOM_OFFLINE_INSTALL=1 (written into the measured room.env by build-guest.sh with
+# SEALED_REPRO_BUILD=1): every pinned download, the Python runtime and the wheels are already
+# in $ROOM_OPT, baked into the measured image. Nothing is fetched at boot: a missing or wrong
+# file stops the install instead of calling curl, and uv runs offline from the baked wheels.
+# 0 or unset: downloads as before.
+OFFLINE_INSTALL=${ROOM_OFFLINE_INSTALL:-0}
+case "$OFFLINE_INSTALL" in 0|1) ;; *) echo "ROOM_OFFLINE_INSTALL must be 0 or 1" >&2; exit 1 ;; esac
+# <<< offline install
 fetch() { # url sha-algo sha out
   local url=$1 algo=$2 sum=$3 out=$4
   if [ -f "$out" ] && echo "$sum  $out" | "${algo}sum" -c --quiet - 2>/dev/null; then return 0; fi
+  if [ "$OFFLINE_INSTALL" = 1 ]; then
+    echo "ROOM_OFFLINE_INSTALL=1: $out is missing or not the pinned file, and an offline install fetches nothing." >&2
+    echo "Rebuild the image with SEALED_REPRO_BUILD=1 so build-guest.sh bakes it in (${url##*/})." >&2
+    exit 1
+  fi
   curl -fsSL --retry 3 -o "$out.part" "$url"
   echo "$sum  $out.part" | "${algo}sum" -c --quiet - || { echo "checksum mismatch: $url" >&2; rm -f "$out.part"; exit 1; }
   mv "$out.part" "$out"
@@ -230,10 +244,18 @@ fetch "$UV_URL" sha256 "$UV_SHA256" "$ROOM_OPT/cache/uv-$UV_VERSION.tar.gz"
 # a second user would own code that runs as root and the TLS front.
 tar --no-same-owner -xzf "$ROOM_OPT/cache/uv-$UV_VERSION.tar.gz" -C "$ROOM_OPT/bin" --strip-components=1
 export UV_PYTHON_INSTALL_DIR=$ROOM_OPT/python UV_CACHE_DIR=$ROOM_OPT/cache/uv UV_NO_CONFIG=1
+PIP_SOURCE=()
+if [ "$OFFLINE_INSTALL" = 1 ]; then
+  # The image holds the runtime ($ROOM_OPT/python) and every locked wheel ($ROOM_OPT/wheels);
+  # uv must not ask any index or download server. --require-hashes still checks each wheel.
+  export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
+  PIP_SOURCE=(--offline --no-index --find-links "$ROOM_OPT/wheels")
+  [ -d "$ROOM_OPT/wheels" ] || { echo "ROOM_OFFLINE_INSTALL=1: no baked wheels in $ROOM_OPT/wheels; rebuild with SEALED_REPRO_BUILD=1" >&2; exit 1; }
+fi
 "$ROOM_OPT/bin/uv" python install -q "$PYTHON_VERSION"
 export UV_PYTHON_PREFERENCE=only-managed
 [ -x "$ROOM_OPT/venv/bin/python" ] || "$ROOM_OPT/bin/uv" venv -q --python "$PYTHON_VERSION" "$ROOM_OPT/venv"
-"$ROOM_OPT/bin/uv" pip install -q --python "$ROOM_OPT/venv/bin/python" --require-hashes --only-binary :all: -r "$KIT/files/requirements.lock"
+"$ROOM_OPT/bin/uv" pip install -q --python "$ROOM_OPT/venv/bin/python" --require-hashes --only-binary :all: "${PIP_SOURCE[@]}" -r "$KIT/files/requirements.lock"
 echo "$CATHEDRAL_TARBALL_SHA256  $KIT/$CATHEDRAL_TARBALL" | sha256sum -c --quiet -
 rm -rf "$ROOM_OPT/src.new" && mkdir -p "$ROOM_OPT/src.new"
 tar --no-same-owner -xzf "$KIT/$CATHEDRAL_TARBALL" -C "$ROOM_OPT/src.new" --strip-components=1

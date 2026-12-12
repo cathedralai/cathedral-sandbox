@@ -34,6 +34,8 @@ sudo ./install.sh --sealed sealed.env
    `SEALED_PACKAGES_LOCK`. The kernel is the one the lock names, the guest's
    apt sources are a constant line, and `base_rootfs` in `manifest.json` is
    the lock's sha256. Unset, the build uses `SEALED_MIRROR` as before.
+   With `SEALED_REPRO_BUILD=1` (SEC-06, see "Reproducible build" below) the
+   image also boots with no download.
 4. **Unit** `room-sealed-<name>.service`:
    - `host-net.sh up`: a tap device with a /30, NAT to the internet, own
      iptables chains only.
@@ -776,3 +778,37 @@ sudo rm -rf $SEALED_DIR                                    # images, scratch and
 ```
 
 Remove the hotel from the broker config. The apt packages stay.
+
+## Reproducible build (SEC-06, W3-C)
+
+`SEALED_REPRO_BUILD=1` in sealed.env (default 0: the build is as before):
+
+- needs `SEALED_SNAPSHOT` and its committed `SEALED_PACKAGES_LOCK`
+  (`SEALED_PACKAGES_LOCK_UPDATE=1` is refused), and `SEALED_OVMF_SHA256`:
+  the build stops unless the firmware is that file.
+- bakes into `/opt/pool-room` in the measured initrd what `install.sh` used to
+  download at every boot: the pinned gVisor, uv and Caddy archives (restic and
+  rclone when their features are on) under the cache names `install.sh` checks,
+  the Python runtime the pinned uv installs, and the wheels of
+  `files/requirements.lock` (by hash). `repro_relocate.py` turns the build path
+  uv writes into the runtime into `/opt/pool-room`, so it is not in the image.
+- writes `ROOM_OFFLINE_INSTALL=1` into the measured `room.env`. `install.sh`
+  then never calls curl: a missing or wrong file stops the boot install with a
+  message, and uv runs with `UV_OFFLINE=1` and `--no-index --find-links`.
+- removes per-run files and runs `host_leaks` from `vm/build-bundle.sh` (the
+  same check the VM bundle uses) before packing; packs with one zstd thread.
+- adds `"reproducible": {"offline_boot": true, "zstd_threads": 1}` to
+  `manifest.json`.
+
+Check it before publishing:
+
+    verify-reproducible.sh sealed.env [WORK_DIR]       # two builds from nothing, as root
+    verify-reproducible.sh --compare IMAGE_A IMAGE_B   # two images from two rebuilders
+
+Both compare `OVMF.amdsev.fd`, `vmlinuz`, `initrd.cpio.zst`, `cmdline`,
+`manifest.json` and `packages.lock` byte for byte and check that each image says
+`ROOM_OFFLINE_INSTALL=1` in the room.env inside its initrd.
+
+Still from the network at boot, out of this switch: the room daemon pulls the
+probe image (`PROBE_IMAGE`) from the registry mirrors, and the guest's runtime
+traffic (ACME, volumes, snapshots) is unchanged.
