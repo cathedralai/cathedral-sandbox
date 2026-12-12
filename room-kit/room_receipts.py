@@ -6281,7 +6281,8 @@ class Handler(BaseHTTPRequestHandler):
                 status, code, message = refusal
                 return self.reply(status, canonical({"error": {"code": code, "message": message}}))
         reply_to = None
-        if (ledger.sealed_exec is not None and ledger.sealed_exec.replies
+        sealed_exec = getattr(ledger, "sealed_exec", None)  # off, or a stand-in ledger: no sealed replies
+        if (sealed_exec is not None and getattr(sealed_exec, "replies", False)
                 and self.headers.get_all(SEALED_REPLY_HEADER) is not None):
             # Wave 2A: checked before anything runs; a refusal is unsent and unsigned.
             reply_to, problem = self.sealed_reply_ask(room, path)
