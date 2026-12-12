@@ -126,6 +126,31 @@ def test_logs_come_back_sealed_and_signed(guest, route) -> None:
     assert doc["room_create_receipt_sha256"] == ledger.room_incarnation(ROOM)
 
 
+class _CountingBox:
+    """The real sealed exec box, counting the reads of its replies switch."""
+
+    def __init__(self, box):
+        self.__dict__["box"], self.__dict__["reads"] = box, 0
+
+    def __getattr__(self, name):
+        if name == "replies":
+            self.__dict__["reads"] += 1
+        return getattr(self.__dict__["box"], name)
+
+
+def test_without_the_header_a_request_reads_no_sealed_reply_field(guest) -> None:
+    # Task 12d A: the header is looked at first; a request without it runs no new code.
+    ledger, api, port, _ = guest
+    api.answer = LOGS
+    ledger.sealed_exec = _CountingBox(ledger.sealed_exec)
+    for path in (f"/v1/sandboxes/{ROOM}/logs", f"/v1/sandboxes/{ROOM}", "/v1/sandboxes"):
+        assert se._request(port, "GET", path)[0] == 200
+    assert ledger.sealed_exec.reads == 0
+    _, pub = _key()
+    se._request(port, "GET", f"/v1/sandboxes/{ROOM}/logs", headers={"X-Cathedral-Sealed-Reply": pub})
+    assert ledger.sealed_exec.reads >= 1
+
+
 def test_an_api_error_stays_inside_the_sealed_reply(guest) -> None:
     ledger, api, port, _ = guest
     api.status, api.answer = 404, b'{"error":{"code":"sandbox_not_found","message":"gone"}}'
@@ -273,6 +298,26 @@ def test_a_salted_sealed_exec_receipt_signs_the_hmac_not_the_guessable_sha256(gu
     assert base64.b64encode(salt) not in sent
     assert client.open(reply, doc, answer_key)["status"] == 200
     _verify_chain(ledger, tmp_path)
+
+
+def test_the_salt_is_never_written_or_logged(guest, tmp_path, capfd) -> None:
+    # Task 12d C: the opened request carries the salt as bytes only from open_sealed_exec to the digest. Nothing
+    # on disk (chain, store), nothing on stdout/stderr and nothing the room API got holds it in any spelling.
+    _l, api, port, client = guest
+    salt = os.urandom(32)
+    doc, _ = client.seal(request=_salted_request(salt))
+    status, _, _ = se._request(port, "POST", f"/v1/sandboxes/{ROOM}/sealed-exec", canonical(doc))
+    assert status == 200
+    spellings = [salt, salt.hex().encode(), base64.b64encode(salt), base64.urlsafe_b64encode(salt).rstrip(b"=")]
+    out, err = capfd.readouterr()
+    written = [p.read_bytes() for p in (tmp_path / "store").rglob("*") if p.is_file()]
+    sent = [s[3] for s in api.seen] + [repr(s[2]).encode() for s in api.seen]
+    for blob in [out.encode(), err.encode(), *written, *sent]:
+        for spelling in spellings:
+            assert spelling not in blob
+    # A bytes value cannot be written as JSON by mistake: json.dumps refuses it outright.
+    with pytest.raises(TypeError):
+        json.dumps({"command_salt_b64": salt})
 
 
 def test_two_salts_give_two_digests_for_one_command(guest) -> None:

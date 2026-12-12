@@ -6281,13 +6281,14 @@ class Handler(BaseHTTPRequestHandler):
                 status, code, message = refusal
                 return self.reply(status, canonical({"error": {"code": code, "message": message}}))
         reply_to = None
-        sealed_exec = getattr(ledger, "sealed_exec", None)  # off, or a stand-in ledger: no sealed replies
-        if (sealed_exec is not None and getattr(sealed_exec, "replies", False)
-                and self.headers.get_all(SEALED_REPLY_HEADER) is not None):
-            # Wave 2A: checked before anything runs; a refusal is unsent and unsigned.
-            reply_to, problem = self.sealed_reply_ask(room, path)
-            if problem is not None:
-                return self.reply(400, canonical({"error": {"code": problem[0], "message": problem[1]}}))
+        if self.headers.get_all(SEALED_REPLY_HEADER) is not None:
+            # Header first: a request that does not ask for a sealed reply runs no new code at all.
+            box = getattr(ledger, "sealed_exec", None)  # off, or a stand-in ledger: no sealed replies
+            if box is not None and getattr(box, "replies", False):
+                # Wave 2A: checked before anything runs; a refusal is unsent and unsigned.
+                reply_to, problem = self.sealed_reply_ask(room, path)
+                if problem is not None:
+                    return self.reply(400, canonical({"error": {"code": problem[0], "message": problem[1]}}))
         m = SECRETS_ROUTE.match(path)
         if m:
             # Never passed to the API: the envelope stops here, opened or refused.
