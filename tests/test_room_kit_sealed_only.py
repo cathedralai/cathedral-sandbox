@@ -163,6 +163,7 @@ def test_the_create_receipt_binds_sealed_only_and_the_owner_key(sealed) -> None:
     {"sealed_only": True, "room_owner_pubkey": base64.b64encode(b"x" * 31).decode()},
     {"sealed_only": "true", "room_owner_pubkey": base64.b64encode(b"x" * 32).decode()},
     {"room_owner_pubkey": base64.b64encode(b"x" * 32).decode()},
+    {"sealed_only": False},
 ])
 def test_a_bad_sealed_only_ask_is_refused_unsent(tmp_path, monkeypatch, doc) -> None:
     ledger = _ledger(tmp_path, monkeypatch)
