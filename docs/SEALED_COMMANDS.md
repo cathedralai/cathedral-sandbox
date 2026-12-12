@@ -43,7 +43,7 @@ Request (`POST /v1/sandboxes/<room>/sealed-exec` at the front; the customer send
 | Timing: when an exec starts and how long it runs | The relay carries the request and waits for the answer. |
 | `timeout_seconds`, `issued_at` in the clear (authenticated) | The API refuses sync execs over 45 s and the broker sizes its wait from the timeout; `issued_at` bounds the replay table. |
 | `room_alive: false`, `oom_killed` in the clear, only when the room died | The API ends a dead room's billing on them (billing unchanged). |
-| `command_sha256` in the guest receipt, readable by the relay and stored by our API | Required: receipts keep signing sha256 of the plaintext command as today. A guessable command (`["ls"]`) can be confirmed by hashing guesses. Fix later: a salted digest with the salt inside the envelope. |
+| `command_sha256` in the guest receipt, readable by the relay and stored by our API | Required: receipts keep signing sha256 of the plaintext command as today. A guessable command (`["ls"]`) can be confirmed by hashing guesses. Fix (flag `ROOM_SEALED_REPLIES`, section 7): a salted digest with the salt inside the envelope. |
 | Who, which room, when, how often | Metadata the relay needs to route. |
 | **Not leaked:** command, env, stdin, cwd, user, exit code, room API status and errors, stdout, stderr | Inside the envelopes. |
 
@@ -63,3 +63,41 @@ Request (`POST /v1/sandboxes/<room>/sealed-exec` at the front; the customer send
 3. Build with `SEALED_ROOM_SEALED_EXEC=1`: **a new measurement**; add it to the broker's `sealed_measurements`.
 4. Isolated fleet (AB#379): `ctcli sandbox exec --sealed` end to end; `GET .../logs` shows nothing of it; the receipt verifies; a replayed envelope gets 409.
 5. Ship in the combined guest release with sealed secrets; then turn on the API relay flag (`CATHEDRAL_SEALED_EXEC_RELAY`).
+
+## 7. Sealed replies and salted command digests (Wave 2A, SEC-03)
+
+**Status:** behind `ROOM_SEALED_REPLIES=1` (default 0), which needs `ROOM_SEALED_EXEC=1` on a sealed guest. Build flag `SEALED_ROOM_SEALED_REPLIES=1` (written to `room.env` only when 1, so a build with it off keeps its measurement). No hotel runs it. Off: the binding, routes and receipts are byte for byte as before (tests: `tests/test_room_kit_sealed_replies.py`).
+
+On, the binding gains `"sealed_replies": {"schema": "cathedral_sealed_replies_v1", "algorithm": "x25519-hkdf-sha256-aes256gcm-v1", "header": "X-Cathedral-Sealed-Reply", "command_digest": "hmac-sha256-salted-v1"}`. A client uses either feature only after it sees this in the attested binding.
+
+### 7.1 Salted `command_sha256` (closes the section 4 row "a guessable command can be confirmed")
+
+- The sealed exec plaintext may carry `command_salt_b64`: 32 random bytes the client draws per exec, base64 written the one way `b64encode` writes it. Anything else is `400 sealed_exec_request_invalid` before anything runs. Flag off: refused exactly as any unknown field was.
+- The receipt then signs `command_sha256 = hex(HMAC-SHA256(key = salt, message = canonical(cmd)))` and `command_digest: "hmac-sha256-salted-v1"`. The salt exists only inside the envelope and the front's memory for the call; it never reaches the room API or a relay. The client, holding the salt, recomputes the digest (`salted_command_sha256` in `room_receipts.py`).
+- Without a salt the receipt signs sha256 as before, so older clients and verifiers see no change. `verify_receipts.py` does not recompute an exec's `command_sha256` and passes both forms (tested).
+
+### 7.2 Sealed replies for logs and execs
+
+- A caller sends `X-Cathedral-Sealed-Reply: <base64 raw X25519 key it made for this call>` on `GET .../logs`, `GET .../processes/<pid>/logs` or `POST .../exec`. The front forwards the call unchanged, then answers `200 {"sealed_reply": <envelope>, "signature_b64": ...}`.
+- Envelope: `schema cathedral_sealed_reply_v1`, `algorithm`, `binding_sha256`, `sandbox_id`, `room_create_receipt_sha256` (the front's incarnation, or null), `target` (`METHOD path?query` as forwarded), `response_public_b64`, plus `ephemeral_public_b64`, `nonce_b64`, `ciphertext_b64`. Plaintext: canonical `{"status", "content_type", "body_b64"}` of the room API's answer. AAD = `"cathedral.sealed-reply.v1\n" || canonical(the seven header fields)`, HKDF info `"cathedral.sealed-reply.v1" || eph || recipient`: its own label, no cross-use with exec, secrets or plant.
+- `signature_b64` = Ed25519 by the attested receipt key over `"cathedral.sealed-reply-signature.v1\n" || canonical(envelope)`. A receipt signs canonical JSON (starts with `{`), so the two never collide. The client (`open_sealed_reply`) checks the signature, then that the envelope names its binding, room, call and key, then opens. A relay holding the caller's public key can seal, but cannot sign.
+- Exec with a sealed reply: the exec receipt signs `status: 200`, `result_sha256` of the sealed bytes, `sealed_reply: true` and `sealed_reply_sha256`. Only a room that died is said in the clear (`room_alive`, `oom_killed`), as for a sealed exec. The command itself is in the plain request, as before: use a sealed exec to hide it.
+- The header on any other route (files, tar, stat, sealed-exec, ...) is `400 sealed_reply_unsupported`, unsent: a caller never gets plaintext it asked to have sealed. A bad or repeated header is `400 sealed_reply_invalid`, unsent.
+
+### 7.3 Background execs
+
+- Plain exec with `X-Room-Exec-Handle` (the broker's background path) and a sealed reply: the front keeps only the sealed answer, and `GET .../exec/result` serves those same bytes. Broker memory, its database and our API hold ciphertext.
+- Sealed exec with `X-Room-Exec-Handle` (flag on): the front keeps the sealed answer and its receipt under the handle, so a sealed exec can outlive one HTTP call. A malformed handle is refused before the envelope opens (not spent); a handle a running exec holds is `409 exec_handle_in_use` after the open, so the client seals again. Flag off: the header is ignored on sealed-exec, as before.
+
+### 7.4 What this does NOT protect
+
+- **The reply key header is not authenticated.** A relay that holds the hotel bearer can drop the header or put in its own key and read the answer. This slice stops passive retention (broker, API database, logs, disk) of logs and exec output; it does not stop an active relay. That needs the sealed_only room mode (Wave 2A SEC-01) with the room owner's signature covering the reply key; follow-up: add the reply key to the owner-signed message and list the sealed log and exec routes in the sealed_only owner-signed routes.
+- Sizes and timing leak as in section 4. Log reads carry no receipt; the signature proves the guest sealed them.
+- Clients: the API relay (polariscomputer) must pass `X-Cathedral-Sealed-Reply` through and keep the sealed body as is; ctcli (cathedral-pool) needs `--sealed-reply` and the salt. Neither is in this change.
+
+### 7.5 Rollout
+
+1. Merge with the flag off. No runtime change.
+2. Build a canary guest with `SEALED_ROOM_SEALED_EXEC=1 SEALED_ROOM_SEALED_REPLIES=1`: a new measurement; add it to the broker's `sealed_measurements`.
+3. Isolated fleet: a salted sealed exec verifies; a sealed log read opens only with the caller's key; `GET .../exec/result` of a sealed background exec holds no plaintext.
+4. Roll back: build without the flag (the old measurement). Nothing is stored that the old guest needs.

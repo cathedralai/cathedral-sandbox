@@ -111,6 +111,17 @@ window, and one outside the window is refused. The receipt is an exec receipt
 that signs sha256 of the plaintext command, as for any exec, and the sha256 of
 both envelopes, which is how the client knows the answer is the guest's.
 
+Sealed replies and salted command digests (ROOM_SEALED_REPLIES=1, needs
+ROOM_SEALED_EXEC=1, sealed only; Wave 2A SEC-03, docs/SEALED_COMMANDS.md
+section 7). Off: nothing changes. On: the binding names "sealed_replies".
+A client that sends X-Cathedral-Sealed-Reply (an X25519 key it made for this
+call) on GET .../logs, GET .../processes/<pid>/logs or POST .../exec gets the
+room API's answer sealed to that key and signed by the receipt key; relays and
+the broker's kept background exec answers hold only ciphertext. A sealed exec
+may carry command_salt_b64 inside its envelope: its receipt then signs
+HMAC-SHA256(salt, command) as command_sha256, so a relay cannot confirm a
+guessed command by hashing it.
+
 Guest ingress key (ROOM_GUEST_INGRESS=1, sealed only; AB#422). The front
 makes, at start and in memory, a P-256 TLS key for customer Preview URLs and
 names its SPKI sha256 in the binding (guest_ingress.tls_spki_sha256), so the
@@ -1485,9 +1496,11 @@ class SealedExec:
     twice, because the window and the incarnation refuse it first.
     """
 
-    def __init__(self):
+    def __init__(self, replies: bool = False):
         self.private = X25519PrivateKey.generate()
         self.public_b64 = b64(_raw_x25519(self.private.public_key()))
+        # ROOM_SEALED_REPLIES=1 (Wave 2A): sealed replies and salted command digests. Off: as before.
+        self.replies = replies
         self.lock = threading.Lock()
         self.rooms: dict[str, tuple[str, dict[str, int]]] = {}
         self.tracked = 0
@@ -1564,6 +1577,96 @@ class SealedExec:
                 self.forget(room)
             else:
                 self._prune(room, now)
+
+
+# ---------------------------------------------------------------- sealed replies and salted command digests (Wave 2A)
+# ROOM_SEALED_REPLIES=1 with ROOM_SEALED_EXEC=1, sealed guests only. Off: no code below runs, the binding is byte
+# for byte what it was, and a request's X-Cathedral-Sealed-Reply goes on to the room API as any other header did.
+REPLIES_SCHEMA = "cathedral_sealed_replies_v1"
+REPLY_SCHEMA = "cathedral_sealed_reply_v1"
+REPLY_ALGORITHM = PLANT_ALGORITHM
+REPLY_HKDF_INFO = b"cathedral.sealed-reply.v1"
+REPLY_AAD_LABEL = b"cathedral.sealed-reply.v1\n"
+# The receipt key signs this label and the canonical envelope. A receipt signs canonical JSON, which starts with
+# "{": the two can never be taken for each other.
+REPLY_SIGNATURE_LABEL = b"cathedral.sealed-reply-signature.v1\n"
+REPLY_HEADER = ("schema", "algorithm", "binding_sha256", "sandbox_id", "room_create_receipt_sha256", "target",
+                "response_public_b64")
+SEALED_REPLY_HEADER = "X-Cathedral-Sealed-Reply"
+# A sealed exec's receipt: command_sha256 = HMAC-SHA256(key = the 32-byte salt from inside the envelope,
+# message = canonical(cmd)), hex, and command_digest names this rule. Without a salt: sha256, as before.
+COMMAND_DIGEST = "hmac-sha256-salted-v1"
+COMMAND_SALT_KEY = "command_salt_b64"
+COMMAND_SALT_BYTES = 32
+
+
+def sealed_replies_wanted() -> bool:
+    """ROOM_SEALED_REPLIES=1. Unset or any other value: off. Only with ROOM_SEALED_EXEC=1 on a sealed guest."""
+    return os.environ.get("ROOM_SEALED_REPLIES") == "1"
+
+
+def replies_binding_fields() -> dict:
+    return {"sealed_replies": {"schema": REPLIES_SCHEMA, "algorithm": REPLY_ALGORITHM,
+                               "header": SEALED_REPLY_HEADER, "command_digest": COMMAND_DIGEST}}
+
+
+def salted_command_sha256(salt: bytes, cmd) -> str:
+    """What a sealed exec's receipt signs as command_sha256 when its envelope carries a salt (client and guest)."""
+    return hmac.new(salt, canonical(cmd), hashlib.sha256).hexdigest()
+
+
+def command_salt(request: dict) -> bytes | None:
+    """The salt of an opened sealed exec: 32 bytes, base64 written the one way b64encode writes it; else None."""
+    raw = _canonical_b64(request.get(COMMAND_SALT_KEY))
+    return raw if raw is not None and len(raw) == COMMAND_SALT_BYTES else None
+
+
+def reply_header(binding_sha256: str, sandbox_id: str, room_create_receipt_sha256: str | None, target: str,
+                 response_public_b64: str) -> dict:
+    """What a sealed reply's AAD names: this boot, this room (and its incarnation when the front holds one), the
+    call it answers (method, path and query as the front forwarded them) and the key it is sealed to."""
+    return {"schema": REPLY_SCHEMA, "algorithm": REPLY_ALGORITHM, "binding_sha256": binding_sha256,
+            "sandbox_id": sandbox_id, "room_create_receipt_sha256": room_create_receipt_sha256, "target": target,
+            "response_public_b64": response_public_b64}
+
+
+def reply_aad(header: dict) -> bytes:
+    return REPLY_AAD_LABEL + canonical(header)
+
+
+def seal_reply(status: int, content_type: str, body: bytes, header: dict, signer: Ed25519PrivateKey) -> dict:
+    """The room API's answer sealed to the caller's key, and the receipt key's signature over the envelope."""
+    recipient = X25519PublicKey.from_public_bytes(base64.b64decode(header["response_public_b64"], validate=True))
+    plain = canonical({"status": status, "content_type": content_type, "body_b64": b64(body)})
+    doc = {**header, **_seal_envelope(plain, recipient, REPLY_HKDF_INFO, reply_aad(header))}
+    return {"sealed_reply": doc, "signature_b64": b64(signer.sign(REPLY_SIGNATURE_LABEL + canonical(doc)))}
+
+
+def open_sealed_reply(reply: dict, response_private: X25519PrivateKey, binding: dict, *, sandbox_id: str,
+                      target: str) -> dict:
+    """Open a reply of seal_reply (client side: ctcli, tests). binding is the attested binding the client checked.
+
+    Returns {"status", "content_type", "body"}. Raises PlantError, which never names the plaintext, unless the
+    receipt key in the binding signed the envelope, it names this binding, room, call and key, and it opens.
+    """
+    if not isinstance(reply, dict) or not isinstance(reply.get("sealed_reply"), dict):
+        raise PlantError("not a sealed reply")
+    doc = reply["sealed_reply"]
+    try:
+        signer = Ed25519PublicKey.from_public_bytes(base64.b64decode(binding["receipt_key_ed25519_b64"], validate=True))
+        signer.verify(base64.b64decode(reply.get("signature_b64") or "", validate=True),
+                      REPLY_SIGNATURE_LABEL + canonical(doc))
+    except (KeyError, TypeError, ValueError, InvalidSignature):
+        raise PlantError("the sealed reply is not signed by this guest") from None
+    want = {"schema": REPLY_SCHEMA, "algorithm": REPLY_ALGORITHM, "binding_sha256": sha(canonical(binding)),
+            "sandbox_id": sandbox_id, "target": target,
+            "response_public_b64": b64(_raw_x25519(response_private.public_key()))}
+    if any(doc.get(k) != v for k, v in want.items()) or not set(REPLY_HEADER) <= set(doc):
+        raise PlantError("the sealed reply answers another call")
+    opened = json.loads(_open_envelope(doc, response_private, REPLY_HKDF_INFO,
+                                       reply_aad({k: doc[k] for k in REPLY_HEADER}), max_ciphertext=1 << 31))
+    return {"status": opened["status"], "content_type": opened["content_type"],
+            "body": base64.b64decode(opened["body_b64"], validate=True)}
 
 
 # ---------------------------------------------------------------- miner hotel: guest TLS and key install
@@ -2388,6 +2491,9 @@ class Ledger:
         if self.sealed_exec is not None:
             # The same rule for the sealed exec key: one added key, only with its flag on.
             self.binding.update(self.sealed_exec.binding_fields())
+            if self.sealed_exec.replies:
+                # Wave 2A: one more added key, only with ROOM_SEALED_REPLIES=1 as well.
+                self.binding.update(replies_binding_fields())
         if self.ingress is not None:
             # The same rule for the guest ingress key (AB#422).
             self.binding.update(self.ingress.binding_fields())
@@ -2899,11 +3005,21 @@ class Ledger:
         except (ValueError, RecursionError):  # RecursionError: nesting past the parser's depth
             request = None
         opened = None
+        salt = None
+        if isinstance(request, dict) and COMMAND_SALT_KEY in request:
+            # Wave 2A: a salt for the receipt's command digest, only with ROOM_SEALED_REPLIES=1. Off: refused
+            # as any unknown field was before.
+            salt = command_salt(request) if box.replies else None
+            if salt is None:
+                raise ExecRefused(400, "sealed_exec_request_invalid")
+            request = {k: v for k, v in request.items() if k != COMMAND_SALT_KEY}
         if _exec_request_problem(request) is not None:
             raise ExecRefused(400, "sealed_exec_request_invalid")
         with box.lock:
             check_incarnation()  # deleted or made again while this one opened
             box.admit(room, incarnation, ephemeral, issued, now, self.room_incarnation)
+        if salt is not None:
+            request[COMMAND_SALT_KEY] = salt  # bytes: never sent on, used for the receipt only
         return {k: doc[k] for k in EXEC_HEADER}, request
 
     def _init_hotel(self, hotel: str, store: str) -> None:
@@ -5090,6 +5206,14 @@ READS = [  # (method, path pattern)
     ("GET", re.compile("^" + ROOM + r"/sealed-env$")),
     ("GET", re.compile("^" + ROOM + r"/entries$")),
 ]
+# Wave 2A (ROOM_SEALED_REPLIES=1): the routes whose answer the front seals to a caller's X-Cathedral-Sealed-Reply
+# key: the room's logs, a background process's log, and an exec (a kept background exec keeps only the sealed
+# answer). The header on any other route is refused, so a caller never gets plaintext it asked to have sealed.
+SEALED_REPLY_ROUTES = [
+    ("GET", re.compile("^" + ROOM + r"/logs$")),
+    ("GET", re.compile("^" + ROOM + r"/processes/[^/]+/logs$")),
+    ("POST", re.compile("^" + ROOM + r"/exec$")),
+]
 # Room ids the front forwarded a non-read request for while it held no create receipt for them and a create
 # was in flight (see Ledger.touched). Past this many, no create is flagged until the creates end.
 TOUCHED_CAP = 4096
@@ -6156,6 +6280,13 @@ class Handler(BaseHTTPRequestHandler):
             if refusal is not None:
                 status, code, message = refusal
                 return self.reply(status, canonical({"error": {"code": code, "message": message}}))
+        reply_to = None
+        if (ledger.sealed_exec is not None and ledger.sealed_exec.replies
+                and self.headers.get_all(SEALED_REPLY_HEADER) is not None):
+            # Wave 2A: checked before anything runs; a refusal is unsent and unsigned.
+            reply_to, problem = self.sealed_reply_ask(room, path)
+            if problem is not None:
+                return self.reply(400, canonical({"error": {"code": problem[0], "message": problem[1]}}))
         m = SECRETS_ROUTE.match(path)
         if m:
             # Never passed to the API: the envelope stops here, opened or refused.
@@ -6307,6 +6438,12 @@ class Handler(BaseHTTPRequestHandler):
                 if self.bulk_open and not bulk_outcome_is_certain(status):
                     ledger.mark_pool_unknown()  # before the reply releases the guard
             extra = {}
+            sealed_reply_fields = {}
+            if reply_to is not None and refusal is None:
+                # Wave 2A: the room API's whole answer (status, type, bytes) goes out sealed to the caller's key and
+                # signed by the receipt key. The exec receipt signs these bytes, as a sealed exec's does.
+                status, headers, out, sealed_reply_fields = self.seal_reply_answer(
+                    ledger, room, forward_path, action, status, headers, out, reply_to)
             if create_ask and create_ask.get("pool"):
                 # The API's own answer says when the room's limit falls; the claim's time-left rule reads it.
                 try:
@@ -6329,7 +6466,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         receipt = ledger.sign(
                             {**self.fields(action, path, body, status, out, target_path=forward_path, fork=fork),
-                             **owner_fields, **({"escape_fresh": fresh} if fresh is not None else {})},
+                             **owner_fields, **({"escape_fresh": fresh} if fresh is not None else {}),
+                             **sealed_reply_fields},
                             **({"create": create_ask} if create_ask else {}))
                         if fresh is not None:
                             ledger.retain_fresh(receipt)
@@ -6634,6 +6772,44 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
             self.release_turn()
+
+    def sealed_reply_ask(self, room: str | None, path: str) -> tuple[str | None, tuple[str, str] | None]:
+        """Wave 2A: (the caller's X25519 key, None) for a call whose answer the front can seal, else (None, (code,
+        message)). One header, on a room route that SEALED_REPLY_ROUTES lists, naming a usable key."""
+        values = self.headers.get_all(SEALED_REPLY_HEADER) or []
+        if len(values) != 1:
+            return None, ("sealed_reply_invalid", f"send one {SEALED_REPLY_HEADER}")
+        if room is None or not any(m == self.command and p.match(path) for m, p in SEALED_REPLY_ROUTES):
+            return None, ("sealed_reply_unsupported",
+                          "this front seals the answer of GET logs, GET process logs and POST exec only")
+        key = values[0].strip()
+        if not _usable_x25519(key):
+            return None, ("sealed_reply_invalid", f"{SEALED_REPLY_HEADER} must be a base64 raw X25519 public key")
+        return key, None
+
+    def seal_reply_answer(self, ledger: Ledger, room: str, forward_path: str, action: str | None, status: int,
+                          headers, out: bytes, reply_to: str):
+        """Wave 2A: (200, headers, the sealed reply, receipt fields) for the room API's answer (status, headers, out).
+
+        Only a room that died under an exec is said in the clear (room_alive, oom_killed), as for a sealed exec:
+        the API ends a dead room's billing on them.
+        """
+        ctype = next((v for k, v in headers if k.lower() == "content-type"), "application/json")
+        header = reply_header(ledger.binding_sha256, room, ledger.room_incarnation(room),
+                              f"{self.command} {forward_path}", reply_to)
+        sealed = seal_reply(status, ctype, out, header, ledger.key)
+        fate = {}
+        if action == "exec" and status == 200:
+            try:
+                answer = json.loads(out)
+            except (ValueError, RecursionError):
+                answer = None
+            if isinstance(answer, dict) and answer.get("room_alive") is False:
+                fate = {"room_alive": False, "oom_killed": answer.get("oom_killed") is True}
+            answer = None
+        reply = canonical({**sealed, **fate})
+        return 200, [("Content-Type", "application/json")], reply, {
+            "sealed_reply": True, "sealed_reply_sha256": sha(canonical(sealed["sealed_reply"]))}
 
     def handle_exec_result(self, room: str):
         """GET: a kept exec's answer (running, or the signed answer as it was) by handle. DELETE: drop it."""
@@ -7356,6 +7532,10 @@ class Handler(BaseHTTPRequestHandler):
             doc = json.loads(body)
         except (ValueError, RecursionError):  # RecursionError: nesting past the parser's depth
             doc = None
+        handle = self.headers.get(EXEC_HANDLE_HEADER) if ledger.sealed_exec.replies else None
+        if handle is not None and not EXEC_HANDLE.fullmatch(handle):
+            # Wave 2A, sealed background exec: checked before the envelope opens, so it is not spent.
+            return self.reply(400, b'{"error":{"code":"invalid_request","message":"X-Room-Exec-Handle must be 32 lowercase hex characters"}}')
         try:
             header, request = ledger.open_sealed_exec(room, doc)
         except ExecRefused as exc:
@@ -7363,7 +7543,31 @@ class Handler(BaseHTTPRequestHandler):
                                                                **exc.extra}}),
                               {"Retry-After": str(exc.extra["retry_after_s"])} if "retry_after_s" in exc.extra else None)
         request_sha256 = sha(canonical(doc))
-        command_sha256 = sha(canonical(request["cmd"]))
+        salt = request.pop(COMMAND_SALT_KEY, None)
+        salted = salt is not None
+        # Wave 2A: with a salt from inside the envelope, a digest a relay cannot match against guessed commands.
+        command_sha256 = salted_command_sha256(salt, request["cmd"]) if salted else sha(canonical(request["cmd"]))
+        salt = None
+        track = None
+        if handle is not None:
+            # Wave 2A: a sealed background exec. The front keeps only the sealed answer for GET .../exec/result.
+            # A handle a running exec holds spends the envelope unrun (409): the client seals again.
+            started = self.server.exec_results.begin(room, handle, ledger.room_life(room))
+            if started == "busy":
+                return self.reply(409, b'{"error":{"code":"exec_handle_in_use","message":"a running exec holds this handle; nothing was started"}}')
+            if started == "tracked":
+                track = (room, handle)
+        try:
+            return self._run_sealed_exec(ledger, room, body, header, request, request_sha256, command_sha256,
+                                         salted=salted, track=track)
+        finally:
+            if track is not None:
+                # No-op when the answer was kept; else the entry ends, as for a plain kept exec.
+                self.server.exec_results.finish(*track, 502, {}, EXEC_RESULT_FRONT_FAILED, "application/json")
+
+    def _run_sealed_exec(self, ledger: Ledger, room: str, body: bytes, header: dict, request: dict,
+                         request_sha256: str, command_sha256: str, *, salted: bool, track):
+        """The run, the sealed answer and its receipt (handle_sealed_exec, after the envelope opened)."""
         inner = canonical({"cmd": request["cmd"], "env": request.get("env") or {}, "stdin": request.get("stdin"),
                            "cwd": request.get("cwd"), "user": request.get("user"),
                            "timeout_seconds": header["timeout_seconds"]})
@@ -7419,11 +7623,14 @@ class Handler(BaseHTTPRequestHandler):
                 "room_create_receipt_sha256": header["room_create_receipt_sha256"],
                 "sealed_request_sha256": request_sha256,
                 "sealed_response_sha256": sha(canonical(sealed)),
+                **({"command_digest": COMMAND_DIGEST} if salted else {}),
             })
             extra["X-Room-Receipt"] = base64.urlsafe_b64encode(canonical(receipt)).decode()
         except Exception as exc:  # noqa: BLE001 the command ran: answer, and say the receipt is missing
             traceback.print_exc()
             extra["X-Room-Receipt-Error"] = type(exc).__name__
+        if track is not None:
+            self.server.exec_results.finish(*track, 200, extra, reply, "application/json")
         return self.reply(200, reply, extra)
 
     def handle_expose(self, ledger: "Ledger", room: str, path: str, forward_path: str, body: bytes | None):
@@ -8405,7 +8612,9 @@ def main() -> int:
         miner = MinerHotel(env["ROOM_HOTEL_NAME"], parse_install_signers(env.get("ROOM_HOTEL_KEY_INSTALL_SIGNERS", "")))
     store = env.get("ROOM_RECEIPTS_DIR", "/run/room-receipts")
     secrets = SealedSecrets(env.get("ROOM_SEALED_SECRETS_DIR") or DEFAULT_SECRETS_DIR) if sealed_secrets_wanted() else None
-    sealed_exec = SealedExec() if sealed_exec_wanted() else None
+    sealed_exec = SealedExec(replies=sealed_replies_wanted()) if sealed_exec_wanted() else None
+    if sealed_replies_wanted() and sealed_exec is None:
+        print("room-receipts: ROOM_SEALED_REPLIES=1 ignored: it needs ROOM_SEALED_EXEC=1", flush=True)
     ingress = (GuestIngress(env["ROOM_HOTEL_NAME"], zone=(env.get("ROOM_INGRESS_ZONE") or "").strip() or None)
                if guest_ingress_wanted() else None)
     snapshot_reseal = SnapshotResealKey() if snapshot_attested_reseal_wanted() else None
@@ -8425,6 +8634,8 @@ def main() -> int:
                   f"room directories under {ledger.secrets.root}", flush=True)
         if ledger.sealed_exec is not None:
             print(f"room-receipts: sealed commands on: key {ledger.sealed_exec.public_b64} in the binding", flush=True)
+            if ledger.sealed_exec.replies:
+                print("room-receipts: sealed replies and salted command digests on", flush=True)
         if ledger.ingress is not None:
             print(f"room-receipts: guest ingress key on: tls_spki_sha256 {ledger.ingress.tls_spki_sha256} "
                   f"in the binding{'' if ledger.ingress.zone else ' (no ROOM_INGRESS_ZONE: nothing serves on it)'}",

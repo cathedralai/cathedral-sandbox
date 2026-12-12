@@ -610,6 +610,9 @@ ROOM_GUEST_INGRESS=${SEALED_ROOM_GUEST_INGRESS:-0}
 # so the listen addresses resolve then; unset, the install stops.
 EOF
 [ -z "$DEDICATED_ENV" ] || { echo; echo "$DEDICATED_ENV"; } >> "$R/opt/room-kit/room.env"
+# Wave 2A: sealed replies and salted command digests, written only when on, so a build with
+# it off keeps the room.env (and the measurement) it had. Needs SEALED_ROOM_SEALED_EXEC=1.
+[ "${SEALED_ROOM_SEALED_REPLIES:-0}" != 1 ] || echo "ROOM_SEALED_REPLIES=1" >> "$R/opt/room-kit/room.env"
 # AB#1001: the in-room report call is on for dedicated images only. It sits outside the
 # measured dedicated TUN block above, whose output is pinned by its own tests.
 [ "$TENANCY" != dedicated ] || echo "ROOM_IN_ROOM_ATTEST=1" >> "$R/opt/room-kit/room.env"
