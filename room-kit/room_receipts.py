@@ -850,6 +850,8 @@ def check_owner_signature(owner_key: bytes, action: str, headers, body: bytes | 
 # where incarnation is the room's create receipt_sha256. The counter is a per-room watermark: it must be
 # above every counter accepted before (kept on disk next to the chain, so a front restart keeps it), and a
 # signature is accepted once per boot (replay cache), within OWNER_MAX_SKEW_SECONDS of the guest clock.
+# A client must send its signed calls for one room one at a time, in counter order: when counter 6 lands
+# before 5, 5 is refused 409 room_owner_counter_stale and must be signed again with a new counter.
 #
 # ROOM_DEDICATED_POST_CREATE_LOCK=1, dedicated sealed machines only: the same signed message, by the HOST_DATA
 # owner key (owner_ed25519_b64) with room "-" for a call that names no room, on every signed route and every

@@ -578,3 +578,44 @@ def test_with_the_switch_on_a_room_with_no_create_receipt_gets_lifecycle_only(tm
     assert status == 409 and se._code(out) == "room_not_bound"
     assert se._request(port, "GET", "/v1/sandboxes/sbx_unknown000001")[0] == 200
     assert not api.execs()
+
+
+# ---------------------------------------------------------------- task 12d C: answers for the description
+
+
+def test_the_create_receipt_signs_the_whole_create_body(tmp_path, monkeypatch) -> None:
+    ledger = _ledger(tmp_path, monkeypatch)
+    api = RoomApi(se.ROOM)
+    port = se._front(ledger, api.port)
+    owner = Owner()
+    body = se.canonical({"image": "alpine", "template": "tpl1", "cmd": ["sleep", "inf"], "env": {"A": "1"},
+                         "sealed_only": True, "room_owner_pubkey": owner.pub_b64})
+    status, headers, _ = se._request(port, "POST", "/v1/sandboxes", body)
+    assert status == 200
+    st = se._receipt(headers)["statement"]
+    assert st["customer_request_sha256"] == rr.sha(body)
+    assert api.seen[-1][3] == body, "the room API got the bytes the receipt names"
+
+
+@pytest.mark.parametrize("method,path", [("PATCH", "/v1/sandboxes/sbx_1"), ("POST", "/v1/sandboxes/sbx_1/heartbeat"),
+                                         ("POST", "/v1/sandboxes/sbx_1/lifetime"),
+                                         ("PATCH", "/v1/sandboxes/sbx_1/lifetime")])
+def test_the_bearers_patch_and_lifetime_change_only_the_ttl(method, path) -> None:
+    from cathedral.sandbox_server import SandboxApplication
+
+    calls = []
+
+    class Provider:
+        def heartbeat(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return {"id": "sbx_1"}
+
+        def __getattr__(self, name):
+            raise AssertionError(f"PATCH reached provider.{name}")
+
+    app = SandboxApplication(Provider(), require_auth=False)
+    body = json.dumps({"ttl_seconds": 60, "ports": [22], "network": {"mode": "internet"}, "env": {"X": "1"},
+                       "cmd": ["sh"], "labels": {"a": "b"}}).encode()
+    response = app.dispatch(method, path, {"Content-Type": "application/json"}, body)
+    assert response.status == 200
+    assert calls == [(("sbx_1", 60), {})]
