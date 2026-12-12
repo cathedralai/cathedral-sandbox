@@ -45,7 +45,7 @@ LAUNCH_GUEST=${HANDOVER_LAUNCH_GUEST:-$KIT/sealed/launch-guest.sh}
 HOST_NET=${HANDOVER_HOST_NET:-$KIT/sealed/host-net.sh}
 H_STEPS=${HANDOVER_H_STEPS:-36}
 H_STEP=${HANDOVER_H_STEP:-5}
-H_MADE=0; H_NET=0; H_PID=""; H_START=""
+H_MADE=0; H_NET=0; H_PID=""; H_START=""; H_MISMATCH=0
 BLOB_PART=""   # the half-written blob (temp name) of this run; removed on every exit path
 
 refuse() { echo "key handover: $*" >&2; exit 1; }
@@ -317,7 +317,8 @@ guest_endpoint() {
 }
 
 # h_starttime <pid>: the kernel start time of the process (field 22 of $PROC/<pid>/stat), read after the LAST ")" so a
-# process name with spaces or brackets cannot shift the fields. Prints nothing and fails when it cannot be read.
+# process name with spaces or brackets cannot shift the fields. Prints nothing and fails when it cannot be read or when the
+# process is a zombie (state Z or X).
 h_starttime() {
   local st rest f
   [ -n "${1:-}" ] && [ -r "$PROC/$1/stat" ] || return 1
@@ -326,6 +327,7 @@ h_starttime() {
   rest=${st##*)}
   # shellcheck disable=SC2086
   set -- $rest
+  case "${1:-}" in Z|X) return 1 ;; esac   # a zombie or dead process is gone: only its entry is left, nobody to stop
   f=${20:-}
   [[ "$f" =~ ^[0-9]+$ ]] || return 1
   printf '%s\n' "$f"
@@ -362,6 +364,7 @@ h_start() {
   setsid "$LAUNCH_GUEST" "$H_DIR/sealed.env" >"$H_DIR/run/launch.log" 2>&1 9>&- < /dev/null &
   H_PID=$!
   H_START=$(h_starttime "$H_PID") || h_fail "H's launch did not start (its start time cannot be read)"
+  h_identity_write || h_fail "H's identity file could not be written (a later restore could not find H)"
   body=$TMP/h-attestation.json
   while [ "$i" -lt "$H_STEPS" ]; do
     h_is_ours "$H_PID" || h_fail "H's launch ended before it answered (its last log lines are above; the folder is removed)"
@@ -378,9 +381,40 @@ h_start() {
   h_fail "H did not answer /room/attestation on http://$H_GUEST_IP:18090 ($H_STEPS tries; its last log lines are above)"
 }
 
+# h_identity_write: right after the launch, H's identity goes to $H_DIR/h-identity (mode 600 in the 700 folder): pid, kernel start
+# time, hotel. It survives a SIGKILL of this script, so a later `restore` can still stop H (and only H).
+h_identity_write() {
+  local f=$H_DIR/h-identity
+  ( umask 077; printf 'pid=%s\nstart=%s\nhotel=%s\n' "$H_PID" "$H_START" "$HOTEL" > "$f.part" ) && mv -f -- "$f.part" "$f"
+}
+
+# h_identity_load: only when this shell has no H_PID (a restore after a killed run) and the H folder exists. Prints what it did.
+# Sets H_PID/H_START when the process is ours. Sets H_MISMATCH=1 when the pid is alive but is not H (nothing is killed).
+# Ours = the pid exists, its start time is the recorded one, and its command line is H's QEMU (-name sealed-<hotel>-h) or H's
+# launch script (it names $H_DIR/sealed.env, until it execs).
+h_identity_load() {
+  local f=$H_DIR/h-identity pid="" start="" hotel="" k v t cl
+  [ -f "$f" ] || return 0
+  while IFS='=' read -r k v; do case "$k" in pid) pid=$v;; start) start=$v;; hotel) hotel=$v;; esac; done < "$f"
+  if ! [[ "$pid" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ && -n "$hotel" ]]; then
+    H_MISMATCH=1; echo "key handover: H identity mismatch: $f is unreadable; nothing was killed, the state folder is kept" >&2; return 0
+  fi
+  if ! t=$(h_starttime "$pid"); then
+    echo "key handover: H (pid $pid) is already gone; cleaning up its link and folder" >&2; return 0
+  fi
+  cl=$(tr '\0' ' ' < "$PROC/$pid/cmdline" 2>/dev/null) || cl=""
+  if [ "$t" != "$start" ] || { [[ "$cl" != *"-name sealed-$hotel-h "* ]] && [[ "$cl" != *"$H_DIR/sealed.env"* ]]; }; then
+    H_MISMATCH=1; echo "key handover: H identity mismatch: pid $pid is not the H this run started (start time or command line differ); nothing was killed, the state folder is kept" >&2; return 0
+  fi
+  H_PID=$pid; H_START=$start
+  echo "key handover: H (pid $pid) was left running by an earlier run; stopping it" >&2
+}
+
 # h_stop: only the pid this run started, then the link, then the folder this run made. Safe to call twice.
 h_stop() {
   local i rc=0
+  if [ -z "$H_PID" ] && [ "$H_MADE" = 1 ]; then h_identity_load; fi
+  if [ "$H_MISMATCH" = 1 ]; then return 1; fi
   if [ -n "$H_PID" ]; then
     local sig; for sig in TERM KILL; do
       h_is_ours "$H_PID" || break
@@ -627,7 +661,10 @@ restore_old() {
   if [ -z "$H_PID" ] && [ "$H_MADE" = 0 ] && [ -d "$sdir/handover-h" ]; then
     H_DIR=$sdir/handover-h; H_MADE=1; H_NET=1; H_TAP=$(envval "$sdir/handover-h/sealed.env" SEALED_TAP)
   fi
-  h_stop || echo "key handover: H did not stop cleanly (see above)" >&2
+  local h_ok=1
+  h_stop || { h_ok=0; echo "key handover: H did not stop cleanly (see above)" >&2; }
+  # An H that cannot be proven ours is never killed and nothing else is touched: the operator decides (exit 4, state kept).
+  if [ "$H_MISMATCH" = 1 ]; then echo "key handover: restore: not-restored"; return 0; fi
   # 2. the old image is current again
   ln -sfn "$old_img" "$sdir/images/current" || echo "key handover: cannot link $sdir/images/current to the old image" >&2
   # 3. the old settings, and the units from them as the installer does
@@ -651,6 +688,8 @@ restore_old() {
     fi
     i=$((i + 1)); sleep "$H_STEP"
   done
+  # H still running (or its link and folder left) is not a clean way back: the operator decides, the state folder is kept.
+  [ "$h_ok" = 1 ] || RESTORE_RESULT=not-restored
   [ "$RESTORE_RESULT" = restored ] || rm -f -- "$body"
   echo "key handover: restore: $RESTORE_RESULT"
 }

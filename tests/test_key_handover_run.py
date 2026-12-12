@@ -291,3 +291,87 @@ def test_run_int_after_o_200_is_the_way_back(w):
     assert "interrupted after the old guest was asked to hand over" in err
     assert "start room-sealed-hotel.service" in log(h, "systemctl.log")
     assert not (h.sdir / "handover-run").exists()
+
+
+# ---------------------------------------------------------------- restore after the host script was SIGKILLed while H ran
+def sigkilled_h_test(h) -> int:
+    """Start `h-test` (fake H up, never answers), SIGKILL the script, return H's pid. H lives on (setsid, own process)."""
+    cmd = [th.BASH, str(th.SCRIPT), "h-test", str(h.old_env), str(h.new_env), str(h.new_img), str(h.approval), str(h.sig)]
+    e = {**os.environ, "PATH": f"{h.bin}:{os.environ['PATH']}", "ROOM_DESTDIR": str(h.root), "TMPDIR": str(h.tmpdir),
+         "FAKE_ATTEST": str(h.attest), "FAKE_ATTEST_H": str(h.attest_h), "FAKE_NETLOG": str(h.logs / "net.log"),
+         "FAKE_LAUNCHLOG": str(h.logs / "launch.log"), "FAKE_CURL_FAIL_H": "1", "HANDOVER_H_STEPS": "200", "HANDOVER_H_STEP": "0.2",
+         "HANDOVER_MEMINFO": str(h.meminfo), "CATHEDRAL_SNP_LOCK_DIR": str(h.lockdir), "FAKE_LOCKFILE": str(h.lockfile),
+         "HANDOVER_LAUNCH_GUEST": str(h.fake_launch), "HANDOVER_HOST_NET": str(h.fake_net),
+         **{k: str(v) for k, v in h.extra.items()}}
+    p = subprocess.Popen(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ident = h.sdir / "handover-h" / "h-identity"
+    for _ in range(100):
+        if ident.exists() and (h.logs / "launch.log.fd9").exists():
+            break
+        time.sleep(0.1)
+    if not ident.exists():
+        p.kill()
+        raise AssertionError(p.communicate(timeout=30))
+    p.kill()
+    p.communicate(timeout=30)
+    return int((h.logs / "launch.log.pid").read_text())
+
+
+def alive(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes() != b""
+    except OSError:
+        return False
+
+
+def wait_gone(pid: int) -> None:
+    for _ in range(100):
+        if not alive(pid):
+            return
+        time.sleep(0.1)
+
+
+def restore_h(h, **env):
+    return restore(h, HANDOVER_HOST_NET=h.fake_net, **env)
+
+
+def test_restore_after_sigkill_stops_the_fake_h_and_removes_state(h):
+    pid = sigkilled_h_test(h)
+    try:
+        ident = h.sdir / "handover-h" / "h-identity"
+        assert stat.S_IMODE(ident.stat().st_mode) == 0o600 and f"pid={pid}\n" in ident.read_text()
+        assert alive(pid)
+        mkstate(h, "h-up")
+        r = restore_h(h)
+        assert r.returncode == 0, r.stderr
+        assert not alive(pid)
+        assert not (h.sdir / "handover-h").exists() and not (h.sdir / "handover-run").exists(), r.stderr + log(h, "net.log")
+    finally:
+        os.kill(pid, signal.SIGKILL) if alive(pid) else None
+
+
+def test_restore_with_a_reused_pid_does_not_kill_and_fails_loud(h):
+    pid = sigkilled_h_test(h)
+    try:
+        ident = h.sdir / "handover-h" / "h-identity"
+        text = ident.read_text().splitlines()
+        ident.write_text("\n".join(f"start={int(x[6:]) + 999}" if x.startswith("start=") else x for x in text) + "\n")
+        mkstate(h, "h-up")
+        r = restore_h(h)
+        assert r.returncode != 0 and "H identity mismatch" in r.stderr, r.stderr
+        assert alive(pid)                                                       # not killed
+        assert (h.sdir / "handover-h").exists() and (h.sdir / "handover-run").exists()   # state kept
+        assert "restart" not in log(h, "systemctl.log") and "start room-sealed" not in log(h, "systemctl.log")
+    finally:
+        os.kill(pid, signal.SIGKILL) if alive(pid) else None
+
+
+def test_restore_when_h_is_already_gone_cleans_up_and_succeeds(h):
+    pid = sigkilled_h_test(h)
+    os.kill(pid, signal.SIGKILL)
+    wait_gone(pid)
+    mkstate(h, "h-up")
+    r = restore_h(h)
+    assert r.returncode == 0, r.stderr
+    assert "already gone" in r.stderr
+    assert not (h.sdir / "handover-h").exists() and not (h.sdir / "handover-run").exists()

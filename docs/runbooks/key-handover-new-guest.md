@@ -135,6 +135,7 @@ Exit 4, exact recovery steps:
 3. Run `sealed-handover-host.sh restore <installed sealed.env>`. It is safe to run again: it stops H (and removes its
    leftovers), links `images/current` to the old image, puts the saved `sealed.env` back and rewrites the units,
    removes the blob and the choice file, starts or restarts the unit, then waits for the old measurement.
+   `restore` reads H's saved identity (`handover-h/h-identity`: pid, start time, hotel) and stops H only if the pid, its start time and its QEMU command line all match; if H is already gone it says so and cleans up; on "H identity mismatch" it kills nothing, keeps the state folder and exits 4: look at that pid by hand before any retry.
 4. If `restore` exits 0, the state folder is removed. Check as in section 6 (old unit, one holder), then ask Fred
    for a new approval before any new try.
 5. If `restore` exits 4 again, do the same by hand from the files in the state folder, in this order: stop H and
