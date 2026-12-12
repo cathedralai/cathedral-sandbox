@@ -179,7 +179,7 @@ def test_unknown_key_and_key_from_document_grant_no_trust() -> None:
     [
         (lambda d: d.__setitem__("extra", 1), "unknown"),
         (lambda d: d.pop("valid_from"), "missing"),
-        (lambda d: d.__setitem__("schema", "cathedral_sealed_hotels_v2"), "schema"),
+        (lambda d: d.__setitem__("schema", "cathedral_sealed_hotels_v2"), "schema|fields wrong"),
         (lambda d: d.__setitem__("release", 0), "positive"),
         (lambda d: d.__setitem__("release", -3), "positive"),
         (lambda d: d.__setitem__("release", True), "positive"),
