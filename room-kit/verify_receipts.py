@@ -1039,8 +1039,9 @@ def verify_attestation(att: dict, expected_measurement: str | list[str] | None, 
            "kernel_cmdline": cmdline}
     if not skip_amd:
         need(not current_certificates or bool(ark_sha256), "--check-ark-crl needs --ark-sha256")
-        out["amd"] = verify_amd(report, rep, product(rep, prod), cache, ark_sha256, certs,
-                                current_certificates=current_certificates, ark_crl=ark_crl)
+        # The CRL keywords only when asked, so the plain call is the one it always was.
+        crl_kwargs = {"current_certificates": True, "ark_crl": ark_crl} if current_certificates else {}
+        out["amd"] = verify_amd(report, rep, product(rep, prod), cache, ark_sha256, certs, **crl_kwargs)
     else:
         need(not current_certificates, "--check-ark-crl needs the AMD chain (no --skip-amd)")
     if min_tcb or expected_chip_id is not None:
