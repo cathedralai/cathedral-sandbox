@@ -314,6 +314,10 @@ func fakeReport(binding []byte) []byte {
 }
 
 func startBox(t *testing.T, targets map[string]string) *box {
+	return startBoxWith(t, targets, nil)
+}
+
+func startBoxWith(t *testing.T, targets map[string]string, tune func(*Config)) *box {
 	t.Helper()
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	static, _ := ecdh.X25519().GenerateKey(rand.Reader)
@@ -321,7 +325,11 @@ func startBox(t *testing.T, targets map[string]string) *box {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := New(Config{Static: static, Owner: pub, Binding: binding, Report: fakeReport(binding), Targets: targets})
+	cfg := Config{Static: static, Owner: pub, Binding: binding, Report: fakeReport(binding), Targets: targets}
+	if tune != nil {
+		tune(&cfg)
+	}
+	srv, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

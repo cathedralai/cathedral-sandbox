@@ -27,9 +27,14 @@ type Config struct {
 	Binding     []byte            // canonical JSON committed in REPORT_DATA
 	Report      []byte            // SEV-SNP report over ReportData(Binding); nil only in dev mode
 	Targets     map[string]string // TargetVNC and/or TargetNoVNC to loopback addresses
-	MaxSessions int               // handshakes plus live streams; 0 means 32
-	Now         func() time.Time  // nil means time.Now
-	Log         func(string)      // nil means silent; never given grant or screen bytes
+	MaxSessions int               // live screen streams; 0 means 32
+	// Connections not yet a live stream (handshakes, revocations). Counted apart from live streams,
+	// so streams never take the room a revocation needs; 0 means 32.
+	MaxHandshakes int
+	// Time a new connection has to send its first sealed message (Noise message 1); 0 means 5 s.
+	HandshakeTimeout time.Duration
+	Now              func() time.Time // nil means time.Now
+	Log              func(string)     // nil means silent; never given grant or screen bytes
 }
 
 // Server terminates sealed screen streams.
@@ -37,11 +42,72 @@ type Server struct {
 	cfg       Config
 	staticPub []byte
 	guard     *guard
-	slots     chan struct{}
+	slots     chan struct{} // live streams
+	pending   *pendingSet   // connections that are not a live stream yet
 	stats     struct {
 		mu      sync.Mutex
 		dropped int
 	}
+}
+
+// pendingConn is a connection that is not a live stream yet.
+type pendingConn struct {
+	c       net.Conn
+	waiting bool // no first sealed message yet: the oldest such may be cut to make room
+}
+
+// pendingSet bounds the connections that are not live streams. When it is full, a new connection
+// cuts the oldest one that has not sent its first sealed message: a caller that sends nothing
+// cannot keep the owner from revoking. Connections past their first message (a revocation being
+// applied, a grant being checked) are never cut; they end within moments.
+type pendingSet struct {
+	mu    sync.Mutex
+	max   int
+	conns []*pendingConn // oldest first
+}
+
+func (p *pendingSet) add(c net.Conn) *pendingConn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.conns) >= p.max {
+		for i, o := range p.conns {
+			if o.waiting {
+				o.c.Close()
+				p.conns = append(p.conns[:i:i], p.conns[i+1:]...)
+				break
+			}
+		}
+		if len(p.conns) >= p.max {
+			return nil
+		}
+	}
+	pc := &pendingConn{c: c, waiting: true}
+	p.conns = append(p.conns, pc)
+	return pc
+}
+
+func (p *pendingSet) answered(pc *pendingConn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pc.waiting = false
+}
+
+func (p *pendingSet) remove(pc *pendingConn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, o := range p.conns {
+		if o == pc {
+			p.conns = append(p.conns[:i:i], p.conns[i+1:]...)
+			return
+		}
+	}
+}
+
+// Pending is the number of connections that are not a live stream yet (for tests and logs).
+func (s *Server) Pending() int {
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
+	return len(s.pending.conns)
 }
 
 type hello struct {
@@ -90,13 +156,20 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = 32
 	}
+	if cfg.MaxHandshakes <= 0 {
+		cfg.MaxHandshakes = 32
+	}
+	if cfg.HandshakeTimeout <= 0 {
+		cfg.HandshakeTimeout = 5 * time.Second
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	if cfg.Log == nil {
 		cfg.Log = func(string) {}
 	}
-	return &Server{cfg: cfg, staticPub: staticPub, guard: newGuard(cfg.Now), slots: make(chan struct{}, cfg.MaxSessions)}, nil
+	return &Server{cfg: cfg, staticPub: staticPub, guard: newGuard(cfg.Now), slots: make(chan struct{}, cfg.MaxSessions),
+		pending: &pendingSet{max: cfg.MaxHandshakes}}, nil
 }
 
 // Serve accepts until the listener closes.
@@ -110,15 +183,15 @@ func (s *Server) Serve(l net.Listener) error {
 			}
 			return err
 		}
-		select {
-		case s.slots <- struct{}{}:
-			go func() {
-				defer func() { <-s.slots }()
-				s.handle(c)
-			}()
-		default:
-			c.Close() // full: refuse before any work
+		pc := s.pending.add(c)
+		if pc == nil {
+			c.Close() // every slot is past its first message: refuse before any work
+			continue
 		}
+		go func() {
+			defer s.pending.remove(pc)
+			s.handle(c, pc)
+		}()
 	}
 }
 
@@ -139,9 +212,10 @@ func (s *Server) RevocationCounter() uint64 {
 // LiveStreams is the number of open screen streams.
 func (s *Server) LiveStreams() int { return s.guard.liveCount() }
 
-func (s *Server) handle(c net.Conn) {
+func (s *Server) handle(c net.Conn, pc *pendingConn) {
 	defer c.Close()
-	c.SetDeadline(s.cfg.Now().Add(20 * time.Second))
+	// Socket deadlines read the wall clock, not cfg.Now: they bound idle time, not grant life.
+	c.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
 	raw, err := readFrame(c)
 	if err != nil {
 		return
@@ -163,6 +237,8 @@ func (s *Server) handle(c net.Conn) {
 	if err != nil {
 		return
 	}
+	s.pending.answered(pc) // past its first sealed message: no longer cut to make room
+	c.SetDeadline(time.Now().Add(20 * time.Second))
 	payload, err := hs.readMessage1(msg1)
 	if err != nil {
 		writeFrame(c, []byte(`{"error":"handshake"}`))
@@ -192,6 +268,15 @@ func (s *Server) handle(c net.Conn) {
 		s.refuse(c, hs, "unknown target")
 		return
 	}
+	// A live stream takes a stream slot before its grant is spent, and leaves the pending set.
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	default:
+		s.refuse(c, hs, "busy: too many live streams")
+		return
+	}
+	s.pending.remove(pc)
 	cl := &closer{c: c}
 	grant, sess, err := s.guard.admit(s.cfg.Owner, s.staticPub, open.Ticket, open.Target, cl.close)
 	if err != nil {

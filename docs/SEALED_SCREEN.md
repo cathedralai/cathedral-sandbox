@@ -38,12 +38,21 @@ the (public) attestation report.
    SetEncodings, FramebufferUpdateRequest, EnableContinuousUpdates and ClientFence. It drops
    KeyEvent, PointerEvent, ClientCutText and SetDesktopSize. Anything else (RFB 3.3, other security
    types, QEMU or unknown messages) closes the stream: fail closed. websockify bytes cannot be
-   filtered this way, so `view` grants are refused on `novnc`.
+   filtered this way, so `view` grants are refused on `novnc`. The ClientInit shared-flag is always
+   forwarded as 1 for a `view` stream, so a viewer cannot ask the RFB server to end the other
+   sessions. A `view` grant still receives the desktop's clipboard (ServerCutText in the
+   server-to-viewer half is not filtered): "view" includes what is copied inside the desktop. Start
+   the RFB server with clipboard sending off if a viewer must not see it.
 4. **Revocation counter.** The owner signs `{"v":1,"kind":"revoke","box","epoch","exp","nonce"}` and
    sends it as target `revoke`. The guest raises its counter to `epoch` (never lowers it), closes
    every live stream whose grant epoch is below it at once (client and screen sockets), and refuses
    such grants from then on. The counter is in memory: every grant names this boot's stream key, so
    after a reboot no old grant or revocation applies.
+5. **Slots.** Live streams (32) and connections that are not a stream yet (32: handshakes and
+   revocations) are counted apart, so live streams never take the room a revocation needs. A new
+   connection has 5 s to send its first sealed message. When the 32 handshake slots are full, a new
+   connection cuts the oldest one that has not sent its first sealed message, so idle callers
+   cannot keep the owner from revoking.
 
 ## Grant
 
@@ -99,5 +108,10 @@ not used before (single use until `exp`). The stream closes at `exp`. The grant 
 - `TestRevocationDisconnectsImmediately`, `TestRevocationNegatives`: revoked streams and their
   screen sockets close in under a second; the counter never goes down; Cathedral's key, the
   grant domain, another box, replays and long revocations are refused.
+- `TestViewGrantAlwaysAsksForASharedSession`, `TestViewFilterForcesSharedAfterVNCAuth`: a viewer
+  that sends shared-flag 0 reaches the screen with 1; the control session stays live.
+- `TestIdleConnectionsCannotStarveARevocation`, `TestLiveStreamsDoNotTakeTheSlotsARevocationNeeds`,
+  `TestAnIdleConnectionIsCutAtTheHandshakeDeadline`: 32 idle connections or full stream slots do
+  not stop a revocation; an idle connection is cut at its deadline.
 - `TestGrantNegatives`, `TestStreamClosesAtGrantExpiry`, `TestBindingAndConfig`,
   `TestOwnerFromCmdline`, `TestEnabledFlag`, and the command tests (`TestOffByDefaultTouchesNothing`).

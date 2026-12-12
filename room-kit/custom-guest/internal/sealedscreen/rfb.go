@@ -87,6 +87,9 @@ func (f *viewFilter) step() (int, bool, error) {
 		if len(f.buf) < 1 {
 			return 0, false, nil
 		}
+		// Shared-flag: always 1 for a viewer. A 0 asks the RFB server to end every other session,
+		// so a view grant could push the controller and the other viewers out.
+		f.buf[0] = 1
 		f.state = rfbMessages
 		return 1, true, nil
 	}
