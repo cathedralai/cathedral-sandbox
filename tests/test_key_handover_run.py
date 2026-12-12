@@ -7,6 +7,7 @@ the real fronts of test_key_handover_carry.py (World), so `run` drives the whole
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -386,14 +387,31 @@ def marker(h) -> None:
 
 
 def test_the_launch_marker_is_on_disk_before_h_is_launched(h):
+    # No race: the launcher runs in the background and the parent goes straight on to h_identity_write, so what the launcher
+    # reads may already be state=running. The ORDER is proved by one log both sides append to: a fake `mv` (first on PATH)
+    # logs each identity write synchronously, before the rename, and the launcher logs its start. The marker's rename finishes
+    # before the background launch is forked, so its line is always first; the running write may land before or after "launch".
+    order = h.root.parent / "order.log"
+    real_mv = shutil.which("mv")
+    assert real_mv
+    fake_mv = h.bin / "mv"
+    fake_mv.write_text(f'#!/bin/bash\nd=${{!#}}\n[ "${{d##*/}}" = h-identity ] && echo "identity $(grep ^state= "${{@: -2:1}}")" >> {order}\n'
+                       f'exec {real_mv} "$@"\n')
+    fake_mv.chmod(0o755)
     seen = h.root.parent / "identity-at-launch"
     wrap = h.root.parent / "peek-launch.sh"
-    wrap.write_text(f'#!/bin/bash\ncat "$(dirname "$1")/h-identity" > {seen}\nexec {h.fake_launch} "$@"\n')
+    wrap.write_text(f'#!/bin/bash\necho launch >> {order}\ncat "$(dirname "$1")/h-identity" > {seen} 2>&1\nexec {h.fake_launch} "$@"\n')
     wrap.chmod(0o755)
     h.fake_launch = wrap
     pid = sigkilled_h_test(h)
     try:
-        assert "state=launching" in seen.read_text() and "pid=\n" in seen.read_text()
+        lines = order.read_text().splitlines()
+        assert lines[0] == "identity state=launching" and "launch" in lines, lines
+        assert lines.index("identity state=launching") < lines.index("launch"), lines
+        assert "identity state=running" in lines, lines
+        # What the launcher saw: the file exists (either version) and names this hotel.
+        at_launch = seen.read_text()
+        assert "hotel=hotel\n" in at_launch and ("state=launching\n" in at_launch or "state=running\n" in at_launch), at_launch
         assert "state=running" in (h.sdir / "handover-h" / "h-identity").read_text()
     finally:
         os.kill(pid, signal.SIGKILL) if alive(pid) else None
