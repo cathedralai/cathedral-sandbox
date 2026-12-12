@@ -595,8 +595,8 @@ def check_approved_list(opts: dict, report: bytes, rep: dict, binding: dict | No
     except vsh.Refused as exc:
         raise Fail(f"approved list: {exc}") from exc
     need(not opts["require_release"],
-         "approved list: --require-release refuses legacy entries, and every list v1 and v2 entry is legacy (no "
-         "release_id)")
+         "approved list: --require-release refuses legacy entries, and every list v1 entry is legacy (no "
+         "release_id; list v2 entries are legacy too)")
     entry = listed["hotels"].get(hotel)
     need(entry is not None, f"approved list: hotel {hotel} is not listed in release {listed['release']}")
     need(rep["chip_id"].hex() == entry["chip_id"],
@@ -845,8 +845,6 @@ def verify_fresh_report(answer, report_data_hex: str, prod: str | None, cache: s
     need(rep["report_data"] == bytes.fromhex(report_data_hex), "REPORT_DATA is not the value sent")
     need(not rep["policy"] & (1 << 19), "guest policy allows debug")
     need(not rep["policy"] & MIGRATION_AGENT_BIT, "guest policy allows a migration agent (bit 18)")
-    vmpl = int.from_bytes(report[0x30:0x34], "little")
-    need(vmpl == 0, f"the report is from VMPL {vmpl}, not VMPL 0")  # Wave 3A: always, not only --strict-report
     if strict_report:
         check_vmpl_and_version(report, rep, "strict report")
     need(bool(ark_sha256), "a fresh report needs --ark-sha256: an unpinned chain proves nothing")
@@ -854,6 +852,8 @@ def verify_fresh_report(answer, report_data_hex: str, prod: str | None, cache: s
                      current_certificates=current_certificates, ark_crl=ark_crl)
     pins = check_report_pins(report, rep, min_tcb, expected_chip_id)
     listed = check_approved_list(approved_list, report, rep, None) if approved_list else "not checked"
+    vmpl = int.from_bytes(report[0x30:0x34], "little")
+    need(vmpl == 0, f"the report is from VMPL {vmpl}, not VMPL 0")  # Wave 3A: always, not only --strict-report
     return {"fresh_report": {"report_data_hex": rep["report_data"].hex(), "measurement": rep["measurement"],
                              "chip_id": rep["chip_id"].hex(), "report_id": report[0x140:0x160].hex(),
                              "policy": hex(rep["policy"]), "launch_tcb": report[0x1F0:0x1F8].hex(),
@@ -1024,9 +1024,6 @@ def verify_attestation(att: dict, expected_measurement: str | list[str] | None, 
     cmdline = binding.get("kernel_cmdline") or ""
     problem = sealed_policy_problem(rep["policy"], cmdline)
     need(problem is None, problem)
-    # Wave 3A (SEC-07): VMPL 0 on every attestation, not only under --strict-report or a floor.
-    vmpl = int.from_bytes(report[0x30:0x34], "little")
-    need(vmpl == 0, f"the report is from VMPL {vmpl}, not VMPL 0")
     if strict_report:
         # --strict-report: VMPL 0 and a version 3+ report on every check, not only under a floor or a list.
         check_vmpl_and_version(report, rep, "strict report")
@@ -1060,6 +1057,10 @@ def verify_attestation(att: dict, expected_measurement: str | list[str] | None, 
             out["amd"]["min_genoa_snp_spl_checked"] = min_genoa_snp_spl
         else:
             out["amd"]["min_genoa_snp_spl_not_applied"] = "Genoa floor not applied to Milan"
+    # Wave 3A (SEC-07): VMPL 0 on every attestation, not only under --strict-report, a floor or a list.
+    # Last, so a check those flags name keeps its own reason.
+    vmpl = int.from_bytes(report[0x30:0x34], "little")
+    need(vmpl == 0, f"the report is from VMPL {vmpl}, not VMPL 0")
     return out
 
 
