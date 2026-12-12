@@ -142,6 +142,8 @@ if [ "${ROOM_KEY_HANDOVER:-0}" = 1 ]; then
   [[ "$ROOM_ID" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "ROOM_ID must use only [A-Za-z0-9_.-] when ROOM_KEY_HANDOVER=1" >&2; exit 1; }
 fi
 # <<< key handover flag (install.sh)
+# KubeTEE F1: flag on only, the setting reaches room.env so a re-run keeps it. Off: room.env bytes unchanged.
+if [ "${ROOM_ATTEST_RUNTIME:-0}" = 1 ]; then ROOM_KEYS="$ROOM_KEYS ROOM_ATTEST_RUNTIME"; fi
 write_room_env() {
   for k in $ROOM_KEYS; do printf '%s="%s"\n' "$k" "${!k:-}"; done > "$ROOM_ETC/room.env"
   chmod 0644 "$ROOM_ETC/room.env"
@@ -745,6 +747,14 @@ EOF
 echo "Environment=\"ROOM_KEY_HANDOVER_MIN_TCB=$ROOM_KEY_HANDOVER_MIN_TCB\"" >> "$UNIT_DIR/$ROOM_ID-receipts.service"
 fi
 # <<< key handover receipts env (install.sh)
+if [ "${ROOM_ATTEST_RUNTIME:-0}" = 1 ]; then
+# KubeTEE F1: the binding names room_runtime and runsc_sha256, read from the same daemon.json dockerd is
+# started with (--config-file in the docker unit); the front refuses to serve if the room daemon is not
+# runsc. The front has no EnvironmentFile, so the setting must be in this unit. Off: the unit is as before.
+cat >> "$UNIT_DIR/$ROOM_ID-receipts.service" <<EOF
+Environment=ROOM_ATTEST_RUNTIME=1 ROOM_DAEMON_JSON=$ROOM_ETC/daemon.json
+EOF
+fi
 if [ "${ROOM_VOLUMES:-0}" = 1 ]; then
 # Synced volumes (AB#789): the front runs the guest volume agent (pinned restic) against
 # the API registry and the storage gateway; restore checks the chain against these

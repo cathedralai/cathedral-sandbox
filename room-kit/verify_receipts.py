@@ -1065,6 +1065,27 @@ def verify_guest_ingress(att: dict, peer_spki_sha256: str | None = None, require
     return {"schema": INGRESS_SCHEMA, "tls_spki_sha256": tls, "peer_checked": peer_spki_sha256 is not None}
 
 
+def verify_room_runtime(att: dict, require: bool = False, runsc_sha256: str | None = None) -> dict | None:
+    """The room runtime a sealed binding names (room_receipts.room_runtime_facts, KubeTEE F1).
+
+    The binding is covered by REPORT_DATA. Present, it must say room_runtime "runsc" and a 64-hex
+    runsc_sha256; runsc_sha256, when given, must equal it (the published, pinned runsc). Returns None for a
+    binding that names neither (an older guest, or ROOM_ATTEST_RUNTIME off); require fails that case.
+    """
+    binding = att["binding"]
+    need(not is_hotel_level(att), "a level 1 binding has no attested room runtime")
+    named = [k for k in ("room_runtime", "runsc_sha256") if k in binding]
+    if not named:
+        need(not require and runsc_sha256 is None, "the binding does not attest the room runtime (plain Docker is not excluded)")
+        return None
+    need(binding.get("room_runtime") == "runsc", "binding room_runtime is not runsc")
+    got = binding.get("runsc_sha256")
+    need(isinstance(got, str) and HEX64.fullmatch(got) is not None, "binding runsc_sha256 is not 64 lower-case hex")
+    if runsc_sha256 is not None:
+        need(runsc_sha256.lower() == got, "binding runsc_sha256 is not the expected runsc binary")
+    return {"room_runtime": "runsc", "runsc_sha256": got, "expected_checked": runsc_sha256 is not None}
+
+
 EXPOSE_FIELDS = ("expose_port", "expose_url", "expose_host", "ingress_tls_spki_sha256")
 
 
@@ -3022,6 +3043,9 @@ def main() -> int:
     ap.add_argument("--tls-spki-sha256", help="SPKI sha256 of the TLS peer that served the attestation; "
                                               "fails unless the binding names this key")
     ap.add_argument("--require-tls", action="store_true", help="fail unless the binding names a guest TLS key")
+    ap.add_argument("--require-runtime", action="store_true",
+                    help="fail unless the binding attests room_runtime runsc and runsc_sha256 (KubeTEE F1)")
+    ap.add_argument("--runsc-sha256", help="fail unless the binding's runsc_sha256 equals this (KubeTEE F1)")
     ap.add_argument("--ingress-spki-sha256", help="SPKI sha256 of the TLS peer that served a Preview URL; "
                     "must equal the binding's guest_ingress key (AB#422)")
     ap.add_argument("--origin", help="a miner hotel's https://<ip>:<port>: fetch the attestation from the guest "
@@ -3141,7 +3165,7 @@ def main() -> int:
         clash = [flag for flag, value in (
             ("--receipts", a.receipts), ("--attestation", a.attestation), ("--broker", a.broker),
             ("--origin", a.origin), ("--owner-pubkey", a.owner_pubkey), ("--bootstrap-sha256", a.bootstrap_sha256), ("--tls-spki-sha256", a.tls_spki_sha256),
-            ("--require-tls", a.require_tls), ("--kds-cache", a.kds_cache), ("--sandbox", a.sandbox),
+            ("--require-tls", a.require_tls), ("--require-runtime", a.require_runtime), ("--runsc-sha256", a.runsc_sha256), ("--kds-cache", a.kds_cache), ("--sandbox", a.sandbox),
             ("--hotel", a.hotel), ("--operator-key-file", a.operator_key_file), ("--save", a.save),
             ("--receipt-header", a.receipt_header), ("--cathedral-sandbox", a.cathedral_sandbox),
             ("--key-file", a.key_file), ("--ingress-spki-sha256", a.ingress_spki_sha256),
@@ -3242,6 +3266,7 @@ def main() -> int:
         if is_hotel_level(att):
             need(not (a.require_tls or a.origin or peer_spki), "a level 1 binding has no attested guest TLS")
             need(not a.ingress_spki_sha256, "a level 1 binding has no attested guest ingress key")
+            need(not (a.require_runtime or a.runsc_sha256), "a level 1 binding has no attested room runtime")
             attestation_out = verify_hotel_attestation(att)
             chain_out = verify_receipts(att, live_receipts, chain_head)
         else:
@@ -3265,6 +3290,9 @@ def main() -> int:
                 if isinstance(att["binding"]["guest_ingress"].get("zone"), str):
                     guest_ingress["zone"] = att["binding"]["guest_ingress"]["zone"]
                 attestation_out["guest_ingress"] = guest_ingress
+            room_runtime = verify_room_runtime(att, a.require_runtime, a.runsc_sha256)
+            if room_runtime is not None:
+                attestation_out["room_runtime"] = room_runtime
             open_gate = verify_owner_gate(att)
             if open_gate is not None:
                 attestation_out["tenancy"] = open_gate

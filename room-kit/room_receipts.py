@@ -691,6 +691,53 @@ class OwnerBindingError(RuntimeError):
     """fw_cfg names an owner that HOST_DATA does not. The front must not serve."""
 
 
+class RuntimeAttestError(RuntimeError):
+    """ROOM_ATTEST_RUNTIME=1 and the room daemon does not run rooms under a pinned gVisor runsc."""
+
+
+def attest_runtime_wanted() -> bool:
+    """ROOM_ATTEST_RUNTIME=1 (KubeTEE F1). Unset or any other value: off, the binding is unchanged."""
+    return os.environ.get("ROOM_ATTEST_RUNTIME", "0").strip() == "1"
+
+
+def room_runtime_facts(daemon_json: str | None = None) -> dict:
+    """What the binding says about the runtime the rooms run under (KubeTEE F1).
+
+    Reads the room daemon's own config (daemon.json, written by install.sh): its default-runtime
+    must be runsc and the runsc binary it names must exist. Returns
+    {"room_runtime": "runsc", "runsc_sha256": <sha256 hex of that binary>}. Plain Docker (runc, or
+    a daemon.json that is missing or unreadable) raises RuntimeAttestError: the guest then refuses to
+    serve, so no attestation is issued for a room runtime that shares the guest kernel.
+    """
+    path = daemon_json or os.environ.get("ROOM_DAEMON_JSON") or os.path.join(
+        os.path.dirname(os.environ.get("ROOM_API_KEY_PATH", "/etc/pool-room/api.key")), "daemon.json")
+    try:
+        with open(path) as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise RuntimeAttestError(f"cannot read the room daemon config {path}: {exc.__class__.__name__}") from None
+    default = doc.get("default-runtime") if isinstance(doc, dict) else None
+    if default != "runsc":
+        raise RuntimeAttestError(f"room daemon default-runtime is {default!r}, not runsc: plain Docker is refused")
+    runtimes = doc.get("runtimes")
+    entry = runtimes.get("runsc") if isinstance(runtimes, dict) else None
+    binary = entry.get("path") if isinstance(entry, dict) else None
+    if not isinstance(binary, str) or not binary:
+        raise RuntimeAttestError("room daemon names no runsc binary path")
+    # Per-room tunable variants (runsc-tun-*) must use the same binary, or one hash would not cover them.
+    for name, other in runtimes.items():
+        if name.startswith("runsc") and (not isinstance(other, dict) or other.get("path") != binary):
+            raise RuntimeAttestError(f"runtime {name} does not use the attested runsc binary")
+    digest = hashlib.sha256()
+    try:
+        with open(binary, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise RuntimeAttestError(f"cannot read the runsc binary: {exc.__class__.__name__}") from None
+    return {"room_runtime": "runsc", "runsc_sha256": digest.hexdigest()}
+
+
 def dedicated_host_data(manifest_sha256: bytes, owner_key: bytes, bootstrap_sha256: bytes | None = None) -> bytes:
     """HOST_DATA of a dedicated machine (launch-guest.sh computes the same).
 
@@ -2394,6 +2441,9 @@ class Ledger:
         if self.snapshot_reseal is not None:
             # Spec 068 / AB#897: one added key, only when ROOM_SNAPSHOT_OFFLOAD=1 and ROOM_SNAPSHOT_ATTESTED_RESEAL=1.
             self.binding.update(self.snapshot_reseal.binding_fields())
+        if attest_runtime_wanted():
+            # KubeTEE F1: two added keys, only with ROOM_ATTEST_RUNTIME=1. Plain Docker raises (no attestation).
+            self.binding.update(room_runtime_facts())
         if owner is None and self.owner_gate_open:
             # AB#962: dedicated build launched open (HOST_DATA is the shared-form
             # manifest digest). No owner gate runs; a verifier must see that.
@@ -8412,6 +8462,9 @@ def main() -> int:
     try:
         ledger = Ledger(env["ROOM_HOTEL_NAME"], store, miner=miner, secrets=secrets, sealed_exec=sealed_exec,
                         ingress=ingress, snapshot_reseal=snapshot_reseal)
+    except RuntimeAttestError as exc:
+        console_line(f"room-receipts: REFUSING TO SERVE (room runtime check): {exc}")
+        return 2
     except OwnerBindingError as exc:
         # Fail closed: nothing listens, so the broker sees the hotel down.
         console_line(f"room-receipts: REFUSING TO SERVE (dedicated owner check): {exc}")
